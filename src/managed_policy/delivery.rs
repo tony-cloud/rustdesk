@@ -208,7 +208,13 @@ fn enroll(input: &str) -> ResultType<()> {
             last_sync: now()?,
             error: None,
         };
-        let verified = record.verify()?;
+        let verified = record.snapshot.verify_snapshot(
+            &record.public_key,
+            &record.authority,
+            &record.device_guid,
+            &record.enrollment_id,
+            std::env::consts::OS,
+        )?;
         ensure!(
             verified.disposition == Disposition::Active,
             "enrollment was revoked"
@@ -255,13 +261,8 @@ fn sync() -> ResultType<bool> {
                 "payload":proof.payload,"signature":proof.signature,"challenge":challenge
             }),
         )?;
-        let next = signed.verify_snapshot(
-            &record.public_key,
-            &record.authority,
-            &record.device_guid,
-            &record.enrollment_id,
-            std::env::consts::OS,
-        )?;
+        let next =
+            signed.verify_sync_snapshot(&record.public_key, &current, std::env::consts::OS)?;
         signed.accept_after(&next, &record.snapshot, &current)?;
         Ok(signed)
     })();

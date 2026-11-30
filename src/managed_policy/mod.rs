@@ -1,4 +1,7 @@
-use base::managed_policy::{Disposition, EffectiveSource, Signed, Snapshot};
+use base::{
+    config::keys,
+    managed_policy::{Disposition, EffectiveSource, Signed, Snapshot},
+};
 use hbb_common::{
     anyhow::{ensure, Context},
     config::{self, LocalConfig},
@@ -36,7 +39,7 @@ impl Record {
             self.device_guid == delivery::device_guid()?,
             "policy belongs to another machine"
         );
-        self.snapshot.verify_snapshot(
+        self.snapshot.verify_stored_snapshot(
             &self.public_key,
             &self.authority,
             &self.device_guid,
@@ -102,11 +105,27 @@ fn is_ui_key(key: &str) -> bool {
             | "keep-awake-during-outgoing-sessions"
             | "disable-discovery-panel"
             | "disable-group-panel"
+    ) || (cfg!(feature = "flutter") && is_address_book_key(key))
+}
+
+fn is_address_book_key(key: &str) -> bool {
+    matches!(
+        key,
+        keys::OPTION_SYNC_AB_TAGS | keys::OPTION_FILTER_AB_BY_INTERSECTION
     )
 }
 
+fn is_profile_key(key: &str) -> bool {
+    is_ui_key(key) || (cfg!(feature = "flutter") && key == display::MONITOR_TOOLBAR)
+}
+
+fn unsupported_on_build(key: &str) -> bool {
+    display::unsupported(key) || (!cfg!(feature = "flutter") && is_address_book_key(key))
+}
+
 fn local_bool(key: &str, value: &str) -> bool {
-    if matches!(key, "disable-discovery-panel" | "disable-group-panel") {
+    if is_address_book_key(key) || matches!(key, "disable-discovery-panel" | "disable-group-panel")
+    {
         value == "Y"
     } else {
         config::option2bool(key, value)
@@ -265,9 +284,14 @@ pub(crate) fn profile_sources() -> Option<String> {
     for key in s
         .defaults
         .keys()
-        .filter(|key| is_ui_key(key) && !s.enforced.contains_key(*key))
+        .filter(|key| is_profile_key(key) && !s.enforced.contains_key(*key))
     {
-        let source = if config::OVERWRITE_LOCAL_SETTINGS
+        let source = if key == display::MONITOR_TOOLBAR {
+            let Some((source, _)) = display::monitor_toolbar(&s) else {
+                continue;
+            };
+            source
+        } else if config::OVERWRITE_LOCAL_SETTINGS
             .read()
             .unwrap()
             .contains_key(key)
@@ -294,7 +318,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
     }
     let mut sources = BTreeMap::new();
     for key in s.enforced.keys().chain(s.defaults.keys()) {
-        let source = if display::unsupported(key) {
+        let source = if unsupported_on_build(key) {
             EffectiveSource::Unsupported
         } else if HOST.iter().any(|&(host, _, _)| key == host) {
             EffectiveSource::PermissionCeiling
@@ -317,7 +341,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
     #[cfg(unix)]
     if s.defaults
         .keys()
-        .any(|k| is_ui_key(k) && !sources.contains_key(k))
+        .any(|k| is_profile_key(k) && !sources.contains_key(k))
     {
         // This synchronous IPC entry runs only on the CLI or dedicated delivery thread.
         let _scope = crate::ipc::UserMainIpcScope::new();
@@ -326,7 +350,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                 if let Ok(report) = serde_json::from_str::<ProfileSources>(&raw) {
                     if report.enrollment_id == s.enrollment_id && report.revision == s.revision {
                         for (key, source) in report.sources {
-                            if is_ui_key(&key)
+                            if is_profile_key(&key)
                                 && s.defaults.contains_key(&key)
                                 && matches!(
                                     source,
@@ -368,13 +392,18 @@ pub(crate) fn status() -> Value {
     let mut settings = Vec::new();
     for (mode, values) in [("default", &s.defaults), ("enforced", &s.enforced)] {
         for (key, setting) in values {
-            if display::unsupported(key) {
+            if unsupported_on_build(key) {
                 if !unsupported.contains(key) {
                     unsupported.push(key.clone());
                 }
                 continue;
             }
-            if let Some((source, effective)) = display::report(&s, key) {
+            let display_report = if key == display::MONITOR_TOOLBAR {
+                display::monitor_toolbar(&s).map(|(source, value)| (source, Some(value.into())))
+            } else {
+                display::report(&s, key)
+            };
+            if let Some((source, effective)) = display_report {
                 settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
                     "effect":base::managed_policy::effect(key),
                     "effective":effective,"source":source}));
@@ -434,7 +463,7 @@ mod tests {
             serde_json::from_str(include_str!("../../libs/base/policy/wire-v1.json")).unwrap();
         let signed: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
         let field = |name: &str| fixture[name].as_str().unwrap();
-        let mut s = signed
+        let s = signed
             .verify_snapshot(
                 field("policy_public_key"),
                 field("authority"),
@@ -443,15 +472,31 @@ mod tests {
                 "linux",
             )
             .unwrap();
-        let key = "enable-confirm-closing-tabs";
-        let local = || Some("Y".to_owned());
-        assert_eq!(resolve_local(&s, key, || None).as_deref(), Some("N"));
-        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
-        s.enforced.insert(key.to_owned(), s.defaults[key].clone());
-        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("N"));
-        s.enforced.clear();
-        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
-        s.defaults.clear();
-        assert_eq!(resolve_local(&s, key, || None), None);
+        let default_off = &s.defaults["enable-confirm-closing-tabs"];
+        for key in [
+            "enable-confirm-closing-tabs",
+            keys::OPTION_SYNC_AB_TAGS,
+            keys::OPTION_FILTER_AB_BY_INTERSECTION,
+        ] {
+            let mut s = s.clone();
+            s.defaults.insert(key.to_owned(), default_off.clone());
+            s.enforced.remove(key);
+            let local = || Some("Y".to_owned());
+            assert_eq!(resolve_local(&s, key, || None).as_deref(), Some("N"));
+            assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
+            s.enforced.insert(key.to_owned(), s.defaults[key].clone());
+            assert_eq!(resolve_local(&s, key, local).as_deref(), Some("N"));
+            s.enforced.clear();
+            assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
+            s.defaults.clear();
+            assert_eq!(resolve_local(&s, key, || None), None);
+        }
+        for key in [
+            keys::OPTION_SYNC_AB_TAGS,
+            keys::OPTION_FILTER_AB_BY_INTERSECTION,
+        ] {
+            assert!(!local_bool(key, ""));
+            assert_eq!(unsupported_on_build(key), !cfg!(feature = "flutter"));
+        }
     }
 }

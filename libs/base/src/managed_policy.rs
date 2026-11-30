@@ -11,6 +11,8 @@ use serde_derive::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 const CATALOG: &[u8] = include_bytes!("../policy/catalog-v1.json");
+const PREDECESSOR_CATALOG: &[u8] = include_bytes!("../policy/catalog-v1-predecessor.json");
+const PREDECESSOR_SHA256: &str = "712b950634b3f917956a40e606255de739e0d81f1de60dbe3c04d556986db2ee";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -46,17 +48,30 @@ pub fn effect(key: &str) -> Option<&'static str> {
         .map(|entry| entry.effect.as_str())
 }
 
-fn catalog() -> ResultType<&'static [CatalogEntry]> {
-    #[derive(Deserialize)]
-    struct Catalog {
-        entries: Vec<CatalogEntry>,
-    }
-    static PARSED: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
-    PARSED
-        .get_or_init(|| serde_json::from_slice(CATALOG))
+#[derive(Deserialize)]
+struct Catalog {
+    entries: Vec<CatalogEntry>,
+}
+
+fn parse_catalog(
+    bytes: &[u8],
+    cache: &'static OnceLock<Result<Catalog, serde_json::Error>>,
+) -> ResultType<&'static [CatalogEntry]> {
+    cache
+        .get_or_init(|| serde_json::from_slice(bytes))
         .as_ref()
         .map(|c| c.entries.as_slice())
         .map_err(|_| anyhow!("invalid built-in policy catalog"))
+}
+
+fn catalog() -> ResultType<&'static [CatalogEntry]> {
+    static PARSED: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    parse_catalog(CATALOG, &PARSED)
+}
+
+fn predecessor_catalog() -> ResultType<&'static [CatalogEntry]> {
+    static PARSED: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    parse_catalog(PREDECESSOR_CATALOG, &PARSED)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -178,12 +193,58 @@ impl Signed {
         enrollment: &str,
         platform: &str,
     ) -> ResultType<Snapshot> {
+        self.verify_snapshot_with(public_key, authority, guid, enrollment, platform, |_| false)
+    }
+
+    pub fn verify_stored_snapshot(
+        &self,
+        public_key: &str,
+        authority: &str,
+        guid: &str,
+        enrollment: &str,
+        platform: &str,
+    ) -> ResultType<Snapshot> {
+        self.verify_snapshot_with(public_key, authority, guid, enrollment, platform, |_| true)
+    }
+
+    pub fn verify_sync_snapshot(
+        &self,
+        public_key: &str,
+        previous: &Snapshot,
+        platform: &str,
+    ) -> ResultType<Snapshot> {
+        self.verify_snapshot_with(
+            public_key,
+            &previous.authority,
+            &previous.device_guid,
+            &previous.enrollment_id,
+            platform,
+            |snapshot| {
+                snapshot.disposition == Disposition::Revoked
+                    && snapshot.catalog_sha256 == previous.catalog_sha256
+            },
+        )
+    }
+
+    fn verify_snapshot_with(
+        &self,
+        public_key: &str,
+        authority: &str,
+        guid: &str,
+        enrollment: &str,
+        platform: &str,
+        allow_predecessor: impl FnOnce(&Snapshot) -> bool,
+    ) -> ResultType<Snapshot> {
         let payload = verify_bytes(self, public_key, SNAPSHOT_CONTEXT)?;
         let s: Snapshot = serde_json::from_slice(&payload)?;
-        ensure!(
-            s.schema_version == 1 && s.catalog_sha256 == catalog_sha256(),
-            "unsupported policy catalog"
-        );
+        ensure!(s.schema_version == 1, "unsupported policy snapshot schema");
+        let catalog = if s.catalog_sha256 == catalog_sha256() {
+            catalog()?
+        } else if s.catalog_sha256 == PREDECESSOR_SHA256 && allow_predecessor(&s) {
+            predecessor_catalog()?
+        } else {
+            return Err(anyhow!("unsupported policy catalog"));
+        };
         ensure!(
             s.authority == authority && s.device_guid == guid && s.enrollment_id == enrollment,
             "policy belongs to another authority, device or enrollment"
@@ -198,7 +259,6 @@ impl Signed {
                 || (s.defaults.is_empty() && s.enforced.is_empty()),
             "revoked policy contains settings"
         );
-        let catalog = catalog()?;
         ensure!(
             s.unsupported.len() <= catalog.len()
                 && s.unsupported.iter().all(|key| catalog.iter().any(
@@ -281,6 +341,9 @@ mod tests {
         assert_eq!(s.defaults["show-remote-cursor"].value.as_bool(), Some(true));
         assert_eq!(s.defaults["view-style"].value.as_str(), Some("adaptive"));
         assert_eq!(s.enforced["image-quality"].value.as_str(), Some("balanced"));
+        assert_eq!(s.defaults["show-monitors-toolbar"].value, true);
+        assert_eq!(s.defaults["sync-ab-tags"].value, true);
+        assert_eq!(s.enforced["filter-ab-by-intersection"].value, false);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
         let challenge: Signed = serde_json::from_value(f["challenge"].clone()).unwrap();
@@ -303,6 +366,72 @@ mod tests {
         assert_eq!(claim["effective_sources"]["image-quality"], "unsupported");
         assert!(verify_bytes(&proof, field("device_public_key"), SNAPSHOT_CONTEXT).is_err());
     }
+
+    #[test]
+    fn stored_predecessor_policy_remains_usable_until_upgrade_or_signed_revocation() {
+        assert_eq!(digest(PREDECESSOR_CATALOG), PREDECESSOR_SHA256);
+        let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let public_key = field("policy_public_key");
+        let predecessor: Signed =
+            serde_json::from_value(fixture["predecessor_snapshot"].clone()).unwrap();
+        let offline = |signed: &Signed| {
+            signed.verify_stored_snapshot(
+                public_key,
+                field("authority"),
+                field("device_guid"),
+                field("enrollment_id"),
+                "linux",
+            )
+        };
+        let previous = offline(&predecessor).unwrap();
+        assert_eq!(previous.enforced["enable-clipboard"].value, false);
+        let from_sync =
+            |signed: &Signed| signed.verify_sync_snapshot(public_key, &previous, "linux");
+        assert!(from_sync(&predecessor).is_err());
+
+        let current: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let same_revision = from_sync(&current).unwrap();
+        assert!(current
+            .accept_after(&same_revision, &predecessor, &previous)
+            .is_err());
+        let mut payload: Value =
+            serde_json::from_slice(&STANDARD.decode(&current.payload).unwrap()).unwrap();
+        let seed = sign::Seed(std::array::from_fn(|index| index as u8));
+        let (_, secret) = sign::keypair_from_seed(&seed);
+        let sign_snapshot = |value: &Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let signature = sign::sign_detached(&[SNAPSHOT_CONTEXT, &bytes].concat(), &secret);
+            Signed {
+                payload: STANDARD.encode(bytes),
+                signature: STANDARD.encode(signature.to_bytes()),
+            }
+        };
+        payload["revision"] = "9007199254740994".into();
+        let advanced = sign_snapshot(&payload);
+        let latest = from_sync(&advanced).unwrap();
+        assert!(advanced
+            .accept_after(&latest, &predecessor, &previous)
+            .is_ok());
+
+        payload["catalog_sha256"] = PREDECESSOR_SHA256.into();
+        assert!(offline(&sign_snapshot(&payload)).is_err());
+        payload["disposition"] = "revoked".into();
+        payload["defaults"] = serde_json::json!({});
+        payload["enforced"] = serde_json::json!({});
+        let tombstone = sign_snapshot(&payload);
+        let revoked = from_sync(&tombstone).unwrap();
+        assert!(tombstone
+            .accept_after(&revoked, &predecessor, &previous)
+            .is_ok());
+        assert!(offline(&tombstone).unwrap().disposition == Disposition::Revoked);
+        assert!(tombstone
+            .verify_sync_snapshot(public_key, &latest, "linux")
+            .is_err());
+        payload["catalog_sha256"] = "a".repeat(64).into();
+        assert!(offline(&sign_snapshot(&payload)).is_err());
+    }
+
     #[test]
     fn signed_clears_and_revocations_cannot_be_replayed_over_a_newer_policy() {
         let f: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();

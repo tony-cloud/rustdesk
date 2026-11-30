@@ -24,6 +24,13 @@ import 'login.dart';
 
 final hideAbTagsPanel = false.obs;
 
+void refreshAddressBookTagOptions() {
+  if (isDesktop) {
+    gFFI.abModel.sortTags.value = shouldSortTags();
+    gFFI.abModel.filterByIntersection.value = filterAbTagByIntersection();
+  }
+}
+
 class AddressBook extends StatefulWidget {
   final EdgeInsets? menuPadding;
   const AddressBook({Key? key, this.menuPadding}) : super(key: key);
@@ -36,6 +43,12 @@ class AddressBook extends StatefulWidget {
 
 class _AddressBookState extends State<AddressBook> {
   var menuPos = RelativeRect.fill;
+
+  @override
+  void initState() {
+    super.initState();
+    refreshAddressBookTagOptions();
+  }
 
   @override
   Widget build(BuildContext context) => Obx(() {
@@ -331,6 +344,7 @@ class _AddressBookState extends State<AddressBook> {
             name: e,
             tags: gFFI.abModel.selectedTags,
             onTap: () {
+              refreshAddressBookTagOptions();
               if (gFFI.abModel.selectedTags.contains(e)) {
                 gFFI.abModel.selectedTags.remove(e);
               } else {
@@ -392,9 +406,14 @@ class _AddressBookState extends State<AddressBook> {
         return shouldSortTags();
       },
       setter: (bool v) async {
-        bind.mainSetLocalOption(
+        final write = bind.mainSetLocalOption(
             key: sortAbTagsOption, value: v ? 'Y' : defaultOptionNo);
-        gFFI.abModel.sortTags.value = v;
+        if (isDesktop) {
+          await write;
+          gFFI.abModel.sortTags.value = shouldSortTags();
+        } else {
+          gFFI.abModel.sortTags.value = v;
+        }
       },
       dismissOnClicked: true,
       enabled: (!isOptFixed).obs,
@@ -411,9 +430,14 @@ class _AddressBookState extends State<AddressBook> {
         return filterAbTagByIntersection();
       },
       setter: (bool v) async {
-        bind.mainSetLocalOption(
+        final write = bind.mainSetLocalOption(
             key: filterAbTagOption, value: v ? 'Y' : defaultOptionNo);
-        gFFI.abModel.filterByIntersection.value = v;
+        if (isDesktop) {
+          await write;
+          gFFI.abModel.filterByIntersection.value = filterAbTagByIntersection();
+        } else {
+          gFFI.abModel.filterByIntersection.value = v;
+        }
       },
       dismissOnClicked: true,
       enabled: (!isOptFixed).obs,
@@ -421,6 +445,7 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void _showMenu(RelativeRect pos) {
+    refreshAddressBookTagOptions();
     final canWrite = gFFI.abModel.current.canWrite();
     final items = [
       if (canWrite) getEntry(translate("Add ID"), addIdToCurrentAb),
