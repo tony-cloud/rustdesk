@@ -17,11 +17,34 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     throw 'The installer test requires an elevated runner account.'
 }
 
+function Write-MsiDatabaseError($Installer, [string] $Operation, [System.Management.Automation.ErrorRecord] $Failure) {
+    Write-Warning "Windows Installer database operation failed ($Operation)."
+    Write-Warning $Failure.ScriptStackTrace
+    try {
+        $record = $Installer.LastErrorRecord()
+        if ($null -ne $record) {
+            $fields = for ($index = 1; $index -le $record.FieldCount; $index++) {
+                $record.StringData($index)
+            }
+            Write-Warning ('Windows Installer error record [{0}]' -f ($fields -join ' | '))
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
+        }
+    } catch {
+        Write-Warning "Could not read the Windows Installer error record. $($_.Exception.Message)"
+    }
+}
+
 function Get-MsiIdentity([string] $Path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = $installer.OpenDatabase($Path, 0)
-    $view = $database.OpenView('SELECT `Property`, `Value` FROM `Property`')
-    [void]$view.Execute()
+    $query = 'SELECT `Property`, `Value` FROM `Property`'
+    try {
+        $database = $installer.OpenDatabase($Path, 0)
+        $view = $database.OpenView($query)
+        [void]$view.Execute()
+    } catch {
+        Write-MsiDatabaseError $installer "reading '$Path' with $query" $_
+        throw
+    }
     $properties = @{}
     while ($record = $view.Fetch()) {
         $name = $record.StringData(1)
@@ -44,9 +67,33 @@ function Get-MsiIdentity([string] $Path) {
     $properties
 }
 
-function Update-MsiTable($Database, [string] $Query) {
-    $view = $Database.OpenView($Query)
-    [void]$view.Execute()
+function Update-MsiTable($Installer, $Database, [string] $Query) {
+    try {
+        $view = $Database.OpenView($Query)
+        [void]$view.Execute()
+    } catch {
+        Write-MsiDatabaseError $Installer $Query $_
+        throw
+    }
+    [void]$view.Close()
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+}
+
+function Set-MsiUpgradeBound($Installer, $Database, [string] $ActionProperty, [int] $VersionField, [string] $Version) {
+    $query = 'SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty` FROM `Upgrade` WHERE `ActionProperty` = ''{0}''' -f $ActionProperty
+    $msiViewModifyReplace = 4
+    try {
+        $view = $Database.OpenView($query)
+        [void]$view.Execute()
+        $record = $view.Fetch()
+        if ($null -eq $record) { throw "The MSI Upgrade table is missing $ActionProperty." }
+        $record.StringData($VersionField) = $Version
+        [void]$view.Modify($msiViewModifyReplace, $record)
+    } catch {
+        Write-MsiDatabaseError $Installer "replacing the upgrade row selected by $query" $_
+        throw
+    }
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
     [void]$view.Close()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
 }
@@ -61,14 +108,19 @@ function New-MajorUpgradeFixture($Package) {
 
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($path, 1)
-    Update-MsiTable $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductVersion''' -f $nextVersion)
-    Update-MsiTable $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductCode''' -f $productCode)
-    Update-MsiTable $database ('UPDATE `Upgrade` SET `VersionMax` = ''{0}'' WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED''' -f $nextVersion)
-    Update-MsiTable $database ('UPDATE `Upgrade` SET `VersionMin` = ''{0}'' WHERE `ActionProperty` = ''WIX_DOWNGRADE_DETECTED''' -f $nextVersion)
-    $summary = $database.SummaryInformation(1)
-    $summary.Property(9) = $packageCode
-    [void]$summary.Persist()
-    [void]$database.Commit()
+    Update-MsiTable $installer $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductVersion''' -f $nextVersion)
+    Update-MsiTable $installer $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductCode''' -f $productCode)
+    Set-MsiUpgradeBound $installer $database 'WIX_UPGRADE_DETECTED' 3 $nextVersion
+    Set-MsiUpgradeBound $installer $database 'WIX_DOWNGRADE_DETECTED' 2 $nextVersion
+    try {
+        $summary = $database.SummaryInformation(1)
+        $summary.Property(9) = $packageCode
+        [void]$summary.Persist()
+        [void]$database.Commit()
+    } catch {
+        Write-MsiDatabaseError $installer "committing the major-upgrade fixture '$path'" $_
+        throw
+    }
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
