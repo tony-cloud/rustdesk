@@ -1,0 +1,106 @@
+# Managed settings expansion
+
+The next policy milestone preserves enrolled devices' offline settings across a catalog upgrade. After that, add settings in families, verify the installed client behavior, and publish the same catalog in the client and server. This plan extends the [managed settings design](design-web-policy-rkmpp.md#managed-settings). The [implementation status](implementation-status.md#managed-settings) records completed checks and outstanding installation and session checks.
+
+## Inventory and scope
+
+These counts describe the committed 20-key predecessor. The status record tracks progress after that baseline.
+
+| Inventory classification | Entries |
+| --- | ---: |
+| Supported host restrictions | 12 |
+| Supported runtime preferences | 8 |
+| Candidates awaiting implementation or consumer evidence | 53 |
+| Build-only | 25 |
+| Local-admin-only | 40 |
+| Outside supported platform or runtime scope | 11 |
+| Total | 149 |
+
+The first 20 entries are the expansion baseline. Assess each candidate against its installed desktop consumer and enable it once the runtime, storage, and console checks pass. Keep build identity, installers, branding, credentials and credential stores, approval and verification, trust anchors and endpoints, service controls and recovery, executable and script inputs, and arbitrary paths outside remote policy. Browser, portable, and mobile support requires its own established authority. Report the three existing Flutter display settings as unsupported on Sciter and do the same for each new Flutter-only setting.
+
+## 1. Catalog upgrade and offline restart
+
+The 20-key predecessor is in client commit `deefbd71c37a5f7c787e3644ea862670498029e2` and server commit `e1b3dee9209c4c482dc48f2f246433f250f33778`. The catalog blobs in those commits both have SHA-256 `712b950634b3f917956a40e606255de739e0d81f1de60dbe3c04d556986db2ee`. Keep those bytes for the upgrade fixture.
+
+Retain the exact compiled predecessor catalog for the first expansion. The current verifier rejects the locally stored revision on an upgraded client before it can send a sync proof. At startup, an enrolled client may use the last known good signed snapshot already stored locally when its digest matches that predecessor. Verify the full signature and existing authority, enrollment, device, revision, scope, and typed-value invariants against the matching catalog. Only the compiled current digest is eligible for a newly fetched active snapshot. Accept a signed revocation for the last delivered predecessor digest through the existing enrollment and revision checks. The server already bumps the publication revision when the catalog changes. Preserve equal-revision byte identity, signed tombstones, and the compare-and-swap guard on enrollment and sync, including administrator cancellation and offline clear. [Native snapshot verifier](../libs/base/src/managed_policy.rs) · [Installed record](../src/managed_policy/mod.rs) · [Sync entry](../src/managed_policy/delivery.rs)
+
+Test client-first and server-first upgrades with an enrolled 20-key client. Check offline restart with its signed snapshot, rejection of mismatched and tampered snapshots, and retention of the last known good revision when the current server response is incompatible. Then check current-catalog delivery and acknowledgement, signed revocation for the last delivered predecessor, cancellation, and an offline clear while a reply is in flight. Verify that the late reply cannot restore cleared enrollment. Finish these checks before marking any additional catalog entry available.
+
+## 2. First Flutter settings
+
+The next-catalog owner can implement these three settings in an isolated checkout while the upgrade work proceeds. Publish the same catalog bytes in both repositories after upgrade, runtime, and console acceptance.
+
+| Policy key | Native consumer and storage |
+| --- | --- |
+| `sync-ab-tags` | The address-book local boolean labeled **Sort address-book tags**. |
+| `filter-ab-by-intersection` | The address-book tag filter's local boolean. |
+| `show-monitors-toolbar` | The user display default `show_monitors_toolbar`. Use an explicit user-default reader and writer and resolve it at the monitor toolbar. |
+
+Support default and enforced modes for all three. Apply enforced values at the Flutter control and actual read. A default stays editable and yields to an explicit local choice. Reopen the address book to test sort and filter with multiple tags. Test the toolbar with more than one display. Cover removal of both an omitted preference and an explicit setting equal to the shipped default. [Address book](../flutter/lib/models/ab_model.dart) · [Monitor toolbar](../flutter/lib/desktop/widgets/remote_toolbar.dart)
+
+## 3. Desktop UI, transport, and startup
+
+- Resolve `theme` and `lang` from local `options` at their desktop consumers. Keep system theme and explicit system language, including the stored empty language sentinel, and use compiled language IDs and existing aliases. Keep startup normalization and window broadcasts from persisting effective policy values.
+- Resolve `peer-card-ui-type` and `peer-sorting` in `ui_flutter` using a narrow explicit-value accessor. Preserve the locally selected `Status` sort and use finite enums. Keep the raw options map writable so an unrelated preference save preserves both an original value and an omitted key.
+- Apply `enable-tcp-punch`, `enable-udp-punch`, `enable-ipv6-punch`, and `enable-webrtc` at their connection gates. Retain force relay, the available transports, the existing self-hosted fallback, and peer verification. Accept `relay-fallback-delay` from 0.1 through 99.9 seconds in tenths. Check that a disabled path is skipped and the permitted fallback connects. Removing the policy restores the existing 2500 ms fallback when the delay is unset. Use `session_dependent` when a peer or negotiated capability determines the result.
+- Apply `main-window-always-on-top` in the Windows startup window path when there is no fixed build entry. Verify the initial window after a restart and use a next-start label.
+
+## 4. Host options and idle disconnect
+
+Resolve `enable-abr` at session open, `allow-remove-wallpaper` on Windows and Linux at authorization, `keep-awake-during-incoming-sessions` on the incoming path, and the `allow-auto-disconnect` and `auto-disconnect-timeout` pair on the next connection. These consumers use host `Config2`. Give them an explicit raw getter and a managed single-key edit at the authoritative writer. Whole-map and service IPC saves merge managed keys with their stored values or omissions under the existing config lock, including data created by earlier clients.
+
+Permit an enforced idle rule to enable the disconnect and impose a positive maximum timeout. Preserve a shorter fixed or local security deadline. Keep the existing 10-minute fallback and validate timeout minutes in `1..=65535`. Verify actual timer behavior with local and enforced values, including when the local timeout is shorter, when it is absent, and when the rule is removed. [Idle timer](../src/server/connection.rs) · [Adaptive bitrate](../src/server/video_qos.rs)
+
+## 5. Per-peer session preferences
+
+Resolve the per-peer candidates at their session controls and consumers.
+
+| Controls | Policy keys |
+| --- | --- |
+| Display toolbar and overlays | `collapse-toolbar`, `follow-remote-cursor`, `follow-remote-window`, `zoom-cursor`, `show-quality-monitor` |
+| Mouse | `reverse-mouse-wheel`, `swap-left-right-mouse` |
+| Multiple displays | `displays-as-individual-windows`, `use-all-my-displays-for-the-remote-session` |
+| Scrolling and trackpad | `scroll-style` (`scrollauto`, `scrollbar`, `scrolledge`), `edge-scroll-edge-thickness` (`20..=150`), `trackpad-speed` (`10..=1000`) |
+| Touch gestures | Keep `touch-mode` unsupported until a native desktop gesture consumer produces an observable effect. |
+
+Extend the existing `PeerDisplayOption` and `Rules` path. Map each setting to its exact flattened boolean, string, integer, or nested `options` leaf. Preserve individual leaves and their siblings. Resolve fixed, enforced, explicit peer, explicit user display, server default, and shipped fallback in that order where those layers exist. Keep policy-derived values in memory and retain raw values or omissions through general saves, credential issuance, and encryption repair. The generic Display settings and session controls must agree with the effective action. Exercise the corresponding UI and session behavior with a real peer and test the capability-dependent states. [Native peer setters](../src/client.rs)
+
+## 6. Video negotiation and startup backends
+
+Resolve `custom-image-quality` (`10..=2000`), `custom-fps` (`5..=120`), `codec-preference` (`auto`, `vp8`, `vp9`, `av1`, `h264`, `h265`), and `i444`. Preserve the quality vector's raw shape and the nested FPS, codec, and chroma values through saves. Quality and FPS apply when custom quality is selected. Keep the existing public-relay caps and hardware negotiation. Apply codec and chroma to the `SupportedDecoding` preference fields at initial negotiation and renegotiation while retaining probed abilities. Confirm the negotiated codec, color format, and observed quality or frame-rate behavior. Verify that a raw local `custom` choice can override a server default. [Native quality and negotiation](../src/client.rs) · [Codec preferences](../libs/scrap/src/common/codec.rs)
+
+Connect `use-texture-render`, Windows `enable-directx-capture`, and `allow-d3d-render` to the actual startup or probe gates. Apply `allow-always-software-render` at Linux Flutter startup. Begin with only `true` for that option and `false` for `enable-hwcodec`. Opposite enforced values require a separately honored crash veto. Load policy at an ordinary startup decision point and keep the signal handler on its existing signal-safe inputs. Record the actual backend and verify the software fallback and crash-veto behavior on the matching platform. [Crash recovery](../libs/base/src/platform/mod.rs)
+
+## Restricted settings
+
+Use enforced-only rules for the restrictive booleans in this section. The catalog, server validator, console, and native resolver enforce each setting's allowed direction. Expose each setting only after the consumer checks pass.
+
+| Family | Allowed effect and required coverage |
+| --- | --- |
+| One-way clipboard and files | `true` only for `one-way-clipboard-redirection` and `one-way-file-transfer`. Capture a host permission ceiling at connection admission. Enforce the direction across text and file subscriptions, file actions, and Windows and Unix clipboard-file forwarding. Exercise both directions and permission changes offered by the host UI. Existing connections retain the restrictions established at admission. |
+| Controller view, audio, clipboard, and file copy | `true` only for `view-only`, `disable-audio`, and `disable-clipboard`. `false` only for `enable-file-copy-paste` and `sync-init-clipboard`. Treat initial sync as an export of the controller's clipboard and use the existing export gates. Cover login options, mid-session toggles, subscriptions, queued initial sync, keyboard hooks, multiwindow notifications, and permission changes. Hot reads use resolved in-memory flags. Keep effective flags out of writable `PeerConfig` and preserve view-only precedence over cursor and transfer preferences. |
+| Lock after session end | Apply `lock-after-session-end` to the remote lock request. Keep stored OS-password auto-login behind its raw local opt-in. A managed lock setting must never activate that credential flow. Exercise disconnect and auto-login with and without the raw local preference. |
+| Privacy mode and terminal persistence | `false` only for `privacy-mode` requests and `terminal-persistent` at session start. Privacy requests and the observed peer state are separate. Reflect the actual denial or failure in the UI and preserve the original preference on acknowledgment. Check whether the terminal survives a disconnect, the initial options, and the outgoing requests. |
+| Recent peers in address book | `false` only for `sync-ab-with-recent-sessions`. The sync path can copy password hashes. Verify that disabling it prevents those uploads. |
+| Automatic recording | `false` only for `allow-auto-record-incoming` and `allow-auto-record-outgoing` at session start. Preserve manual recording permissions and exercise the existing recording and upload sinks. Recording directories and upload destinations remain local. |
+
+Existing host restrictions continue to cap permissions granted by full access, roles, and in-session controls. Existing authentication and authorization decide whether a connection is admitted.
+
+## Catalog and UI contract
+
+- Define each admitted key once, with the exact option name, type, supported modes, allowed values, platforms, and effect timing. Use finite enums, singleton booleans for restrictive settings, and bounded numeric types. Both validators and the editor must read the allowed polarity from the entry. Reject invalid values and unsupported modes through native verification of signed snapshots and the server's shared validation path. The console's typed controls and JSON import use the same contract. [Canonical catalog](../libs/base/policy/catalog-v1.json)
+- Keep a single owner for the canonical client catalog, pinned server copy, console type support, and shared signed fixtures. Verify identical bytes and digest before cross-repository integration. Enable only entries whose consumers and required checks are ready in that catalog revision.
+- Keep writable raw data separate from effective values. Report the effective source, use `session_dependent` when a peer or capability determines the result, and show whether the option takes effect on the next connection, next use, or next start. Report `unsupported` for excluded builds and platforms. Source reports contain labels alone.
+
+## Acceptance and ownership
+
+For each family, publish a rule through the real admin GUI and observe the effective source and actual native consumer. Where supported, verify an enforced control is locked and a user can override a policy default. Save an unrelated option, clear the rule, and verify both an original omission and a prior value equal to the shipped default. For per-peer settings, include credential-maintenance saves. For settings that cross the session boundary, check the outgoing message and peer response as well as the local UI. Record the client and server revisions, OS and build, scope, policy revision, GUI result, and runtime outcome for each family. Record installed and hardware evidence separately from compilation and automated tests.
+
+| Work | Owner boundary |
+| --- | --- |
+| Snapshot upgrade and revocation | Native enrollment/storage owner with the server delivery owner for mixed-version fixtures and revision behavior. |
+| Catalog and the first three Flutter settings | `policy_next_catalog` owns matching copies in both repositories and the initial Flutter consumers. Later families coordinate publication through that owner or a single designated successor. |
+| Host, per-peer, and controller settings | Each family has one implementation owner. Serialize edits to `src/client.rs`, `src/client/io_loop.rs`, `src/server/connection.rs`, `src/ui_session_interface.rs`, `src/flutter.rs`, `src/flutter_ffi.rs`, `src/ipc.rs`, and `flutter/lib/models/model.dart` with the KVM and Web account owners. |
+| Video and backend gating | Coordinate edits to `src/server/video_service.rs` and `libs/scrap` with the RKMPP owner. Use the actual platform backend for acceptance. |
+
+The [status record](implementation-status.md) is the handoff for landed revisions and observed results. Keep the installed macOS and Windows policy checks and real Flutter GUI and peer checks visible there until they run.
