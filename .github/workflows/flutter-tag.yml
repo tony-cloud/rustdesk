@@ -1,18 +1,150 @@
-name: Flutter Tag Build
+name: Fork client release
 
 on:
   workflow_dispatch:
+    inputs:
+      stage-draft:
+        description: Stage a draft release when running on a version tag
+        type: boolean
+        default: false
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-      - '[0-9]+.[0-9]+.[0-9]+'
-      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9]+'
-      - '[0-9]+.[0-9]+.[0-9]+-[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  run-flutter-tag-build:
+  validate:
+    if: github.repository == 'tony-cloud/rustdesk'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release source
+        id: source
+        env:
+          STAGE_DRAFT: ${{ github.event_name == 'push' || inputs.stage-draft }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$STAGE_DRAFT" == true && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "::error::Draft releases require the v$version tag."
+            exit 1
+          fi
+          grep -Fxq "  VERSION: \"$version\"" .github/workflows/flutter-build.yml
+          grep -Eq "^version: ${version//./[.]}\+[0-9]+$" flutter/pubspec.yaml
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check offline master password is configured
+        env:
+          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
+        run: |
+          if [[ -z "$MASTER_PASSWORD" ]]; then
+            echo "::error::Configure the repository MASTER_PASSWORD secret for release builds."
+            exit 1
+          fi
+
+  build:
+    needs: validate
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
     with:
       upload-artifact: true
-      upload-tag: ${{ github.ref_name }}
+
+  stage-release:
+    needs: [validate, build]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.stage-draft)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-*
+          path: downloads
+
+      - name: Assemble release assets
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          while IFS= read -r -d '' file; do
+            name="${file##*/}"
+            if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ || -e "assets/$name" ]]; then
+              echo "::error::Invalid or duplicate release asset: $name"
+              exit 1
+            fi
+            cp "$file" "assets/$name"
+          done < <(find downloads -type f -print0)
+
+          cd assets
+          require() {
+            if ! compgen -G "$1" > /dev/null; then
+              echo "::error::Missing release asset matching $1"
+              exit 1
+            fi
+          }
+
+          prefix="rustdesk-$VERSION"
+          for arch in x86_64 aarch64; do
+            require "$prefix-$arch.exe"
+            require "$prefix-$arch.msi"
+            require "$prefix-$arch*.dmg"
+            require "$prefix-$arch.deb"
+            require "$prefix-*.$arch.rpm"
+            require "$prefix-*.$arch-suse.rpm"
+            require "$prefix-$arch.AppImage"
+            require "$prefix-$arch.flatpak"
+          done
+          for arch in x86_64 aarch64 armv7 universal; do
+            require "$prefix-$arch-*.apk"
+          done
+          require "$prefix-x86-sciter.exe"
+          require "$prefix-aarch64-unsigned.ipa"
+          require "$prefix-x86_64-sciter.deb"
+          require "$prefix-armv7-sciter.deb"
+          require "$prefix-x86_64-sciter.flatpak"
+          require "$prefix-*-x86_64.pkg.tar.zst"
+          require "$prefix-unsigned.tar.gz"
+          require "rustdesk.sbom.json"
+
+          LC_ALL=C sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+
+      - name: Stage draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          refs="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
+          target="$(tail -n 1 <<< "$refs" | cut -f1)"
+          if [[ "$target" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Release tag no longer points to the build commit."
+            exit 1
+          fi
+
+          cat > release-notes.md <<EOF
+          Client build from commit $RELEASE_COMMIT.
+
+          Windows EXE and MSI packages and the iOS IPA are unsigned. macOS DMGs and Android APKs include an unsigned suffix when the corresponding signing credentials were unavailable.
+
+          Check SHA256SUMS against the downloaded asset. The desktop and mobile update prompts open this repository's GitHub Releases page.
+          EOF
+
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "RustDesk $RELEASE_TAG" --notes-file release-notes.md assets/*

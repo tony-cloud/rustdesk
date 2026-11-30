@@ -7,18 +7,36 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-void handleUpdate(String releasePageUrl) {
-  String downloadUrl = releasePageUrl.replaceAll('tag', 'download');
-  String version = downloadUrl.substring(downloadUrl.lastIndexOf('/') + 1);
-  final String downloadFile =
-      bind.mainGetCommonSync(key: 'download-file-$version');
-  if (downloadFile.startsWith('error:')) {
-    final error = downloadFile.replaceFirst('error:', '');
-    msgBox(gFFI.sessionId, 'custom-nocancel-nook-hasclose', 'Error', error,
-        releasePageUrl, gFFI.dialogManager);
+const _eventKeyUpdateMe = 'update-me';
+
+Future<void> _handleUpdateMe(
+    String releasePageUrl, Map<String, dynamic> evt) async {
+  platformFFI.unregisterEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe);
+  if (evt.containsKey('error')) {
+    _showUpdateError(releasePageUrl, evt['error'] as String);
+  }
+}
+
+Future<void> handleUpdate(String releasePageUrl) async {
+  final dialogClosed = _showVerifyingUpdate();
+  final String? downloadUrl;
+  try {
+    downloadUrl = await waitForUpdateVerification(
+      bind.mainGetCommon(key: 'verified-download-url-$releasePageUrl'),
+      dialogClosed,
+    );
+  } catch (error) {
+    _showUpdateError(releasePageUrl, error.toString());
     return;
   }
-  downloadUrl = '$downloadUrl/$downloadFile';
+  if (downloadUrl == null) {
+    return;
+  }
+  final verifiedDownloadUrl = downloadUrl;
+  if (downloadUrl.startsWith('error:')) {
+    _showUpdateError(releasePageUrl, downloadUrl.replaceFirst('error:', ''));
+    return;
+  }
 
   SimpleWrapper downloadId = SimpleWrapper('');
   SimpleWrapper<VoidCallback> onCanceled = SimpleWrapper(() {});
@@ -26,12 +44,12 @@ void handleUpdate(String releasePageUrl) {
   gFFI.dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
         title: Text(translate('Downloading {$appName}')),
-        content:
-            UpdateProgress(releasePageUrl, downloadUrl, downloadId, onCanceled)
-                .marginSymmetric(horizontal: 8)
-                .paddingOnly(top: 12),
+        content: UpdateProgress(
+                releasePageUrl, verifiedDownloadUrl, downloadId, onCanceled)
+            .marginSymmetric(horizontal: 8)
+            .paddingOnly(top: 12),
         actions: [
-          dialogButton(translate('Cancel'), onPressed: () async {
+          dialogButton('Cancel', onPressed: () async {
             onCanceled.value();
             await bind.mainSetCommon(
                 key: 'cancel-downloader', value: downloadId.value);
@@ -49,6 +67,40 @@ void handleUpdate(String releasePageUrl) {
           }, isOutline: true),
         ]);
   });
+}
+
+Future<T?> waitForUpdateVerification<T extends Object>(
+  Future<T> verification,
+  Future<void> dialogClosed,
+) async {
+  final dialogClosedMarker = Object();
+  final result = await Future.any<Object>([
+    verification.then<Object>((value) => value),
+    dialogClosed.then<Object>((_) => dialogClosedMarker),
+  ]);
+  return identical(result, dialogClosedMarker) ? null : result as T;
+}
+
+Future<void> _showVerifyingUpdate() async {
+  gFFI.dialogManager.dismissAll();
+  await gFFI.dialogManager.show<void>(
+    (setState, close, context) => CustomAlertDialog(
+      title: Text(translate('Preparing for installation ...')),
+      content: const LinearProgressIndicator(),
+      actions: [
+        dialogButton('Close', onPressed: close, isOutline: true),
+      ],
+      onCancel: close,
+    ),
+    tag: 'verifying-update',
+  );
+}
+
+void _showUpdateError(String releasePageUrl, String error) {
+  debugPrint('Update error: $error');
+  gFFI.dialogManager.dismissAll();
+  msgBox(gFFI.sessionId, 'custom-nocancel-nook-hasclose', 'Error', error,
+      releasePageUrl, gFFI.dialogManager);
 }
 
 class UpdateProgress extends StatefulWidget {
@@ -69,6 +121,7 @@ class UpdateProgressState extends State<UpdateProgress> {
   Timer? _timer;
   int? _totalSize;
   int _downloadedSize = 0;
+  bool _downloadFinished = false;
   int _getDataFailedCount = 0;
   final String _eventKeyDownloadNewVersion = 'download-new-version';
 
@@ -89,6 +142,7 @@ class UpdateProgressState extends State<UpdateProgress> {
     cancelQueryTimer();
     platformFFI.unregisterEventHandler(
         _eventKeyDownloadNewVersion, _eventKeyDownloadNewVersion);
+    platformFFI.unregisterEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe);
     super.dispose();
   }
 
@@ -121,19 +175,20 @@ class UpdateProgressState extends State<UpdateProgress> {
     final msgBoxTitle = 'Error';
     final msgBoxText = 'download-new-version-failed-tip';
     final dialogManager = gFFI.dialogManager;
+    final releasePageUrl = widget.releasePageUrl;
 
     close() {
       dialogManager.dismissAll();
     }
 
     jumplink() {
-      launchUrl(Uri.parse(widget.releasePageUrl));
+      launchUrl(Uri.parse(releasePageUrl));
       dialogManager.dismissAll();
     }
 
     retry() {
       dialogManager.dismissAll();
-      handleUpdate(widget.releasePageUrl);
+      handleUpdate(releasePageUrl);
     }
 
     final List<Widget> buttons = [
@@ -168,6 +223,8 @@ class UpdateProgressState extends State<UpdateProgress> {
             }
           } else if (key == 'downloaded_size') {
             _downloadedSize = value as int;
+          } else if (key == 'finished') {
+            _downloadFinished = value as bool;
           } else if (key == 'error') {
             if (value != null) {
               err = value.toString();
@@ -186,7 +243,9 @@ class UpdateProgressState extends State<UpdateProgress> {
     if (err != '') {
       _onError(err);
     } else {
-      if (_totalSize != null && _downloadedSize >= _totalSize!) {
+      if (_downloadFinished &&
+          _totalSize != null &&
+          _downloadedSize >= _totalSize!) {
         cancelQueryTimer();
         bind.mainSetCommon(
             key: 'remove-downloader', value: widget.downloadId.value);
@@ -194,19 +253,7 @@ class UpdateProgressState extends State<UpdateProgress> {
           _onError('The download file size is 0.');
         } else {
           setState(() {});
-          msgBox(
-            gFFI.sessionId,
-            'custom-nocancel',
-            '{$appName} Update',
-            '{$appName}-to-update-tip',
-            '',
-            gFFI.dialogManager,
-            onSubmit: () {
-              debugPrint('Downloaded, update to new version now');
-              bind.mainSetCommon(key: 'update-me', value: widget.downloadUrl);
-            },
-            submitTimeout: 5,
-          );
+          updateMsgBox();
         }
       } else {
         setState(() {});
@@ -214,17 +261,40 @@ class UpdateProgressState extends State<UpdateProgress> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return onDownloading(context);
+  void updateMsgBox() {
+    final releasePageUrl = widget.releasePageUrl;
+    final downloadUrl = widget.downloadUrl;
+    msgBox(
+      gFFI.sessionId,
+      'custom-nocancel',
+      '{$appName} Update',
+      '{$appName}-to-update-tip',
+      '',
+      gFFI.dialogManager,
+      onSubmit: () async {
+        debugPrint('Downloaded, update to new version now');
+        platformFFI.registerEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe,
+            (evt) => _handleUpdateMe(releasePageUrl, evt),
+            replace: true);
+        try {
+          await bind.mainSetCommon(key: 'update-me', value: downloadUrl);
+        } catch (error) {
+          platformFFI.unregisterEventHandler(
+              _eventKeyUpdateMe, _eventKeyUpdateMe);
+          _showUpdateError(releasePageUrl, error.toString());
+        }
+      },
+      submitTimeout: 5,
+    );
   }
 
-  Widget onDownloading(BuildContext context) {
-    final value = _totalSize == null
+  @override
+  Widget build(BuildContext context) {
+    getValue() => _totalSize == null
         ? 0.0
         : (_totalSize == 0 ? 1.0 : _downloadedSize / _totalSize!);
     return LinearProgressIndicator(
-      value: value,
+      value: getValue(),
       minHeight: 20,
       borderRadius: BorderRadius.circular(5),
       backgroundColor: Colors.grey[300],
