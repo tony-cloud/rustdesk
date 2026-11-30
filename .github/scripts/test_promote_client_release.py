@@ -7,6 +7,7 @@ import stat
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import promote_client_release as promoter
@@ -59,6 +60,8 @@ class FakeGitHub:
         self.artifacts.append({"name": "bridge-artifact"})
         self.tag = None
         self.release = None
+        self.other_releases = []
+        self.list_draft = True
         self.assets = {}
         self.uploaded = {}
         self.mutations = []
@@ -80,8 +83,18 @@ class FakeGitHub:
             return {"id": 20, "path": promoter.BUILD_WORKFLOW}
         if path in (f"/actions/runs/{RUN_ID}", f"/actions/runs/{RUN_ID}/attempts/{ATTEMPT}"):
             return self.run
+        if path.startswith("/releases?per_page=100&page="):
+            start = (int(path.rsplit("=", 1)[1]) - 1) * 100
+            releases = self.other_releases + ([self.release] if self.release and self.list_draft else [])
+            return releases[start:start + 100]
         if path == "/releases/100":
             return self.release
+        if path == f"/releases/tags/{TAG}":
+            if self.release and self.release["draft"] is False:
+                return self.release
+            if missing_ok:
+                return None
+            raise promoter.PromotionError(f"GET {path} failed with HTTP 404")
         refs = {f"heads/{BRANCH}": SOURCE, "heads/master": CHECKOUT, f"tags/{TAG}": self.tag}
         if path.startswith("/git/ref/"):
             ref = path.removeprefix("/git/ref/")
@@ -97,7 +110,7 @@ class FakeGitHub:
         if path == f"/actions/runs/{RUN_ID}/artifacts" and key == "artifacts":
             return iter(self.artifacts)
         if path == "/releases":
-            return iter([self.release] if self.release else [])
+            return promoter.GitHub.pages(self, path)
         if path == "/releases/100/assets":
             return iter(self.assets.values())
         raise AssertionError(path)
@@ -213,21 +226,34 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(api.mutations, [])
 
     def test_wrong_tag_public_release_and_conflicting_asset_rejected(self):
-        for fault in ("wrong tag", "published", "different digest", "unexpected asset"):
+        for fault, error in (
+            ("wrong tag", "already points to"),
+            ("published", "already exists without this draft's provenance"),
+            ("wrong provenance", "already exists without this draft's provenance"),
+            ("duplicate", "Multiple releases already use tag"),
+            ("different digest", "different size, digest or state"),
+            ("unexpected asset", "Unexpected release asset"),
+        ):
             with self.subTest(fault=fault):
                 api = FakeGitHub()
                 api.tag = CHECKOUT if fault == "wrong tag" else SOURCE
                 if fault != "wrong tag":
                     api.release = {"id": 100, "tag_name": TAG, "draft": fault != "published", "prerelease": False,
                                    "body": promoter.provenance(RUN_ID, ATTEMPT, SOURCE)}
+                    if fault == "wrong provenance":
+                        api.release["body"] = promoter.provenance(RUN_ID, ATTEMPT + 1, SOURCE)
+                    if fault == "duplicate":
+                        api.other_releases = [{"id": 2, "tag_name": TAG}]
+                        api.other_releases.extend({"tag_name": f"v1.0.{index}"} for index in range(99))
                     name = "extra.exe" if fault == "unexpected asset" else "tcdesk.sbom.json"
                     api.assets[name] = {"name": name, "size": 12, "state": "uploaded", "digest": "sha256:" + "1" * 64}
-                with self.assertRaises(promoter.PromotionError):
+                with self.assertRaisesRegex(promoter.PromotionError, error):
                     self.promote(api)
                 self.assertEqual(api.mutations, [])
 
     def test_partial_draft_resumes_and_full_draft_is_idempotent(self):
         api = FakeGitHub()
+        api.list_draft = False
         api.interrupt_after = 3
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
             self.promote(api)
@@ -238,6 +264,8 @@ class PromotionTests(unittest.TestCase):
 
         api.interrupt_after = None
         api.mutations.clear()
+        api.list_draft = True
+        api.other_releases = [{"tag_name": f"v1.0.{index}"} for index in range(100)]
         self.promote(api)
         self.assertEqual(len(api.assets), 29)
         self.assertEqual(len(api.mutations), 26)
@@ -248,6 +276,30 @@ class PromotionTests(unittest.TestCase):
         api.mutations.clear()
         self.promote(api)
         self.assertEqual(api.mutations, [])
+
+    def test_rejects_wrong_release_tag_in_id_read_before_uploads(self):
+        api = FakeGitHub()
+        get = api.get
+
+        def wrong_release(path, **query):
+            result = get(path, **query)
+            return result | {"tag_name": "v1.5.4"} if path == "/releases/100" else result
+
+        with patch.object(api, "get", side_effect=wrong_release), \
+                self.assertRaisesRegex(promoter.PromotionError, "exists without this draft's provenance"):
+            self.promote(api)
+        self.assertEqual(api.mutations, ["/git/refs", "/releases"])
+
+
+class GitHubTests(unittest.TestCase):
+    def test_release_discovery_propagates_permission_errors(self):
+        api = promoter.GitHub("test-token")
+        marker = promoter.provenance(RUN_ID, ATTEMPT, SOURCE)
+        for status in (401, 403):
+            error = HTTPError("https://api.github.com/releases", status, "Permission denied", {}, None)
+            with self.subTest(status=status), error, patch.object(api.opener, "open", side_effect=error), \
+                    self.assertRaisesRegex(promoter.PromotionError, f"failed with HTTP {status}"):
+                promoter.find_draft(api, TAG, marker)
 
 
 if __name__ == "__main__":
