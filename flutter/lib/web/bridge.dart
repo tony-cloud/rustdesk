@@ -851,8 +851,8 @@ class RustdeskImpl {
 
   Future<String> mainTestIfValidServer(
       {required String server, required bool testWithProxy, dynamic hint}) {
-    // TODO: implement
-    return Future.value('');
+    return Future.value(
+        js.context.callMethod('getByName', ['test_if_valid_server', server]));
   }
 
   Future<void> mainSetSocks(

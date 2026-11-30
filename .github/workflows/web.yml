@@ -1,0 +1,46 @@
+name: TcDesk Web
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/patches/flutter_3.44_pubspec.lock.diff'
+      - '.github/patches/apply_flutter_3.44_*_patches.sh'
+      - '.github/workflows/web.yml'
+      - 'Cargo.toml'
+      - 'flutter/**'
+      - 'libs/base/protos/**'
+      - 'libs/hbb_common'
+      - 'src/lang.rs'
+      - 'src/lang/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: flutter/web/js/package-lock.json
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: '3.44.9'
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Check browser runtime and protocol vectors
+        working-directory: flutter/web/js
+        run: |
+          npm ci
+          npm test
+      - name: Build TcDesk Web assets
+        run: python3 flutter/web/js/build_flutter.py --base-href /webui/

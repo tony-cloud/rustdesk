@@ -1,0 +1,9 @@
+{
+  "name": "TcDesk Web",
+  "short_name": "TcDesk",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#226ff3",
+  "icons": [{ "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

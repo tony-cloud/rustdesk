@@ -6,9 +6,8 @@
 # the font paths the 3.44 engine requests for offline/air-gapped support
 # (rustdesk-server-pro#996; see flutter/web/fonts/sync_fonts.py).
 #
-# Run from the repository root with Flutter 3.44.x on PATH, then build:
-#   bash .github/patches/apply_flutter_3.44_web_patches.sh
-#   (cd flutter && flutter build web --release)   # or ./web/js/flutter_build.py
+# The Web build runs this in an isolated project copy:
+#   python3 flutter/web/js/build_flutter.py
 #
 # Idempotent. To undo the source changes locally:
 #   git checkout -- flutter/lib/common.dart flutter/lib/common/widgets/dialog.dart \

@@ -1,0 +1,27 @@
+# TcDesk Web
+
+TcDesk Web uses the existing Flutter interface and a browser controller written in TypeScript. The tracked controller lives under `flutter/web/js/src`. The source baseline is RustDesk's Web V1 tree at `3742b51d58ae28c6b05a097912bf5a05811a69e5`. The bridge and wire format follow the current repository.
+
+## Build from source
+
+Use Flutter **3.44.9**, Node **22 or later**, Python **3.11 or later**, `protoc` with proto3 optional-field support, and GNU `sed` (`gsed` from Homebrew on macOS). Initialize `libs/hbb_common` and the project's other submodules when checking out the repository.
+
+```sh
+git submodule update --init --recursive
+python3 flutter/web/js/build_flutter.py --base-href /webui/
+```
+
+The build places static files in `flutter/build/tcdesk-web` by default. Use `--base-href /` for a root deployment. Pass `--output` to write a second build into a new directory. The Flutter build applies the 3.44 patches in a temporary project and uses an isolated pub cache. The Flutter SDK supplies CanvasKit. Font downloads happen at build time and are served from the application directory. The font script uses Flutter's pinned, hash-checked fallback bundle and the upstream Roboto Mono font with its SIL Open Font License. [Flutter 3.44.9 dependency manifest](https://github.com/flutter/flutter/blob/3.44.9/DEPS) · [Roboto Mono source](https://github.com/googlefonts/RobotoMono/tree/7bf0b33178844cc7d0c9915b746ece1be7f46bea)
+
+```sh
+cd flutter/web/js
+npm ci
+npm test
+npm run build
+```
+
+The JS build regenerates types from `libs/base/protos/message.proto` and `libs/hbb_common/protos/rendezvous.proto`. It also generates translations and build metadata from the Rust sources. The protocol and crypto tests cover the 64-bit cursor ID, the rendezvous key-exchange fields, and the v0 and v1 vectors from `libs/hbb_common/src/tcp.rs`. `js/dist/LICENSES.txt` contains the project license and notices for the bundled npm dependencies. The npm lockfile pins their package integrity. `libsodium-wrappers` and `libsodium` come from the [libsodium.js source and build recipes](https://github.com/jedisct1/libsodium.js).
+
+## Source build milestone
+
+The browser starts the TcDesk Flutter home page and supports local settings, translations and the recent/favorite peer storage interface. Remote sessions, media, and device controls are scheduled for subsequent milestones. The session bridge reports an unsupported action in this build. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for the remaining protocol and interoperability checks.
