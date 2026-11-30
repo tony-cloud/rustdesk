@@ -33,6 +33,11 @@
         "ffnvcodec"
       ]
     },
+    "rkmpp": {
+      "description": "Rockchip MPP H.264 and HEVC codecs",
+      "supports": "linux & arm64 & static",
+      "dependencies": ["rockchip-mpp"]
+    },
     "qsv": {
       "description": "Intel QSV Codec",
       "dependencies": [

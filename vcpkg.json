@@ -84,6 +84,18 @@
       "platform": "((android | ios | (linux & arm32)) & static)"
     }
   ],
+  "features": {
+    "rkmpp": {
+      "description": "Rockchip MPP video codecs for Linux ARM64",
+      "supports": "linux & arm64 & static",
+      "dependencies": [
+        {
+          "name": "ffmpeg",
+          "features": ["rkmpp"]
+        }
+      ]
+    }
+  },
   "vcpkg-configuration": {
     "default-registry": {
       "kind": "builtin",

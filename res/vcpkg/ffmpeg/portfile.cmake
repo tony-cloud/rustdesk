@@ -1,10 +1,18 @@
 # FFmpeg 7.1.1 includes the HEVC WPP slice-thread deadlock fix:
 # https://github.com/FFmpeg/FFmpeg/commit/79c47dfd25f101b6842bbec8c6ffef8d5077c3ae
+if("rkmpp" IN_LIST FEATURES)
+    set(FFMPEG_REF 985aab1c032159f6f44423d84e47ffda5c684d9d)
+    set(FFMPEG_SHA512 81aab8d8b69833273605cee913743fce7378733303c1e30103c0fe9d7bf682ddbd99c77a68bf524a8e597d1dc08603a1a2aca09abc6c2b77e19176dafc76555a)
+else()
+    set(FFMPEG_REF db69d06eeeab4f46da15030a80d539efb4503ca8)
+    set(FFMPEG_SHA512 6a4020c1faca3c14293746e4ef4c5f9a3455aa9bd330fed88947cf13a8bc582396eb4e737cd761c95b2cbfb7f66ac95556f86359d957ef5d2abab563629c2204)
+endif()
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO tony-cloud/FFmpeg
-    REF db69d06eeeab4f46da15030a80d539efb4503ca8
-    SHA512 6a4020c1faca3c14293746e4ef4c5f9a3455aa9bd330fed88947cf13a8bc582396eb4e737cd761c95b2cbfb7f66ac95556f86359d957ef5d2abab563629c2204
+    REF "${FFMPEG_REF}"
+    SHA512 "${FFMPEG_SHA512}"
     HEAD_REF master
     PATCHES
     0001-create-lib-libraries.patch
@@ -103,6 +111,16 @@ if(VCPKG_TARGET_IS_LINUX)
 --enable-pthreads \
 --disable-vdpau \
 ")
+
+    if("rkmpp" IN_LIST FEATURES)
+        string(APPEND OPTIONS "\
+--enable-version3 \
+--enable-libdrm \
+--enable-rkmpp \
+--enable-encoder=h264_rkmpp,hevc_rkmpp \
+--enable-decoder=h264_rkmpp,hevc_rkmpp \
+")
+    endif()
 
     if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
     else()
