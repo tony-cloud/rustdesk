@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -804,6 +805,7 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
     BuildContext context, String id, FFI ffi) async {
   final groupValue =
       await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
+  final locked = isManagedDisplayFixed('view-style');
   void onChanged(String? value) async {
     if (value == null) return;
     bind
@@ -816,19 +818,19 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
         child: Text(translate('Scale original')),
         value: kRemoteViewStyleOriginal,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionViewModeOriginal),
     TRadioMenu<String>(
         child: Text(translate('Scale adaptive')),
         value: kRemoteViewStyleAdaptive,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionViewModeAdaptive),
     TRadioMenu<String>(
         child: Text(translate('Scale custom')),
         value: kRemoteViewStyleCustom,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionViewModeCustom)
   ], ownedActionIds: _kToolbarViewStyleActionIds);
 }
@@ -837,6 +839,7 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
   final groupValue =
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
+  final locked = isManagedDisplayFixed('image-quality');
   onChanged(String? value) async {
     if (value == null) return;
     await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
@@ -847,28 +850,30 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
         child: Text(translate('Good image quality')),
         value: kRemoteImageQualityBest,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionImageQualityBest),
     TRadioMenu<String>(
         child: Text(translate('Balanced')),
         value: kRemoteImageQualityBalanced,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionImageQualityBalanced),
     TRadioMenu<String>(
         child: Text(translate('Optimize reaction time')),
         value: kRemoteImageQualityLow,
         groupValue: groupValue,
-        onChanged: onChanged,
+        onChanged: locked ? null : onChanged,
         actionId: kShortcutActionImageQualityLow),
     TRadioMenu<String>(
       child: Text(translate('Custom')),
       value: kRemoteImageQualityCustom,
       groupValue: groupValue,
-      onChanged: (value) {
-        onChanged(value);
-        customImageQualityDialog(ffi.sessionId, id, ffi);
-      },
+      onChanged: locked
+          ? null
+          : (value) {
+              onChanged(value);
+              customImageQualityDialog(ffi.sessionId, id, ffi);
+            },
     ),
   ], ownedActionIds: _kToolbarImageQualityActionIds);
 }
@@ -939,6 +944,8 @@ Future<List<TToggleMenu>> toolbarCursor(
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final sessionId = ffi.sessionId;
+  const showCursorOption = 'show-remote-cursor';
+  final cursorManaged = hasManagedDisplayRule(showCursorOption);
 
   // show remote cursor
   if (pi.platform != kPeerPlatformAndroid &&
@@ -947,22 +954,25 @@ Future<List<TToggleMenu>> toolbarCursor(
     final state = ShowRemoteCursorState.find(id);
     final lockState = ShowRemoteCursorLockState.find(id);
     final enabled = !ffiModel.viewOnly;
-    final option = 'show-remote-cursor';
+    final policyLocked = cursorManaged && isOptionFixed(showCursorOption);
     if (pi.currentDisplay == kAllDisplayValue ||
         bind.sessionIsMultiUiSession(sessionId: sessionId)) {
       lockState.value = false;
     }
     v.add(TToggleMenu(
         child: Text(translate('Show remote cursor')),
-        value: state.value,
+        value: policyLocked && enabled
+            ? bind.sessionGetToggleOptionSync(
+                sessionId: sessionId, arg: showCursorOption)
+            : state.value,
         actionId: kShortcutActionToggleShowRemoteCursor,
-        onChanged: enabled && !lockState.value
+        onChanged: enabled && (!lockState.value || cursorManaged) && !policyLocked
             ? (value) async {
                 if (value == null) return;
                 await bind.sessionToggleOption(
-                    sessionId: sessionId, value: option);
+                    sessionId: sessionId, value: showCursorOption);
                 state.value = bind.sessionGetToggleOptionSync(
-                    sessionId: sessionId, arg: option);
+                    sessionId: sessionId, arg: showCursorOption);
               }
             : null));
   }
@@ -977,13 +987,12 @@ Future<List<TToggleMenu>> toolbarCursor(
     final option = 'follow-remote-cursor';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
-    final showCursorOption = 'show-remote-cursor';
     final showCursorState = ShowRemoteCursorState.find(id);
     final showCursorLockState = ShowRemoteCursorLockState.find(id);
     final showCursorEnabled = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: showCursorOption);
-    showCursorLockState.value = value;
-    if (value && !showCursorEnabled) {
+    showCursorLockState.value = value && !cursorManaged;
+    if (value && !showCursorEnabled && !cursorManaged) {
       await bind.sessionToggleOption(
           sessionId: sessionId, value: showCursorOption);
       showCursorState.value = bind.sessionGetToggleOptionSync(
@@ -998,8 +1007,9 @@ Future<List<TToggleMenu>> toolbarCursor(
           await bind.sessionToggleOption(sessionId: sessionId, value: option);
           value = bind.sessionGetToggleOptionSync(
               sessionId: sessionId, arg: option);
-          showCursorLockState.value = value;
-          if (!showCursorEnabled) {
+          final managed = hasManagedDisplayRule(showCursorOption);
+          showCursorLockState.value = value && !managed;
+          if (!showCursorEnabled && !managed) {
             await bind.sessionToggleOption(
                 sessionId: sessionId, value: showCursorOption);
             showCursorState.value = bind.sessionGetToggleOptionSync(

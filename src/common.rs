@@ -1304,6 +1304,10 @@ pub fn get_webrtc_enabled() -> bool {
 }
 
 pub fn get_local_option(key: &str) -> String {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(value) = crate::managed_policy::local_value(key) {
+        return value;
+    }
     let v = LocalConfig::get_option(key);
     if key == keys::OPTION_ENABLE_UDP_PUNCH
         || key == keys::OPTION_ENABLE_IPV6_PUNCH

@@ -171,6 +171,10 @@ pub fn refresh_options() {
 
 #[inline]
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::host_denied(key.as_ref()) {
+        return "N".to_owned();
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let map = OPTIONS.lock().unwrap();
@@ -221,6 +225,10 @@ pub fn use_texture_render() -> bool {
 
 #[inline]
 pub fn is_option_fixed(key: &str) -> bool {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::locked(key) {
+        return true;
+    }
     config::OVERWRITE_DISPLAY_SETTINGS
         .read()
         .unwrap()
@@ -255,6 +263,10 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::write_local(&key, &value) {
+        return;
+    }
     LocalConfig::set_option(key.clone(), value);
 }
 
@@ -300,11 +312,18 @@ pub fn peer_has_password(id: String) -> bool {
     !PeerConfig::load(&id).password.is_empty()
 }
 
+fn store_peer_preferences(config: &PeerConfig, id: &str) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    crate::managed_policy::display::Rules::current().store(config, id, None);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    config.store(id);
+}
+
 #[inline]
 pub fn forget_password(id: String) {
     let mut c = PeerConfig::load(&id);
     c.password.clear();
-    c.store(&id);
+    store_peer_preferences(&c, &id);
 }
 
 #[inline]
@@ -329,7 +348,7 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
     } else {
         c.ui_flutter.insert(name, value);
     }
-    c.store(&id);
+    store_peer_preferences(&c, &id);
 }
 
 #[inline]
@@ -340,7 +359,7 @@ pub fn set_peer_option(id: String, name: String, value: String) {
     } else {
         c.options.insert(name, value);
     }
-    c.store(&id);
+    store_peer_preferences(&c, &id);
 }
 
 #[inline]
@@ -458,6 +477,10 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::host_denied(&key) {
+        return;
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1360,12 +1383,20 @@ pub fn account_auth_result() -> String {
 
 #[cfg(feature = "flutter")]
 pub fn set_user_default_option(key: String, value: String) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::display::write_user_default(&key, &value) {
+        return;
+    }
     use hbb_common::config::UserDefaultConfig;
     UserDefaultConfig::load().set(key, value);
 }
 
 #[cfg(feature = "flutter")]
 pub fn get_user_default_option(key: String) -> String {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(value) = crate::managed_policy::display::user_default(&key) {
+        return value;
+    }
     use hbb_common::config::UserDefaultConfig;
     UserDefaultConfig::load().get(&key)
 }

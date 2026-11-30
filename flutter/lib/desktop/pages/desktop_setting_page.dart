@@ -396,6 +396,11 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
 
 //#region pages
 
+Map<String, dynamic> _managedPolicy() {
+  final raw = bind.mainGetCommonSync(key: 'managed-policy-status');
+  return raw.isEmpty ? {} : jsonDecode(raw) as Map<String, dynamic>;
+}
+
 class _General extends StatefulWidget {
   const _General({Key? key}) : super(key: key);
 
@@ -416,6 +421,7 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb) service(),
+        managedPolicy(),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -490,6 +496,83 @@ class _GeneralState extends State<_General> {
           groupValue: current,
           label: 'Follow System',
           onChanged: isOptFixed ? null : onChanged),
+    ]);
+  }
+
+  Widget managedPolicy() {
+    final policy = _managedPolicy();
+    final state = policy['state'];
+    if (state == null) return const SizedBox.shrink();
+    const states = {
+      'active': 'Enrolled',
+      'revoked': 'Enrollment revoked',
+      'pending': 'Enrollment pending',
+      'unenrolled': 'Not enrolled',
+      'repair-required': 'Enrollment needs repair',
+    };
+    const sources = {
+      'fixed': 'Fixed by build',
+      'enforced': 'Enforced',
+      'local': 'Local',
+      'default': 'Default',
+      'permission_ceiling': 'Limited by policy',
+    };
+    const effects = {
+      'next-connection': 'Next connection',
+      'next-use': 'Next use',
+      'next-app-start': 'Next app start',
+    };
+    String settingLabel(Map item) {
+      final effective = item['effective'] ?? translate('Depends on the session');
+      final source = sources[item['source']];
+      final effect = effects[item['effect']];
+      final scope = item['scope'];
+      final details = [
+        if (source != null) translate(source),
+        if (effect != null) translate(effect),
+        "${scope['kind']} ${scope['id']}",
+      ].join(', ');
+      final lines = [
+        "${item['key']}: $effective ($details)",
+        if (item.containsKey('local_value'))
+          "${translate('Local preference in this profile')}: "
+              "${item['local_value'] ?? translate('Unset')}",
+      ];
+      return lines.join('\n');
+    }
+    final lastSync = policy['last_sync'];
+    final unsupported = policy['unsupported'] as List? ?? const [];
+    final executable = isMacOS
+        ? '/Applications/TcDesk.app/Contents/MacOS/TcDesk'
+        : (isWindows ? 'TcDesk.exe' : 'tcdesk');
+    return _Card(title: 'Managed settings', children: [
+      if (state == 'unsupported')
+        Text(translate(isWeb
+            ? 'This browser uses session and user preferences.'
+            : 'Machine policy requires an installed desktop client.'))
+      else ...[
+        Text(translate(states[state] ?? 'Status')),
+        if (policy['authority'] != null)
+          SelectableText("${translate('Policy authority')}: ${policy['authority']}"),
+        if (policy['revision'] != null)
+          SelectableText("${translate(unsupported.isEmpty ? 'Applied revision' : 'Received revision')}: "
+              "${policy['revision']}"),
+        if (lastSync is int)
+          Text("${translate('Last successful sync')}: "
+              "${DateTime.fromMillisecondsSinceEpoch(lastSync * 1000).toLocal()}"),
+        if (policy['error'] != null) SelectableText(policy['error'].toString()),
+        for (final item in policy['settings'] ?? const [])
+          SelectableText(settingLabel(item)),
+        for (final key in unsupported)
+          Text("${translate('Unsupported on this device')}: $key"),
+        Text(translate('Run these commands as an OS administrator.')),
+        SelectableText('$executable --policy identity\n'
+            '$executable --policy enroll <https-origin>\n'
+            '$executable --policy unenroll'),
+        TextButton(
+            onPressed: () => setState(() {}),
+            child: Text(translate('Refresh'))),
+      ],
     ]);
   }
 
@@ -1210,8 +1293,17 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       } else {
         mode = _AccessMode.custom;
       }
-      String initialKey;
+      final policy = _managedPolicy();
+      final denied = {
+        for (final entry in policy['settings'] ?? const [])
+          if (entry['source'] == 'permission_ceiling') entry['key']
+      };
       bool? fakeValue;
+      bool? permissionValue(String key) =>
+          policy['state'] == 'repair-required' || denied.contains(key)
+              ? false
+              : fakeValue;
+      String initialKey;
       switch (mode) {
         case _AccessMode.custom:
           initialKey = '';
@@ -1249,39 +1341,39 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
           children: [
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableKeyboard)),
             if (isWindows)
               _OptionCheckBox(
                   context, 'Enable remote printer', kOptionEnableRemotePrinter,
-                  enabled: enabled, fakeValue: fakeValue),
+                  enabled: enabled, fakeValue: permissionValue(kOptionEnableRemotePrinter)),
             _OptionCheckBox(context, 'Enable clipboard', kOptionEnableClipboard,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableClipboard)),
             _OptionCheckBox(
                 context, 'Enable file transfer', kOptionEnableFileTransfer,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableFileTransfer)),
             _OptionCheckBox(context, 'Enable audio', kOptionEnableAudio,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableAudio)),
             _OptionCheckBox(context, 'Enable camera', kOptionEnableCamera,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableCamera)),
             _OptionCheckBox(context, 'Enable terminal', kOptionEnableTerminal,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableTerminal)),
             _OptionCheckBox(
                 context, 'Enable TCP tunneling', kOptionEnableTunnel,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableTunnel)),
             _OptionCheckBox(
                 context, 'Enable remote restart', kOptionEnableRemoteRestart,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableRemoteRestart)),
             _OptionCheckBox(
                 context, 'Enable recording session', kOptionEnableRecordSession,
-                enabled: enabled, fakeValue: fakeValue),
+                enabled: enabled, fakeValue: permissionValue(kOptionEnableRecordSession)),
             if (isWindows)
               _OptionCheckBox(context, 'Enable blocking user input',
                   kOptionEnableBlockInput,
-                  enabled: enabled, fakeValue: fakeValue),
+                  enabled: enabled, fakeValue: permissionValue(kOptionEnableBlockInput)),
             if (bind.mainSupportedPrivacyModeImpls() != '[]')
               _OptionCheckBox(
                   context, 'Enable privacy mode', kOptionEnablePrivacyMode,
-                  enabled: enabled, fakeValue: fakeValue),
+                  enabled: enabled, fakeValue: permissionValue(kOptionEnablePrivacyMode)),
             _OptionCheckBox(context, 'Enable remote configuration modification',
                 kOptionAllowRemoteConfigModification,
                 enabled: enabled, fakeValue: fakeValue),
@@ -2137,7 +2229,10 @@ class _DisplayState extends State<_Display> {
           onChanged: isOptFixed ? null : onChanged),
       Offstage(
         offstage: groupValue != kRemoteImageQualityCustom,
-        child: customImageQualitySetting(),
+        child: customImageQualitySetting(
+          lockedByPolicy: groupValue == kRemoteImageQualityCustom &&
+              hasManagedDisplayRule('image-quality', mode: 'enforced'),
+        ),
       )
     ]);
   }

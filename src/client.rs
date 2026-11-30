@@ -2870,6 +2870,11 @@ struct ConnToken {
     session_id: u64,
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use crate::managed_policy::display::Rules as DisplayRules;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use hbb_common::config::PeerDisplayOption;
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -3102,8 +3107,47 @@ impl LoginConfigHandler {
     ///
     /// * `config` - [`PeerConfig`] to save.
     pub fn save_config(&mut self, config: PeerConfig) {
-        config.store(&self.id);
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.save_display_config(config, &DisplayRules::current(), None);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            config.store(&self.id);
+            self.config = config;
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn save_display_config(
+        &mut self,
+        config: PeerConfig,
+        rules: &DisplayRules,
+        changed: Option<PeerDisplayOption>,
+    ) -> bool {
+        if !rules.store(&config, &self.id, changed) {
+            return false;
+        }
         self.config = config;
+        true
+    }
+
+    pub fn get_view_style(&self) -> String {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) =
+            DisplayRules::current().resolve(PeerDisplayOption::ViewStyle, Some(&self.id))
+        {
+            return value;
+        }
+        self.config.view_style.clone()
+    }
+
+    pub fn get_image_quality(&self) -> String {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) =
+            DisplayRules::current().resolve(PeerDisplayOption::ImageQuality, Some(&self.id))
+        {
+            return value;
+        }
+        self.config.image_quality.clone()
     }
 
     /// Set an option for handler's [`PeerConfig`].
@@ -3129,8 +3173,17 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The view style to be saved.
     pub fn save_view_style(&mut self, value: String) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let rules = DisplayRules::current();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if rules.locked(PeerDisplayOption::ViewStyle) {
+            return;
+        }
         let mut config = self.load_config();
         config.view_style = value;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.save_display_config(config, &rules, Some(PeerDisplayOption::ViewStyle));
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.save_config(config);
     }
 
@@ -3246,10 +3299,24 @@ impl LoginConfigHandler {
     // `toggle_option()` is only called in a session.
     // Custom client advanced settings will not effect this function.
     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let rules = DisplayRules::current();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let changed =
+            (name == "show-remote-cursor").then_some(PeerDisplayOption::ShowRemoteCursor);
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if changed.is_some_and(|option| rules.locked(option)) {
+            return None;
+        }
         let mut option = OptionMessage::default();
         let mut config = self.load_config();
         if name == "show-remote-cursor" {
-            config.show_remote_cursor.v = !config.show_remote_cursor.v;
+            let shown = config.show_remote_cursor.v;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            let shown = rules
+                .resolve(PeerDisplayOption::ShowRemoteCursor, Some(&self.id))
+                .map_or(shown, |value| value == "Y");
+            config.show_remote_cursor.v = !shown;
             option.show_remote_cursor = (if config.show_remote_cursor.v {
                 BoolOption::Yes
             } else {
@@ -3368,12 +3435,30 @@ impl LoginConfigHandler {
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
-            if is_set {
-                self.config.options.remove(&name);
-            } else {
-                self.config.options.insert(name, "Y".to_owned());
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            {
+                let previous = if is_set {
+                    self.config.options.remove(&name)
+                } else {
+                    self.config.options.insert(name.clone(), "Y".to_owned())
+                };
+                if !rules.store(&self.config, &self.id, None) {
+                    if let Some(value) = previous {
+                        self.config.options.insert(name, value);
+                    } else {
+                        self.config.options.remove(&name);
+                    }
+                }
             }
-            self.config.store(&self.id);
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            {
+                if is_set {
+                    self.config.options.remove(&name);
+                } else {
+                    self.config.options.insert(name, "Y".to_owned());
+                }
+                self.config.store(&self.id);
+            }
             return None;
         }
 
@@ -3383,6 +3468,11 @@ impl LoginConfigHandler {
         }
 
         if !name.contains("block-input") {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if !self.save_display_config(config, &rules, changed) {
+                return None;
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             self.save_config(config);
         }
         let mut misc = Misc::new();
@@ -3406,6 +3496,18 @@ impl LoginConfigHandler {
     ///
     /// * `ignore_default` - If `true`, ignore the default value of the option.
     fn get_option_message(&self, ignore_default: bool) -> Option<OptionMessage> {
+        self.get_option_message_with_display(
+            ignore_default,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            &DisplayRules::current(),
+        )
+    }
+
+    fn get_option_message_with_display(
+        &self,
+        ignore_default: bool,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))] rules: &DisplayRules,
+    ) -> Option<OptionMessage> {
         if self.conn_type.eq(&ConnType::PORT_FORWARD)
             || self.conn_type.eq(&ConnType::RDP)
             || self.conn_type.eq(&ConnType::FILE_TRANSFER)
@@ -3422,6 +3524,10 @@ impl LoginConfigHandler {
             }
         }
         let q = self.image_quality.clone();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let (q, ignore_default) = rules
+            .resolve(PeerDisplayOption::ImageQuality, Some(&self.id))
+            .map_or((q, ignore_default), |quality| (quality, false));
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
@@ -3451,8 +3557,19 @@ impl LoginConfigHandler {
         if view_only {
             msg.disable_keyboard = BoolOption::Yes.into();
         }
-        if view_only || self.get_toggle_option("show-remote-cursor") {
+        if view_only || self.config.show_remote_cursor.v {
             msg.show_remote_cursor = BoolOption::Yes.into();
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if !view_only {
+            if let Some(value) = rules.resolve(PeerDisplayOption::ShowRemoteCursor, Some(&self.id)) {
+                msg.show_remote_cursor = if value == "Y" {
+                    BoolOption::Yes
+                } else {
+                    BoolOption::No
+                }
+                .into();
+            }
         }
         if view_only && self.get_toggle_option("show-my-cursor") {
             msg.show_my_cursor = BoolOption::Yes.into();
@@ -3522,6 +3639,12 @@ impl LoginConfigHandler {
     // Custom client advanced settings will not effect this function.
     pub fn get_toggle_option(&self, name: &str) -> bool {
         if name == "show-remote-cursor" {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if let Some(value) =
+                DisplayRules::current().resolve(PeerDisplayOption::ShowRemoteCursor, Some(&self.id))
+            {
+                return value == "Y";
+            }
             self.config.show_remote_cursor.v
         } else if name == "lock-after-session-end" {
             self.config.lock_after_session_end.v
@@ -3584,7 +3707,13 @@ impl LoginConfigHandler {
     ///
     /// * `bitrate` - The given bitrate.
     /// * `quantizer` - The given quantizer.
-    pub fn save_custom_image_quality(&mut self, image_quality: i32) -> Message {
+    pub fn save_custom_image_quality(&mut self, image_quality: i32) -> Option<Message> {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let rules = DisplayRules::current();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if rules.locked(PeerDisplayOption::ImageQuality) {
+            return None;
+        }
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_image_quality: image_quality << 8,
@@ -3595,16 +3724,27 @@ impl LoginConfigHandler {
         let mut config = self.load_config();
         config.image_quality = "custom".to_owned();
         config.custom_image_quality = vec![image_quality as _];
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if !self.save_display_config(config, &rules, Some(PeerDisplayOption::ImageQuality)) {
+            return None;
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.save_config(config);
-        msg_out
+        Some(msg_out)
     }
 
     /// Save the given image quality to the config.
-    /// Return a [`Message`] that contains image quality, or `None` if the image quality is not valid.
+    /// Return whether the edit was saved and its outgoing [`Message`], if any.
     /// # Arguments
     ///
     /// * `value` - The image quality.
-    pub fn save_image_quality(&mut self, value: String) -> Option<Message> {
+    pub fn save_image_quality(&mut self, value: String) -> (bool, Option<Message>) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let rules = DisplayRules::current();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if rules.locked(PeerDisplayOption::ImageQuality) {
+            return (false, None);
+        }
         let mut res = None;
         if let Some(q) = self.get_image_quality_enum(&value, false) {
             let mut misc = Misc::new();
@@ -3618,8 +3758,13 @@ impl LoginConfigHandler {
         }
         let mut config = self.load_config();
         config.image_quality = value;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if !self.save_display_config(config, &rules, Some(PeerDisplayOption::ImageQuality)) {
+            return (false, None);
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.save_config(config);
-        res
+        (true, res)
     }
 
     pub fn save_trackpad_speed(&mut self, speed: i32) {
@@ -5840,6 +5985,53 @@ mod webrtc_race_tests {
 #[cfg(test)]
 #[path = "client/tests/trusted_devices_tests.rs"]
 mod trusted_devices_tests;
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+#[test]
+fn login_options_use_managed_display_values_and_restore_the_local_choices() {
+    let snapshot = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "authority": "https://policy.example",
+        "device_guid": "test-device",
+        "enrollment_id": "test-enrollment",
+        "revision": "1",
+        "disposition": "active",
+        "catalog_sha256": "test-catalog",
+        "defaults": {},
+        "enforced": {
+            "image-quality": {"value": "balanced", "scope": {"kind": "global", "id": "all"}},
+            "show-remote-cursor": {"value": false, "scope": {"kind": "global", "id": "all"}}
+        }
+    }))
+    .unwrap();
+    let mut handler = LoginConfigHandler {
+        id: format!("managed-display-login-test-{}", Uuid::new_v4()),
+        conn_type: ConnType::DEFAULT_CONN,
+        ..Default::default()
+    };
+    handler.config.image_quality = "low".to_owned();
+    handler.config.show_remote_cursor.v = true;
+    handler.config.view_only.v = false;
+    let rules = DisplayRules::from_snapshot(Some(snapshot));
+    let options = handler
+        .get_option_message_with_display(true, &rules)
+        .unwrap();
+    assert_eq!(options.image_quality.enum_value(), Ok(ImageQuality::Balanced));
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::No));
+
+    handler.config.view_only.v = true;
+    let options = handler
+        .get_option_message_with_display(true, &rules)
+        .unwrap();
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+
+    handler.config.view_only.v = false;
+    let options = handler
+        .get_option_message_with_display(true, &DisplayRules::default())
+        .unwrap();
+    assert_eq!(options.image_quality.enum_value(), Ok(ImageQuality::Low));
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+}
 
 #[cfg(test)]
 mod kx_tests {

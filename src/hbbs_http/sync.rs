@@ -269,6 +269,10 @@ async fn start_hbbs_sync_async() {
                                     SENDER.lock().unwrap().send(conns).ok();
                                 }
                         }
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                        if crate::managed_policy::suppress_legacy_strategy() {
+                            continue;
+                        }
                         if let Some(strategy) = rsp.remove("strategy") {
                             if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
                                 #[cfg(all(target_os = "linux", feature = "drm"))]

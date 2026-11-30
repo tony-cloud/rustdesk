@@ -362,6 +362,9 @@ pub enum Data {
         recording: bool,
         block_input: bool,
         privacy_mode: bool,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        managed_denials: Vec<String>,
         from_switch: bool,
     },
     ChatMessage {
@@ -1000,6 +1003,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     ));
                 } else if name == "rendezvous_servers" {
                     value = Some(Config::get_rendezvous_servers().join(","));
+                } else if name == "managed-policy-sources" {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    { value = crate::managed_policy::profile_sources(); }
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    { value = None; }
                 } else if name == "fingerprint" {
                     value = if Config::get_key_confirmed() {
                         Some(crate::common::pk_to_fingerprint(Config::get_key_pair().1))
@@ -1776,6 +1784,19 @@ pub async fn get_config(name: &str) -> ResultType<Option<String>> {
 
 async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
     let mut c = connect(ms_timeout, "").await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if name == "managed-policy-sources" {
+        let uid = active_uid().filter(|uid| *uid != 0);
+        if uid.is_none() || c.peer_uid() != uid {
+            bail!("No authenticated active user profile");
+        }
+        #[cfg(target_os = "macos")]
+        if !authorize_user_server_process(c.peer_uid(), c.peer_pid(), uid.unwrap_or_default()) {
+            bail!("Unverified desktop profile process");
+        }
+        #[cfg(target_os = "linux")]
+        ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(c.peer_pid(), "")?;
+    }
     c.send(&Data::Config((name.to_owned(), None))).await?;
     if let Some(Data::Config((name2, value))) = c.next_timeout(ms_timeout).await? {
         if name == name2 {

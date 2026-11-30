@@ -1,0 +1,377 @@
+use super::{effective_sources, read_record, store, Pending, Record, State};
+use base::managed_policy::{
+    catalog_sha256, digest, Disposition, EffectiveSource, Proof, Signed, MAX_ENVELOPE_BYTES,
+};
+use hbb_common::{
+    anyhow::{anyhow, bail, ensure, Context},
+    base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine,
+    },
+    sodiumoxide::crypto::sign,
+    ResultType,
+};
+use reqwest::{blocking::Client, redirect::Policy};
+use serde::de::DeserializeOwned;
+use serde_derive::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+
+pub(super) fn device_guid() -> ResultType<String> {
+    static MACHINE_GUID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(guid) = MACHINE_GUID.get() {
+        return Ok(guid.clone());
+    }
+    let guid = machine_uid::get().map_err(|_| anyhow!("machine identity unavailable"))?;
+    ensure!(
+        !guid.is_empty() && guid.len() <= 256,
+        "invalid machine identity"
+    );
+    Ok(MACHINE_GUID
+        .get_or_init(|| STANDARD.encode(guid.as_bytes()))
+        .clone())
+}
+
+fn origin(input: &str) -> ResultType<String> {
+    let url = Url::parse(input)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "enter an HTTPS origin without a path, credentials, query or fragment"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn now() -> ResultType<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+struct Authority {
+    origin: String,
+    client: Client,
+}
+
+impl Authority {
+    fn new(authority: &str) -> ResultType<Self> {
+        Ok(Self {
+            origin: origin(authority)?,
+            client: Client::builder()
+                .https_only(true)
+                .redirect(Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .build()?,
+        })
+    }
+
+    fn post<T: DeserializeOwned>(&self, route: &str, body: &Value) -> ResultType<T> {
+        let url = format!("{}/api/policy/v1/{route}", self.origin);
+        let response = self
+            .client
+            .post(url)
+            .json(body)
+            .send()
+            .map_err(|_| anyhow!("policy HTTPS request failed"))?;
+        ensure!(
+            response.status().is_success(),
+            "policy authority returned HTTP {}",
+            response.status()
+        );
+        let mut bytes = Vec::new();
+        response
+            .take((MAX_ENVELOPE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= MAX_ENVELOPE_BYTES,
+            "policy response too large"
+        );
+        serde_json::from_slice(&bytes).context("invalid policy response")
+    }
+
+    fn proof(
+        &self,
+        key: &sign::SecretKey,
+        guid: &str,
+        operation: &str,
+        enrollment_id: Option<&str>,
+        applied_revision: Option<&str>,
+        status: &str,
+        ticket_sha256: Option<&str>,
+        sources: Option<&BTreeMap<String, EffectiveSource>>,
+    ) -> ResultType<(Signed, Signed)> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Challenge {
+            nonce: String,
+            challenge: Signed,
+        }
+        let challenge: Challenge = self.post("challenge", &json!({
+            "authority":self.origin,"device_guid":guid,"operation":operation,"enrollment_id":enrollment_id
+        }))?;
+        ensure!(
+            URL_SAFE_NO_PAD.decode(&challenge.nonce)?.len() == 32,
+            "invalid device challenge"
+        );
+        let proof = Proof {
+            schema_version: 1,
+            operation,
+            platform: std::env::consts::OS,
+            authority: &self.origin,
+            device_guid: guid,
+            enrollment_id,
+            applied_revision,
+            nonce: &challenge.nonce,
+            public_key: &STANDARD.encode(key.public_key().0),
+            catalog_sha256: catalog_sha256(),
+            status,
+            ticket_sha256,
+            effective_sources: sources,
+        }
+        .sign(key)?;
+        Ok((proof, challenge.challenge))
+    }
+}
+
+fn enroll(input: &str) -> ResultType<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        public_key: String,
+        enrollment_id: String,
+        snapshot: Signed,
+    }
+    let authority = Authority::new(input)?;
+    ensure!(
+        store::read()?.is_none(),
+        "clear the existing enrollment locally before replacing it"
+    );
+    let key = store::identity(false)?;
+    let guid = device_guid()?;
+    let public_key = key.public_key();
+    println!(
+        "Policy authority: {}\nDevice GUID: {}\nDevice policy key fingerprint: {}",
+        authority.origin,
+        guid,
+        digest(&public_key.0)
+    );
+    let ticket = rpassword::read_password_from_tty(Some("Enrollment ticket: "))?;
+    ensure!(
+        URL_SAFE_NO_PAD.decode(&ticket).is_ok_and(|b| b.len() == 32),
+        "invalid ticket format"
+    );
+    let local_enrollment = uuid::Uuid::new_v4().to_string();
+    let pending = serde_json::to_vec(&Pending {
+        attempt: local_enrollment.clone(),
+        authority: authority.origin.clone(),
+    })?;
+    store::replace(None, Some(&pending))?;
+    let result: ResultType<()> = (|| {
+        let (proof, challenge) = authority.proof(
+            &key,
+            &guid,
+            "enroll",
+            None,
+            None,
+            "enrolling",
+            Some(&digest(ticket.as_bytes())),
+            None,
+        )?;
+        let reply: Reply = authority.post(
+            "enroll",
+            &json!({
+                "payload":proof.payload,"signature":proof.signature,"ticket":ticket,"challenge":challenge
+            }),
+        )?;
+        ensure!(
+            !reply.enrollment_id.is_empty() && reply.enrollment_id.len() <= 128,
+            "invalid enrollment ID"
+        );
+        let record = Record {
+            local_enrollment,
+            authority: authority.origin,
+            device_guid: guid,
+            enrollment_id: reply.enrollment_id,
+            public_key: reply.public_key,
+            device_public_key: STANDARD.encode(public_key.0),
+            snapshot: reply.snapshot,
+            last_sync: now()?,
+            error: None,
+        };
+        let verified = record.verify()?;
+        ensure!(
+            verified.disposition == Disposition::Active,
+            "enrollment was revoked"
+        );
+        store::replace(Some(&pending), Some(&serde_json::to_vec(&record)?))?;
+        println!("Enrolled at revision {}.", verified.revision);
+        Ok(())
+    })();
+    if result.is_err() && store::read()?.as_deref() == Some(pending.as_slice()) {
+        store::replace(Some(&pending), None)?;
+    }
+    result
+}
+
+fn sync() -> ResultType<bool> {
+    let State::Applied(old, mut record, current) = read_record()? else {
+        return Ok(false);
+    };
+    let result: ResultType<_> = (|| {
+        let key = store::identity(false)?;
+        ensure!(
+            record.device_public_key == STANDARD.encode(key.public_key().0),
+            "device policy key changed; re-enroll locally"
+        );
+        let authority = Authority::new(&record.authority)?;
+        let status = if current.disposition == Disposition::Revoked {
+            "revoked"
+        } else {
+            "applied"
+        };
+        let (proof, challenge) = authority.proof(
+            &key,
+            &record.device_guid,
+            "sync",
+            Some(&record.enrollment_id),
+            Some(&current.revision),
+            status,
+            None,
+            effective_sources(&current).as_ref(),
+        )?;
+        let signed: Signed = authority.post(
+            "sync",
+            &json!({
+                "payload":proof.payload,"signature":proof.signature,"challenge":challenge
+            }),
+        )?;
+        let next = signed.verify_snapshot(
+            &record.public_key,
+            &record.authority,
+            &record.device_guid,
+            &record.enrollment_id,
+            std::env::consts::OS,
+        )?;
+        signed.accept_after(&next, &record.snapshot, &current)?;
+        Ok(signed)
+    })();
+    match result {
+        Ok(snapshot) => {
+            record.snapshot = snapshot;
+            record.last_sync = now()?;
+            record.error = None;
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if record.error.as_deref() != Some(message.as_str()) {
+                record.error = Some(message);
+                store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
+            }
+            return Err(error);
+        }
+    }
+    store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
+    Ok(true)
+}
+
+fn admin() -> bool {
+    #[cfg(unix)]
+    return unsafe { hbb_common::libc::geteuid() == 0 };
+    #[cfg(windows)]
+    return crate::platform::is_root() || crate::platform::is_elevated(None).unwrap_or(false);
+}
+
+pub(crate) fn command(args: &[String]) -> ResultType<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        // The GUI runner dispatches command-only operations before it attaches the parent console.
+        // Already-attached or redirected processes can still use their standard handles.
+        if let Err(error) = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } {
+            hbb_common::log::trace!("Policy CLI using existing standard handles: {error}");
+        }
+    }
+    ensure!(
+        args.first().map(String::as_str) == Some("--policy"),
+        "invalid policy command"
+    );
+    let action = args.get(1).map(String::as_str);
+    if action == Some("status") && args.len() == 2 {
+        println!("{}", serde_json::to_string_pretty(&super::status())?);
+        return Ok(());
+    }
+    ensure!(
+        store::installed(),
+        "machine enrollment requires the installed TcDesk desktop application"
+    );
+    ensure!(admin(), "run this command as an OS administrator");
+    match (action, args.len()) {
+        (Some("identity"), 2) => {
+            let guid = device_guid()?;
+            let key = store::identity(store::read()?.is_none())?.public_key();
+            println!(
+                "Device GUID: {guid}\nDevice policy public key: {}\nSHA-256 fingerprint: {}",
+                STANDARD.encode(key.0),
+                digest(&key.0)
+            );
+        }
+        (Some("enroll"), 3) => enroll(&args[2])?,
+        (Some("sync"), 2) => {
+            ensure!(sync()?, "device is not enrolled");
+        }
+        (Some("unenroll"), 2) => {
+            store::clear()?;
+            println!("Machine policy cleared.");
+        }
+        _ => bail!("use --policy identity | enroll https://authority | status | sync | unenroll"),
+    }
+    Ok(())
+}
+
+pub(crate) fn start_polling() {
+    if !admin() || !store::installed() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut delay = Duration::from_secs(30);
+        loop {
+            match sync() {
+                Ok(_) => delay = Duration::from_secs(30),
+                Err(_) => delay = (delay * 2).min(Duration::from_secs(600)),
+            }
+            std::thread::sleep(delay);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_policy_enrollment_requires_an_https_origin() {
+        assert_eq!(
+            origin("https://Policy.Example:443/").unwrap(),
+            "https://policy.example"
+        );
+        for invalid in [
+            "http://policy.example",
+            "https://name:secret@policy.example",
+            "https://policy.example/path",
+            "https://policy.example/?ticket=secret",
+            "https://policy.example/#secret",
+        ] {
+            assert!(origin(invalid).is_err());
+        }
+    }
+}

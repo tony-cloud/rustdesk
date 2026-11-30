@@ -824,6 +824,7 @@ class Client {
   bool recording = false;
   bool blockInput = false;
   bool privacyMode = false;
+  Set<String> managedDenials = {};
   bool disconnected = false;
   bool fromSwitch = false;
   bool inVoiceCall = false;
@@ -853,6 +854,7 @@ class Client {
     recording = json['recording'];
     blockInput = json['block_input'];
     privacyMode = json['privacy_mode'] ?? privacyMode;
+    managedDenials = Set<String>.from(json['managed_denials'] ?? const []);
     disconnected = json['disconnected'];
     fromSwitch = json['from_switch'];
     inVoiceCall = json['in_voice_call'];
@@ -878,6 +880,7 @@ class Client {
     data['recording'] = recording;
     data['block_input'] = blockInput;
     data['privacy_mode'] = privacyMode;
+    if (managedDenials.isNotEmpty) data['managed_denials'] = managedDenials.toList();
     data['disconnected'] = disconnected;
     data['from_switch'] = fromSwitch;
     data['in_voice_call'] = inVoiceCall;

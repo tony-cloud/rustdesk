@@ -1,0 +1,364 @@
+use hbb_common::{
+    anyhow::{anyhow, ensure, Context},
+    base64::{engine::general_purpose::STANDARD, Engine},
+    sodiumoxide::{
+        self,
+        crypto::{hash::sha256, sign},
+    },
+    ResultType,
+};
+use serde_derive::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::OnceLock};
+
+const CATALOG: &[u8] = include_bytes!("../policy/catalog-v1.json");
+const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
+const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
+pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
+
+pub fn digest(bytes: &[u8]) -> String {
+    sha256::hash(bytes)
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn catalog_sha256() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| digest(CATALOG))
+}
+
+#[derive(Deserialize)]
+struct CatalogEntry {
+    key: String,
+    classification: String,
+    effect: String,
+    modes: Vec<String>,
+    platforms: Vec<String>,
+    allowed_values: Vec<serde_json::Value>,
+}
+
+pub fn effect(key: &str) -> Option<&'static str> {
+    catalog()
+        .ok()?
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.effect.as_str())
+}
+
+fn catalog() -> ResultType<&'static [CatalogEntry]> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        entries: Vec<CatalogEntry>,
+    }
+    static PARSED: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    PARSED
+        .get_or_init(|| serde_json::from_slice(CATALOG))
+        .as_ref()
+        .map(|c| c.entries.as_slice())
+        .map_err(|_| anyhow!("invalid built-in policy catalog"))
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signed {
+    pub payload: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveSource {
+    Fixed,
+    Enforced,
+    Local,
+    Default,
+    PermissionCeiling,
+    SessionDependent,
+    Unsupported,
+}
+
+#[derive(Serialize)]
+pub struct Proof<'a> {
+    pub schema_version: u32,
+    pub operation: &'a str,
+    pub platform: &'a str,
+    pub authority: &'a str,
+    pub device_guid: &'a str,
+    pub enrollment_id: Option<&'a str>,
+    pub nonce: &'a str,
+    pub public_key: &'a str,
+    pub catalog_sha256: &'a str,
+    pub applied_revision: Option<&'a str>,
+    pub status: &'a str,
+    pub ticket_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_sources: Option<&'a BTreeMap<String, EffectiveSource>>,
+}
+
+impl Proof<'_> {
+    pub fn sign(&self, secret: &sign::SecretKey) -> ResultType<Signed> {
+        sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
+        let payload = serde_json::to_vec(self)?;
+        let message = [PROOF_CONTEXT, &payload].concat();
+        Ok(Signed {
+            payload: STANDARD.encode(&payload),
+            signature: STANDARD.encode(sign::sign_detached(&message, secret).to_bytes()),
+        })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub value: serde_json::Value,
+    pub scope: Scope,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Active,
+    Revoked,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub schema_version: u32,
+    pub authority: String,
+    pub device_guid: String,
+    pub enrollment_id: String,
+    pub revision: String,
+    pub disposition: Disposition,
+    pub catalog_sha256: String,
+    #[serde(default)]
+    pub unsupported: Vec<String>,
+    pub defaults: BTreeMap<String, Setting>,
+    pub enforced: BTreeMap<String, Setting>,
+}
+
+pub fn revision(value: &str) -> ResultType<u64> {
+    let n = value.parse::<u64>().context("invalid policy revision")?;
+    ensure!(n.to_string() == value, "noncanonical policy revision");
+    Ok(n)
+}
+
+fn verify_bytes(signed: &Signed, public_key: &str, context: &[u8]) -> ResultType<Vec<u8>> {
+    ensure!(
+        signed.payload.len() <= MAX_ENVELOPE_BYTES,
+        "policy payload too large"
+    );
+    sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
+    let public = STANDARD.decode(public_key)?;
+    let key = sign::PublicKey::from_slice(&public).context("invalid policy signing key")?;
+    let signature = sign::Signature::from_bytes(&STANDARD.decode(&signed.signature)?)
+        .map_err(|_| anyhow!("invalid policy signature encoding"))?;
+    let payload = STANDARD.decode(&signed.payload)?;
+    ensure!(
+        sign::verify_detached(&signature, &[context, &payload].concat(), &key),
+        "policy signature verification failed"
+    );
+    Ok(payload)
+}
+
+impl Signed {
+    pub fn verify_snapshot(
+        &self,
+        public_key: &str,
+        authority: &str,
+        guid: &str,
+        enrollment: &str,
+        platform: &str,
+    ) -> ResultType<Snapshot> {
+        let payload = verify_bytes(self, public_key, SNAPSHOT_CONTEXT)?;
+        let s: Snapshot = serde_json::from_slice(&payload)?;
+        ensure!(
+            s.schema_version == 1 && s.catalog_sha256 == catalog_sha256(),
+            "unsupported policy catalog"
+        );
+        ensure!(
+            s.authority == authority && s.device_guid == guid && s.enrollment_id == enrollment,
+            "policy belongs to another authority, device or enrollment"
+        );
+        ensure!(
+            !guid.is_empty() && !enrollment.is_empty(),
+            "missing policy binding"
+        );
+        revision(&s.revision)?;
+        ensure!(
+            s.disposition == Disposition::Active
+                || (s.defaults.is_empty() && s.enforced.is_empty()),
+            "revoked policy contains settings"
+        );
+        let catalog = catalog()?;
+        ensure!(
+            s.unsupported.len() <= catalog.len()
+                && s.unsupported.iter().all(|key| catalog.iter().any(
+                    |entry| &entry.key == key && !entry.platforms.iter().any(|p| p == platform)
+                ) && !s.defaults.contains_key(key)
+                    && !s.enforced.contains_key(key)),
+            "invalid excluded policy settings"
+        );
+        for (mode, settings) in [("default", &s.defaults), ("enforced", &s.enforced)] {
+            for (key, setting) in settings {
+                let valid = catalog.iter().any(|entry| {
+                    entry.key == *key
+                        && matches!(entry.classification.as_str(), "runtime" | "restrict-only")
+                        && entry.platforms.iter().any(|p| p == platform)
+                        && entry.modes.iter().any(|m| m == mode)
+                        && entry.allowed_values.contains(&setting.value)
+                });
+                ensure!(
+                    valid,
+                    "unsupported policy setting {key} for {platform} in {mode}"
+                );
+                let scope = &setting.scope;
+                ensure!(
+                    match scope.kind.as_str() {
+                        "global" => scope.id == "all",
+                        "device" => scope.id == guid,
+                        "group" => hbb_common::uuid::Uuid::parse_str(&scope.id)
+                            .is_ok_and(|id| id.to_string() == scope.id),
+                        _ => false,
+                    },
+                    "invalid policy scope for {key}"
+                );
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn accept_after(
+        &self,
+        next: &Snapshot,
+        previous: &Signed,
+        current: &Snapshot,
+    ) -> ResultType<()> {
+        let incoming = revision(&next.revision)?;
+        let prior = revision(&current.revision)?;
+        ensure!(
+            incoming > prior || (incoming == prior && self.payload == previous.payload),
+            "stale or conflicting policy revision"
+        );
+        ensure!(
+            current.disposition != Disposition::Revoked || next.disposition == Disposition::Revoked,
+            "revoked enrollment requires local recovery"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn signed_interoperability_vectors_bind_bytes_device_and_revision() {
+        let f: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        let field = |name: &str| f[name].as_str().unwrap();
+        let check = |name: &str, device: &str| {
+            let signed: Signed = serde_json::from_value(f[name].clone()).unwrap();
+            signed.verify_snapshot(
+                field("policy_public_key"),
+                field("authority"),
+                device,
+                field("enrollment_id"),
+                "linux",
+            )
+        };
+        let s = check("snapshot", field("device_guid")).unwrap();
+        assert_eq!(revision(&s.revision).unwrap(), 9007199254740993);
+        assert_eq!(s.enforced["enable-clipboard"].value.as_bool(), Some(false));
+        assert_eq!(s.defaults["show-remote-cursor"].value.as_bool(), Some(true));
+        assert_eq!(s.defaults["view-style"].value.as_str(), Some("adaptive"));
+        assert_eq!(s.enforced["image-quality"].value.as_str(), Some("balanced"));
+        assert!(check("tampered_snapshot", field("device_guid")).is_err());
+        assert!(check("snapshot", "another-device").is_err());
+        let challenge: Signed = serde_json::from_value(f["challenge"].clone()).unwrap();
+        let claims: Value = serde_json::from_slice(
+            &verify_bytes(
+                &challenge,
+                field("policy_public_key"),
+                b"TcDesk/policy/v1/challenge\0",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["device_guid"], field("device_guid"));
+        assert_eq!(claims["expires_at"], 2000000090);
+        let proof: Signed = serde_json::from_value(f["proof"].clone()).unwrap();
+        let claim: Value = serde_json::from_slice(
+            &verify_bytes(&proof, field("device_public_key"), PROOF_CONTEXT).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claim["effective_sources"]["image-quality"], "unsupported");
+        assert!(verify_bytes(&proof, field("device_public_key"), SNAPSHOT_CONTEXT).is_err());
+    }
+    #[test]
+    fn signed_clears_and_revocations_cannot_be_replayed_over_a_newer_policy() {
+        let f: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        let field = |name: &str| f[name].as_str().unwrap();
+        let signed: Signed = serde_json::from_value(f["snapshot"].clone()).unwrap();
+        let original: Value =
+            serde_json::from_slice(&STANDARD.decode(&signed.payload).unwrap()).unwrap();
+        let verify = |s: &Signed| {
+            s.verify_snapshot(
+                field("policy_public_key"),
+                field("authority"),
+                field("device_guid"),
+                field("enrollment_id"),
+                "linux",
+            )
+        };
+        let active = verify(&signed).unwrap();
+        let seed = sign::Seed::from_slice(&(0u8..32).collect::<Vec<_>>()).unwrap();
+        let (_, secret) = sign::keypair_from_seed(&seed);
+        let sign_snapshot = |s: &Value| {
+            let payload = serde_json::to_vec(s).unwrap();
+            Signed {
+                signature: STANDARD.encode(
+                    sign::sign_detached(&[SNAPSHOT_CONTEXT, &payload].concat(), &secret).to_bytes(),
+                ),
+                payload: STANDARD.encode(payload),
+            }
+        };
+        let mut clear = original.clone();
+        clear["enforced"] = serde_json::json!({});
+        clear["defaults"] = serde_json::json!({});
+        let conflict = sign_snapshot(&clear);
+        assert!(conflict
+            .accept_after(&verify(&conflict).unwrap(), &signed, &active)
+            .is_err());
+        clear["revision"] = serde_json::json!("9007199254740994");
+        let newer = sign_snapshot(&clear);
+        let empty = verify(&newer).unwrap();
+        assert!(newer.accept_after(&empty, &signed, &active).is_ok());
+        assert!(signed.accept_after(&active, &newer, &empty).is_err());
+        clear["revision"] = serde_json::json!("9007199254740995");
+        clear["disposition"] = serde_json::json!("revoked");
+        let tombstone = sign_snapshot(&clear);
+        let revoked = verify(&tombstone).unwrap();
+        assert!(tombstone.accept_after(&revoked, &newer, &empty).is_ok());
+        assert!(tombstone
+            .accept_after(&revoked, &tombstone, &revoked)
+            .is_ok());
+        clear["revision"] = serde_json::json!("9007199254740996");
+        clear["disposition"] = serde_json::json!("active");
+        let revived = sign_snapshot(&clear);
+        assert!(revived
+            .accept_after(&verify(&revived).unwrap(), &tombstone, &revoked)
+            .is_err());
+        let mut granted = original;
+        granted["enforced"]["enable-clipboard"]["value"] = serde_json::json!(true);
+        assert!(verify(&sign_snapshot(&granted)).is_err());
+    }
+}

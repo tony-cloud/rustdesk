@@ -391,6 +391,8 @@ pub struct Connection {
         String,
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
     )>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    managed_denials: crate::managed_policy::Denials,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -545,6 +547,13 @@ impl Connection {
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let (control_permissions, managed_denials) = {
+            let denials = crate::managed_policy::Denials::current();
+            let mut capped = control_permissions;
+            denials.cap(&mut capped);
+            (capped, denials)
+        };
         let _raii_id = raii::ConnectionID::new(id);
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
@@ -608,6 +617,8 @@ impl Connection {
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
             #[cfg(windows)]
             privacy_preparation: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            managed_denials,
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
@@ -809,6 +820,10 @@ impl Connection {
                             conn.chat_unanswered = false;
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            if enabled && managed_denials.blocks_switch(&name) {
+                                continue;
+                            }
                             log::info!("Change permission {} -> {}", name, enabled);
                             // Android broadcasts these to every connection; only remote sessions use them.
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
@@ -933,6 +948,9 @@ impl Connection {
                         }
                         #[cfg(target_os = "windows")]
                         ipc::Data::ClipboardFile(clip) => {
+                            if conn.managed_denials.blocks_file_clipboard() {
+                                continue;
+                            }
                             if !conn.is_remote() {
                                 continue;
                             }
@@ -2451,6 +2469,8 @@ impl Connection {
             recording: self.recording,
             block_input: self.block_input,
             privacy_mode: self.privacy_mode,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            managed_denials: self.managed_denials.cm_names(),
             from_switch: self.from_switch,
         });
     }
@@ -3510,6 +3530,10 @@ impl Connection {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    if self.managed_denials.blocks_file_clipboard() {
+                        return true;
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -6377,6 +6401,10 @@ impl Connection {
 
     #[cfg(feature = "unix-file-copy-paste")]
     async fn handle_file_clip(&mut self, clip: clipboard::ClipboardFile) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.managed_denials.blocks_file_clipboard() {
+            return;
+        }
         if !self.authorized {
             log::debug!("Discarding file clipboard message before authorization");
             return;
@@ -7376,6 +7404,30 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn managed_policy_caps_role_grants_and_connection_manager_switches() {
+        use base::managed_policy::Signed;
+        use hbb_common::rendezvous_proto::control_permissions::Permission as RolePermission;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../libs/base/policy/wire-v1.json")).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let signed: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let snapshot = signed.verify_snapshot(field("policy_public_key"), field("authority"),
+            field("device_guid"), field("enrollment_id"), "linux").unwrap();
+        let denied = crate::managed_policy::Denials::from_snapshot(Some(&snapshot));
+        let mut role = Some(ControlPermissions {
+            permissions: 2 << (2 * RolePermission::clipboard as u32),
+            ..Default::default()
+        });
+        denied.cap(&mut role);
+        assert!(!Connection::permission(keys::OPTION_ENABLE_CLIPBOARD, &role));
+        let mut local = None;
+        denied.cap(&mut local);
+        assert!(!Connection::permission(keys::OPTION_ENABLE_CLIPBOARD, &local));
+        assert!(denied.blocks_switch("clipboard"));
+        assert!(!denied.blocks_switch("keyboard"));
+    }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.

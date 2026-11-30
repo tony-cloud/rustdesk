@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:debounce_throttle/debounce_throttle.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,7 +14,8 @@ customImageQualityWidget(
     required Function(double)? setQuality,
     required Function(double)? setFps,
     required bool showFps,
-    required bool showMoreQuality}) {
+    required bool showMoreQuality,
+    bool lockQualityControls = false}) {
   if (initQuality < kMinQuality ||
       initQuality > (showMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
     initQuality = kDefaultQuality;
@@ -85,7 +88,7 @@ customImageQualityWidget(
                       children: [
                         Checkbox(
                           value: moreQualityChecked.value,
-                          onChanged: onMoreChanged,
+                          onChanged: lockQualityControls ? null : onMoreChanged,
                         ),
                         Expanded(
                           child: Text(translate('More')),
@@ -102,7 +105,7 @@ customImageQualityWidget(
                     alignment: Alignment.centerRight,
                     child: Checkbox(
                       value: moreQualityChecked.value,
-                      onChanged: onMoreChanged,
+                      onChanged: lockQualityControls ? null : onMoreChanged,
                     ),
                   ),
                 ),
@@ -147,7 +150,22 @@ customImageQualityWidget(
   );
 }
 
-customImageQualitySetting() {
+bool hasManagedDisplayRule(String key, {String? mode}) {
+  if (!isDesktop) return false;
+  final raw = bind.mainGetCommonSync(key: 'managed-policy-status');
+  if (raw.isEmpty) return false;
+  final policy = jsonDecode(raw);
+  if (policy is! Map || policy['state'] != 'active') return false;
+  final settings = policy['settings'];
+  return settings is List &&
+      settings.any((row) =>
+          row is Map && row['key'] == key && (mode == null || row['mode'] == mode));
+}
+
+bool isManagedDisplayFixed(String key) =>
+    hasManagedDisplayRule(key) && isOptionFixed(key);
+
+customImageQualitySetting({bool lockedByPolicy = false}) {
   final qualityKey = 'custom_image_quality';
   final fpsKey = 'custom-fps';
 
@@ -163,19 +181,20 @@ customImageQualitySetting() {
   return customImageQualityWidget(
       initQuality: initQuality,
       initFps: initFps,
-      setQuality: isQuanlityFixed
+      setQuality: isQuanlityFixed || lockedByPolicy
           ? null
           : (v) {
               bind.mainSetUserDefaultOption(
                   key: qualityKey, value: v.toString());
             },
-      setFps: isFpsFixed
+      setFps: isFpsFixed || lockedByPolicy
           ? null
           : (v) {
               bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());
             },
       showFps: true,
-      showMoreQuality: true);
+      showMoreQuality: true,
+      lockQualityControls: lockedByPolicy);
 }
 
 List<Widget> ServerConfigImportExportWidgets(

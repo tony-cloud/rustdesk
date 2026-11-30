@@ -162,6 +162,14 @@ pub fn core_main() -> Option<CoreMainAction> {
         flutter_args.retain(|arg| arg != "--install");
     }
     if args.len() > 0 {
+        if args[0] == "--policy" {
+            if let Err(error) = crate::managed_policy::delivery::command(&args) {
+                eprintln!("Policy command failed: {error}");
+                // The Windows and Linux Flutter runners have a Boolean command-only ABI.
+                std::process::exit(1);
+            }
+            return None;
+        }
         if args[0] == "--version" {
             println!("{}", crate::VERSION);
             return None;

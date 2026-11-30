@@ -8,6 +8,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 
 /// Base class providing shared custom scale control logic for both mobile and desktop widgets.
 /// Implementations must provide [ffi] and [onScaleChanged] getters.
@@ -100,6 +101,7 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
   }
 
   Future<void> _applyScale(int v) async {
+    if (isManagedDisplayFixed('view-style')) return;
     v = clampCustomScalePercent(v);
     setState(() {
       _scaleValue = v;

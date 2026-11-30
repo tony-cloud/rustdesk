@@ -884,11 +884,12 @@ Future<bool> toggleMaximize(bool isMainWindow) async {
 
 Future<bool> closeConfirmDialog() async {
   var confirm = true;
+  final locked = isOptionFixed(kOptionEnableConfirmClosingTabs);
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
     submit() {
-      String value = bool2option(kOptionEnableConfirmClosingTabs, confirm);
-      bind.mainSetLocalOption(
-          key: kOptionEnableConfirmClosingTabs, value: value);
+      if (!locked && !confirm) {
+        bind.mainSetLocalOption(key: kOptionEnableConfirmClosingTabs, value: 'N');
+      }
       close(true);
     }
 
@@ -912,9 +913,8 @@ Future<bool> closeConfirmDialog() async {
                 translate("Confirm before closing multiple tabs"),
               ),
               value: confirm,
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() => confirm = v);
+              onChanged: locked ? null : (v) {
+                if (v != null) setState(() => confirm = v);
               },
             )
           ]),

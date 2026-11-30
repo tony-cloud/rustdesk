@@ -252,7 +252,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_view_style(&self) -> String {
-        self.lc.read().unwrap().view_style.clone()
+        self.lc.read().unwrap().get_view_style()
     }
 
     pub fn get_scroll_style(&self) -> String {
@@ -264,7 +264,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_image_quality(&self) -> String {
-        self.lc.read().unwrap().image_quality.clone()
+        self.lc.read().unwrap().get_image_quality()
     }
 
     pub fn get_custom_image_quality(&self) -> Vec<i32> {
@@ -489,11 +489,16 @@ impl<T: InvokeUiSession> Session<T> {
             .write()
             .unwrap()
             .save_custom_image_quality(custom_image_quality);
-        self.send(Data::Message(msg));
+        if let Some(msg) = msg {
+            self.send(Data::Message(msg));
+        }
     }
 
     pub fn save_image_quality(&self, value: String) {
-        let msg = self.lc.write().unwrap().save_image_quality(value.clone());
+        let (saved, msg) = self.lc.write().unwrap().save_image_quality(value.clone());
+        if !saved {
+            return;
+        }
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
@@ -512,6 +517,10 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if crate::managed_policy::display::locked("image-quality") {
+            return;
+        }
         let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
         self.send(Data::Message(msg));
     }

@@ -3,10 +3,13 @@ import 'dart:convert';
 
 import 'package:dash_chat_2/dash_chat_2.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show SessionID;
+import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_constants.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -50,6 +53,72 @@ class _Chat extends ChatModel {
       {Offset? chatInitPos, bool requestSoftKeyboard = true}) {
     opened.add(currentKey);
   }
+}
+
+class _DisplayBinding extends _ChatBinding {
+  bool qualityLocked = false;
+  bool qualityBuildFixed = false;
+  bool cursorManaged = false;
+  bool showCursor = false;
+  bool followCursor = true;
+  final qualities = <String>[];
+  final toggled = <String>[];
+
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) =>
+      key == 'image-quality' && (qualityLocked || qualityBuildFixed);
+
+  @override
+  Future<String?> sessionGetImageQuality(
+          {required SessionID sessionId, dynamic hint}) async =>
+      kRemoteImageQualityBalanced;
+
+  @override
+  Future<void> sessionSetImageQuality(
+      {required SessionID sessionId, required String value, dynamic hint}) async {
+    qualities.add(value);
+  }
+
+  @override
+  String mainGetCommonSync({required String key, dynamic hint}) => jsonEncode({
+        'state': cursorManaged || qualityLocked ? 'active' : 'unenrolled',
+        'settings': [
+          if (cursorManaged) {'key': 'show-remote-cursor', 'mode': 'default'},
+          if (qualityLocked) {'key': 'image-quality', 'mode': 'enforced'},
+        ],
+      });
+
+  @override
+  bool sessionIsMultiUiSession({required SessionID sessionId, dynamic hint}) =>
+      false;
+
+  @override
+  int versionToNumber({required String v, dynamic hint}) =>
+      v.split('.').fold(0, (number, part) => number * 100 + int.parse(part));
+
+  @override
+  bool sessionGetToggleOptionSync(
+      {required SessionID sessionId, required String arg, dynamic hint}) =>
+      (arg == 'follow-remote-cursor' && followCursor) ||
+      (arg == 'show-remote-cursor' && showCursor);
+
+  @override
+  Future<void> sessionToggleOption(
+      {required SessionID sessionId, required String value, dynamic hint}) async {
+    toggled.add(value);
+    if (value == 'show-remote-cursor') showCursor = !showCursor;
+    if (value == 'follow-remote-cursor') followCursor = !followCursor;
+  }
+
+  @override
+  Future<String?> sessionGetViewStyle(
+          {required SessionID sessionId, dynamic hint}) async =>
+      kRemoteViewStyleOriginal;
+}
+
+class _DisplayCanvas extends Fake implements CanvasModel {
+  @override
+  bool get cursorEmbedded => false;
 }
 
 class _LegacyBinding extends _ChatBinding {
@@ -117,6 +186,8 @@ class _Session extends Fake implements FFI {
   final SessionID sessionId = const Uuid().v4obj();
   @override
   late final FfiModel ffiModel = FfiModel(WeakReference(this));
+  @override
+  final CanvasModel canvasModel = _DisplayCanvas();
   @override
   late final _Chat chatModel = _Chat(this);
   @override
@@ -236,6 +307,77 @@ void main() {
     await pumpEventQueue();
 
     expect(calls, 1);
+  });
+
+  testWidgets('managed quality locks the toolbar and its preset shortcut',
+      (tester) async {
+    final binding = _DisplayBinding()..qualityBuildFixed = true;
+    platformFFI.setBindingForTesting(binding);
+    const menuAnchor = Key('display-menu-anchor');
+    await tester.pumpWidget(const SizedBox(key: menuAnchor));
+    final context = tester.element(find.byKey(menuAnchor));
+    Future<List<TRadioMenu<String>>> menus() =>
+        toolbarImageQuality(context, session.id, session);
+
+    const action = kShortcutActionImageQualityLow;
+    model.registerRefresher([action], () async {
+      await menus();
+    });
+    expect((await menus()).where((menu) => menu.onChanged == null), isEmpty);
+
+    binding.qualityLocked = true;
+    model.onTriggered(action);
+    await tester.pump();
+    expect(binding.qualities, isEmpty);
+    final lockedMenus = await menus();
+    expect(lockedMenus.first.groupValue, kRemoteImageQualityBalanced);
+    expect(lockedMenus.every((menu) => menu.onChanged == null), isTrue);
+
+    binding.qualityLocked = false;
+    model.onTriggered(action);
+    await tester.pump();
+    expect(binding.qualities, [kRemoteImageQualityLow]);
+  });
+
+  testWidgets('following the cursor preserves a managed cursor default',
+      (tester) async {
+    final binding = _DisplayBinding()..cursorManaged = true;
+    platformFFI.setBindingForTesting(binding);
+    session.ffiModel.pi
+      ..platform = kPeerPlatformWindows
+      ..version = '1.5.3';
+    session.ffiModel.pi.displays.addAll([Display(), Display()]);
+    ShowRemoteCursorState.init(session.id);
+    ShowRemoteCursorLockState.init(session.id);
+    ShowRemoteCursorLockState.find(session.id).value = true;
+    addTearDown(() {
+      ShowRemoteCursorState.delete(session.id);
+      ShowRemoteCursorLockState.delete(session.id);
+      session.ffiModel.dispose();
+    });
+    const menuAnchor = Key('cursor-menu-anchor');
+    await tester.pumpWidget(const SizedBox(key: menuAnchor));
+    final context = tester.element(find.byKey(menuAnchor));
+
+    final menus = await toolbarCursor(context, session.id, session);
+    expect(binding.toggled, isEmpty);
+    expect(
+        menus
+            .singleWhere(
+                (menu) => menu.actionId == kShortcutActionToggleShowRemoteCursor)
+            .onChanged,
+        isNotNull);
+    menus
+        .singleWhere(
+            (menu) => menu.actionId == kShortcutActionToggleFollowRemoteCursor)
+        .onChanged!(false);
+    await tester.pump();
+    expect(binding.toggled, ['follow-remote-cursor']);
+
+    binding.followCursor = true;
+    binding.cursorManaged = false;
+    await toolbarCursor(context, session.id, session);
+    expect(binding.toggled, ['follow-remote-cursor', 'show-remote-cursor']);
   });
 
   test('refresh finishes before invoking the current callback', () async {

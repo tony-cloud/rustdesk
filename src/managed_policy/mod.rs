@@ -1,0 +1,457 @@
+use base::managed_policy::{Disposition, EffectiveSource, Signed, Snapshot};
+use hbb_common::{
+    anyhow::{ensure, Context},
+    config::{self, LocalConfig},
+    log,
+    rendezvous_proto::{control_permissions::Permission, ControlPermissions},
+    ResultType,
+};
+use serde_derive::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub(crate) mod delivery;
+pub(crate) mod display;
+mod store;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    // Distinguishes local approvals even if a recovered ticket returns the same server enrollment.
+    local_enrollment: String,
+    authority: String,
+    device_guid: String,
+    enrollment_id: String,
+    public_key: String,
+    device_public_key: String,
+    snapshot: Signed,
+    last_sync: u64,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl Record {
+    fn verify(&self) -> ResultType<Snapshot> {
+        ensure!(
+            self.device_guid == delivery::device_guid()?,
+            "policy belongs to another machine"
+        );
+        self.snapshot.verify_snapshot(
+            &self.public_key,
+            &self.authority,
+            &self.device_guid,
+            &self.enrollment_id,
+            std::env::consts::OS,
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    attempt: String,
+    authority: String,
+}
+
+enum State {
+    None,
+    Pending(Pending),
+    Applied(Vec<u8>, Record, Snapshot),
+}
+
+fn read_record() -> ResultType<State> {
+    let Some(bytes) = store::read()? else {
+        return Ok(State::None);
+    };
+    if let Ok(pending) = serde_json::from_slice(&bytes) {
+        return Ok(State::Pending(pending));
+    }
+    let record: Record = serde_json::from_slice(&bytes).context("invalid enrollment record")?;
+    let snapshot = record.verify()?;
+    Ok(State::Applied(bytes, record, snapshot))
+}
+
+const HOST: &[(&str, &str, Permission)] = &[
+    ("enable-keyboard", "keyboard", Permission::keyboard),
+    ("enable-clipboard", "clipboard", Permission::clipboard),
+    ("enable-file-transfer", "file", Permission::file),
+    ("enable-audio", "audio", Permission::audio),
+    ("enable-camera", "camera", Permission::camera),
+    ("enable-terminal", "terminal", Permission::terminal),
+    ("enable-tunnel", "tunnel", Permission::tunnel),
+    ("enable-remote-restart", "restart", Permission::restart),
+    ("enable-record-session", "recording", Permission::recording),
+    ("enable-block-input", "block_input", Permission::block_input),
+    (
+        "enable-remote-printer",
+        "remote_printer",
+        Permission::remote_printer,
+    ),
+    (
+        "enable-privacy-mode",
+        "privacy_mode",
+        Permission::privacy_mode,
+    ),
+];
+
+fn is_ui_key(key: &str) -> bool {
+    matches!(
+        key,
+        "enable-confirm-closing-tabs"
+            | "enable-open-new-connections-in-tabs"
+            | "keep-awake-during-outgoing-sessions"
+            | "disable-discovery-panel"
+            | "disable-group-panel"
+    )
+}
+
+fn local_bool(key: &str, value: &str) -> bool {
+    if matches!(key, "disable-discovery-panel" | "disable-group-panel") {
+        value == "Y"
+    } else {
+        config::option2bool(key, value)
+    }
+}
+
+pub(crate) fn suppress_legacy_strategy() -> bool {
+    store::installed() && !matches!(store::read(), Ok(None))
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Denials(u64);
+
+impl Denials {
+    pub(crate) fn current() -> Self {
+        if !store::installed() {
+            return Self::default();
+        }
+        let snapshot = match read_record() {
+            Ok(State::Applied(_, _, s)) => Some(s),
+            Ok(State::None | State::Pending(_)) => return Self::default(),
+            Err(_) => None,
+        };
+        Self::from_snapshot(snapshot.as_ref())
+    }
+
+    pub(crate) fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
+        let mut mask = 0;
+        for &(key, _, permission) in HOST {
+            if snapshot.map_or(true, |s| s.enforced.contains_key(key)) {
+                mask |= 1u64 << (2 * permission as u32);
+            }
+        }
+        Self(mask)
+    }
+
+    pub(crate) fn cap(&self, permissions: &mut Option<ControlPermissions>) {
+        if self.0 != 0 {
+            let p = permissions.get_or_insert_with(ControlPermissions::default);
+            p.permissions = (p.permissions & !(self.0 << 1)) | self.0;
+        }
+    }
+
+    pub(crate) fn blocks_switch(&self, name: &str) -> bool {
+        self.0 != 0
+            && HOST.iter().any(|&(_, cm_name, permission)| {
+                name == cm_name && self.0 & (1u64 << (2 * permission as u32)) != 0
+            })
+    }
+
+    #[cfg(any(windows, feature = "unix-file-copy-paste"))]
+    pub(crate) fn blocks_file_clipboard(&self) -> bool {
+        self.blocks_switch("clipboard") || self.blocks_switch("file")
+    }
+
+    pub(crate) fn cm_names(&self) -> Vec<String> {
+        HOST.iter()
+            .filter(|(_, name, _)| self.blocks_switch(name))
+            .map(|(_, name, _)| (*name).to_owned())
+            .collect()
+    }
+
+    fn blocks_option(&self, key: &str) -> bool {
+        self.0 != 0
+            && HOST
+                .iter()
+                .any(|&(k, _, p)| key == k && self.0 & (1u64 << (2 * p as u32)) != 0)
+    }
+}
+
+pub(crate) fn host_denied(key: &str) -> bool {
+    HOST.iter().any(|&(k, _, _)| k == key) && Denials::current().blocks_option(key)
+}
+
+fn ui_snapshot(key: &str) -> Option<Snapshot> {
+    if !is_ui_key(key)
+        || !store::installed()
+        || config::OVERWRITE_LOCAL_SETTINGS
+            .read()
+            .unwrap()
+            .contains_key(key)
+    {
+        return None;
+    }
+    active_snapshot()
+}
+
+pub(crate) fn active_snapshot() -> Option<Snapshot> {
+    match read_record() {
+        Ok(State::Applied(_, _, snapshot)) => Some(snapshot),
+        _ => None,
+    }
+}
+
+pub(crate) fn local_value(key: &str) -> Option<String> {
+    let s = ui_snapshot(key)?;
+    resolve_local(&s, key, || LocalConfig::get_explicit_option(key))
+}
+
+fn resolve_local(
+    s: &Snapshot,
+    key: &str,
+    explicit: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(setting) = s.enforced.get(key) {
+        return Some(if setting.value.as_bool()? { "Y" } else { "N" }.into());
+    }
+    let default = s.defaults.get(key)?.value.as_bool()?;
+    Some(explicit().unwrap_or_else(|| if default { "Y" } else { "N" }.to_owned()))
+}
+
+pub(crate) fn write_local(key: &str, value: &str) -> bool {
+    let Some(s) = ui_snapshot(key) else {
+        return false;
+    };
+    if s.enforced.contains_key(key) {
+        return true;
+    }
+    if s.defaults.contains_key(key) {
+        let v = if local_bool(key, value) { "Y" } else { "N" };
+        hbb_common::allow_err!(LocalConfig::set_explicit_option(
+            key.to_owned(),
+            v.to_owned()
+        ));
+        return true;
+    }
+    false
+}
+
+pub(crate) fn locked(key: &str) -> bool {
+    host_denied(key) || ui_snapshot(key).is_some_and(|s| s.enforced.contains_key(key))
+        || display::locked(key)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileSources {
+    enrollment_id: String,
+    revision: String,
+    sources: BTreeMap<String, EffectiveSource>,
+}
+
+pub(crate) fn profile_sources() -> Option<String> {
+    #[cfg(unix)]
+    if unsafe { hbb_common::libc::geteuid() } == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    if crate::platform::is_root() {
+        return None;
+    }
+    let State::Applied(_, _, s) = read_record().ok()? else {
+        return None;
+    };
+    let mut sources = BTreeMap::new();
+    for key in s
+        .defaults
+        .keys()
+        .filter(|key| is_ui_key(key) && !s.enforced.contains_key(*key))
+    {
+        let source = if config::OVERWRITE_LOCAL_SETTINGS
+            .read()
+            .unwrap()
+            .contains_key(key)
+        {
+            EffectiveSource::Fixed
+        } else if LocalConfig::get_explicit_option(key).is_some() {
+            EffectiveSource::Local
+        } else {
+            EffectiveSource::Default
+        };
+        sources.insert(key.clone(), source);
+    }
+    serde_json::to_string(&ProfileSources {
+        enrollment_id: s.enrollment_id,
+        revision: s.revision,
+        sources,
+    })
+    .ok()
+}
+
+fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> {
+    if s.disposition == Disposition::Revoked {
+        return None;
+    }
+    let mut sources = BTreeMap::new();
+    for key in s.enforced.keys().chain(s.defaults.keys()) {
+        let source = if display::unsupported(key) {
+            EffectiveSource::Unsupported
+        } else if HOST.iter().any(|&(host, _, _)| key == host) {
+            EffectiveSource::PermissionCeiling
+        } else if let Some((source, _)) = display::report(s, key) {
+            source
+        } else if is_ui_key(key)
+            && config::OVERWRITE_LOCAL_SETTINGS
+                .read()
+                .unwrap()
+                .contains_key(key)
+        {
+            EffectiveSource::Fixed
+        } else if s.enforced.contains_key(key) {
+            EffectiveSource::Enforced
+        } else {
+            continue;
+        };
+        sources.insert(key.clone(), source);
+    }
+    #[cfg(unix)]
+    if s.defaults
+        .keys()
+        .any(|k| is_ui_key(k) && !sources.contains_key(k))
+    {
+        // This synchronous IPC entry runs only on the CLI or dedicated delivery thread.
+        let _scope = crate::ipc::UserMainIpcScope::new();
+        if let Ok(Some(raw)) = crate::ipc::get_config("managed-policy-sources") {
+            if raw.len() <= 8192 {
+                if let Ok(report) = serde_json::from_str::<ProfileSources>(&raw) {
+                    if report.enrollment_id == s.enrollment_id && report.revision == s.revision {
+                        for (key, source) in report.sources {
+                            if is_ui_key(&key)
+                                && s.defaults.contains_key(&key)
+                                && matches!(
+                                    source,
+                                    EffectiveSource::Default | EffectiveSource::Local
+                                )
+                            {
+                                sources.entry(key).or_insert(source);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (!sources.is_empty()).then_some(sources)
+}
+
+pub(crate) fn status() -> Value {
+    if !store::installed() {
+        return json!({"state":"unsupported","scope":"portable"});
+    }
+    let (r, s) = match read_record() {
+        Ok(State::Applied(_, record, snapshot)) => (record, snapshot),
+        Ok(State::None) => return json!({"state":"unenrolled","scope":"machine"}),
+        Ok(State::Pending(pending)) => {
+            return json!({"state":"pending","scope":"machine","authority":pending.authority})
+        }
+        Err(error) => {
+            return json!({"state":"repair-required","scope":"machine","error":error.to_string()})
+        }
+    };
+    let state = if s.disposition == Disposition::Revoked {
+        "revoked"
+    } else {
+        "active"
+    };
+    let local_host_options = config::Config2::get().options;
+    let mut unsupported = s.unsupported.clone();
+    let mut settings = Vec::new();
+    for (mode, values) in [("default", &s.defaults), ("enforced", &s.enforced)] {
+        for (key, setting) in values {
+            if display::unsupported(key) {
+                if !unsupported.contains(key) {
+                    unsupported.push(key.clone());
+                }
+                continue;
+            }
+            if let Some((source, effective)) = display::report(&s, key) {
+                settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                    "effect":base::managed_policy::effect(key),
+                    "effective":effective,"source":source}));
+                continue;
+            }
+            let (raw, effective, source) = if is_ui_key(key) {
+                let Some(configured) = setting.value.as_bool() else {
+                    continue;
+                };
+                let raw = LocalConfig::get_explicit_option(key);
+                let fixed = config::OVERWRITE_LOCAL_SETTINGS
+                    .read()
+                    .unwrap()
+                    .get(key)
+                    .cloned();
+                let (effective, source) = if let Some(v) = fixed {
+                    (local_bool(key, &v), EffectiveSource::Fixed)
+                } else if mode == "enforced" || s.enforced.contains_key(key) {
+                    (
+                        s.enforced
+                            .get(key)
+                            .and_then(|v| v.value.as_bool())
+                            .unwrap_or(configured),
+                        EffectiveSource::Enforced,
+                    )
+                } else if let Some(v) = raw.as_ref() {
+                    (local_bool(key, v), EffectiveSource::Local)
+                } else {
+                    (configured, EffectiveSource::Default)
+                };
+                (raw, effective, source)
+            } else {
+                (
+                    local_host_options.get(key).cloned(),
+                    false,
+                    EffectiveSource::PermissionCeiling,
+                )
+            };
+            settings.push(
+                json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                "effect":base::managed_policy::effect(key),
+                "local_value":raw,"effective":effective,"source":source}),
+            );
+        }
+    }
+    json!({"state":state,"scope":"machine","authority":r.authority,"device_guid":r.device_guid,
+        "revision":s.revision,"last_sync":r.last_sync,"error":r.error,"settings":settings,"unsupported":unsupported})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_yield_to_local_choices_and_releasing_enforcement_restores_them() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../libs/base/policy/wire-v1.json")).unwrap();
+        let signed: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let mut s = signed
+            .verify_snapshot(
+                field("policy_public_key"),
+                field("authority"),
+                field("device_guid"),
+                field("enrollment_id"),
+                "linux",
+            )
+            .unwrap();
+        let key = "enable-confirm-closing-tabs";
+        let local = || Some("Y".to_owned());
+        assert_eq!(resolve_local(&s, key, || None).as_deref(), Some("N"));
+        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
+        s.enforced.insert(key.to_owned(), s.defaults[key].clone());
+        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("N"));
+        s.enforced.clear();
+        assert_eq!(resolve_local(&s, key, local).as_deref(), Some("Y"));
+        s.defaults.clear();
+        assert_eq!(resolve_local(&s, key, || None), None);
+    }
+}

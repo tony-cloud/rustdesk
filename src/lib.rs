@@ -6,8 +6,13 @@ pub mod platform;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use platform::{
     clip_cursor, get_cursor, get_cursor_data, get_cursor_pos, get_focused_display,
-    set_cursor_pos, start_os_service,
+    set_cursor_pos,
 };
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub fn start_os_service() {
+    managed_policy::delivery::start_polling();
+    platform::start_os_service();
+}
 #[cfg(not(any(target_os = "ios")))]
 /// cbindgen:ignore
 mod server;
@@ -48,6 +53,8 @@ mod trusted_devices;
 mod clipboard;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod core_main;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod managed_policy;
 mod custom_server;
 mod lang;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -2579,7 +2579,7 @@ pub fn is_disable_account() -> SyncReturn<bool> {
 }
 
 pub fn is_disable_group_panel() -> SyncReturn<bool> {
-    SyncReturn(LocalConfig::get_option("disable-group-panel") == "Y")
+    SyncReturn(crate::get_local_option("disable-group-panel") == "Y")
 }
 
 // windows only
@@ -2754,6 +2754,12 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    if key == "managed-policy-status" {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return crate::managed_policy::status().to_string();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        return r#"{"state":"unsupported","scope":"mobile"}"#.to_owned();
+    }
     if key == "is-managed-service" || key == "is-managed-service-running" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         return (crate::platform::managed_service::is_enabled()

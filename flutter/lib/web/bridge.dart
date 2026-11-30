@@ -1944,6 +1944,9 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    if (key == 'managed-policy-status') {
+      return '{"state":"unsupported","scope":"browser-session"}';
+    }
     const prefix = 'resolve-api-server:';
     if (key.startsWith(prefix)) {
       return js.context

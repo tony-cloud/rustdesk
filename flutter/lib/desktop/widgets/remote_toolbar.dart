@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -1844,14 +1845,15 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               return RdoMenuButton<String>(
                   value: e.value,
                   groupValue: e.groupValue,
-                  onChanged: (value) {
-                    // Perform the original change
-                    e.onChanged?.call(value);
-                    // Only force a rebuild when we keep the menu open to reveal the slider
-                    if (keepOpenForThisItem) {
-                      setState(() {});
-                    }
-                  },
+                  onChanged: e.onChanged == null
+                      ? null
+                      : (value) {
+                          e.onChanged?.call(value);
+                          // Rebuild the open menu to reveal the slider.
+                          if (keepOpenForThisItem) {
+                            setState(() {});
+                          }
+                        },
                   child: child,
                   ffi: ffi,
                   // When entering custom, keep submenu open to show the slider controls
@@ -1868,7 +1870,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   Widget _customControlsIfCustomSelected({ValueChanged<int>? onChanged}) {
     return futureBuilder(future: () async {
       final current = await bind.sessionGetViewStyle(sessionId: ffi.sessionId);
-      return current == kRemoteViewStyleCustom;
+      return current == kRemoteViewStyleCustom &&
+          !isManagedDisplayFixed('view-style');
     }(), hasData: (data) {
       final isCustom = data as bool;
       return AnimatedSwitcher(
