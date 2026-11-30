@@ -1,9 +1,10 @@
-Future<void> webselectFiles({required bool is_folder}) async {
+Future<void> webselectFiles({required String sessionId, required bool is_folder}) async {
   throw UnimplementedError("webselectFiles");
 }
 
 Future<void> webSendLocalFiles(
-    {required int handleIndex,
+    {required String sessionId,
+    required int handleIndex,
     required int actId,
     required String path,
     required String to,

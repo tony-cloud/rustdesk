@@ -1,10 +1,18 @@
 import { build } from 'esbuild';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const output = resolve(process.argv[2] || join(root, 'dist'));
+const mediaPackage = '@libav.js/variant-webm-vp9';
+const mediaAsset = 'libav-6.11.9.0.2-webm-vp9';
+const mediaSources = [
+  'Corresponding source archives are in the sources directory of the libav.js release.',
+  'https://github.com/Yahweasel/libav.js/releases/download/v6.11.9.0.2/libav.js-6.11.9.0.2.zip',
+  'SHA-256: 62fdbaad35e49be43f3cd864120b9f540ddc8c4599abef2f26e6c4b0a5d37d3f',
+  'Build scripts and configuration: https://github.com/Yahweasel/libav.js/tree/2baa971a01bdea4545c1c7e4d42855a33d5b8cc2',
+].join('\n');
 await mkdir(output, { recursive: true });
 const result = await build({
   absWorkingDir: root,
@@ -19,7 +27,14 @@ const result = await build({
   legalComments: 'eof',
 });
 
-const packages = new Set();
+const mediaOutput = join(output, 'codecs');
+await mkdir(mediaOutput, { recursive: true });
+for (const suffix of ['.mjs', '.js', '.wasm.mjs', '.wasm.js', '.wasm.wasm']) {
+  const filename = mediaAsset + suffix;
+  await copyFile(join(root, 'node_modules', mediaPackage, 'dist', filename), join(mediaOutput, filename));
+}
+
+const packages = new Set([mediaPackage]);
 for (const input of Object.keys(result.metafile.inputs)) {
   const match = /^node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(input);
   if (match) packages.add(match[1]);
@@ -33,6 +48,7 @@ for (const name of [...packages].sort()) {
   const notices = files.length > 0
     ? await Promise.all(files.map((file) => readFile(join(path, file), 'utf8')))
     : [await readFile(join(root, 'licenses', `${name.replaceAll('/', '-')}-${metadata.version}.txt`), 'utf8')];
+  if (name === mediaPackage) notices.push(mediaSources);
   sections.push(`${name}@${metadata.version}\n\n${notices.join('\n\n')}`);
 }
 

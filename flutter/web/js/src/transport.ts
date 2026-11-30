@@ -2,7 +2,7 @@ import { SessionCipher } from './crypto';
 
 const maxQueuedBytes = 64 * 1024 * 1024;
 const maxQueuedPackets = 256;
-const maxPendingSendBytes = 8 * 1024 * 1024;
+export const maxPendingSendBytes = 8 * 1024 * 1024;
 const handshakeTimeout = 18_000;
 
 export class SocketFailure extends Error {}

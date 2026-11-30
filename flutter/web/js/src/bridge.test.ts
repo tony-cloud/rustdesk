@@ -48,7 +48,7 @@ test('preferences round-trip and Flutter gets the peer event with a nested JSON 
     name: 'load_recent_peers', peers: JSON.stringify([{ id: '123', ...info, alias: '' }]),
   }));
   expect(browser.dialog).not.toHaveBeenCalled();
-  expect(browser.setByName?.('session_add_sync', '{"id":"123"}')).toMatch(/cannot decode/);
+  expect(browser.setByName?.('session_add_sync', '{"id":"123","sessionId":"no-decoder"}')).toMatch(/cannot decode/);
 });
 
 test('a malformed saved server can be replaced without falling back to the public API', async () => {
@@ -83,7 +83,7 @@ test('a retired Dart session cannot send commands to its replacement', async () 
 
 test('only an authenticated display in the selected capture can deliver video', () => {
   const error = jest.fn();
-  const video = new BrowserVideo(makeBrowser(), new Set(), jest.fn(), error);
+  const video = new BrowserVideo(makeBrowser(), new Set(), new Set(), jest.fn(), error);
   const frame = WireVideoFrame.fromPartial({
     display: 1, union: { $case: 'vp9s', value: { frames: [{ key: true, data: new Uint8Array([1]) }] } },
   });

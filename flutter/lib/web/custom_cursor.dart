@@ -116,7 +116,7 @@ MouseCursor buildCursorOfCache(
           "Register custom cursor with key $key (${cache.hotx},${cache.hoty})");
       CursorManager.instance.registerCursor(CursorData(
           key: key,
-          url: 'data:image/rgba;base64,${base64Encode(data)}',
+          url: 'data:image/png;base64,${base64Encode(data)}',
           width: (cache.width * cache.scale).toInt(),
           height: (cache.height * cache.scale).toInt(),
           hotX: cache.hotx,

@@ -309,6 +309,7 @@ class FileModel {
       jobController.registerTransferConflictBatch([jobID],
           batchId: int.tryParse(obj['batchId']?.toString() ?? ''));
       webSendLocalFiles(
+        sessionId: sessionId.toString(),
         handleIndex: handleIndex,
         actId: jobID,
         path: entry.path,

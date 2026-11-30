@@ -2,7 +2,7 @@ import sodium from 'libsodium-wrappers';
 import { BrowserSession } from './connection';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
-import { LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
+import { ImageQuality, LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
@@ -211,4 +211,39 @@ test('using an advertised cross-host relay requires an explicit setting', () => 
   expect(() => relayEndpoint(options, rendezvous, 'relay.test:21117')).toThrow('Relay Server settings');
   expect(relayEndpoint({ ...options, relay: 'https://relay.test/tenant/relay' }, rendezvous, 'relay.test:21117').href)
     .toBe('wss://relay.test/tenant/relay');
+});
+
+test('saved custom image quality and FPS are sent on login and reconnect', async () => {
+  await cryptoReady;
+  const login = jest.fn<void, [LoginRequest]>();
+  const { key, stats } = pair(peerId, 1, login);
+  const storage = new Map([['peers', JSON.stringify({ [peerId]: {
+    image_quality: 'custom', custom_image_quality: '73', 'custom-fps': '54',
+  } })]]);
+  let controller: BrowserSession | undefined;
+  let authenticated = 0;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      controller = session(key, (event, content) => {
+        if (event === 'msgbox' && content?.type === 're-input-password') {
+          controller?.login({ password: 'correct', osUsername: '', osPassword: '', remember: true });
+        } else if (event === 'msgbox' && content?.type === 'input-2fa') {
+          controller?.send2FA('123456');
+        } else if (event === 'msgbox') {
+          reject(new Error(String(content?.text)));
+        } else if (event === 'peer_info') {
+          if (++authenticated === 1) controller?.reconnect();
+          else resolve();
+        }
+      }, '', storage);
+      controller.start();
+    });
+    expect(stats().relayConnections).toBe(2);
+    expect(login.mock.calls).toHaveLength(3);
+    for (const [request] of login.mock.calls) {
+      expect(request.option).toMatchObject({ image_quality: ImageQuality.NotSet, custom_image_quality: 73 << 8, custom_fps: 54 });
+    }
+  } finally {
+    controller?.close();
+  }
 });

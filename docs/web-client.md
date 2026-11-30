@@ -26,10 +26,27 @@ The JS build regenerates types from `libs/base/protos/message.proto` and `libs/h
 
 For a self-hosted server, open Network settings and enter the ID server and its public key. Set Relay Server explicitly when the relay uses a different hostname, port, or path. The browser uses `/ws/id` for rendezvous and `/ws/relay` for the relay unless the supplied URL includes a path. A host name alone uses secure WebSockets. An explicit `ws://` endpoint is available on loopback for test deployments.
 
-The server can launch the controller with `?id=<device-id>` on the Web application URL. Web launches accept the peer ID and supported session mode. Enter peer credentials in the session dialog. The browser verifies the signed peer ID and negotiates the session cipher before responding to a password challenge. Use a browser-trusted certificate on the public WebSocket endpoints and forward binary WebSocket frames to the rendezvous and relay services. Routes that require API account authorization need an issuer-scoped sign-in flow before the browser can send an account token.
+The server can launch the controller with `?id=<device-id>` on the Web application URL. Web launches accept the peer ID and supported session mode. Enter peer credentials in the session dialog. The browser verifies the signed peer ID and negotiates the session cipher before responding to a password challenge. Use a browser-trusted certificate on the public WebSocket endpoints and forward binary WebSocket frames to the rendezvous and relay services. For classic rendezvous behind a TLS proxy, set `HBBS_TRUSTED_WSS_PROXY` to the proxy address as seen by hbbs. Set `X-Forwarded-Proto`, `X-Real-IP`, and `X-Real-Port` on the proxy from the TLS connection, replacing values supplied by clients. Routes that require API account authorization need an issuer-scoped sign-in flow before the browser can send an account token.
 
 ## Browser capabilities
 
-The controller implements relayed remote desktop and camera sessions using the browser's WebCodecs decoders. It probes VP8, VP9, AV1, H.264 and HEVC before advertising them. The latest browser can still reject a particular stream profile. Video uses Flutter's `VideoFrame` handoff when active, with RGBA rendering available through the existing Web bridge. Browser sessions accept 2FA codes. Trusted device enrollment is unavailable. Remote keyboard and pointer input require the peer's permission and use the existing desktop controls.
+The browser negotiates the video codecs it can decode. It uses WebCodecs for VP8, VP9, AV1, H.264 and HEVC when the engine accepts the configuration. The same-origin software decoder supplies VP8 and VP9 through RGBA rendering when WebCodecs is unavailable. AV1, H.264 and HEVC require a supported WebCodecs profile in this build. The controller can select up to eight displays at once.
 
-The source tests cover password retry and 2FA over paired v0/v1 protocol fixtures, and verify that a signed identity for another peer cannot proceed to login. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for native-host, software codec, clipboard, file transfer, terminal, and deployment acceptance checks.
+Desktop sessions support pointer and keyboard control, cursor shapes, chat, display selection, quality controls, and audio when authorized by the peer. Opus playback requires Web Audio and a browser gesture. The browser supplies a software Opus decoder when native Opus decoding is unavailable. Two-factor login accepts codes. Trusted device enrollment is unavailable.
+
+Clipboard access depends on browser permissions and a secure origin. When the remote session has keyboard focus, a paste gesture transfers text or a PNG up to 4 MiB to the peer before sending the paste keystroke. An incoming clipboard update can show a permission error if the browser requires a local gesture.
+
+File transfer uses the browser's picker for uploads and Downloads for incoming files. Directory downloads are ZIP archives, including empty remote directories. Downloads are limited to 128 MiB across active jobs. Browser directory pickers that expose files only cannot upload an empty directory. Web opens one terminal per session. Terminal and camera require support and authorization from the peer.
+
+## Codec sources
+
+The build packages `@libav.js/variant-webm-vp9@6.11.9` under `js/dist/codecs/`. The package corresponds to libav.js 6.11.9.0.2 at commit `2baa971a01bdea4545c1c7e4d42855a33d5b8cc2`. It includes FFmpeg 9.0.2, libvpx, and Opus. The codec paths are relative to the bundled JavaScript and use the same deployment origin. [Upstream build instructions](https://github.com/Yahweasel/libav.js/blob/2baa971a01bdea4545c1c7e4d42855a33d5b8cc2/README.md#variants-and-building-libavjs)
+
+For a distributable build, pass the upstream release ZIP to the build wrapper. It verifies the archive and adds only the corresponding sources to `js/dist/codecs/sources/`. The upstream binary release contains the exact archives in `libav.js-6.11.9.0.2/sources/`. Its SHA-256 is `62fdbaad35e49be43f3cd864120b9f540ddc8c4599abef2f26e6c4b0a5d37d3f`. The upstream `make build-webm-vp9` recipe builds the variant from these sources with Emscripten. [Corresponding source release](https://github.com/Yahweasel/libav.js/releases/tag/v6.11.9.0.2)
+
+```sh
+python3 flutter/web/js/build_flutter.py --base-href /webui/ \
+  --codec-source-archive libav.js-6.11.9.0.2.zip
+```
+
+The build tests cover password retries and 2FA over paired v0/v1 fixtures, signed peer identity, session replacement, cursor replay, terminal messages and ZIP output. A Chromium codec fixture exercised actual RGBA frames with a resolution change and decoded Opus samples with WebCodecs disabled. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for the remaining endpoint, browser, and native-host checks.

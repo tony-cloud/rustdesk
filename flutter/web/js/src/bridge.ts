@@ -1,13 +1,20 @@
+import { BrowserAudio, probeOpus } from './audio';
+import { BrowserClipboard, TerminalClipboard } from './clipboard';
 import { stringifyBigInt, stringResult, translate, versionNumber } from './common';
 import { BrowserSession } from './connection';
 import { cryptoReady } from './crypto';
+import { CursorShapes } from './cursors';
 import { rendezvousEndpoint } from './endpoints';
+import { BrowserFiles } from './files';
 import { appName, buildDate, version } from './generated/metadata';
-import { CaptureDisplays, ImageQuality, Misc, OptionMessage, OptionMessage_BoolOption, SwitchDisplay } from './generated/message';
+import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, SwitchDisplay } from './generated/message';
 import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvous';
 import { languages } from './generated/translations';
 import { BrowserInput } from './input';
 import { browserPlatform, BrowserSettings, parseObject, serverAddress, serverOptions, text, webDeviceName } from './settings';
+import { ShortcutMatcher } from './shortcut_matcher';
+import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
+import { BrowserTerminal } from './terminal';
 import { BinarySocket } from './transport';
 import { BrowserVideo, maxDisplayDecoders, probeDecoders, sessionDecoding } from './video';
 
@@ -29,19 +36,45 @@ export interface RuntimeWindow extends Window {
   onFullscreenChanged?: (enabled: boolean) => void;
   onVideoFrame?: ((display: number, frame: VideoFrame) => void) | null;
   onRgba?: (display: number, pixels: Uint8Array) => void;
+  onCursorData?: (id: string, ...shape: Parameters<CursorCallback>) => void;
+  onShortcutTriggered?: (action: string) => void;
+}
+
+interface ActiveSession {
+  session: BrowserSession;
+  input: BrowserInput;
+  video: BrowserVideo;
+  cursors: CursorShapes;
+  audio?: BrowserAudio;
+  clipboard?: BrowserClipboard;
+  files?: BrowserFiles;
+  terminal?: BrowserTerminal;
 }
 
 export function installBridge(browser: RuntimeWindow): Promise<void> {
   const settings = new BrowserSettings(browser.localStorage, browser.crypto);
   const localPlatform = browserPlatform(browser.navigator.userAgent);
+  const shortcuts = new ShortcutMatcher(['Mac OS', 'iOS'].includes(localPlatform), (action) => browser.onShortcutTriggered?.(action));
+  const terminalClipboard = new TerminalClipboard(browser);
+  let nativeDecoders: Awaited<ReturnType<typeof probeDecoders>> = new Set();
+  let softwareDecoders = new Set<SoftwareVideoCodec>();
   let availableDecoders: Awaited<ReturnType<typeof probeDecoders>> = new Set();
-  const runtimeReady = Promise.all([cryptoReady, probeDecoders()]).then(([, decoders]) => {
+  let nativeAudio = false;
+  let softwareAudio = false;
+  const runtimeReady = Promise.all([
+    cryptoReady, probeDecoders(), probeOpus(),
+    typeof document === 'undefined' ? { video: new Set<SoftwareVideoCodec>(), opus: false } : probeSoftwareDecoders(),
+  ]).then(([, native, audio, software]) => {
     settings.identity();
-    availableDecoders = decoders;
+    nativeDecoders = native;
+    softwareDecoders = software.video;
+    availableDecoders = new Set([...native, ...software.video]);
+    nativeAudio = audio;
+    softwareAudio = software.opus && typeof AudioContext === 'function';
   });
   let initialized = false;
   let accountAuthError = '';
-  let active: { session: BrowserSession; input: BrowserInput; video: BrowserVideo } | undefined;
+  let active: ActiveSession | undefined;
   let rejectedSession: { id: string; error: string } | undefined;
   let presenceQuery: AbortController | undefined;
 
@@ -90,10 +123,17 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     browser.onGlobalEvent?.(JSON.stringify({ ...fields, name }));
   }
 
+  function rawEvent(name: string, content: Record<string, unknown>) {
+    browser.onGlobalEvent?.(JSON.stringify({ ...content, name }, stringifyBigInt));
+  }
+
   function closeSession() {
     rejectedSession = undefined;
+    terminalClipboard.cancel();
     if (!active) return;
     active.input.close();
+    active.audio?.close();
+    active.clipboard?.close();
     active.session.close();
     active = undefined;
   }
@@ -101,31 +141,74 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
   function createSession(payload: Record<string, unknown>): string {
     const id = text(payload.id).trim().replace(/\s+/g, '').replace(/[\\/]r$/, '');
     if (!id) return 'Enter the remote computer’s ID';
-    if (payload.isFileTransfer === true) return 'File transfer is unavailable in this build';
-    if (payload.isTerminal === true) return 'Remote terminal is unavailable in this build';
-    if (!availableDecoders.size) return 'This browser cannot decode remote video';
     if (!text(payload.sessionId)) return 'The remote session has no ID';
-    const mode = payload.isViewCamera === true ? ConnType.VIEW_CAMERA : ConnType.DEFAULT_CONN;
-    const video = new BrowserVideo(browser, availableDecoders,
+    let mode = ConnType.DEFAULT_CONN;
+    if (payload.isViewCamera === true) mode = ConnType.VIEW_CAMERA;
+    else if (payload.isFileTransfer === true) mode = ConnType.FILE_TRANSFER;
+    else if (payload.isTerminal === true) mode = ConnType.TERMINAL;
+    if (!availableDecoders.size && (mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA)) return 'This browser cannot decode remote video';
+    const video = new BrowserVideo(browser, new Set(nativeDecoders), softwareDecoders,
       (display) => session.send({ $case: 'misc', value: { union: { $case: 'refresh_video_display', value: display } } }),
       (message) => event('msgbox', { type: 'error', title: 'Remote video', text: message, link: '' }),
     );
-    const input = new BrowserInput(browser, (message) => session.send(message));
-    const session = new BrowserSession({
+    const input: BrowserInput = new BrowserInput(browser, (message) => session.send(message),
+      (key) => shortcuts.consume(key), () => clipboard?.allowsLocalPaste() === true);
+    const cursors = new CursorShapes(browser, (id) => session.send({
+      $case: 'misc', value: { union: { $case: 'request_cursor_data', value: id } },
+    }));
+    const audio: BrowserAudio | undefined = mode === ConnType.DEFAULT_CONN && (nativeAudio || softwareAudio) ? new BrowserAudio(browser, nativeAudio, softwareAudio,
+      () => session.hasPermission('audio') && session.getOption('disable-audio') !== 'Y',
+      (message) => event('toast', { text: message }),
+    ) : undefined;
+    const clipboard: BrowserClipboard | undefined = mode === ConnType.DEFAULT_CONN && browser.navigator.clipboard ? new BrowserClipboard(browser,
+      () => session.hasPermission('clipboard') && session.getOption('disable-clipboard') !== 'Y',
+      () => input.hasFocus(), () => input.pasteClipboard(session.platform === 'Mac OS'), () => session.bufferedAmount,
+      (packet) => session.send(packet), (message) => event('toast', { text: message }),
+    ) : undefined;
+    const files = mode === ConnType.FILE_TRANSFER ? new BrowserFiles(browser,
+      (packet) => session.send(packet), () => session.bufferedAmount, event,
+    ) : undefined;
+    const terminal = mode === ConnType.TERMINAL ? new BrowserTerminal(
+      (packet) => session.send(packet), rawEvent, (id) => session.setOption('terminal-service-id', id),
+    ) : undefined;
+    const session: BrowserSession = new BrowserSession({
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
       sharedPassword: payload.is_shared_password === true, loginMethod: text(payload.login_method),
     }, networkOptions(), settings, {
       event,
-      clear: () => { input.allow(false); video.close(); },
+      clear: () => {
+        input.allow(false);
+        video.close();
+        cursors.close();
+        files?.clear();
+        audio?.clear();
+        clipboard?.clear();
+        terminal?.clear();
+        terminalClipboard.cancel();
+      },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
       inputAllowed: (allowed) => input.allow(allowed && mode === ConnType.DEFAULT_CONN && session.getOption('view-only') !== 'Y'),
       media: (message) => {
-        if (message.union?.$case === 'video_frame') video.push(message.union.value);
-        else if (message.union?.$case === 'cursor_id') event('cursor_id', { id: message.union.value });
-        else if (message.union?.$case === 'cursor_position') event('cursor_position', { ...message.union.value });
+        const packet = message.union;
+        switch (packet?.$case) {
+          case 'video_frame': video.push(packet.value); break;
+          case 'cursor_data': cursors.add(packet.value); break;
+          case 'cursor_id': event('cursor_id', { id: packet.value }); break;
+          case 'cursor_position': event('cursor_position', { ...packet.value }); break;
+          case 'clipboard': void clipboard?.receive([packet.value]); break;
+          case 'multi_clipboards': void clipboard?.receive(packet.value.clipboards); break;
+          case 'audio_frame': audio?.push(packet.value.data); break;
+          case 'misc':
+            if (packet.value.union?.$case === 'audio_format') audio?.format(packet.value.union.value);
+            break;
+          case 'terminal_response': terminal?.receive(packet.value); break;
+          case 'file_action':
+          case 'file_response': files?.receive(message); break;
+        }
       },
-    }, localPlatform, sessionDecoding(availableDecoders));
-    active = { session, input, video };
+    }, localPlatform, sessionDecoding(availableDecoders), { audio: audio !== undefined, clipboard: clipboard !== undefined });
+    session.setDecoding(sessionDecoding(availableDecoders, session.getOption('codec-preference')));
+    active = { session, input, video, cursors, audio, clipboard, files, terminal };
     return '';
   }
 
@@ -305,9 +388,26 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       case 'account_auth_cancel':
         accountAuthError = '';
         return;
+      case 'prepare_terminal_clipboard':
+        if (active?.terminal && active.session.hasPermission('clipboard')) terminalClipboard.prepare();
+        return;
+      case 'finish_terminal_clipboard': terminalClipboard.finish(value === 'true'); return;
+      case 'cancel_terminal_clipboard': terminalClipboard.cancel(); return;
       case 'write_terminal_clipboard':
-        unavailable('terminal clipboard');
-        return Promise.resolve(false);
+        return active?.terminal && active.session.hasPermission('clipboard')
+          ? terminalClipboard.write(value, extra === true) : Promise.resolve(false);
+      case 'cursor': {
+        let cursor = 'auto';
+        if (value !== 'auto') {
+          const custom = parseObject(value);
+          const url = text(custom.url);
+          if (url.startsWith('blob:') || url.startsWith('data:image/png;base64,')) {
+            cursor = `url("${url.replaceAll('"', '%22')}") ${Number(custom.hotx)} ${Number(custom.hoty)}, auto`;
+          }
+        }
+        for (const element of browser.document.querySelectorAll<HTMLElement>('flutter-view')) element.style.cursor = cursor;
+        return;
+      }
       case 'session_add_sync': {
         closeSession();
         let id = '';
@@ -386,15 +486,34 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
             break;
           case 'show-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_remote_cursor: option }) }); break;
           case 'lock-after-session-end': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ lock_after_session_end: option }) }); break;
+          case 'disable-audio': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_audio: option }) }); break;
+          case 'disable-clipboard': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_clipboard: option }) }); break;
+          case 'follow-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ follow_remote_cursor: option }) }); break;
+          case 'follow-remote-window': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ follow_remote_window: option }) }); break;
+          case 'show-my-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_my_cursor: option }) }); break;
           default: unavailable(value); return;
         }
         session.setOption(value, enabled ? 'Y' : '');
         return;
       }
-      case 'image_quality': {
-        const quality = value === 'best' ? ImageQuality.Best : value === 'low' ? ImageQuality.Low : ImageQuality.Balanced;
-        active?.session.setOption('image_quality', value);
-        sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ image_quality: quality }) });
+      case 'image_quality': active?.session.changeImageQuality(value); return;
+      case 'change_prefer_codec': {
+        const session = active?.session;
+        if (session) session.setDecoding(sessionDecoding(availableDecoders, session.getOption('codec-preference')));
+        return;
+      }
+      case 'custom-fps': {
+        const fps = Number(raw);
+        if (!Number.isFinite(fps) || fps < 1 || fps > 240) return;
+        active?.session.setOption('custom-fps', String(fps));
+        sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ custom_fps: Math.trunc(fps) }) });
+        return;
+      }
+      case 'custom_image_quality': {
+        const quality = Number(raw);
+        if (!Number.isFinite(quality) || quality < 0 || quality > 4096) return;
+        active?.session.setOption('custom_image_quality', String(quality));
+        sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ custom_image_quality: Math.trunc(quality) << 8 }) });
         return;
       }
       case 'switch_display': {
@@ -422,6 +541,23 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       case 'restart':
         if (active?.session.hasPermission('restart')) sendMisc({ $case: 'restart_remote_device', value: true });
         return;
+      case 'open_terminal':
+      case 'send_terminal_input':
+      case 'resize_terminal':
+      case 'close_terminal':
+        return active?.terminal?.command(name, parseObject(value));
+      case 'cancel_job': return active?.files?.action(name, { id: raw });
+      case 'read_remote_dir':
+      case 'send_files':
+      case 'send_local_files':
+      case 'confirm_override_file':
+      case 'remove_file':
+      case 'read_dir_to_remove_recursive':
+      case 'remove_all_empty_dirs':
+      case 'create_dir':
+      case 'rename_file':
+        return active?.files?.action(name, parseObject(value));
+      case 'select_files': return active?.files?.selectDirectories(raw === true);
       default: unavailable(name);
     }
   }
@@ -430,9 +566,12 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
   browser.setByName = (name, value = '', extra?, sessionId = '') => write(name, value, extra, sessionId);
   browser.isMobile = () => /Android|iPhone|iPad|iPod|Mobile/i.test(browser.navigator.userAgent) ||
     (localPlatform === 'Mac OS' && browser.navigator.maxTouchPoints > 1);
-  browser.getCursorShape = (_id, callback) => callback(0, 0, 0, 0, null);
+  browser.getCursorShape = (id, callback) => {
+    if (active) active.cursors.get(id, callback);
+    else callback(0, 0, 0, 0, null);
+  };
   browser.reloadShortcuts = (config) => {
-    settings.set('web-keyboard-shortcuts', JSON.stringify(parseObject(config), stringifyBigInt));
+    shortcuts.reload(config);
   };
   browser.init = async () => {
     await runtimeReady;

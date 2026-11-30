@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from libav_sources import stage_sources
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -19,7 +21,7 @@ def run(*args, directory, env=None):
     subprocess.run(args, cwd=directory, env=env, check=True)
 
 
-def build(output, base_href):
+def build(output, base_href, codec_source_archive):
     if output.exists():
         raise SystemExit(f"Output already exists: {output}. Choose a new output directory.")
     if not base_href.startswith("/") or not base_href.endswith("/") or base_href.startswith("//"):
@@ -36,12 +38,12 @@ def build(output, base_href):
         with tempfile.TemporaryDirectory(prefix="tcdesk-web-gnu-") as commands:
             Path(commands, "sed").symlink_to(shutil.which("gsed"))
             env["PATH"] = commands + os.pathsep + env["PATH"]
-            build_staged(flutter, output, base_href, env)
+            build_staged(flutter, output, base_href, codec_source_archive, env)
     else:
-        build_staged(flutter, output, base_href, env)
+        build_staged(flutter, output, base_href, codec_source_archive, env)
 
 
-def build_staged(flutter, output, base_href, env):
+def build_staged(flutter, output, base_href, codec_source_archive, env):
     with tempfile.TemporaryDirectory(prefix="tcdesk-web-build-") as temp:
         stage = Path(temp)
         project = stage / "flutter"
@@ -59,6 +61,8 @@ def build_staged(flutter, output, base_href, env):
 
         run("npm", "ci", directory=HERE)
         run("npm", "run", "build", "--", str(web / "js/dist"), directory=HERE)
+        if codec_source_archive:
+            stage_sources(codec_source_archive, web / "js/dist/codecs/sources")
         env["PUB_CACHE"] = str(stage / "pub-cache")
         run("git", "init", "--quiet", directory=stage)
         run(
@@ -83,5 +87,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-href", default="/")
     parser.add_argument("--output", type=Path, default=ROOT / "flutter/build/tcdesk-web")
+    parser.add_argument("--codec-source-archive", type=Path, help="Upstream libav.js release ZIP for a distributable build")
     args = parser.parse_args()
-    build(args.output.resolve(), args.base_href)
+    build(args.output.resolve(), args.base_href, args.codec_source_archive)

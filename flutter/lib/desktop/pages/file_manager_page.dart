@@ -887,8 +887,10 @@ class _FileManagerViewState extends State<FileManagerView> {
                               : MyTheme.accent,
                         ),
                       ),
-                      onPressed: () =>
-                          {webselectFiles(is_folder: isUploadFolder.value)},
+                      onPressed: () => webselectFiles(
+                        sessionId: _ffi.sessionId.toString(),
+                        is_folder: isUploadFolder.value,
+                      ),
                       label: InkWell(
                         hoverColor: Colors.transparent,
                         splashColor: Colors.transparent,
@@ -919,7 +921,10 @@ class _FileManagerViewState extends State<FileManagerView> {
                             bind.mainSetLocalOption(
                                 key: 'upload-folder-button',
                                 value: value ? 'Y' : '');
-                            webselectFiles(is_folder: value);
+                            webselectFiles(
+                              sessionId: _ffi.sessionId.toString(),
+                              is_folder: value,
+                            );
                           }
                         },
                         child: Icon(Icons.arrow_drop_down),

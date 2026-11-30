@@ -1,4 +1,5 @@
 import { type DisplayInfo, type EncodedVideoFrame, SupportedDecoding, SupportedDecoding_PreferCodec, VideoFrame as WireVideoFrame } from './generated/message';
+import { type SoftwareVideoCodec, SoftwareVideo } from './software_decode';
 
 type WireCodec = 'vp8s' | 'vp9s' | 'av1s' | 'h264s' | 'h265s';
 
@@ -25,12 +26,17 @@ export async function probeDecoders(): Promise<Set<WireCodec>> {
   return decoders;
 }
 
-export function sessionDecoding(decoders: Set<WireCodec>): SupportedDecoding {
+export function sessionDecoding(decoders: Set<WireCodec>, preference = ''): SupportedDecoding {
+  const preferred = new Map<WireCodec, SupportedDecoding_PreferCodec>([
+    ['vp8s', SupportedDecoding_PreferCodec.VP8], ['vp9s', SupportedDecoding_PreferCodec.VP9],
+    ['av1s', SupportedDecoding_PreferCodec.AV1], ['h264s', SupportedDecoding_PreferCodec.H264], ['h265s', SupportedDecoding_PreferCodec.H265],
+  ]);
+  const codec = `${preference.toLowerCase()}s` as WireCodec;
   return SupportedDecoding.fromPartial({
     ability_vp8: Number(decoders.has('vp8s')), ability_vp9: Number(decoders.has('vp9s')),
     ability_av1: Number(decoders.has('av1s')), ability_h264: Number(decoders.has('h264s')),
     ability_h265: Number(decoders.has('h265s')),
-    prefer: decoders.has('vp9s') ? SupportedDecoding_PreferCodec.VP9 : SupportedDecoding_PreferCodec.Auto,
+    prefer: decoders.has(codec) ? preferred.get(codec) : SupportedDecoding_PreferCodec.Auto,
   });
 }
 
@@ -84,6 +90,7 @@ function annexBProfile(data: Uint8Array, codec: 'h264s' | 'h265s'): string | und
 
 export class BrowserVideo {
   private readonly displays = new Map<number, DisplayDecoder>();
+  private readonly software = new Map<number, { codec: SoftwareVideoCodec; decoder: SoftwareVideo }>();
   private readonly unavailable = new Set<WireCodec>();
   private scratch?: HTMLCanvasElement;
   private layout: readonly DisplayInfo[] = [];
@@ -93,17 +100,19 @@ export class BrowserVideo {
   constructor(
     private bridge: Window & VideoBridge,
     private codecs: Set<WireCodec>,
+    private softwareCodecs: Set<SoftwareVideoCodec>,
     private refresh: (display: number) => void,
     private reportError: (error: string) => void,
   ) {}
 
   setDisplayLayout(layout: readonly DisplayInfo[], initial?: number): void {
     const changed: number[] = [];
-    for (const display of this.displays.keys()) {
+    for (const display of new Set([...this.displays.keys(), ...this.software.keys()])) {
       const previous = this.layout[display];
       const next = layout[display];
       if (!next || previous.name !== next.name || previous.width !== next.width || previous.height !== next.height) {
         this.stopDisplay(display);
+        this.closeSoftware(display);
         changed.push(display);
       }
     }
@@ -119,6 +128,7 @@ export class BrowserVideo {
     if (valid.length > maxDisplayDecoders) return [];
     this.selected = new Set(valid);
     for (const display of this.displays.keys()) if (!this.selected.has(display)) this.stopDisplay(display);
+    for (const display of this.software.keys()) if (!this.selected.has(display)) this.closeSoftware(display);
     return valid;
   }
 
@@ -131,10 +141,15 @@ export class BrowserVideo {
     const codec = video.$case;
     if (this.unavailable.has(codec)) return;
     if (!this.codecs.has(codec)) {
+      if ((codec === 'vp8s' || codec === 'vp9s') && this.softwareCodecs.has(codec)) {
+        this.softwareDecode(display, codec, video.value.frames);
+        return;
+      }
       this.fail(codec, `This browser cannot decode ${codec.slice(0, -1).toUpperCase()}`);
       return;
     }
 
+    this.closeSoftware(display);
     let state = this.displays.get(display);
     for (const frame of video.value.frames) {
       if (!state || state.codec !== codec || state.decoder.state === 'closed') {
@@ -162,7 +177,7 @@ export class BrowserVideo {
         state.pendingKey = false;
       } catch (error) {
         this.stopDisplay(display);
-        this.fail(codec, error instanceof Error ? error.message : 'Video decode failed');
+        this.nativeFailure(display, codec, error instanceof Error ? error.message : 'Video decode failed');
         return;
       }
     }
@@ -171,6 +186,7 @@ export class BrowserVideo {
   close(): void {
     ++this.epoch;
     for (const display of this.displays.keys()) this.stopDisplay(display);
+    for (const display of this.software.keys()) this.closeSoftware(display);
     this.unavailable.clear();
     this.layout = [];
     this.selected.clear();
@@ -191,7 +207,7 @@ export class BrowserVideo {
       error: (error) => {
         if (epoch !== this.epoch || this.displays.get(display)?.decoder !== decoder) return;
         this.stopDisplay(display);
-        this.fail(format, error.message);
+        this.nativeFailure(display, format, error.message);
       },
     });
     try {
@@ -201,7 +217,7 @@ export class BrowserVideo {
       return state;
     } catch (error) {
       decoder.close();
-      this.fail(format, error instanceof Error ? error.message : 'Could not open video decoder');
+      this.nativeFailure(display, format, error instanceof Error ? error.message : 'Could not open video decoder');
     }
   }
 
@@ -209,6 +225,36 @@ export class BrowserVideo {
     const decoder = this.displays.get(display)?.decoder;
     this.displays.delete(display);
     if (decoder && decoder.state !== 'closed') decoder.close();
+  }
+
+  private nativeFailure(display: number, format: WireCodec, message: string): void {
+    if ((format === 'vp8s' || format === 'vp9s') && this.softwareCodecs.has(format)) {
+      this.codecs.delete(format);
+      this.refresh(display);
+    } else {
+      this.fail(format, message);
+    }
+  }
+
+  private softwareDecode(display: number, codec: SoftwareVideoCodec, packets: EncodedVideoFrame[]): void {
+    this.stopDisplay(display);
+    let state = this.software.get(display);
+    if (!state || state.codec !== codec) {
+      const atKeyFrame = packets.findIndex((packet) => packet.key);
+      if (atKeyFrame === -1) return;
+      packets = packets.slice(atKeyFrame);
+      this.closeSoftware(display);
+      const decoder = new SoftwareVideo(codec, (pixels) => this.bridge.onRgba?.(display, pixels),
+        () => this.refresh(display), (message) => this.fail(codec, message));
+      state = { codec, decoder };
+      this.software.set(display, state);
+    }
+    state.decoder.push(packets);
+  }
+
+  private closeSoftware(display: number): void {
+    this.software.get(display)?.decoder.close();
+    this.software.delete(display);
   }
 
   private fail(format: WireCodec, message: string): void {

@@ -3,7 +3,7 @@ import { cryptoReady } from './crypto';
 import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './endpoints';
 import { publicServerKey, version } from './generated/metadata';
 import {
-  DisplayInfo, Hash, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
+  DisplayInfo, Hash, ImageQuality, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
   PermissionInfo_Permission, SupportedDecoding, ViewCamera,
 } from './generated/message';
 import {
@@ -77,6 +77,7 @@ export class BrowserSession {
     private callbacks: SessionCallbacks,
     private localPlatform: string,
     private decoding: SupportedDecoding,
+    private browserMedia: { audio: boolean; clipboard: boolean } = { audio: false, clipboard: false },
   ) {
     this.preset = request.password;
     request.password = '';
@@ -87,6 +88,7 @@ export class BrowserSession {
   get persistentPassword(): boolean { return this.rememberPassword; }
   get sessionId(): string { return this.wireSessionId.toString(); }
   get status(): number { return this.connected ? 1 : 0; }
+  get bufferedAmount(): number { return this.socket?.bufferedAmount ?? 0; }
 
   hasPermission(name: string): boolean {
     return this.authenticated && this.permissions.get(name) !== false;
@@ -214,6 +216,11 @@ export class BrowserSession {
     this.settings.setPeer(this.request.id, { ...this.settings.getPeer(this.request.id), [name]: value });
   }
 
+  setDecoding(decoding: SupportedDecoding): void {
+    this.decoding = decoding;
+    this.send({ $case: 'misc', value: { union: { $case: 'option', value: OptionMessage.fromPartial({ supported_decoding: decoding }) } } });
+  }
+
   getOption(name: string): string {
     return text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
   }
@@ -289,6 +296,32 @@ export class BrowserSession {
     this.sendLogin();
   }
 
+  changeImageQuality(value: string): void {
+    if (!['low', 'balanced', 'best', 'custom'].includes(value)) return;
+    this.setOption('image_quality', value);
+    this.send({ $case: 'misc', value: { union: {
+      $case: 'option', value: OptionMessage.fromPartial(this.imageQuality()),
+    } } });
+  }
+
+  private imageQuality(): Partial<OptionMessage> {
+    switch (this.getOption('image_quality')) {
+      case 'low': return { image_quality: ImageQuality.Low };
+      case 'best': return { image_quality: ImageQuality.Best };
+      case 'custom': {
+        const quality = Number(this.getOption('custom_image_quality'));
+        const fps = Number(this.getOption('custom-fps'));
+        const maxQuality = this.options.rendezvous ? 4096 : 100;
+        const maxFps = this.options.rendezvous ? 240 : 30;
+        return {
+          custom_image_quality: Math.min(Number.isInteger(quality) && quality > 0 ? quality : 50, maxQuality) << 8,
+          custom_fps: Math.min(Number.isInteger(fps) && fps > 0 ? fps : 30, maxFps),
+        };
+      }
+      default: return { image_quality: ImageQuality.Balanced };
+    }
+  }
+
   private sendLogin(osUsername = '', osPassword = ''): void {
     if (!this.challenge) return;
     const usePassword = this.request.loginMethod !== 'request-approval' && this.password;
@@ -297,9 +330,11 @@ export class BrowserSession {
       username: this.request.id, my_id: 'web', my_name: webDeviceName(), my_platform: this.localPlatform,
       password, version, session_id: this.wireSessionId,
       option: OptionMessage.fromPartial({
+        ...(this.request.mode === ConnType.DEFAULT_CONN || this.request.mode === ConnType.VIEW_CAMERA ? this.imageQuality() : {}),
         supported_decoding: this.decoding,
-        disable_audio: OptionMessage_BoolOption.Yes,
-        disable_clipboard: OptionMessage_BoolOption.Yes,
+        disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+        disable_clipboard: this.browserMedia.clipboard && this.getOption('disable-clipboard') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+        terminal_persistent: this.getOption('terminal-persistent') === 'Y' ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,
       }),
     });
     switch (this.request.mode) {
@@ -308,7 +343,7 @@ export class BrowserSession {
         break;
       case ConnType.VIEW_CAMERA: login.union = { $case: 'view_camera', value: ViewCamera.fromPartial({}) }; break;
       case ConnType.TERMINAL:
-        login.union = { $case: 'terminal', value: { service_id: '' } };
+        login.union = { $case: 'terminal', value: { service_id: this.getOption('terminal-service-id') } };
         login.os_login = { username: osUsername, password: osPassword };
         break;
     }

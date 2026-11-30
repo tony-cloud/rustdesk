@@ -58,15 +58,19 @@ export class BrowserInput {
   private buttons = new Set<number>();
   private permission = false;
   private inside = false;
+  private consumed = new Set<string>();
   private readonly events = new AbortController();
 
-  constructor(private browser: Window, private send: SendInput) {
+  constructor(
+    private browser: Window, private send: SendInput, private consumeShortcut: (event: KeyboardEvent) => boolean,
+    private localPasteEnabled: () => boolean,
+  ) {
     const options = { capture: true, signal: this.events.signal };
     browser.addEventListener('keydown', this.keydown, options);
     browser.addEventListener('keyup', this.keyup, options);
     browser.addEventListener('blur', this.release, options);
     browser.addEventListener('compositionend', (event) => {
-      if (this.active() && event.data) this.inputText(event.data);
+      if (this.hasFocus() && event.data) this.inputText(event.data);
     }, options);
     browser.document.addEventListener('visibilitychange', () => {
       if (browser.document.hidden) this.release();
@@ -88,14 +92,23 @@ export class BrowserInput {
     this.events.abort();
   }
 
-  private active(): boolean {
+  hasFocus(): boolean {
     const element = this.browser.document.activeElement;
     if (element && /^(?:INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return false;
     return this.permission && this.inside;
   }
 
   private keydown = (event: KeyboardEvent): void => {
-    if (!this.active() || event.isComposing || event.key === 'Dead' || event.key === 'Process') return;
+    if (!this.hasFocus() || event.isComposing || event.key === 'Dead' || event.key === 'Process') return;
+    if (this.consumeShortcut(event)) {
+      this.consumed.add(event.code);
+      event.preventDefault();
+      return;
+    }
+    if (this.localPasteEnabled() && event.code === 'KeyV' && (event.ctrlKey !== event.metaKey) && !event.altKey) {
+      event.stopImmediatePropagation();
+      return;
+    }
     const flags = modifiers(event.altKey, event.ctrlKey, event.shiftKey, event.metaKey);
     const textKey = Array.from(event.key).length === 1 &&
       (event.getModifierState('AltGraph') || (!event.altKey && !event.ctrlKey && !event.metaKey));
@@ -112,6 +125,10 @@ export class BrowserInput {
   };
 
   private keyup = (event: KeyboardEvent): void => {
+    if (this.consumed.delete(event.code)) {
+      event.preventDefault();
+      return;
+    }
     const id = event.code || event.key;
     const value = this.pressed.get(id);
     if (!value) return;
@@ -130,11 +147,16 @@ export class BrowserInput {
     const buttons = [...this.buttons];
     this.pressed.clear();
     this.buttons.clear();
+    this.consumed.clear();
     for (const value of keys) this.key(value, false);
     if (this.permission) {
       for (const button of buttons) this.send({ $case: 'mouse_event', value: MouseEvent.fromPartial({ mask: 2 | (button << 3) }) });
     }
   };
+
+  pasteClipboard(mac: boolean): void {
+    this.key({ $case: 'chr', value: 118 }, true, true, modifiers(false, !mac, false, mac));
+  }
 
   inputText(value: string): void {
     if (value) this.key({ $case: 'seq', value }, true, true);

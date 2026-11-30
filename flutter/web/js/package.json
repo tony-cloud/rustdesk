@@ -14,7 +14,10 @@
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.2.5",
+    "@libav.js/variant-webm-vp9": "6.11.9",
     "fast-sha256": "1.3.0",
+    "fflate": "0.8.3",
+    "fzstd": "0.1.1",
     "libsodium-wrappers": "0.7.15"
   },
   "devDependencies": {
