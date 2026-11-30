@@ -718,6 +718,11 @@ UINT __stdcall SetPropertyFromConfig(__in MSIHANDLE hInstall)
                      &managed, &managedSize) == ERROR_SUCCESS &&
         managed == 1)
     {
+        hr = HRESULT_FROM_WIN32(MsiGetPropertyW(hInstall, L"PropertyName", szPropertyName, &cchPropertyName));
+        ExitOnFailure(hr, "Failed to read the managed service startup property name");
+        hr = HRESULT_FROM_WIN32(MsiSetPropertyW(hInstall, szPropertyName, L"'N'"));
+        ExitOnFailure(hr, "Failed to set the managed service startup property");
+        WcaLog(LOGMSG_STANDARD, "ManagedService policy enabled service startup.");
         goto LExit;
     }
 

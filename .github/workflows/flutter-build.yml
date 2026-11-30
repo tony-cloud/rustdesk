@@ -459,10 +459,25 @@ jobs:
           sha256sum ../../SignOutput/tcdesk-*.msi
 
       - name: Test Windows MSI coexistence
+        id: msi-coexistence
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
         shell: powershell
         timeout-minutes: 20
+        env:
+          ANDROID_SIGNING_KEY: ''
+          MACOS_P12_BASE64: ''
+          RS_PUB_KEY: ''
+          RENDEZVOUS_SERVER: ''
+          API_SERVER: ''
         run: ./.github/scripts/test-windows-msi-coexistence.ps1 -TcDeskMsi "./SignOutput/tcdesk-${{ env.VERSION }}-x86_64.msi"
+
+      - name: Upload MSI coexistence diagnostics
+        if: failure() && steps.msi-coexistence.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tcdesk-msi-coexistence-diagnostics-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tcdesk-msi-coexistence-diagnostics.txt
+          retention-days: 7
 
       - name: Build pre-built MSI template
         # Two things this works around: preprocess.py rewrites res/msi in place, so the

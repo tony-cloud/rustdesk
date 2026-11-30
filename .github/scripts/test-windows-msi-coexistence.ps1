@@ -136,10 +136,44 @@ function New-MajorUpgradeFixture($Package) {
     $upgrade
 }
 
+function Get-MsiServiceDiagnostics([string] $Log) {
+    $actions = '(SetPropertyServiceStop|SetPropertyIsServiceRunning|CreateStartService|TryStopDeleteService|InstallFinalize)'
+    $startOutcomes = @{ created = 'created'; started = 'start request accepted'; running = 'running' }
+    foreach ($line in Get-Content -LiteralPath $Log) {
+        if ($line -match "^Action start [0-9:]+: $actions\.\s*$") {
+            "$($Matches[1]) started"
+        } elseif ($line -match "^Action ended [0-9:]+: $actions\. Return value ([0-9]+)\.\s*$") {
+            "$($Matches[1]) ended with MSI return value $($Matches[2])"
+        } elseif ($line -match "^MSI .*: Skipping action: $actions \(condition is false\)\s*$") {
+            "$($Matches[1]) skipped because its condition was false"
+        } elseif ($line -match "^MSI .*: CustomAction $actions returned actual error code ([0-9]+)") {
+            "$($Matches[1]) returned Win32 error $($Matches[2])"
+        } elseif ($line -match 'SetPropertyFromConfig:\s+ManagedService policy enabled service startup\.\s*$') {
+            'ManagedService policy enabled service startup'
+        } elseif ($line -match 'CreateStartService:\s+(OpenSCManager|CreateService) failed \(([0-9]+)\)\s*$') {
+            "$($Matches[1]) failed with Win32 error $($Matches[2])"
+        } elseif ($line -match 'CreateStartService:\s+Failed to start service: (TcDesk|RustDesk), error: (0x[0-9a-f]+)\s*$') {
+            "StartService for $($Matches[1]) failed with Win32 error $($Matches[2])"
+        } elseif ($line -match 'CreateStartService:\s+Service "(TcDesk|RustDesk)" is (created|started|running)\.\s*$') {
+            "Service $($Matches[1]) $($startOutcomes[$Matches[2]])"
+        } elseif ($line -match 'CreateStartService:\s+Service "(TcDesk|RustDesk)" is not running, try create and start service by shell\s*$') {
+            "Service $($Matches[1]) retrying with sc.exe"
+        }
+    }
+}
+
 function Invoke-Msi([string] $Action, [string] $Target, [string] $Options = '') {
     $log = Join-Path $env:RUNNER_TEMP "tcdesk-msi-$([guid]::NewGuid()).log"
     $arguments = "$Action `"$Target`" /qn /norestart /l*v `"$log`" $Options"
+    Write-Host "MSI $Action $Target logs to $log"
     $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
+    $diagnostics = Join-Path $env:RUNNER_TEMP 'tcdesk-msi-coexistence-diagnostics.txt'
+    try {
+        Add-Content -LiteralPath $diagnostics -Value "MSI $Action exited with $($process.ExitCode) ($([IO.Path]::GetFileName($log)))"
+        Get-MsiServiceDiagnostics $log | Add-Content -LiteralPath $diagnostics
+    } catch {
+        Write-Warning 'Could not summarize MSI service diagnostics.'
+    }
     if ($process.ExitCode -ne 0) {
         throw "MSI $Action failed for $Target with exit code $($process.ExitCode). Log $log"
     }

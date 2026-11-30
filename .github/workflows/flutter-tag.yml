@@ -7,6 +7,10 @@ on:
         description: Stage a draft release when running on a version tag
         type: boolean
         default: false
+      windows-msi-smoke-only:
+        description: Rebuild the Windows x64 MSI from the pinned candidate payload and run its smoke test
+        type: boolean
+        default: false
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -15,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: client-release-${{ github.ref }}
+  group: client-release-${{ github.ref }}${{ inputs.windows-msi-smoke-only && '-windows-msi-diagnostic' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -34,8 +38,13 @@ jobs:
         id: source
         env:
           STAGE_DRAFT: ${{ github.event_name == 'push' || inputs.stage-draft }}
+          MSI_SMOKE_ONLY: ${{ inputs.windows-msi-smoke-only }}
         run: |
           set -euo pipefail
+          if [[ "$MSI_SMOKE_ONLY" == true && "$STAGE_DRAFT" == true ]]; then
+            echo '::error::The Windows MSI diagnostic cannot stage a release.'
+            exit 1
+          fi
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           if [[ "$STAGE_DRAFT" == true && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
             echo "::error::Draft releases require the v$version tag."
@@ -47,6 +56,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Check offline master password is configured
+        if: ${{ !inputs.windows-msi-smoke-only }}
         env:
           MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         run: |
@@ -56,6 +66,7 @@ jobs:
           fi
 
       - name: Check Android release signing is configured
+        if: ${{ !inputs.windows-msi-smoke-only }}
         env:
           ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
           ANDROID_ALIAS: ${{ secrets.ANDROID_ALIAS }}
@@ -72,16 +83,101 @@ jobs:
   windows-installer-preflight:
     needs: validate
     runs-on: windows-2022
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
       - name: Check Windows Installer database access
+        if: ${{ !inputs.windows-msi-smoke-only }}
         shell: powershell
         run: ./.github/scripts/test-windows-msi-coexistence.ps1 -PreflightOnly
 
+      - name: Verify the candidate Windows payload
+        if: inputs.windows-msi-smoke-only
+        id: payload
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            const repoId = 847387936
+            const runId = 46361387325
+            const artifactId = 15353245124
+            const source = 'e490124689472571c5ce93b0bbceef0c1c5913a5'
+            const digest = 'sha256:b6a8223755cd7a0aa488522e801a41bc5e0b0bd13b5882748006762a3571a40a'
+            const run = { ...context.repo, run_id: runId }
+            const { data: workflowRun } = await github.rest.actions.getWorkflowRun(run)
+            if (workflowRun.repository.id !== repoId || workflowRun.head_repository?.id !== repoId ||
+                workflowRun.head_sha !== source || workflowRun.run_attempt !== 1 ||
+                workflowRun.path !== '.github/workflows/flutter-tag.yml' || workflowRun.event !== 'workflow_dispatch') {
+              throw new Error('The candidate workflow run does not match the pinned source and attempt.')
+            }
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, run)
+            const matching = artifacts.filter(artifact => artifact.name === 'tcdesk-unsigned-windows-x86_64')
+            const [artifact] = matching
+            if (matching.length !== 1 || artifact.id !== artifactId || artifact.expired !== false || artifact.digest !== digest ||
+                artifact.workflow_run?.id !== runId || artifact.workflow_run.head_sha !== source ||
+                artifact.workflow_run.repository_id !== repoId || artifact.workflow_run.head_repository_id !== repoId) {
+              throw new Error('The candidate payload artifact does not match the pinned run, source, and digest.')
+            }
+            core.setOutput('run-id', runId)
+            core.setOutput('artifact-id', artifactId)
+            core.info(`Verified Windows payload ${source} from run ${runId}, artifact ${artifactId} (${digest}).`)
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: inputs.windows-msi-smoke-only
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.payload.outputs.run-id }}
+          artifact-ids: ${{ steps.payload.outputs.artifact-id }}
+          digest-mismatch: error
+          path: rustdesk
+
+      - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+        if: inputs.windows-msi-smoke-only
+
+      - name: Rebuild the Windows x64 MSI
+        if: inputs.windows-msi-smoke-only
+        id: msi
+        shell: pwsh
+        run: |
+          $source = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $source -cne $env:GITHUB_SHA) { throw 'Unexpected installer source.' }
+          Write-Host "Building MSI source $source."
+          Push-Location res/msi
+          python preprocess.py --arp --app-name TcDesk -d ../../rustdesk
+          if ($LASTEXITCODE -ne 0) { throw 'MSI preprocessing failed.' }
+          nuget restore msi.sln
+          if ($LASTEXITCODE -ne 0) { throw 'MSI dependency restore failed.' }
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw 'MSI build failed.' }
+          $msi = @(Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi)
+          if ($msi.Count -ne 1) { throw 'Expected one Windows x64 MSI.' }
+          $hash = (Get-FileHash -LiteralPath $msi[0].FullName -Algorithm SHA256).Hash
+          Write-Host "Windows x64 MSI SHA-256 $hash."
+          "path=$($msi[0].FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Test Windows MSI coexistence
+        if: inputs.windows-msi-smoke-only
+        id: msi-coexistence
+        shell: powershell
+        timeout-minutes: 20
+        env:
+          TCDESK_MSI: ${{ steps.msi.outputs.path }}
+        run: ./.github/scripts/test-windows-msi-coexistence.ps1 -TcDeskMsi $env:TCDESK_MSI
+
+      - name: Upload MSI coexistence diagnostics
+        if: failure() && steps.msi-coexistence.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tcdesk-msi-coexistence-diagnostics-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tcdesk-msi-coexistence-diagnostics.txt
+          retention-days: 7
+
   build:
+    if: ${{ !inputs.windows-msi-smoke-only }}
     needs: [validate, windows-installer-preflight]
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
