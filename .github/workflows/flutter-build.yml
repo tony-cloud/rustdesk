@@ -2493,7 +2493,7 @@ jobs:
           ./build-apprun.sh ${{ matrix.job.arch }}
           sudo appimage-builder --skip-tests --recipe ./AppImageBuilder-${{ matrix.job.arch }}.yml
           cmp AppDir/AppRun appimage-build/AppRun/v2.0.0/AppRun-Release-${{ matrix.job.arch }}
-          mv "TcDesk-${VERSION}-${{ matrix.job.arch }}.AppImage" "tcdesk-${VERSION}-${{ matrix.job.arch }}.AppImage"
+          sudo mv "TcDesk-${VERSION}-${{ matrix.job.arch }}.AppImage" "tcdesk-${VERSION}-${{ matrix.job.arch }}.AppImage"
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
