@@ -14,4 +14,6 @@ The release also accepts the fork's existing `RENDEZVOUS_SERVER`, `RS_PUB_KEY` a
 
 ## Web client
 
-The native release has no Web package. The local Web `js` sources and Web build scaffold are missing from the upstream source tree. The previous `web-basic` release used the `v2` archive from `tony-cloud/rustdesk-web-deps`, with SHA-256 `331f111de15b75b60738084c968ebbb5d351e6154b698d8b8f5736bcfdb40a19`. Its source and compatibility with the current client were unavailable for verification. See [owned dependencies](owned-dependencies.md) for other dependency pins.
+The current release packages native clients. The last tracked Web V1 sources are available in the archive branch. The archived README marks V1 incompatible with the current Flutter sources. [Archived Web V1 source](https://github.com/tony-cloud/rustdesk/tree/tonycloud/archive-web-v1-source/flutter/web/v1)
+
+The previous `web-basic` release used the `v2` archive from `tony-cloud/rustdesk-web-deps`, with SHA-256 `331f111de15b75b60738084c968ebbb5d351e6154b698d8b8f5736bcfdb40a19`. Its source revision, redistribution terms, and compatibility with the current client remain unverified. [Owned dependencies](owned-dependencies.md)
