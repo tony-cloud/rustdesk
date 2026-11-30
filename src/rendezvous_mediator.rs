@@ -34,6 +34,7 @@ use base::config::keys::*;
 
 use crate::{
     check_port,
+    common::DEFAULT_DIRECT_ACCESS_PORT,
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
@@ -1450,8 +1451,6 @@ impl RendezvousMediator {
         Ok(())
     }
 }
-
-pub(crate) const DEFAULT_DIRECT_ACCESS_PORT: i32 = 22118;
 
 fn get_direct_port() -> i32 {
     let mut port = Config::get_option("direct-access-port")

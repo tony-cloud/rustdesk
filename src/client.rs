@@ -27,7 +27,10 @@ use uuid::Uuid;
 
 use crate::{
     check_port,
-    common::input::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_UP},
+    common::{
+        input::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_UP},
+        DEFAULT_DIRECT_ACCESS_PORT,
+    },
     create_symmetric_key_msg, decode_id_pk, decode_id_pk_dtls, dtls_fingerprint_bound, get_rs_pk,
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
@@ -441,11 +444,11 @@ impl Client {
             return Ok((
                 (
                     connect_tcp_local(
-                        check_port(peer, crate::rendezvous_mediator::DEFAULT_DIRECT_ACCESS_PORT),
+                        check_port(peer, DEFAULT_DIRECT_ACCESS_PORT),
                         None,
                         CONNECT_TIMEOUT,
                     )
-                        .await?,
+                    .await?,
                     true,
                     None,
                     None,
