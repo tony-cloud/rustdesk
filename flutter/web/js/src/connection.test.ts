@@ -1,0 +1,214 @@
+import sodium from 'libsodium-wrappers';
+import { BrowserSession } from './connection';
+import { relayEndpoint } from './endpoints';
+import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
+import { LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
+import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
+import { challengePassword, saltedPassword } from './peer_auth';
+import { BrowserSettings } from './settings';
+
+const peerId = 'test-host';
+const salt = 'deploy-salt';
+const challenge = 'per-connection';
+const rootSocket = globalThis.WebSocket;
+
+afterEach(() => { globalThis.WebSocket = rootSocket; });
+
+function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false) {
+  const server = sodium.crypto_sign_keypair();
+  const host = sodium.crypto_sign_keypair();
+  const ephemeral = sodium.crypto_box_keypair();
+  let relayConnections = 0;
+  let clientKeyVersion: number | undefined;
+  let clientCode = '';
+  const signedHost = sodium.crypto_sign(IdPk.encode(IdPk.fromPartial({ id: signedId, pk: host.publicKey })).finish(), server.privateKey);
+
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    readyState = 0;
+    bufferedAmount = 0;
+    private cipher?: SessionCipher;
+    private paired = false;
+
+    constructor(private url: URL) {
+      super();
+      if (url.pathname === '/ws/relay') relayConnections += 1;
+      queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); });
+    }
+
+    send(data: Uint8Array): void {
+      if (this.url.pathname === '/ws/id') {
+        const request = RendezvousMessage.decode(data).union;
+        expect(request?.$case).toBe('punch_hole_request');
+        if (request?.$case === 'punch_hole_request') expect(request.value.token).toBe('');
+        this.reply(RendezvousMessage.encode({ union: { $case: 'relay_response', value: RelayResponse.fromPartial({
+          uuid: '99999999-8888-4777-8666-555555555555', union: { $case: 'pk', value: signedHost },
+        }) } }).finish());
+      } else if (!this.paired) {
+        expect(RendezvousMessage.decode(data).union?.$case).toBe('request_relay');
+        this.paired = true;
+        const identity = IdPk.fromPartial({ id: peerId, pk: ephemeral.publicKey, kx_version: exchangeVersion });
+        this.message({ $case: 'signed_id', value: { id: sodium.crypto_sign(IdPk.encode(identity).finish(), host.privateKey) } });
+      } else if (!this.cipher) {
+        const message = Message.decode(data).union;
+        if (message?.$case !== 'public_key') throw new Error('Expected the client key exchange response');
+        const { asymmetric_value, symmetric_value, kx_version } = message.value;
+        clientKeyVersion = kx_version;
+        const master = sodium.crypto_box_open_easy(symmetric_value, new Uint8Array(24), asymmetric_value, ephemeral.privateKey);
+        if (kx_version) {
+          const { initiator, responder } = splitSessionKeys(master, {
+            initiatorKey: asymmetric_value, responderKey: ephemeral.publicKey, advertised: exchangeVersion, selected: kx_version,
+          });
+          this.cipher = new SessionCipher(responder, initiator);
+        } else {
+          this.cipher = new SessionCipher(master);
+        }
+        this.message({ $case: 'hash', value: { salt, challenge } });
+      } else {
+        const request = Message.decode(this.cipher.open(data)).union;
+        if (request?.$case === 'login_request') {
+          onLogin(request.value);
+          if (approval) {
+            this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+              union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [] } },
+            }) });
+            this.message({ $case: 'misc', value: { union: { $case: 'close_reason', value: 'Remote desktop is offline' } } });
+            return;
+          }
+          const goodPassword = challengePassword(saltedPassword('correct', salt), challenge);
+          const valid = sodium.memcmp(request.value.password, goodPassword);
+          this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+            enable_trusted_devices: true,
+            union: { $case: 'error', value: valid ? '2FA Required' : 'Wrong Password' },
+          }) });
+        } else if (request?.$case === 'auth_2fa') {
+          clientCode = request.value.code;
+          expect(request.value.trust_this_device).toBe(false);
+          expect(request.value.hwid).toHaveLength(0);
+          this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+            union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [] } },
+          }) });
+        }
+      }
+    }
+
+    close(): void {
+      this.readyState = 3;
+      this.cipher?.close();
+      this.dispatchEvent(new Event('close'));
+    }
+
+    private message(union: NonNullable<Message['union']>): void {
+      const packet = Message.encode({ union }).finish();
+      this.reply(this.cipher?.seal(packet) ?? packet);
+    }
+
+    private reply(bytes: Uint8Array): void {
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: new Uint8Array(bytes).buffer })));
+    }
+  }
+
+  globalThis.WebSocket = Socket as unknown as typeof WebSocket;
+  return {
+    key: sodium.to_base64(server.publicKey, sodium.base64_variants.ORIGINAL),
+    stats: () => ({ relayConnections, clientKeyVersion, clientCode }),
+  };
+}
+
+function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
+  loginMethod = '', map = new Map<string, string>()) {
+  const storage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => map.set(key, value),
+  } as unknown as Storage;
+  return new BrowserSession({
+    id: peerId, sessionId: 'ui-session', password: 'wrong', sharedPassword: false, mode: ConnType.DEFAULT_CONN, loginMethod,
+  }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
+  new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn() },
+  'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }));
+}
+
+test.each([0, 1])('verified proxy pairing uses key exchange v%i and completes password and 2FA retry', async (version) => {
+  await cryptoReady;
+  const loginAttempts = jest.fn();
+  const { key, stats } = pair(peerId, version, loginAttempts);
+  const events: string[] = [];
+  let controller: BrowserSession | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      controller = session(key, (event, content) => {
+        events.push(event);
+        if (event === 'msgbox' && content?.type === 're-input-password') {
+          controller?.login({ password: 'correct', osUsername: '', osPassword: '', remember: true });
+        } else if (event === 'msgbox' && content?.type === 'input-2fa') {
+          controller?.send2FA('123456');
+        } else if (event === 'msgbox') {
+          reject(new Error(String(content?.text)));
+        } else if (event === 'peer_info') {
+          resolve();
+        }
+      });
+      controller.start();
+    });
+    expect(stats()).toEqual({ relayConnections: 1, clientKeyVersion: version, clientCode: '123456' });
+    expect(loginAttempts).toHaveBeenCalledTimes(2);
+    expect(events[0]).toBe('connection_ready');
+    expect(controller?.hasPermission('keyboard')).toBe(true);
+  } finally {
+    controller?.close();
+  }
+});
+
+test('a signed identity for a different peer never opens the relay or sends credentials', async () => {
+  await cryptoReady;
+  const login = jest.fn();
+  const { key, stats } = pair('another-host', 1, login);
+  let controller: BrowserSession | undefined;
+  try {
+    const error = await new Promise<unknown>((resolve, reject) => {
+      controller = session(key, (event, content) => {
+        if (event === 'msgbox') resolve(content?.text);
+        else if (event === 'connection_ready') reject(new Error('Unverified peer was marked secure'));
+      });
+      controller.start();
+    });
+    expect(error).toContain('does not match');
+    expect(stats().relayConnections).toBe(0);
+    expect(login).not.toHaveBeenCalled();
+  } finally {
+    controller?.close();
+  }
+});
+
+test('approval preserves a remembered password and an explicit remote close does not retry', async () => {
+  await cryptoReady;
+  const login = jest.fn();
+  const { key, stats } = pair(peerId, 1, login, true);
+  const saved = { password: 'remembered-hash', password_salt: salt };
+  const storage = new Map([['peers', JSON.stringify({ [peerId]: saved })]]);
+  let controller: BrowserSession | undefined;
+  try {
+    const response = await new Promise<Record<string, unknown> | undefined>((resolve) => {
+      controller = session(key, (event, content) => {
+        if (event === 'msgbox' && content?.title === 'Connection closed') resolve(content);
+      }, 'request-approval', storage);
+      controller.start();
+    });
+    expect(login).toHaveBeenCalledTimes(1);
+    expect(login.mock.calls[0][0].password).toHaveLength(0);
+    expect(JSON.parse(storage.get('peers') ?? '{}')[peerId]).toMatchObject(saved);
+    expect(response?.hasRetry).toBe(false);
+    expect(stats().relayConnections).toBe(1);
+  } finally {
+    controller?.close();
+  }
+});
+
+test('using an advertised cross-host relay requires an explicit setting', () => {
+  const options = { rendezvous: 'rendezvous.test', relay: '', key: '', websocketPort: '' };
+  const rendezvous = new URL('wss://rendezvous.test:8443/ws/id');
+  expect(relayEndpoint(options, rendezvous, 'rendezvous.test:21117').href).toBe('wss://rendezvous.test:8443/ws/relay');
+  expect(() => relayEndpoint(options, rendezvous, 'relay.test:21117')).toThrow('Relay Server settings');
+  expect(relayEndpoint({ ...options, relay: 'https://relay.test/tenant/relay' }, rendezvous, 'relay.test:21117').href)
+    .toBe('wss://relay.test/tenant/relay');
+});

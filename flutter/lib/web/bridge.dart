@@ -93,6 +93,18 @@ class CursorShape {
 }
 
 class RustdeskImpl {
+  dynamic _setSession(UuidValue sessionId, List<Object?> args) {
+    return js.context.callMethod(
+      'setByName',
+      [
+        args[0],
+        args.length > 1 ? args[1] : null,
+        args.length > 2 ? args[2] : null,
+        sessionId.toString(),
+      ],
+    );
+  }
+
   // The core answers through the callback, before callMethod returns.
   Future<CursorShape?> sessionGetCursorShape(
       {required UuidValue sessionId, required String id, dynamic hint}) {
@@ -155,6 +167,7 @@ class RustdeskImpl {
       'session_add_sync',
       jsonEncode({
         'id': id,
+        'sessionId': sessionId.toString(),
         'password': password,
         'is_shared_password': isSharedPassword,
         'login_method': loginMethod,
@@ -169,7 +182,7 @@ class RustdeskImpl {
       {required UuidValue sessionId, required String id, dynamic hint}) {
     js.context.callMethod('setByName', [
       'session_start',
-      jsonEncode({'id': id})
+      jsonEncode({'id': id, 'sessionId': sessionId.toString()})
     ]);
     return Stream.empty();
   }
@@ -212,7 +225,7 @@ class RustdeskImpl {
       required String password,
       required bool remember,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'login',
           jsonEncode({
             'os_username': osUsername,
@@ -228,19 +241,20 @@ class RustdeskImpl {
       required String code,
       required bool trustThisDevice,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'send_2fa',
           jsonEncode({'code': code, 'trust_this_device': trustThisDevice})
         ]));
   }
 
   Future<void> sessionClose({required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['session_close']));
+    return Future(() =>
+        js.context.callMethod('setByName', ['session_close', sessionId.toString()]));
   }
 
   Future<void> sessionRefresh(
       {required UuidValue sessionId, required int display, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['refresh']));
+    return Future(() => _setSession(sessionId, ['refresh', display]));
   }
 
   Future<void> sessionRecordScreen(
@@ -254,13 +268,13 @@ class RustdeskImpl {
 
   Future<void> sessionReconnect(
       {required UuidValue sessionId, required bool forceRelay, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['reconnect']));
+    return Future(() => _setSession(sessionId, ['reconnect']));
   }
 
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['option:toggle', value]));
+        () => _setSession(sessionId, ['option:toggle', value]));
   }
 
   Future<void> sessionTogglePrivacyMode(
@@ -268,7 +282,7 @@ class RustdeskImpl {
       required String implKey,
       required bool on,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'toggle_privacy_mode',
           jsonEncode({'impl_key': implKey, 'on': on})
         ]));
@@ -285,7 +299,7 @@ class RustdeskImpl {
       required String k,
       required String v,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:flutter:peer',
           jsonEncode({'name': k, 'value': v})
         ]));
@@ -327,7 +341,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetViewStyle(
       {required UuidValue sessionId, required String value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:session',
           jsonEncode({'name': 'view_style', 'value': value})
         ]));
@@ -351,7 +365,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetScrollStyle(
       {required UuidValue sessionId, required String value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:session',
           jsonEncode({'name': 'scroll_style', 'value': value})
         ]));
@@ -366,7 +380,7 @@ class RustdeskImpl {
       {required UuidValue sessionId, required String value, dynamic hint}) {
     print('set image quality: $value');
     return Future(
-        () => js.context.callMethod('setByName', ['image_quality', value]));
+        () => _setSession(sessionId, ['image_quality', value]));
   }
 
   Future<String?> sessionGetKeyboardMode(
@@ -378,7 +392,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetKeyboardMode(
       {required UuidValue sessionId, required String value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:session',
           jsonEncode({'name': 'keyboard_mode', 'value': value})
         ]));
@@ -392,7 +406,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetReverseMouseWheel(
       {required UuidValue sessionId, required String value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:session',
           jsonEncode({'name': 'reverse_mouse_wheel', 'value': value})
         ]));
@@ -446,7 +460,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetCustomImageQuality(
       {required UuidValue sessionId, required int value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'custom_image_quality',
           value,
         ]));
@@ -455,15 +469,15 @@ class RustdeskImpl {
   Future<void> sessionSetCustomFps(
       {required UuidValue sessionId, required int fps, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['custom-fps', fps]));
+        () => _setSession(sessionId, ['custom-fps', fps]));
   }
 
   Future<void> sessionLockScreen({required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['lock_screen']));
+    return Future(() => _setSession(sessionId, ['lock_screen']));
   }
 
   Future<void> sessionCtrlAltDel({required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['ctrl_alt_del']));
+    return Future(() => _setSession(sessionId, ['ctrl_alt_del']));
   }
 
   Future<void> sessionSwitchDisplay(
@@ -471,7 +485,7 @@ class RustdeskImpl {
       required UuidValue sessionId,
       required Int32List value,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'switch_display',
           jsonEncode({
             'isDesktop': isDesktop,
@@ -488,7 +502,7 @@ class RustdeskImpl {
       required int lockModes,
       required bool downOrUp,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'flutter_key_event',
           jsonEncode({
             'name': character,
@@ -512,7 +526,7 @@ class RustdeskImpl {
 
   void sessionEnterOrLeave(
       {required UuidValue sessionId, required bool enter, dynamic hint}) {
-    js.context.callMethod('setByName', ['enter_or_leave', enter]);
+    _setSession(sessionId, ['enter_or_leave', enter]);
   }
 
   Future<void> sessionInputKey(
@@ -525,7 +539,7 @@ class RustdeskImpl {
       required bool shift,
       required bool command,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'input_key',
           jsonEncode({
             'name': name,
@@ -542,13 +556,13 @@ class RustdeskImpl {
   Future<void> sessionInputString(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['input_string', value]));
+        () => _setSession(sessionId, ['input_string', value]));
   }
 
   Future<void> sessionSendChat(
       {required UuidValue sessionId, required String text, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['send_chat', text]));
+        () => _setSession(sessionId, ['send_chat', text]));
   }
 
   Future<void> sessionPeerOption(
@@ -556,7 +570,7 @@ class RustdeskImpl {
       required String name,
       required String value,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'option:session',
           jsonEncode({'name': name, 'value': value})
         ]));
@@ -571,7 +585,7 @@ class RustdeskImpl {
   Future<void> sessionInputOsPassword(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['input_os_password', value]));
+        () => _setSession(sessionId, ['input_os_password', value]));
   }
 
   Future<void> sessionReadRemoteDir(
@@ -579,7 +593,7 @@ class RustdeskImpl {
       required String path,
       required bool includeHidden,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'read_remote_dir',
           jsonEncode({'path': path, 'include_hidden': includeHidden})
         ]));
@@ -595,7 +609,7 @@ class RustdeskImpl {
       required bool isRemote,
       required bool isDir,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'send_files',
           jsonEncode({
             'id': actId,
@@ -617,7 +631,7 @@ class RustdeskImpl {
       required bool remember,
       required bool isUpload,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'confirm_override_file',
           jsonEncode({
             'id': actId,
@@ -636,7 +650,7 @@ class RustdeskImpl {
       required int fileNum,
       required bool isRemote,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'remove_file',
           jsonEncode({
             'id': actId,
@@ -654,7 +668,7 @@ class RustdeskImpl {
       required bool isRemote,
       required bool showHidden,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'read_dir_to_remove_recursive',
           jsonEncode({
             'id': actId,
@@ -671,7 +685,7 @@ class RustdeskImpl {
       required String path,
       required bool isRemote,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'remove_all_empty_dirs',
           jsonEncode({'id': actId, 'path': path, 'is_remote': isRemote})
         ]));
@@ -680,7 +694,7 @@ class RustdeskImpl {
   Future<void> sessionCancelJob(
       {required UuidValue sessionId, required int actId, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['cancel_job', actId]));
+        () => _setSession(sessionId, ['cancel_job', actId]));
   }
 
   Future<void> sessionCreateDir(
@@ -689,7 +703,7 @@ class RustdeskImpl {
       required String path,
       required bool isRemote,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'create_dir',
           jsonEncode({'id': actId, 'path': path, 'is_remote': isRemote})
         ]));
@@ -739,7 +753,7 @@ class RustdeskImpl {
 
   Future<void> sessionElevateDirect(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['elevate_direct']));
+    return Future(() => _setSession(sessionId, ['elevate_direct']));
   }
 
   Future<void> sessionElevateWithLogon(
@@ -747,7 +761,7 @@ class RustdeskImpl {
       required String username,
       required String password,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'elevate_with_logon',
           jsonEncode({'username': username, 'password': password})
         ]));
@@ -765,7 +779,7 @@ class RustdeskImpl {
       required int height,
       dynamic hint}) {
     // note: restore on disconnected
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'change_resolution',
           jsonEncode({'display': display, 'width': width, 'height': height})
         ]));
@@ -783,7 +797,7 @@ class RustdeskImpl {
   Future<void> sessionSendSelectedSessionId(
       {required UuidValue sessionId, required String sid, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['selected_sid', sid]));
+        () => _setSession(sessionId, ['selected_sid', sid]));
   }
 
   Future<List<String>> mainGetSoundInputs({dynamic hint}) {
@@ -1372,12 +1386,12 @@ class RustdeskImpl {
   Future<void> sessionSendMouse(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['send_mouse', msg]));
+        () => _setSession(sessionId, ['send_mouse', msg]));
   }
 
   Future<void> sessionRestartRemoteDevice(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['restart']));
+    return Future(() => _setSession(sessionId, ['restart']));
   }
 
   String sessionGetAuditServerSync(
@@ -1388,7 +1402,7 @@ class RustdeskImpl {
   Future<void> sessionSendNote(
       {required UuidValue sessionId, required String note, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['send_note', note]));
+        () => _setSession(sessionId, ['send_note', note]));
   }
 
   Future<String> sessionAlternativeCodecs(
@@ -1400,7 +1414,7 @@ class RustdeskImpl {
   Future<void> sessionChangePreferCodec(
       {required UuidValue sessionId, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['change_prefer_codec']));
+        () => _setSession(sessionId, ['change_prefer_codec']));
   }
 
   Future<void> sessionOnWaitingForImageDialogShow(
@@ -1413,7 +1427,7 @@ class RustdeskImpl {
       required int index,
       required bool on,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'toggle_virtual_display',
           jsonEncode({'index': index, 'on': on})
         ]));
@@ -1892,7 +1906,7 @@ class RustdeskImpl {
       required String newName,
       required bool isRemote,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'rename_file',
           jsonEncode({
             'id': actId,
@@ -1905,7 +1919,7 @@ class RustdeskImpl {
 
   Future<void> sessionSelectFiles(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['select_files']));
+    return Future(() => _setSession(sessionId, ['select_files']));
   }
 
   String? sessionGetConnToken({required UuidValue sessionId, dynamic hint}) {
@@ -1950,7 +1964,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetCommon(
       {required UuidValue sessionId, required String key, required String value, dynamic hint}) {
-      js.context.callMethod('setByName', [
+      _setSession(sessionId, [
         'common',
         jsonEncode({'name': key, 'value': value})
       ]);
@@ -1979,7 +1993,7 @@ class RustdeskImpl {
       required int rows,
       required int cols,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'open_terminal',
           jsonEncode({
             'terminal_id': terminalId,
@@ -1994,7 +2008,7 @@ class RustdeskImpl {
       required int terminalId,
       required String data,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'send_terminal_input',
           jsonEncode({
             'terminal_id': terminalId,
@@ -2009,7 +2023,7 @@ class RustdeskImpl {
       required int rows,
       required int cols,
       dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'resize_terminal',
           jsonEncode({
             'terminal_id': terminalId,
@@ -2021,7 +2035,7 @@ class RustdeskImpl {
 
   Future<void> sessionCloseTerminal(
       {required UuidValue sessionId, required int terminalId, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
+    return Future(() => _setSession(sessionId, [
           'close_terminal',
           jsonEncode({
             'terminal_id': terminalId,
@@ -2038,7 +2052,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetEdgeScrollEdgeThickness(
       {required UuidValue sessionId, required int value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName',
+    return Future(() => _setSession(sessionId,
         ['option:session', 'edge-scroll-edge-thickness', value.toString()]));
   }
 
@@ -2058,7 +2072,7 @@ class RustdeskImpl {
   Future<void> sessionSetAuditGuid(
       {required UuidValue sessionId, required String guid, dynamic hint}) {
     return Future(
-        () => js.context.callMethod('setByName', ['audit_guid', guid]));
+        () => _setSession(sessionId, ['audit_guid', guid]));
   }
 
   String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {

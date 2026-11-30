@@ -30,8 +30,9 @@ for (const name of [...packages].sort()) {
   const path = join(root, 'node_modules', name);
   const metadata = JSON.parse(await readFile(join(path, 'package.json'), 'utf8'));
   const files = (await readdir(path)).filter((file) => /^(licen[sc]e|notice|copying)(\.|$)/i.test(file)).sort();
-  if (files.length === 0) throw new Error(`License file missing for ${name}@${metadata.version}`);
-  const notices = await Promise.all(files.map((file) => readFile(join(path, file), 'utf8')));
+  const notices = files.length > 0
+    ? await Promise.all(files.map((file) => readFile(join(path, file), 'utf8')))
+    : [await readFile(join(root, 'licenses', `${name.replaceAll('/', '-')}-${metadata.version}.txt`), 'utf8')];
   sections.push(`${name}@${metadata.version}\n\n${notices.join('\n\n')}`);
 }
 

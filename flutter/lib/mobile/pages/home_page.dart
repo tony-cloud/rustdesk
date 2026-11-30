@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'package:flutter_hbb/web/launch.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
@@ -173,88 +174,15 @@ class WebHomePage extends StatelessWidget {
     );
   }
 
-  handleUnilink(BuildContext context) {
-    if (webInitialLink.isEmpty) {
-      return;
-    }
-    final link = webInitialLink;
+  void handleUnilink(BuildContext context) {
+    if (webInitialLink.isEmpty) return;
+    final launch = WebLaunch.parse(webInitialLink);
     webInitialLink = '';
-    final splitter = ["/#/", "/#", "#/", "#"];
-    var fakelink = '';
-    for (var s in splitter) {
-      if (link.contains(s)) {
-        var list = link.split(s);
-        if (list.length < 2 || list[1].isEmpty) {
-          return;
-        }
-        list.removeAt(0);
-        fakelink = "${bind.mainUriPrefixSync()}${list.join(s)}";
-        break;
-      }
-    }
-    if (fakelink.isEmpty) {
-      return;
-    }
-    final uri = Uri.tryParse(fakelink);
-    if (uri == null) {
-      return;
-    }
-    final args = urlLinkToCmdArgs(uri);
-    if (args == null || args.isEmpty) {
-      return;
-    }
-    bool isFileTransfer = false;
-    bool isViewCamera = false;
-    bool isTerminal = false;
-    String? id;
-    String? password;
-    var loginMethod = '';
-    for (int i = 0; i < args.length; i++) {
-      switch (args[i]) {
-        case '--connect':
-        case '--play':
-          id = args[i + 1];
-          i++;
-          break;
-        case '--file-transfer':
-          isFileTransfer = true;
-          id = args[i + 1];
-          i++;
-          break;
-        case '--view-camera':
-          isViewCamera = true;
-          id = args[i + 1];
-          i++;
-          break;
-        case '--terminal':
-          isTerminal = true;
-          id = args[i + 1];
-          i++;
-          break;
-        case '--terminal-admin':
-          setEnvTerminalAdmin();
-          isTerminal = true;
-          id = args[i + 1];
-          i++;
-          break;
-        case '--password':
-          password = args[i + 1];
-          i++;
-          break;
-        case '--request-approval':
-          loginMethod = 'request-approval';
-          break;
-        default:
-          break;
-      }
-    }
-    if (id != null) {
-      connect(context, id, 
-        isFileTransfer: isFileTransfer, 
-        isViewCamera: isViewCamera, 
-        isTerminal: isTerminal,
-        loginMethod: loginMethod,
-        password: password);
-    }
+    if (launch == null) return;
+    connect(context, launch.id,
+        isFileTransfer: launch.mode == 'file-transfer',
+        isViewCamera: launch.mode == 'view-camera',
+        isTerminal: launch.mode == 'terminal',
+        loginMethod: launch.requestApproval ? 'request-approval' : '');
   }
 }

@@ -22,6 +22,14 @@ npm run build
 
 The JS build regenerates types from `libs/base/protos/message.proto` and `libs/hbb_common/protos/rendezvous.proto`. It also generates translations and build metadata from the Rust sources. The protocol and crypto tests cover the 64-bit cursor ID, the rendezvous key-exchange fields, and the v0 and v1 vectors from `libs/hbb_common/src/tcp.rs`. `js/dist/LICENSES.txt` contains the project license and notices for the bundled npm dependencies. The npm lockfile pins their package integrity. `libsodium-wrappers` and `libsodium` come from the [libsodium.js source and build recipes](https://github.com/jedisct1/libsodium.js).
 
-## Source build milestone
+## Connect through a server
 
-The browser starts the TcDesk Flutter home page and supports local settings, translations and the recent/favorite peer storage interface. Remote sessions, media, and device controls are scheduled for subsequent milestones. The session bridge reports an unsupported action in this build. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for the remaining protocol and interoperability checks.
+For a self-hosted server, open Network settings and enter the ID server and its public key. Set Relay Server explicitly when the relay uses a different hostname, port, or path. The browser uses `/ws/id` for rendezvous and `/ws/relay` for the relay unless the supplied URL includes a path. A host name alone uses secure WebSockets. An explicit `ws://` endpoint is available on loopback for test deployments.
+
+The server can launch the controller with `?id=<device-id>` on the Web application URL. Web launches accept the peer ID and supported session mode. Enter peer credentials in the session dialog. The browser verifies the signed peer ID and negotiates the session cipher before responding to a password challenge. Use a browser-trusted certificate on the public WebSocket endpoints and forward binary WebSocket frames to the rendezvous and relay services. Routes that require API account authorization need an issuer-scoped sign-in flow before the browser can send an account token.
+
+## Browser capabilities
+
+The controller implements relayed remote desktop and camera sessions using the browser's WebCodecs decoders. It probes VP8, VP9, AV1, H.264 and HEVC before advertising them. The latest browser can still reject a particular stream profile. Video uses Flutter's `VideoFrame` handoff when active, with RGBA rendering available through the existing Web bridge. Browser sessions accept 2FA codes. Trusted device enrollment is unavailable. Remote keyboard and pointer input require the peer's permission and use the existing desktop controls.
+
+The source tests cover password retry and 2FA over paired v0/v1 protocol fixtures, and verify that a signed identity for another peer cannot proceed to login. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for native-host, software codec, clipboard, file transfer, terminal, and deployment acceptance checks.

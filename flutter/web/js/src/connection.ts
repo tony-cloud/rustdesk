@@ -1,0 +1,396 @@
+import sodium from 'libsodium-wrappers';
+import { cryptoReady } from './crypto';
+import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './endpoints';
+import { publicServerKey, version } from './generated/metadata';
+import {
+  DisplayInfo, Hash, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
+  PermissionInfo_Permission, SupportedDecoding, ViewCamera,
+} from './generated/message';
+import {
+  ConnType, NatType, PunchHoleRequest, PunchHoleResponse_Failure, RendezvousMessage, RequestRelay,
+} from './generated/rendezvous';
+import { challengePassword, createSessionKey, passwordHashSize, rendezvousPublicKey, saltedPassword, verifyPeerId } from './peer_auth';
+import { BrowserSettings, text, webDeviceName } from './settings';
+import { BinarySocket, SocketFailure } from './transport';
+
+const receiveTimeout = 35_000;
+
+class PeerClosed extends Error {}
+
+export interface SessionRequest {
+  id: string;
+  sessionId: string;
+  password: string;
+  sharedPassword: boolean;
+  mode: ConnType;
+  loginMethod: string;
+}
+
+interface SessionCallbacks {
+  event: (name: string, content?: Record<string, unknown>) => void;
+  media: (message: Message) => void;
+  clear: () => void;
+  inputAllowed: (allowed: boolean) => void;
+  displayLayout: (displays: DisplayInfo[], initial?: number) => void;
+}
+
+const permissionNames = new Map([
+  [PermissionInfo_Permission.Keyboard, 'keyboard'], [PermissionInfo_Permission.Clipboard, 'clipboard'],
+  [PermissionInfo_Permission.Audio, 'audio'], [PermissionInfo_Permission.File, 'file'],
+  [PermissionInfo_Permission.Restart, 'restart'], [PermissionInfo_Permission.Recording, 'recording'],
+  [PermissionInfo_Permission.BlockInput, 'block_input'], [PermissionInfo_Permission.PrivacyMode, 'privacy_mode'],
+]);
+
+const rendezvousFailures = new Map([
+  [PunchHoleResponse_Failure.ID_NOT_EXIST, 'ID does not exist'],
+  [PunchHoleResponse_Failure.OFFLINE, 'Remote desktop is offline'],
+  [PunchHoleResponse_Failure.LICENSE_MISMATCH, 'Key mismatch'],
+  [PunchHoleResponse_Failure.LICENSE_OVERUSE, 'Key overuse'],
+]);
+
+function displayEvent(display: DisplayInfo) {
+  const { x, y, width, height, cursor_embedded, original_resolution, scale } = display;
+  return {
+    x, y, width, height, cursor_embedded: Number(cursor_embedded),
+    original_width: original_resolution?.width, original_height: original_resolution?.height,
+    scaled_width: scale > 0 ? Math.round(width / scale) : undefined,
+  };
+}
+
+export class BrowserSession {
+  private attempt?: AbortController;
+  private socket?: BinarySocket;
+  private challenge?: Hash;
+  private peer?: PeerInfo;
+  private password?: Uint8Array;
+  private preset: string;
+  private readonly wireSessionId = BigInt(new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)) + 1n;
+  private readonly permissions = new Map<string, boolean>();
+  private authenticated = false;
+  private connected = false;
+  private rememberPassword = false;
+
+  constructor(
+    readonly request: SessionRequest,
+    readonly options: ConnectionOptions,
+    private settings: BrowserSettings,
+    private callbacks: SessionCallbacks,
+    private localPlatform: string,
+    private decoding: SupportedDecoding,
+  ) {
+    this.preset = request.password;
+    request.password = '';
+    this.rememberPassword = Boolean(this.settings.getPeer(request.id)?.password);
+  }
+
+  get platform(): string { return this.peer?.platform ?? ''; }
+  get persistentPassword(): boolean { return this.rememberPassword; }
+  get sessionId(): string { return this.wireSessionId.toString(); }
+  get status(): number { return this.connected ? 1 : 0; }
+
+  hasPermission(name: string): boolean {
+    return this.authenticated && this.permissions.get(name) !== false;
+  }
+
+  start(): void {
+    if (this.attempt) return;
+    this.settings.set('option:local:last_remote_id', this.request.id);
+    const attempt = new AbortController();
+    this.attempt = attempt;
+    void this.run(attempt).catch((error: unknown) => {
+      if (attempt.signal.aborted || this.attempt !== attempt) return;
+      const retry = this.authenticated && error instanceof SocketFailure;
+      this.reset();
+      this.msgbox('error', error instanceof PeerClosed ? 'Connection closed' : 'Connection Error',
+        error instanceof Error ? error.message : String(error), retry);
+    });
+  }
+
+  reconnect(): void {
+    this.reset();
+    this.start();
+  }
+
+  close(): void {
+    this.reset();
+    this.password?.fill(0);
+    this.password = undefined;
+    this.preset = '';
+  }
+
+  private reset(): void {
+    this.callbacks.clear();
+    this.attempt?.abort();
+    this.attempt = undefined;
+    this.socket = undefined;
+    this.challenge = undefined;
+    this.peer = undefined;
+    this.connected = false;
+    this.authenticated = false;
+    this.permissions.clear();
+  }
+
+  private async run(attempt: AbortController): Promise<void> {
+    await cryptoReady;
+    attempt.signal.throwIfAborted();
+    const { id, mode } = this.request;
+    const rootKey = rendezvousPublicKey(this.options.key || (this.options.rendezvous ? '' : publicServerKey));
+    const address = rendezvousEndpoint(this.options);
+    const rendezvous = new BinarySocket(address, attempt.signal);
+    const reply = await (async () => {
+      try {
+        await rendezvous.ready;
+        rendezvous.send(RendezvousMessage.encode({
+          union: { $case: 'punch_hole_request', value: PunchHoleRequest.fromPartial({
+            id, conn_type: mode, nat_type: NatType.SYMMETRIC, licence_key: this.options.key,
+            version, force_relay: true,
+          }) },
+        }).finish());
+        let received = RendezvousMessage.decode(await rendezvous.read()).union;
+        if (received?.$case === 'key_exchange') received = RendezvousMessage.decode(await rendezvous.read()).union;
+        if (received?.$case === 'punch_hole_response') {
+          const { failure, other_failure } = received.value;
+          throw new Error(other_failure || rendezvousFailures.get(failure) || 'The server refused the connection');
+        }
+        if (received?.$case !== 'relay_response') throw new Error('The server did not give a relay address');
+        if (received.value.refuse_reason) throw new Error(received.value.refuse_reason);
+        if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(received.value.uuid) || received.value.union?.$case !== 'pk') {
+          throw new Error('The rendezvous server did not provide a signed peer identity');
+        }
+        return received.value;
+      } finally {
+        rendezvous.close();
+      }
+    })();
+    const peerIdentity = verifyPeerId(reply.union?.$case === 'pk' ? reply.union.value : new Uint8Array(), rootKey, id);
+    attempt.signal.throwIfAborted();
+    const relay = new BinarySocket(relayEndpoint(this.options, address, reply.relay_server), attempt.signal);
+    this.socket = relay;
+    await relay.ready;
+    relay.send(RendezvousMessage.encode({
+      union: { $case: 'request_relay', value: RequestRelay.fromPartial({
+        licence_key: this.options.key, id, uuid: reply.uuid, conn_type: mode,
+      }) },
+    }).finish());
+    const hello = Message.decode(await relay.read()).union;
+    if (hello?.$case !== 'signed_id') throw new Error('The remote computer did not send a signed handshake');
+    const ephemeralKey = verifyPeerId(hello.value.id, peerIdentity.pk, id);
+    const { response, cipher } = createSessionKey(ephemeralKey);
+    try {
+      relay.send(Message.encode({ union: { $case: 'public_key', value: response } }).finish());
+    } catch (error) {
+      cipher.close();
+      throw error;
+    }
+    relay.setCipher(cipher);
+
+    while (!attempt.signal.aborted) {
+      const bytes = await relay.read(receiveTimeout);
+      attempt.signal.throwIfAborted();
+      if (bytes.length === 0) continue;
+      const message = Message.decode(bytes);
+      if (!this.connected) {
+        this.connected = true;
+        this.callbacks.event('connection_ready', { secure: true, direct: false, stream_type: 'WebSocket' });
+      }
+      this.receive(message);
+    }
+  }
+
+  login(payload: { password: string; osUsername: string; osPassword: string; remember: boolean }): void {
+    if (!this.challenge || this.authenticated) return;
+    this.password?.fill(0);
+    this.password = payload.password ? saltedPassword(payload.password, this.challenge.salt) : undefined;
+    this.rememberPassword = payload.remember;
+    this.sendLogin(payload.osUsername, payload.osPassword);
+  }
+
+  send2FA(code: string): void {
+    if (!this.challenge || this.authenticated || !code.trim()) return;
+    this.send({ $case: 'auth_2fa', value: { code, trust_this_device: false, hwid: new Uint8Array() } }, true);
+  }
+
+  setOption(name: string, value: string): void {
+    this.settings.setPeer(this.request.id, { ...this.settings.getPeer(this.request.id), [name]: value });
+  }
+
+  getOption(name: string): string {
+    return text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
+  }
+
+  send(command: NonNullable<Message['union']>, beforeLogin = false): void {
+    const socket = this.socket;
+    if (!socket || (!beforeLogin && !this.authenticated)) return;
+    try {
+      socket.send(Message.encode({ union: command }).finish());
+    } catch (error) {
+      if (beforeLogin) throw error;
+      socket.close(error instanceof Error ? error : new Error('The connection could not send a packet'));
+    }
+  }
+
+  private msgbox(type: string, title: string, text = '', hasRetry = false): void {
+    this.callbacks.event('msgbox', { type, title, text, link: '', hasRetry });
+  }
+
+  private receive(message: Message): void {
+    const command = message.union;
+    switch (command?.$case) {
+      case 'hash':
+        this.receiveChallenge(command.value);
+        break;
+      case 'test_delay':
+        if (!command.value.from_client) {
+          this.send(command, true);
+          this.callbacks.event('update_quality_status', {
+            delay: command.value.last_delay, target_bitrate: command.value.target_bitrate,
+          });
+        }
+        break;
+      case 'login_response':
+        this.receiveLoginResponse(command.value);
+        break;
+      case 'peer_info':
+        if (this.authenticated) {
+          this.callbacks.displayLayout(command.value.displays);
+          this.callbacks.event('sync_peer_info', { displays: command.value.displays.map(displayEvent) });
+          if (command.value.platform_additions) {
+            this.callbacks.event('sync_platform_additions', { platform_additions: command.value.platform_additions });
+          }
+        }
+        break;
+      case 'misc': this.receiveMisc(command.value); break;
+      default:
+        if (this.authenticated) this.callbacks.media(message);
+    }
+  }
+
+  private receiveChallenge(challenge: Hash): void {
+    if (this.authenticated) return;
+    this.challenge = challenge;
+    const approval = this.request.loginMethod === 'request-approval';
+    if (!approval && this.preset) {
+      this.password = saltedPassword(this.preset, challenge.salt);
+      this.preset = '';
+    }
+    if (!this.password && !approval && this.rememberPassword) {
+      const stored = this.settings.getPeer(this.request.id);
+      if (stored?.password_salt === challenge.salt && typeof stored.password === 'string') {
+        try {
+          const password = sodium.from_base64(stored.password, sodium.base64_variants.ORIGINAL);
+          if (password.length === passwordHashSize) this.password = password;
+        } catch {
+          this.rememberPassword = false;
+        }
+      }
+    }
+    if (approval) this.msgbox('wait-remote-accept-nook', 'Prompt', 'Please wait for the remote side to accept your session request...');
+    else if (!this.password) this.msgbox('input-password', 'Password Required');
+    this.sendLogin();
+  }
+
+  private sendLogin(osUsername = '', osPassword = ''): void {
+    if (!this.challenge) return;
+    const usePassword = this.request.loginMethod !== 'request-approval' && this.password;
+    const password = usePassword ? challengePassword(usePassword, this.challenge.challenge) : new Uint8Array();
+    const login = LoginRequest.fromPartial({
+      username: this.request.id, my_id: 'web', my_name: webDeviceName(), my_platform: this.localPlatform,
+      password, version, session_id: this.wireSessionId,
+      option: OptionMessage.fromPartial({
+        supported_decoding: this.decoding,
+        disable_audio: OptionMessage_BoolOption.Yes,
+        disable_clipboard: OptionMessage_BoolOption.Yes,
+      }),
+    });
+    switch (this.request.mode) {
+      case ConnType.FILE_TRANSFER:
+        login.union = { $case: 'file_transfer', value: { dir: '', show_hidden: false } };
+        break;
+      case ConnType.VIEW_CAMERA: login.union = { $case: 'view_camera', value: ViewCamera.fromPartial({}) }; break;
+      case ConnType.TERMINAL:
+        login.union = { $case: 'terminal', value: { service_id: '' } };
+        login.os_login = { username: osUsername, password: osPassword };
+        break;
+    }
+    try {
+      this.send({ $case: 'login_request', value: login }, true);
+    } finally {
+      password.fill(0);
+    }
+  }
+
+  private receiveLoginResponse(response: LoginResponse): void {
+    const result = response.union;
+    if (result?.$case === 'error') {
+      switch (result.value) {
+        case 'Empty Password':
+        case 'Wrong Password':
+          this.password?.fill(0);
+          this.password = undefined;
+          this.msgbox(result.value === 'Empty Password' ? 'input-password' : 're-input-password', result.value,
+            result.value === 'Wrong Password' ? 'Do you want to enter again?' : '');
+          return;
+        case '2FA Required':
+        case 'Wrong 2FA Code':
+          this.msgbox('input-2fa', result.value);
+          return;
+        case 'No Password Access':
+          this.msgbox('wait-remote-accept-nook', 'Prompt', 'Please wait for the remote side to accept your session request...');
+          return;
+        default: throw new Error(result.value || 'The remote computer refused login');
+      }
+    }
+    if (result?.$case !== 'peer_info') return;
+    const info = result.value;
+    this.peer = info;
+    this.authenticated = true;
+    this.callbacks.displayLayout(info.displays, info.current_display);
+    const stored = { ...this.settings.getPeer(this.request.id), info, tm: Date.now() } as Record<string, unknown>;
+    if (this.request.loginMethod !== 'request-approval' && this.password && this.challenge && !this.request.sharedPassword) {
+      if (this.rememberPassword) {
+        stored.password = sodium.to_base64(this.password, sodium.base64_variants.ORIGINAL);
+        stored.password_salt = this.challenge.salt;
+      } else {
+        delete stored.password;
+        delete stored.password_salt;
+      }
+    }
+    this.settings.setPeer(this.request.id, stored);
+    const { displays, features, resolutions, ...peerInfo } = info;
+    this.callbacks.event('peer_info', {
+      ...peerInfo, displays: displays.map(displayEvent), features: features ?? {}, resolutions: resolutions?.resolutions ?? [],
+    });
+    this.callbacks.inputAllowed(this.hasPermission('keyboard'));
+  }
+
+  private receiveMisc(misc: Misc): void {
+    const update = misc.union;
+    switch (update?.$case) {
+      case 'permission_info': {
+        const key = permissionNames.get(update.value.permission);
+        if (key) {
+          this.permissions.set(key, update.value.enabled);
+          if (key === 'keyboard') this.callbacks.inputAllowed(this.hasPermission('keyboard'));
+          this.callbacks.event('permission', { [key]: update.value.enabled });
+        }
+        break;
+      }
+      case 'close_reason': throw new PeerClosed(update.value || 'The remote side closed the connection');
+      case 'switch_display':
+        if (this.authenticated) {
+          const { original_resolution, cursor_embedded, resolutions, ...display } = update.value;
+          this.callbacks.event('switch_display', {
+            ...display, cursor_embedded: Number(cursor_embedded),
+            original_width: original_resolution?.width, original_height: original_resolution?.height,
+            resolutions: resolutions?.resolutions ?? [],
+          });
+        }
+        break;
+      case 'chat_message':
+        if (this.authenticated) this.callbacks.event('chat_client_mode', { text: update.value.text });
+        break;
+      default:
+        if (this.authenticated) this.callbacks.media({ union: { $case: 'misc', value: misc } });
+    }
+  }
+}

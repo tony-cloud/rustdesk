@@ -1,5 +1,7 @@
 import { webcrypto } from 'node:crypto';
 import { installBridge, RuntimeWindow } from './bridge';
+import { DisplayInfo, VideoFrame as WireVideoFrame } from './generated/message';
+import { BrowserVideo } from './video';
 
 function makeBrowser() {
   const storage = new Map<string, string>();
@@ -12,6 +14,7 @@ function makeBrowser() {
     navigator: { userAgent: 'Windows NT' },
     location: new URL('https://controller.example/webui/'),
     document: { addEventListener: jest.fn() },
+    addEventListener: jest.fn(),
     onInitFinished: jest.fn(),
     onRegisteredEvent: jest.fn(),
     dialog: jest.fn(),
@@ -44,12 +47,8 @@ test('preferences round-trip and Flutter gets the peer event with a nested JSON 
   expect(browser.onRegisteredEvent).toHaveBeenCalledWith(JSON.stringify({
     name: 'load_recent_peers', peers: JSON.stringify([{ id: '123', ...info, alias: '' }]),
   }));
-  browser.setByName?.('query_onlines', '["123"]');
-  expect(browser.onRegisteredEvent).toHaveBeenCalledWith(JSON.stringify({
-    name: 'callback_query_onlines', onlines: '', offlines: '',
-  }));
   expect(browser.dialog).not.toHaveBeenCalled();
-  expect(browser.setByName?.('session_add_sync', '{"id":"123"}')).toMatch(/unavailable/);
+  expect(browser.setByName?.('session_add_sync', '{"id":"123"}')).toMatch(/cannot decode/);
 });
 
 test('a malformed saved server can be replaced without falling back to the public API', async () => {
@@ -60,4 +59,39 @@ test('a malformed saved server can be replaced without falling back to the publi
   expect(browser.getByName?.('test_if_valid_server', 'invalid host')).toBe('Invalid server address');
   browser.setByName?.('option', JSON.stringify({ name: 'custom-rendezvous-server', value: 'example.test' }));
   expect(browser.getByName?.('api_server')).toBe('https://example.test');
+});
+
+test('a retired Dart session cannot send commands to its replacement', async () => {
+  const decoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = {
+    isConfigSupported: async () => ({ supported: true }),
+  } as unknown as typeof VideoDecoder;
+  try {
+    const browser = makeBrowser();
+    await installBridge(browser);
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: 'first-host', sessionId: 'old' }))).toBe('');
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: 'next-host', sessionId: 'current' }))).toBe('');
+    browser.setByName?.('session_close', 'old');
+    browser.setByName?.('image_quality', 'low', null, 'old');
+    expect(browser.getByName?.('image_quality')).toBe('balanced');
+    browser.setByName?.('image_quality', 'best', null, 'current');
+    expect(browser.getByName?.('image_quality')).toBe('best');
+  } finally {
+    globalThis.VideoDecoder = decoder;
+  }
+});
+
+test('only an authenticated display in the selected capture can deliver video', () => {
+  const error = jest.fn();
+  const video = new BrowserVideo(makeBrowser(), new Set(), jest.fn(), error);
+  const frame = WireVideoFrame.fromPartial({
+    display: 1, union: { $case: 'vp9s', value: { frames: [{ key: true, data: new Uint8Array([1]) }] } },
+  });
+  video.push(frame);
+  video.setDisplayLayout([DisplayInfo.fromPartial({}), DisplayInfo.fromPartial({})], 0);
+  video.push(frame);
+  expect(error).not.toHaveBeenCalled();
+  expect(video.selectDisplays([1, 100])).toEqual([1]);
+  video.push(frame);
+  expect(error).toHaveBeenCalledWith('This browser cannot decode VP9');
 });
