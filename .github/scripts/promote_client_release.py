@@ -3,6 +3,7 @@
 
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -22,11 +23,12 @@ import zipfile
 REPO = "tony-cloud/rustdesk"
 DEFAULT_BRANCH = "master"
 BUILD_WORKFLOW = ".github/workflows/flutter-tag.yml"
-PROMOTER_FILES = {
-    ".github/workflows/release-promote.yml",
+PROMOTER_SCRIPTS = {
     ".github/scripts/promote_client_release.py",
     ".github/scripts/test_promote_client_release.py",
 }
+PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
+RETRY_SOURCE = "e9a66be8a3616950a6afb32869b407f4f86ddf9d"
 ARCHES = ("x86_64", "aarch64")
 ANDROID_JOBS = (
     "build / build rustdesk android apk x86_64-linux-android",
@@ -64,6 +66,28 @@ REQUIRED_STEPS = {
     "build / x86_64-pc-windows-msvc": ("Test Windows MSI coexistence",),
     **{name: ("Sign app APK", "Verify TcDesk APK identity and signer") for name in ANDROID_JOBS},
 }
+WRAPPER_PRODUCERS = {
+    "release-sbom": "build / generate-sbom",
+    "release-windows-sciter-x86": "build / i686-pc-windows-msvc (windows-2022)",
+    "release-ios": "build / build rustdesk ios ipa (aarch64, aarch64-apple-ios, macos-latest, arm64-ios)",
+    "release-unsigned-desktop": "build / package-unsigned-desktop",
+    "release-archlinux": "build / build rustdesk linux x86_64-unknown-linux-gnu",
+    "release-flatpak-x86_64-sciter": "build / Build flatpak x86_64-unknown-linux-gnu-sciter",
+    **{f"release-windows-{arch}": f"build / {arch}-pc-windows-msvc" for arch in ARCHES},
+    **{f"release-macos-{arch}": f"build / {arch}-apple-darwin" for arch in ARCHES},
+    **{f"release-linux-{arch}": f"build / build rustdesk linux {arch}-unknown-linux-gnu" for arch in ARCHES},
+    **{f"release-appimage-{arch}": f"build / Build appimage {arch}-unknown-linux-gnu" for arch in ARCHES},
+    **{f"release-flatpak-{arch}": f"build / Build flatpak {arch}-unknown-linux-gnu" for arch in ARCHES},
+    **{f"release-linux-sciter-{arch}": f"build / build-rustdesk-linux-sciter {arch}-unknown-linux-{abi}"
+       for arch, abi in (("x86_64", "gnu"), ("armv7", "gnueabihf"))},
+    **{f"release-android-{arch}": job
+       for arch, job in zip(("x86_64", "aarch64", "armv7", "universal"), ANDROID_JOBS, strict=True)},
+}
+UPLOAD_ACTION = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+UPLOAD_RECEIPT = re.compile(
+    r"Artifact (release-[a-z0-9_-]+) has been successfully uploaded! "
+    r"Final size is ([1-9][0-9]{0,9}) bytes\. Artifact ID is ([1-9][0-9]{0,19})"
+)
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
@@ -71,6 +95,8 @@ MAX_RELEASE_ASSET_BYTES = 2 * 1024**3 - 1
 MAX_ARCHIVE_BYTES = 4 * 1024**3
 MAX_ZIP_DIRECTORY_BYTES = 64 * 1024
 MAX_PROMOTION_BYTES = 10 * 1024**3
+MAX_JOB_LOG_BYTES = 128 * 1024**2
+MAX_JOB_LOG_LINE_BYTES = 1024**2
 DISK_RESERVE_BYTES = 256 * 1024**2
 
 
@@ -138,11 +164,20 @@ class GitHub:
 
     def pages(self, path, key=None):
         page = 1
+        count = 0
+        total = None
         while True:
             response = self.get(f"{path}?per_page=100&page={page}")
             items = response[key] if key else response
+            if key:
+                if total is None:
+                    total = response.get("total_count")
+                count += len(items)
+                require(type(total) is int and response.get("total_count") == total
+                        and count <= total and (len(items) == 100 or count == total),
+                        f"Incomplete or inconsistent pages for {path}")
             yield from items
-            if len(items) < 100:
+            if len(items) < 100 or (key and count == total):
                 return
             page += 1
 
@@ -168,6 +203,25 @@ class GitHub:
 
         with response, output.open("xb") as stream:
             copy_exact(response, stream, size, f"Artifact {artifact_id} ZIP")
+
+    def job_log(self, job_id):
+        try:
+            return self.request(f"/actions/jobs/{job_id}/logs")
+        except HTTPError as error:
+            with error:
+                url = error.headers.get("Location", "")
+                parsed = urlsplit(url)
+                require(
+                    error.code == 302 and parsed.scheme == "https" and parsed.hostname
+                    and parsed.username is None and parsed.password is None,
+                    f"Job {job_id} log request failed with HTTP {error.code}",
+                )
+            try:
+                return self.opener.open(url, timeout=120)
+            except (HTTPError, URLError):
+                raise PromotionError(f"Job {job_id} log download failed") from None
+        except URLError:
+            raise PromotionError(f"Job {job_id} log request could not reach GitHub") from None
 
     def post(self, path, values):
         try:
@@ -208,10 +262,14 @@ def verify_source(source_sha, checkout_sha, default_sha, tag):
     git("merge-base", "--is-ancestor", source_sha, checkout_sha)
     git("merge-base", "--is-ancestor", checkout_sha, default_sha)
 
-    changes = git("diff", "--no-renames", "--name-status", "-z", source_sha, checkout_sha, "--")
+    changes = git("diff", "--no-renames", "--raw", "-z", source_sha, checkout_sha, "--")
     entries = changes.rstrip("\0").split("\0") if changes else []
-    for status, path in zip(entries[::2], entries[1::2], strict=True):
-        require(status == "A" and path in PROMOTER_FILES, f"Unexpected source change {status} {path!r}")
+    for record, path in zip(entries[::2], entries[1::2], strict=True):
+        old_mode, new_mode, _, _, status = record.removeprefix(":").split()
+        addition = status == "A" and path in PROMOTER_FILES and new_mode == "100644"
+        retry_update = (source_sha == RETRY_SOURCE and status == "M" and path in PROMOTER_SCRIPTS
+                        and old_mode == new_mode == "100644")
+        require(addition or retry_update, f"Unexpected source change {status} {path!r}")
 
     cargo = tomllib.loads(git("show", f"{source_sha}:Cargo.toml"))
     version = cargo["package"]["version"]
@@ -250,7 +308,7 @@ def timestamp(value, description):
         raise PromotionError(f"Invalid timestamp for {description}") from None
 
 
-def verify_run(run, run_id, repo_id, workflow_id, source_sha):
+def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, successful=True):
     require(
         run.get("id") == run_id
         and run.get("workflow_id") == workflow_id and run.get("path") == BUILD_WORKFLOW
@@ -259,35 +317,66 @@ def verify_run(run, run_id, repo_id, workflow_id, source_sha):
         and run.get("head_sha") == source_sha and run.get("event") == "workflow_dispatch",
         "Build run does not match the release workflow, repository, event and source SHA",
     )
-    require(run.get("status") == "completed" and run.get("conclusion") == "success",
-            "Build run must have completed successfully")
-    require(isinstance(run.get("run_attempt"), int) and run["run_attempt"] > 0,
+    require(run.get("status") == "completed" and run.get("conclusion")
+            and (not successful or run["conclusion"] == "success"),
+            "Build run must have completed successfully" if successful else "Build attempt is incomplete")
+    require(type(run.get("run_attempt")) is int and run["run_attempt"] > 0,
             "Build run has no valid attempt number")
     branch = run.get("head_branch")
     require(isinstance(branch, str) and branch, "Build run has no branch")
     return run["run_attempt"], branch
 
 
-def verify_jobs(jobs, run_id, attempt, source_sha):
-    seen = set()
-    for job in jobs:
-        name = job["name"]
-        require(name in REQUIRED_JOBS | {"stage-release"} and name not in seen,
-                f"Unexpected or duplicate job {name!r}")
-        seen.add(name)
+def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch):
+    run_path = f"/actions/runs/{run_id}"
+    expected_jobs = REQUIRED_JOBS | {"stage-release"}
+    executions = {}
+    selected = {}
+    for number in range(1, attempt + 1):
+        path = f"{run_path}/attempts/{number}"
+        attempt_run = api.get(path)
+        require(verify_run(attempt_run, run_id, repo_id, workflow_id, source_sha,
+                           successful=number == attempt) == (number, branch),
+                f"Build attempt {number} does not match the current run")
+        seen = set()
+        seen_names = set()
+        for job in api.pages(f"{path}/jobs", "jobs"):
+            name, job_id, origin = job.get("name"), job.get("id"), job.get("run_attempt")
+            require(name in expected_jobs and type(job_id) is int and job_id > 0 and job_id not in seen,
+                    f"Unexpected or duplicate job {name!r} in build attempt {number}")
+            seen.add(job_id)
+            require(job.get("run_id") == run_id and job.get("head_sha") == source_sha
+                    and job.get("head_branch") == branch and type(origin) is int and 0 < origin <= number
+                    and job.get("status") == "completed" and job.get("conclusion"),
+                    f"Invalid job {name!r} in build attempt {number}")
+            if origin < number:
+                require(executions.get(job_id) == job, f"Inconsistent prior job {name!r} in build attempt {number}")
+                continue
+            require(job_id not in executions and name not in seen_names,
+                    f"Duplicate execution for job {name!r} in build attempt {number}")
+            seen_names.add(name)
+            executions[job_id] = job
+            selected[name] = job
+        require(seen_names, f"Missing job executions in build attempt {number}")
+
+    require(set(selected) == expected_jobs,
+            f"Missing build jobs: {', '.join(sorted(expected_jobs - selected.keys()))}")
+    for name, job in selected.items():
         conclusion = "skipped" if name == "stage-release" else "success"
         require(
-            job.get("run_id") == run_id and job.get("run_attempt") == attempt
-            and job.get("head_sha") == source_sha
-            and job.get("status") == "completed" and job.get("conclusion") == conclusion,
-            f"Job {name!r} must be {conclusion} in build attempt {attempt}",
+            job.get("conclusion") == conclusion,
+            f"Job {name!r} must be {conclusion} in its latest execution (attempt {job['run_attempt']})",
         )
         for label in REQUIRED_STEPS.get(name, ()):
-            steps = [step for step in job.get("steps", []) if step.get("name") == label]
-            require(len(steps) == 1 and steps[0].get("status") == "completed"
-                    and steps[0].get("conclusion") == "success", f"Job {name!r} must pass {label!r}")
-    missing = REQUIRED_JOBS | {"stage-release"}
-    require(seen == missing, f"Missing build jobs: {', '.join(sorted(missing - seen))}")
+            successful_step(job, label)
+    return attempt_run, selected
+
+
+def successful_step(job, label):
+    steps = [step for step in job.get("steps", []) if step.get("name") == label]
+    require(len(steps) == 1 and steps[0].get("status") == "completed"
+            and steps[0].get("conclusion") == "success", f"Job {job['name']!r} must pass {label!r}")
+    return steps[0]
 
 
 def expected_assets(version):
@@ -314,7 +403,7 @@ def expected_assets(version):
     return assets
 
 
-def verify_artifacts(artifacts, expected, run_id, repo_id, source_sha, branch, attempt_start):
+def verify_artifacts(artifacts, expected, run_id, repo_id, source_sha, branch, attempt_start=None):
     release_artifacts = {}
     ids = set()
     for artifact in artifacts:
@@ -326,7 +415,7 @@ def verify_artifacts(artifacts, expected, run_id, repo_id, source_sha, branch, a
         size = artifact.get("size_in_bytes")
         run = artifact.get("workflow_run") or {}
         require(
-            isinstance(artifact_id, int) and artifact_id > 0 and artifact_id not in ids
+            type(artifact_id) is int and artifact_id > 0 and artifact_id not in ids
             and artifact.get("expired") is False
             and DIGEST.fullmatch(artifact.get("digest") or "")
             and run.get("id") == run_id and run.get("head_sha") == source_sha
@@ -336,10 +425,10 @@ def verify_artifacts(artifacts, expected, run_id, repo_id, source_sha, branch, a
         )
         require(type(size) is int and 0 < size <= MAX_ARCHIVE_BYTES,
                 f"Artifact {name!r} has an invalid or oversized ZIP")
-        # The artifact API lists the whole run, including artifacts left by older attempts.
         created_at = timestamp(artifact.get("created_at"), name)
-        require(attempt_start <= created_at <= datetime.now(timezone.utc),
-                f"Artifact {name!r} was not created during the current attempt")
+        require(created_at <= datetime.now(timezone.utc), f"Artifact {name!r} has a future creation time")
+        if attempt_start is not None:
+            require(attempt_start <= created_at, f"Artifact {name!r} was not created during the current attempt")
         release_artifacts[name] = artifact
         ids.add(artifact_id)
     require(set(release_artifacts) == set(expected),
@@ -347,6 +436,104 @@ def verify_artifacts(artifacts, expected, run_id, repo_id, source_sha, branch, a
     require(sum(artifact["size_in_bytes"] for artifact in release_artifacts.values()) <= MAX_PROMOTION_BYTES,
             "Release artifact ZIPs exceed the promotion size limit")
     return release_artifacts
+
+
+def artifact_inventory(artifacts):
+    return {name: (artifact["id"], artifact["size_in_bytes"], artifact["digest"])
+            for name, artifact in artifacts.items()}
+
+
+def upload_windows(job, wrappers):
+    job_id = job["id"]
+    start = timestamp(job.get("started_at"), f"job {job_id} start")
+    end = timestamp(job.get("completed_at"), f"job {job_id} completion")
+    label = "Upload deb" if wrappers[0].startswith("release-linux-sciter-") else "Upload release assets"
+    steps = [step for step in job["steps"] if step.get("name") == label]
+    numbers = [step.get("number") for step in steps]
+    require(all(type(number) is int and number > 0 for number in numbers)
+            and numbers == sorted(set(numbers)), f"Invalid upload steps for job {job_id}")
+    passed = [step for step in steps if step.get("status") == "completed" and step.get("conclusion") == "success"]
+    require(len(passed) == len(wrappers), f"Unexpected successful upload steps for job {job_id}")
+    if job["name"] in ANDROID_JOBS:
+        verify = successful_step(job, "Verify TcDesk APK identity and signer")
+        require(len(steps) == 2 and steps[0] == passed[0] and steps[1].get("conclusion") == "skipped"
+                and type(verify.get("number")) is int and steps[0]["number"] == verify["number"] + 1,
+                f"Job {job_id} must upload the verified signed APK")
+    windows = {}
+    for name, step in zip(wrappers, passed, strict=True):
+        description = f"{name!r} upload step in job {job_id}"
+        step_start = timestamp(step.get("started_at"), f"{description} start")
+        step_end = timestamp(step.get("completed_at"), f"{description} completion")
+        require(start <= step_start <= step_end <= end, f"Invalid interval for {description}")
+        windows[name] = (step_start, step_end)
+    return start, end, windows
+
+
+def job_log_lines(stream, job_id):
+    content_length = stream.getheader("Content-Length")
+    size = 0
+    while line := stream.readline(MAX_JOB_LOG_LINE_BYTES + 1):
+        size += len(line)
+        require(len(line) <= MAX_JOB_LOG_LINE_BYTES and size <= MAX_JOB_LOG_BYTES,
+                f"Job {job_id} log exceeds the size limit")
+        require(line.endswith(b"\n"), f"Job {job_id} log is truncated")
+        encoding = "utf-8-sig" if size == len(line) else "utf-8"
+        yield line.decode(encoding).rstrip("\r\n")
+    require(content_length is None or content_length == str(size), f"Job {job_id} log is truncated")
+
+
+def verify_upload_receipts(api, job_id, windows, artifacts):
+    invocations = set()
+    receipts = set()
+    header = None
+    wrapper = None
+    try:
+        with api.job_log(job_id) as stream:
+            for line in job_log_lines(stream, job_id):
+                logged_at, _, message = line.partition(" ")
+                if message.startswith(("##[group]Run ", "##[group]Post Run ")):
+                    header = logged_at if message == f"##[group]Run {UPLOAD_ACTION}" else None
+                    wrapper = None
+                elif header is not None and message == "##[endgroup]":
+                    header = None
+                elif header is not None and message.startswith("  name: "):
+                    name = message.removeprefix("  name: ")
+                    if name in windows:
+                        start, end = windows[name]
+                        invoked = timestamp(header, f"job {job_id} upload invocation").replace(microsecond=0)
+                        require(wrapper is None and name not in invocations and start <= invoked <= end,
+                                f"Ambiguous or misplaced upload invocation for {name!r} in job {job_id}")
+                        wrapper = name
+                        invocations.add(name)
+                elif receipt := UPLOAD_RECEIPT.fullmatch(message):
+                    name, size, artifact_id = receipt.groups()
+                    require(name == wrapper and header is None and name not in receipts,
+                            f"Ambiguous or misplaced upload receipt for {name!r} in job {job_id}")
+                    start, end = windows[name]
+                    time = timestamp(logged_at, f"job {job_id} upload receipt").replace(microsecond=0)
+                    artifact = artifacts[name]
+                    require(start <= time <= end and int(size) == artifact["size_in_bytes"]
+                            and int(artifact_id) == artifact["id"],
+                            f"Upload receipt for {name!r} does not match job {job_id} and its artifact")
+                    receipts.add(name)
+    except (UnicodeDecodeError, OSError, HTTPException):
+        raise PromotionError(f"Could not read the complete log for job {job_id}") from None
+    require(receipts == windows.keys(), f"Missing upload receipts in job {job_id}")
+
+
+def verify_producers(api, artifacts, selected):
+    require(artifacts.keys() == WRAPPER_PRODUCERS.keys(), "Release wrapper producer map is incomplete")
+    wrappers_by_job = {}
+    # The Arch Linux upload follows the deb/rpm upload in the same Linux x86_64 job.
+    for name in sorted(artifacts, key=lambda name: (name == "release-archlinux", name)):
+        wrappers_by_job.setdefault(WRAPPER_PRODUCERS[name], []).append(name)
+    for job_name, wrappers in wrappers_by_job.items():
+        job = selected[job_name]
+        start, end, windows = upload_windows(job, wrappers)
+        for name in wrappers:
+            created = timestamp(artifacts[name].get("created_at"), name)
+            require(start <= created <= end, f"Artifact {name!r} was not created during job {job['id']}")
+        verify_upload_receipts(api, job["id"], windows, artifacts)
 
 
 def sha256(path):
@@ -468,7 +655,7 @@ def check_tag(api, tag, source_sha, *, missing_ok=False):
     return tag_sha
 
 
-def stage_draft(api, run_id, attempt, source_sha, tag, files):
+def stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run):
     marker = provenance(run_id, attempt, source_sha)
     release_id = find_draft(api, tag, marker)
     tag_sha = check_tag(api, tag, source_sha, missing_ok=True)
@@ -477,6 +664,9 @@ def stage_draft(api, run_id, attempt, source_sha, tag, files):
         existing = release_assets(api, release_id, files)
     else:
         existing = set()
+
+    verify_current_run()
+    if release_id is None:
         if tag_sha is None:
             api.post("/git/refs", {"ref": f"refs/tags/{tag}", "sha": source_sha})
         check_tag(api, tag, source_sha)
@@ -515,37 +705,54 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work):
     run = api.get(run_path)
     attempt, branch = verify_run(run, run_id, repo_id, workflow_id, source_sha)
     attempt_path = f"{run_path}/attempts/{attempt}"
-    attempt_run = api.get(attempt_path)
-    require(verify_run(attempt_run, run_id, repo_id, workflow_id, source_sha) == (attempt, branch),
-            "Build attempt does not match the current run")
+    attempt_run, selected = verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch)
     attempt_start = timestamp(attempt_run.get("run_started_at"), "build attempt start")
+    require(run.get("run_started_at") == attempt_run.get("run_started_at"),
+            "Build attempt start does not match the current run")
 
     require(commit_ref(api, f"heads/{branch}") == source_sha, "Build source branch moved")
     default_sha = commit_ref(api, f"heads/{DEFAULT_BRANCH}")
     version = verify_source(source_sha, checkout_sha, default_sha, tag)
-    verify_jobs(api.pages(f"{attempt_path}/jobs", "jobs"), run_id, attempt, source_sha)
     marker = provenance(run_id, attempt, source_sha)
     find_draft(api, tag, marker)
     check_tag(api, tag, source_sha, missing_ok=True)
 
     expected = expected_assets(version)
-    artifacts = verify_artifacts(api.pages(f"{run_path}/artifacts", "artifacts"), expected,
-                                 run_id, repo_id, source_sha, branch, attempt_start)
+    artifact_path = f"{run_path}/artifacts"
+    metadata_args = (expected, run_id, repo_id, source_sha, branch, attempt_start if attempt == 1 else None)
+    artifacts = verify_artifacts(api.pages(artifact_path, "artifacts"), *metadata_args)
+    inventory = artifact_inventory(artifacts)
+    if attempt > 1:
+        verify_producers(api, artifacts, selected)
     files = prepare_assets(api, artifacts, expected, work)
 
-    latest = api.get(run_path)
-    require(verify_run(latest, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
-            and latest.get("run_started_at") == attempt_run.get("run_started_at"),
+    latest_attempt = api.get(attempt_path)
+    require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
+            and latest_attempt.get("run_started_at") == attempt_run.get("run_started_at"),
             "Build attempt changed during artifact verification")
     require(commit_ref(api, f"heads/{branch}") == source_sha, "Build source branch moved")
     git("merge-base", "--is-ancestor", checkout_sha, commit_ref(api, f"heads/{DEFAULT_BRANCH}"))
-    release_id = stage_draft(api, run_id, attempt, source_sha, tag, files)
+    latest_artifacts = verify_artifacts(api.pages(artifact_path, "artifacts"), *metadata_args)
+    require(artifact_inventory(latest_artifacts) == inventory, "Release artifact inventory changed during verification")
+
+    def verify_current_run():
+        latest = api.get(run_path)
+        require(verify_run(latest, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
+                and latest.get("run_started_at") == attempt_run.get("run_started_at"),
+                "Build attempt changed during artifact verification")
+
+    release_id = stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run)
     print(f"Verified draft release {release_id} for {tag} with {len(files)} assets from build {run_id}/{attempt}.")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as stream:
             stream.write(f"[Draft release](https://github.com/{REPO}/releases/edit/{tag}) ({len(files)} assets)\n\n")
-            stream.write(f"Build run {run_id}, attempt {attempt}, commit `{source_sha}`.\n")
+            stream.write(f"Build run {run_id}, attempt {attempt}, commit `{source_sha}`.\n\n")
+            stream.write("| Wrapper | Artifact ID | Producer job ID | Producer attempt |\n"
+                         "| --- | --- | --- | --- |\n")
+            for name, (artifact_id, _, _) in sorted(inventory.items()):
+                job = selected[WRAPPER_PRODUCERS[name]]
+                stream.write(f"| `{name}` | {artifact_id} | {job['id']} | {job['run_attempt']} |\n")
 
 
 def main():

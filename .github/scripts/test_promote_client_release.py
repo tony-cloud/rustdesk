@@ -1,9 +1,11 @@
 """Local promotion tests with fake GitHub responses and small ZIP fixtures."""
 
 import hashlib
+from contextlib import chdir
 from io import BytesIO
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,7 +16,8 @@ import promote_client_release as promoter
 
 
 RUN_ID = 170
-ATTEMPT = 2
+ATTEMPT = 1
+RETRY = 2
 SOURCE = "a" * 40
 CHECKOUT = "b" * 40
 BRANCH = "test/release"
@@ -22,6 +25,9 @@ TAG = "v1.5.3"
 VERSION = "1.5.3"
 START = "2026-01-01T10:00:00Z"
 CREATED = "2026-01-01T10:05:00Z"
+RETRY_START = "2026-01-01T11:00:00Z"
+UNIVERSAL = "release-android-universal"
+SBOM = "release-sbom"
 
 
 def zip_bytes(files, contents=b"fixture data"):
@@ -30,6 +36,12 @@ def zip_bytes(files, contents=b"fixture data"):
         for file in files:
             archive.writestr(file, contents)
     return buffer.getvalue()
+
+
+class LogStream(BytesIO):
+    def getheader(self, name):
+        assert name == "Content-Length"
+        return str(len(self.getvalue()))
 
 
 class FakeGitHub:
@@ -41,13 +53,25 @@ class FakeGitHub:
             "status": "completed", "conclusion": "success", "run_started_at": START,
         }
         self.jobs = []
-        for name in sorted(promoter.REQUIRED_JOBS | {"stage-release"}):
+        for job_id, name in enumerate(sorted(promoter.REQUIRED_JOBS | {"stage-release"}), 100):
+            wrappers = [wrapper for wrapper, job in promoter.WRAPPER_PRODUCERS.items() if job == name]
+            steps = [{"name": label, "status": "completed", "conclusion": "success", "number": n}
+                     for n, label in enumerate(promoter.REQUIRED_STEPS.get(name, ()), 1)]
+            label = "Upload deb" if wrappers and wrappers[0].startswith("release-linux-sciter-") else "Upload release assets"
+            for offset in range(len(wrappers)):
+                steps.append({"name": label, "status": "completed", "conclusion": "success",
+                              "number": len(steps) + 1, "started_at": f"2026-01-01T10:04:{56 + 2 * offset}Z",
+                              "completed_at": f"2026-01-01T10:04:{57 + 2 * offset}Z"})
+            if name in promoter.ANDROID_JOBS:
+                steps.append({"name": label, "status": "completed", "conclusion": "skipped", "number": len(steps) + 2})
             self.jobs.append({
-                "name": name, "run_id": RUN_ID, "run_attempt": ATTEMPT, "head_sha": SOURCE,
+                "id": job_id, "name": name, "run_id": RUN_ID, "run_attempt": ATTEMPT,
+                "head_sha": SOURCE, "head_branch": BRANCH,
                 "status": "completed", "conclusion": "skipped" if name == "stage-release" else "success",
-                "steps": [{"name": label, "status": "completed", "conclusion": "success"}
-                          for label in promoter.REQUIRED_STEPS.get(name, ())],
+                "started_at": START, "completed_at": "2026-01-01T10:09:00Z", "steps": steps,
             })
+        self.attempts = {ATTEMPT: self.run}
+        self.rosters = {ATTEMPT: self.jobs}
         self.artifacts = []
         self.archives = {}
         for index, (name, variants) in enumerate(promoter.expected_assets(VERSION).items(), 1):
@@ -66,6 +90,51 @@ class FakeGitHub:
         self.uploaded = {}
         self.mutations = []
         self.interrupt_after = None
+        self.logs = {}
+        self.log_calls = []
+        self.branch_sha = SOURCE
+
+    def retry_universal(self):
+        self.run["conclusion"] = "failure"
+        self.run = self.run | {"run_attempt": RETRY, "run_started_at": RETRY_START, "conclusion": "success"}
+        self.attempts[RETRY] = self.run
+        previous = self.producer(UNIVERSAL)
+        changed = previous | {"id": previous["id"] + 1000, "run_attempt": RETRY,
+                              "started_at": RETRY_START, "completed_at": "2026-01-01T11:09:00Z"}
+        changed["steps"] = [step | {field: step[field].replace("T10:", "T11:")
+                                    for field in ("started_at", "completed_at") if field in step}
+                            for step in previous["steps"]]
+        previous["conclusion"] = "failure"
+        self.rosters[RETRY] = [changed]
+        artifact = self.artifact(UNIVERSAL)
+        old_id = artifact["id"]
+        artifact["id"] += 1000
+        artifact["created_at"] = artifact["created_at"].replace("T10:", "T11:")
+        self.archives[artifact["id"]] = self.archives.pop(old_id)
+        for name in self.artifacts:
+            wrapper = name["name"]
+            if wrapper in promoter.WRAPPER_PRODUCERS:
+                job = self.producer(wrapper, RETRY if wrapper == UNIVERSAL else ATTEMPT)
+                self.logs[job["id"]] = self.upload_log(job)
+
+    def producer(self, wrapper, attempt=ATTEMPT):
+        return next(job for job in self.rosters[attempt] if job["name"] == promoter.WRAPPER_PRODUCERS[wrapper])
+
+    def upload_log(self, job):
+        wrappers = sorted((name for name, producer in promoter.WRAPPER_PRODUCERS.items() if producer == job["name"]),
+                          key=lambda name: (name == "release-archlinux", name))
+        uploads = [step for step in job["steps"] if step["name"] in ("Upload deb", "Upload release assets")
+                   and step["conclusion"] == "success"]
+        lines = []
+        for name, step in zip(wrappers, uploads, strict=True):
+            start = step["started_at"].replace("Z", ".1111111Z")
+            end = step["completed_at"].replace("Z", ".9999999Z")
+            artifact = self.artifact(name)
+            lines.extend((f"{start} ##[group]Run {promoter.UPLOAD_ACTION}",
+                          f"{start} with:", f"{start}   name: {name}", f"{start} ##[endgroup]",
+                          f"{end} Artifact {name} has been successfully uploaded! Final size is "
+                          f"{artifact['size_in_bytes']} bytes. Artifact ID is {artifact['id']}"))
+        return ("\ufeff" + "\r\n".join(lines) + "\r\n").encode("utf-8")
 
     def artifact(self, name):
         return next(artifact for artifact in self.artifacts if artifact["name"] == name)
@@ -81,8 +150,18 @@ class FakeGitHub:
             return {"full_name": promoter.REPO, "default_branch": "master", "id": 10}
         if path == "/actions/workflows/flutter-tag.yml":
             return {"id": 20, "path": promoter.BUILD_WORKFLOW}
-        if path in (f"/actions/runs/{RUN_ID}", f"/actions/runs/{RUN_ID}/attempts/{ATTEMPT}"):
+        if path == f"/actions/runs/{RUN_ID}":
             return self.run
+        if path.startswith(f"/actions/runs/{RUN_ID}/attempts/"):
+            attempt, _, query = path.removeprefix(f"/actions/runs/{RUN_ID}/attempts/").partition("/")
+            if query.startswith("jobs?per_page=100&page="):
+                jobs = self.rosters[int(attempt)]
+                return self.page(jobs, query, "jobs")
+            if int(attempt) not in self.attempts:
+                raise promoter.PromotionError(f"GET {path} failed with HTTP 404")
+            return self.attempts[int(attempt)]
+        if path.startswith(f"/actions/runs/{RUN_ID}/artifacts?per_page=100&page="):
+            return self.page(self.artifacts, path, "artifacts")
         if path.startswith("/releases?per_page=100&page="):
             start = (int(path.rsplit("=", 1)[1]) - 1) * 100
             releases = self.other_releases + ([self.release] if self.release and self.list_draft else [])
@@ -95,7 +174,7 @@ class FakeGitHub:
             if missing_ok:
                 return None
             raise promoter.PromotionError(f"GET {path} failed with HTTP 404")
-        refs = {f"heads/{BRANCH}": SOURCE, "heads/master": CHECKOUT, f"tags/{TAG}": self.tag}
+        refs = {f"heads/{BRANCH}": self.branch_sha, "heads/master": CHECKOUT, f"tags/{TAG}": self.tag}
         if path.startswith("/git/ref/"):
             ref = path.removeprefix("/git/ref/")
             if refs[ref] is None and missing_ok:
@@ -104,16 +183,20 @@ class FakeGitHub:
             return {"ref": f"refs/{ref}", "object": {"type": "commit", "sha": refs[ref]}}
         raise AssertionError(path)
 
+    def page(self, items, query, key):
+        start = (int(query.rsplit("=", 1)[1]) - 1) * 100
+        return {"total_count": len(items), key: items[start:start + 100]}
+
     def pages(self, path, key=None):
-        if path == f"/actions/runs/{RUN_ID}/attempts/{ATTEMPT}/jobs" and key == "jobs":
-            return iter(self.jobs)
-        if path == f"/actions/runs/{RUN_ID}/artifacts" and key == "artifacts":
-            return iter(self.artifacts)
-        if path == "/releases":
-            return promoter.GitHub.pages(self, path)
         if path == "/releases/100/assets":
             return iter(self.assets.values())
-        raise AssertionError(path)
+        return promoter.GitHub.pages(self, path, key)
+
+    def job_log(self, job_id):
+        self.log_calls.append(job_id)
+        if job_id not in self.logs:
+            raise promoter.PromotionError(f"Job {job_id} log request failed with HTTP 404")
+        return LogStream(self.logs[job_id])
 
     def download(self, artifact_id, size, output):
         with output.open("xb") as target:
@@ -149,6 +232,11 @@ class PromotionTests(unittest.TestCase):
                 patch.object(promoter, "git"), patch.dict(promoter.os.environ, {"GITHUB_STEP_SUMMARY": ""}), \
                 patch("builtins.print"):
             promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work))
+
+    def reject(self, api, message):
+        with self.assertRaisesRegex(promoter.PromotionError, message):
+            self.promote(api)
+        self.assertEqual(api.mutations, [])
 
     def test_wrong_source_failed_build_and_skipped_step_rejected(self):
         for fault in ("wrong SHA", "failed run", "skipped signing"):
@@ -253,6 +341,8 @@ class PromotionTests(unittest.TestCase):
 
     def test_partial_draft_resumes_and_full_draft_is_idempotent(self):
         api = FakeGitHub()
+        api.retry_universal()
+        api.rosters[RETRY].extend(api.jobs)
         api.list_draft = False
         api.interrupt_after = 3
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
@@ -266,7 +356,10 @@ class PromotionTests(unittest.TestCase):
         api.mutations.clear()
         api.list_draft = True
         api.other_releases = [{"tag_name": f"v1.0.{index}"} for index in range(100)]
+        api.log_calls.clear()
         self.promote(api)
+        self.assertEqual(set(api.log_calls), set(api.logs))
+        self.assertEqual(len(api.log_calls), 21)
         self.assertEqual(len(api.assets), 29)
         self.assertEqual(len(api.mutations), 26)
         self.assertEqual({name: api.assets[name] for name in partial}, partial)
@@ -276,6 +369,157 @@ class PromotionTests(unittest.TestCase):
         api.mutations.clear()
         self.promote(api)
         self.assertEqual(api.mutations, [])
+
+    def test_first_attempt_promotes_without_job_logs(self):
+        api = FakeGitHub()
+        self.promote(api)
+        self.assertEqual(len(api.assets), 29)
+        self.assertEqual(api.log_calls, [])
+
+    def test_latest_execution_overrides_retained_success(self):
+        for conclusion in ("failure", "skipped", "success"):
+            with self.subTest(conclusion=conclusion):
+                api = FakeGitHub()
+                api.retry_universal()
+                old = api.producer(SBOM)
+                api.rosters[RETRY].append(old | {"id": old["id"] + 1000, "run_attempt": RETRY,
+                                                "conclusion": conclusion})
+                if conclusion == "success":
+                    self.reject(api, "log request failed with HTTP 404")
+                else:
+                    self.reject(api, "must be success in its latest execution")
+
+    def test_retry_requires_new_artifact_for_selected_job(self):
+        for fault in ("stale", "deleted", "wrong id"):
+            with self.subTest(fault=fault):
+                api = FakeGitHub()
+                api.retry_universal()
+                artifact = api.artifact(UNIVERSAL)
+                if fault == "stale":
+                    artifact["created_at"] = CREATED
+                    self.reject(api, "was not created during job")
+                elif fault == "deleted":
+                    api.artifacts.remove(artifact)
+                    self.reject(api, "Missing release artifacts")
+                else:
+                    artifact["id"] += 1
+                    self.reject(api, "does not match job .* and its artifact")
+
+    def test_retry_requires_unambiguous_receipts_from_selected_uploads(self):
+        for fault, error in (
+            ("wrong job", "misplaced upload receipt"),
+            ("wrong attempt", "misplaced upload invocation"),
+            ("wrong step", "does not match job .* and its artifact"),
+            ("wrong pin", "misplaced upload receipt"),
+            ("orphan", "Missing upload receipts"),
+            ("duplicate receipt", "Ambiguous or misplaced upload receipt"),
+            ("wrong size", "does not match job .* and its artifact"),
+            ("duplicate id", "does not match the release run"),
+            ("no log", "log request failed with HTTP 404"),
+            ("truncated log", "log is truncated"),
+        ):
+            with self.subTest(fault=fault):
+                api = FakeGitHub()
+                api.retry_universal()
+                job_id = api.producer(UNIVERSAL, RETRY)["id"]
+                receipt_log = api.logs[job_id]
+                if fault == "wrong job":
+                    api.logs[job_id] = api.logs[api.producer(SBOM)["id"]]
+                elif fault == "wrong attempt":
+                    api.logs[job_id] = receipt_log.replace(b"T11:", b"T10:")
+                elif fault == "wrong step":
+                    api.logs[job_id] = receipt_log.replace(b"T11:04:57.", b"T11:05:57.")
+                elif fault == "wrong pin":
+                    api.logs[job_id] = receipt_log.replace(promoter.UPLOAD_ACTION.encode(), b"actions/upload-artifact@other")
+                elif fault == "orphan":
+                    api.logs[job_id] = b"2026-01-01T11:04:57.123Z Unrelated output\n"
+                elif fault == "duplicate receipt":
+                    api.logs[job_id] += receipt_log.splitlines(keepends=True)[-1]
+                elif fault == "wrong size":
+                    size = str(api.artifact(UNIVERSAL)["size_in_bytes"]).encode()
+                    api.logs[job_id] = receipt_log.replace(b"size is " + size, b"size is 1")
+                elif fault == "duplicate id":
+                    api.artifact(UNIVERSAL)["id"] = api.artifact(SBOM)["id"]
+                elif fault == "no log":
+                    del api.logs[job_id]
+                elif fault == "truncated log":
+                    api.logs[job_id] = receipt_log.rstrip(b"\r\n")
+                self.reject(api, error)
+
+    def test_retry_rejects_incomplete_or_inconsistent_job_history(self):
+        for fault, error in (
+            ("missing attempt", "failed with HTTP 404"),
+            ("incomplete jobs", "Incomplete or inconsistent pages"),
+            ("unknown job", "Unexpected or duplicate job"),
+            ("duplicate job id", "Unexpected or duplicate job"),
+            ("duplicate execution", "Duplicate execution"),
+            ("false echo", "Inconsistent prior job"),
+            ("wrong branch", "does not match the current run"),
+        ):
+            with self.subTest(fault=fault):
+                api = FakeGitHub()
+                api.retry_universal()
+                new = api.producer(UNIVERSAL, RETRY)
+                if fault == "missing attempt":
+                    del api.attempts[ATTEMPT]
+                elif fault == "incomplete jobs":
+                    jobs_page = api.page
+                    with patch.object(api, "page", side_effect=lambda items, query, key:
+                                      jobs_page(items, query, key) | {"total_count": 101}):
+                        self.reject(api, error)
+                    continue
+                elif fault == "unknown job":
+                    new["name"] = "build / unexpected"
+                elif fault == "duplicate job id":
+                    api.rosters[RETRY].append(new.copy())
+                elif fault == "duplicate execution":
+                    api.rosters[RETRY].append(new | {"id": 9588})
+                elif fault == "false echo":
+                    api.rosters[RETRY].append(api.producer(SBOM) | {"started_at": RETRY_START})
+                elif fault == "wrong branch":
+                    api.attempts[ATTEMPT]["head_branch"] = "test/other"
+                self.reject(api, error)
+
+    def test_verification_rechecks_run_branch_and_release_inventory(self):
+        for fault, error in (("attempt", "Build attempt changed"), ("branch", "Build source branch moved"),
+                             ("artifact id", "Release artifact inventory changed"),
+                             ("artifact digest", "Release artifact inventory changed")):
+            with self.subTest(fault=fault):
+                api = FakeGitHub()
+                api.retry_universal()
+                prepare_assets = promoter.prepare_assets
+
+                def change_after_download(*args):
+                    files = prepare_assets(*args)
+                    if fault == "attempt":
+                        api.run = api.run | {"run_attempt": RETRY + 1}
+                    elif fault == "branch":
+                        api.branch_sha = CHECKOUT
+                    elif fault == "artifact id":
+                        api.artifact(SBOM)["id"] += 1000
+                    else:
+                        api.artifact(SBOM)["digest"] = "sha256:" + "4" * 64
+                    return files
+
+                with patch.object(promoter, "prepare_assets", side_effect=change_after_download):
+                    self.reject(api, error)
+
+    def test_retry_starting_during_final_artifact_list_blocks_staging(self):
+        api = FakeGitHub()
+        api.retry_universal()
+        page = api.page
+        inventories = 0
+
+        def start_retry(items, query, key):
+            nonlocal inventories
+            if key == "artifacts":
+                inventories += 1
+                if inventories == 2:
+                    api.run = api.run | {"run_attempt": RETRY + 1, "status": "in_progress", "conclusion": None}
+            return page(items, query, key)
+
+        with patch.object(api, "page", side_effect=start_retry):
+            self.reject(api, "Build run must have completed successfully")
 
     def test_rejects_wrong_release_tag_in_id_read_before_uploads(self):
         api = FakeGitHub()
@@ -300,6 +544,81 @@ class GitHubTests(unittest.TestCase):
             with self.subTest(status=status), error, patch.object(api.opener, "open", side_effect=error), \
                     self.assertRaisesRegex(promoter.PromotionError, f"failed with HTTP {status}"):
                 promoter.find_draft(api, TAG, marker)
+
+    def test_job_log_request_rejects_missing_permissions(self):
+        api = promoter.GitHub("test-token")
+        for status in (403, 404):
+            error = HTTPError("https://api.github.com/actions/jobs/42/logs", status, "Unavailable", {}, None)
+            with self.subTest(status=status), patch.object(api, "request", side_effect=error), \
+                    self.assertRaisesRegex(promoter.PromotionError, f"failed with HTTP {status}"):
+                api.job_log(42)
+
+    def test_job_log_redirect_uses_no_api_credentials(self):
+        api = promoter.GitHub("test-token")
+        url = "https://downloads.example.com/temporary-log"
+        error = HTTPError("https://api.github.com/actions/jobs/42/logs", 302, "Redirect", {"Location": url}, None)
+        with patch.object(api, "request", side_effect=error) as request, patch.object(api.opener, "open") as open_log:
+            self.assertIs(api.job_log(42), open_log.return_value)
+        request.assert_called_once_with("/actions/jobs/42/logs")
+        open_log.assert_called_once_with(url, timeout=120)
+
+
+class SourceTests(unittest.TestCase):
+    def test_retry_source_only_allows_regular_promoter_script_updates(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
+                                            "-c", "commit.gpgsign=false", *args], text=True).strip()
+
+        with TemporaryDirectory() as work, chdir(work):
+            git("init", "-q")
+            git("config", "core.filemode", "true")
+            cargo = Path("Cargo.toml")
+            pubspec = Path("flutter/pubspec.yaml")
+            build_workflow = Path(".github/workflows/flutter-build.yml")
+            release_workflow = Path(".github/workflows/release-promote.yml")
+            for file in (pubspec, build_workflow, *(Path(path) for path in promoter.PROMOTER_SCRIPTS)):
+                file.parent.mkdir(parents=True, exist_ok=True)
+            cargo.write_text(f'[package]\nversion = "{VERSION}"\n')
+            pubspec.write_text(f"version: {VERSION}+1\n")
+            build_workflow.write_text(f'env:\n  VERSION: "{VERSION}"\n')
+            git("add", "--all")
+            git("commit", "-qm", "Candidate before promoter was introduced")
+            original = git("rev-parse", "HEAD")
+
+            for path in promoter.PROMOTER_FILES:
+                Path(path).write_text("original\n")
+            git("add", "--all")
+            git("commit", "-qm", "Candidate with promoter")
+            candidate = git("rev-parse", "HEAD")
+            self.assertEqual(promoter.verify_source(original, candidate, candidate, TAG), VERSION)
+
+            first_script, second_script = map(Path, sorted(promoter.PROMOTER_SCRIPTS))
+            for fault in ("scripts only", "different source", "build workflow", "release workflow", "symlink", "mode"):
+                with self.subTest(fault=fault), patch.object(promoter, "RETRY_SOURCE", candidate):
+                    git("reset", "--hard", candidate)
+                    first_script.write_text("changed\n")
+                    second_script.write_text("changed\n")
+                    if fault == "build workflow":
+                        build_workflow.write_text('env:\n  VERSION: "different"\n')
+                    elif fault == "release workflow":
+                        release_workflow.write_text("changed\n")
+                    elif fault == "symlink":
+                        first_script.unlink()
+                        first_script.symlink_to("other.py")
+                    elif fault == "mode":
+                        first_script.chmod(0o755)
+                    git("add", "--all")
+                    git("commit", "-qm", fault)
+                    checkout = git("rev-parse", "HEAD")
+                    if fault == "scripts only":
+                        self.assertEqual(promoter.verify_source(candidate, checkout, checkout, TAG), VERSION)
+                    elif fault == "different source":
+                        with patch.object(promoter, "RETRY_SOURCE", "f" * 40), \
+                                self.assertRaisesRegex(promoter.PromotionError, "Unexpected source change"):
+                            promoter.verify_source(candidate, checkout, checkout, TAG)
+                    else:
+                        with self.assertRaisesRegex(promoter.PromotionError, "Unexpected source change"):
+                            promoter.verify_source(candidate, checkout, checkout, TAG)
 
 
 if __name__ == "__main__":
