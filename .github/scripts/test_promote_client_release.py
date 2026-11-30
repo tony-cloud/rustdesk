@@ -69,6 +69,9 @@ class FakeGitHub:
                 "head_sha": SOURCE, "head_branch": BRANCH,
                 "status": "completed", "conclusion": "skipped" if name == "stage-release" else "success",
                 "started_at": START, "completed_at": "2026-01-01T10:09:00Z", "steps": steps,
+                "runner_id": None if name == "stage-release" else job_id + 3000,
+                "runner_name": None if name == "stage-release" else f"runner-{job_id}",
+                "runner_group_id": 0, "runner_group_name": None, "labels": ["fixture"],
             })
         self.attempts = {ATTEMPT: self.run}
         self.rosters = {ATTEMPT: self.jobs}
@@ -99,11 +102,7 @@ class FakeGitHub:
         self.run = self.run | {"run_attempt": RETRY, "run_started_at": RETRY_START, "conclusion": "success"}
         self.attempts[RETRY] = self.run
         previous = self.producer(UNIVERSAL)
-        changed = previous | {"id": previous["id"] + 1000, "run_attempt": RETRY,
-                              "started_at": RETRY_START, "completed_at": "2026-01-01T11:09:00Z"}
-        changed["steps"] = [step | {field: step[field].replace("T10:", "T11:")
-                                    for field in ("started_at", "completed_at") if field in step}
-                            for step in previous["steps"]]
+        changed = self.rerun(previous)
         previous["conclusion"] = "failure"
         self.rosters[RETRY] = [changed]
         artifact = self.artifact(UNIVERSAL)
@@ -116,6 +115,21 @@ class FakeGitHub:
             if wrapper in promoter.WRAPPER_PRODUCERS:
                 job = self.producer(wrapper, RETRY if wrapper == UNIVERSAL else ATTEMPT)
                 self.logs[job["id"]] = self.upload_log(job)
+
+    def rerun(self, job):
+        steps = [step | {field: step[field].replace("T10:", "T11:")
+                         for field in ("started_at", "completed_at") if field in step} for step in job["steps"]]
+        return job | {"id": job["id"] + 1000, "run_attempt": RETRY, "started_at": RETRY_START,
+                      "completed_at": "2026-01-01T11:09:00Z", "steps": steps}
+
+    def retain_jobs_with_new_ids(self):
+        for job in self.jobs:
+            if job["name"] == promoter.WRAPPER_PRODUCERS[UNIVERSAL]:
+                continue
+            new = job | {"id": job["id"] + 1000, "run_attempt": RETRY, "runner_group_id": None}
+            if job["name"] == "stage-release":
+                new.update(started_at=RETRY_START, completed_at="2026-01-01T10:59:59Z")
+            self.rosters[RETRY].append(new)
 
     def producer(self, wrapper, attempt=ATTEMPT):
         return next(job for job in self.rosters[attempt] if job["name"] == promoter.WRAPPER_PRODUCERS[wrapper])
@@ -342,7 +356,7 @@ class PromotionTests(unittest.TestCase):
     def test_partial_draft_resumes_and_full_draft_is_idempotent(self):
         api = FakeGitHub()
         api.retry_universal()
-        api.rosters[RETRY].extend(api.jobs)
+        api.retain_jobs_with_new_ids()
         api.list_draft = False
         api.interrupt_after = 3
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
@@ -376,18 +390,58 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(len(api.assets), 29)
         self.assertEqual(api.log_calls, [])
 
+    def test_retry_accepts_exact_prior_job_echoes(self):
+        api = FakeGitHub()
+        api.retry_universal()
+        api.rosters[RETRY].extend(api.jobs)
+        self.promote(api)
+        self.assertEqual(len(api.assets), 29)
+
     def test_latest_execution_overrides_retained_success(self):
         for conclusion in ("failure", "skipped", "success"):
             with self.subTest(conclusion=conclusion):
                 api = FakeGitHub()
                 api.retry_universal()
                 old = api.producer(SBOM)
-                api.rosters[RETRY].append(old | {"id": old["id"] + 1000, "run_attempt": RETRY,
-                                                "conclusion": conclusion})
+                new = api.rerun(old) | {"conclusion": conclusion}
+                api.rosters[RETRY].append(new)
                 if conclusion == "success":
-                    self.reject(api, "log request failed with HTTP 404")
+                    self.reject(api, "was not created during job")
                 else:
                     self.reject(api, "must be success in its latest execution")
+
+    def test_retry_rejects_inconsistent_copied_jobs(self):
+        for field, value in (("started_at", "2026-01-01T10:00:01Z"), ("completed_at", RETRY_START),
+                             ("runner_id", 9890), ("runner_group_id", 18), ("steps", []),
+                             ("conclusion", "failure")):
+            with self.subTest(field=field):
+                api = FakeGitHub()
+                api.retry_universal()
+                api.retain_jobs_with_new_ids()
+                api.producer(SBOM, RETRY)[field] = value
+                self.reject(api, "neither ran in attempt 2 nor matches its prior execution")
+
+        api = FakeGitHub()
+        api.retry_universal()
+        api.retain_jobs_with_new_ids()
+        del api.producer(SBOM, RETRY)["started_at"]
+        self.reject(api, "Invalid timestamp for job .* start")
+
+        api = FakeGitHub()
+        api.retry_universal()
+        api.retain_jobs_with_new_ids()
+        api.jobs.remove(api.producer(SBOM))
+        self.reject(api, "neither ran in attempt 2 nor matches its prior execution")
+
+        api = FakeGitHub()
+        api.retry_universal()
+        original = api.producer(SBOM)
+        api.rosters[RETRY].append(api.rerun(original))
+        later = RETRY + 1
+        api.run = api.run | {"run_attempt": later, "run_started_at": "2026-01-01T12:00:00Z"}
+        api.attempts[later] = api.run
+        api.rosters[later] = [original | {"id": original["id"] + 2000, "run_attempt": later}]
+        self.reject(api, "neither ran in attempt 3 nor matches its prior execution")
 
     def test_retry_requires_new_artifact_for_selected_job(self):
         for fault in ("stale", "deleted", "wrong id"):

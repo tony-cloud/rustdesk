@@ -327,6 +327,34 @@ def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, successful=True
     return run["run_attempt"], branch
 
 
+def execution_fingerprint(job):
+    fields = ("name", "run_id", "head_sha", "head_branch", "status", "conclusion", "started_at", "completed_at",
+              "runner_id", "runner_name", "runner_group_name", "labels")
+    step_fields = ("number", "name", "status", "conclusion", "started_at", "completed_at")
+    steps = tuple(tuple(step.get(field) for field in step_fields) for step in job["steps"])
+    group_id = job.get("runner_group_id")
+    return tuple(job.get(field) for field in fields), 0 if group_id is None else group_id, steps
+
+
+def is_fresh_execution(job, attempt_start, previous):
+    name = job["name"]
+    if name == "stage-release" and job["conclusion"] == "skipped":
+        # A skipped stage has no runner and can have inverted start/completion timestamps.
+        require(job.get("steps") == [] and job.get("runner_id") is None and job.get("runner_name") is None,
+                "Skipped stage-release job unexpectedly has steps or a runner")
+        return True
+    start = timestamp(job.get("started_at"), f"job {job['id']} start")
+    end = timestamp(job.get("completed_at"), f"job {job['id']} completion")
+    require(start <= end, f"Invalid execution interval for job {job['id']}")
+    if start >= attempt_start:
+        return True
+    # GitHub can assign retained jobs new IDs while preserving the earlier execution details.
+    require(end < attempt_start and previous is not None
+            and execution_fingerprint(job) == execution_fingerprint(previous),
+            f"Job {name!r} neither ran in attempt {job['run_attempt']} nor matches its prior execution")
+    return False
+
+
 def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch):
     run_path = f"/actions/runs/{run_id}"
     expected_jobs = REQUIRED_JOBS | {"stage-release"}
@@ -338,6 +366,7 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
         require(verify_run(attempt_run, run_id, repo_id, workflow_id, source_sha,
                            successful=number == attempt) == (number, branch),
                 f"Build attempt {number} does not match the current run")
+        attempt_start = timestamp(attempt_run.get("run_started_at"), f"build attempt {number} start")
         seen = set()
         seen_names = set()
         for job in api.pages(f"{path}/jobs", "jobs"):
@@ -356,7 +385,8 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     f"Duplicate execution for job {name!r} in build attempt {number}")
             seen_names.add(name)
             executions[job_id] = job
-            selected[name] = job
+            if number == 1 or is_fresh_execution(job, attempt_start, selected.get(name)):
+                selected[name] = job
         require(seen_names, f"Missing job executions in build attempt {number}")
 
     require(set(selected) == expected_jobs,
