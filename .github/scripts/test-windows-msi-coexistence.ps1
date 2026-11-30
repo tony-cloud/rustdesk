@@ -21,7 +21,7 @@ function Get-MsiIdentity([string] $Path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($Path, 0)
     $view = $database.OpenView('SELECT `Property`, `Value` FROM `Property`')
-    $view.Execute()
+    [void]$view.Execute()
     $properties = @{}
     while ($record = $view.Fetch()) {
         $name = $record.StringData(1)
@@ -29,10 +29,15 @@ function Get-MsiIdentity([string] $Path) {
             $properties[$name] = $record.StringData(2)
         }
     }
-    $view.Close()
+    [void]$view.Close()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    foreach ($name in 'ProductName', 'ProductVersion', 'ProductCode', 'UpgradeCode') {
+        if (!$properties.ContainsKey($name)) {
+            throw "MSI '$Path' is missing the $name property."
+        }
+    }
     foreach ($name in 'ProductCode', 'UpgradeCode') {
         $properties[$name] = [guid]::Parse($properties[$name]).ToString('B').ToUpperInvariant()
     }
@@ -41,8 +46,8 @@ function Get-MsiIdentity([string] $Path) {
 
 function Update-MsiTable($Database, [string] $Query) {
     $view = $Database.OpenView($Query)
-    $view.Execute()
-    $view.Close()
+    [void]$view.Execute()
+    [void]$view.Close()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
 }
 
@@ -62,8 +67,8 @@ function New-MajorUpgradeFixture($Package) {
     Update-MsiTable $database ('UPDATE `Upgrade` SET `VersionMin` = ''{0}'' WHERE `ActionProperty` = ''WIX_DOWNGRADE_DETECTED''' -f $nextVersion)
     $summary = $database.SummaryInformation(1)
     $summary.Property(9) = $packageCode
-    $summary.Persist()
-    $database.Commit()
+    [void]$summary.Persist()
+    [void]$database.Commit()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
