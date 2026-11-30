@@ -1,4 +1,8 @@
-param([Parameter(Mandatory)][string] $TcDeskMsi)
+[CmdletBinding(DefaultParameterSetName = 'Install')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Install')][string] $TcDeskMsi,
+    [Parameter(Mandatory, ParameterSetName = 'Preflight')][switch] $PreflightOnly
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -13,24 +17,19 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     throw 'The installer test requires an elevated runner account.'
 }
 
-function Invoke-ComMethod($Object, $Method, [object[]] $Arguments = @()) {
-    $Object.GetType().InvokeMember($Method, 'InvokeMethod', $null, $Object, $Arguments)
-}
-
 function Get-MsiIdentity([string] $Path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = Invoke-ComMethod $installer OpenDatabase @($Path, 0)
-    $view = Invoke-ComMethod $database OpenView @('SELECT `Property`, `Value` FROM `Property`')
-    Invoke-ComMethod $view Execute | Out-Null
+    $database = $installer.OpenDatabase($Path, 0)
+    $view = $database.OpenView('SELECT `Property`, `Value` FROM `Property`')
+    $view.Execute()
     $properties = @{}
-    while ($record = Invoke-ComMethod $view Fetch) {
-        $recordType = $record.GetType()
-        $name = $recordType.InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+    while ($record = $view.Fetch()) {
+        $name = $record.StringData(1)
         if ($name -in 'ProductName', 'ProductVersion', 'ProductCode', 'UpgradeCode') {
-            $properties[$name] = $recordType.InvokeMember('StringData', 'GetProperty', $null, $record, @(2))
+            $properties[$name] = $record.StringData(2)
         }
     }
-    Invoke-ComMethod $view Close | Out-Null
+    $view.Close()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
@@ -41,9 +40,9 @@ function Get-MsiIdentity([string] $Path) {
 }
 
 function Update-MsiTable($Database, [string] $Query) {
-    $view = Invoke-ComMethod $Database OpenView @($Query)
-    Invoke-ComMethod $view Execute | Out-Null
-    Invoke-ComMethod $view Close | Out-Null
+    $view = $Database.OpenView($Query)
+    $view.Execute()
+    $view.Close()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
 }
 
@@ -56,15 +55,15 @@ function New-MajorUpgradeFixture($Package) {
     $packageCode = [guid]::NewGuid().ToString('B').ToUpperInvariant()
 
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = Invoke-ComMethod $installer OpenDatabase @($path, 1)
+    $database = $installer.OpenDatabase($path, 1)
     Update-MsiTable $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductVersion''' -f $nextVersion)
     Update-MsiTable $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductCode''' -f $productCode)
     Update-MsiTable $database ('UPDATE `Upgrade` SET `VersionMax` = ''{0}'' WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED''' -f $nextVersion)
     Update-MsiTable $database ('UPDATE `Upgrade` SET `VersionMin` = ''{0}'' WHERE `ActionProperty` = ''WIX_DOWNGRADE_DETECTED''' -f $nextVersion)
-    $summary = $database.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $database, @(1))
-    $summary.GetType().InvokeMember('Property', 'SetProperty', $null, $summary, @(9, $packageCode)) | Out-Null
-    Invoke-ComMethod $summary Persist | Out-Null
-    Invoke-ComMethod $database Commit | Out-Null
+    $summary = $database.SummaryInformation(1)
+    $summary.Property(9) = $packageCode
+    $summary.Persist()
+    $database.Commit()
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
@@ -186,6 +185,17 @@ if ((Get-FileHash -LiteralPath $stockMsi -Algorithm SHA256).Hash -ne $stockSha) 
 }
 
 $stock = Get-MsiIdentity $stockMsi
+if ($PreflightOnly) {
+    if ($stock.ProductName -ne 'RustDesk') { throw 'The reference MSI has the wrong product name.' }
+    $null = New-MajorUpgradeFixture @{
+        Msi = $stockMsi
+        ProductVersion = $stock.ProductVersion
+        UpgradeCode = $stock.UpgradeCode
+    }
+    Write-Host 'Windows Installer can read and update the reference MSI database.'
+    return
+}
+
 $tcdesk = Get-MsiIdentity (Resolve-Path -LiteralPath $TcDeskMsi).Path
 if ($stock.ProductName -ne 'RustDesk' -or $tcdesk.ProductName -ne 'TcDesk' -or
     $stock.ProductCode -eq $tcdesk.ProductCode -or $stock.UpgradeCode -eq $tcdesk.UpgradeCode) {

@@ -69,8 +69,20 @@ jobs:
             fi
           done
 
-  build:
+  windows-installer-preflight:
     needs: validate
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check Windows Installer database access
+        shell: powershell
+        run: ./.github/scripts/test-windows-msi-coexistence.ps1 -PreflightOnly
+
+  build:
+    needs: [validate, windows-installer-preflight]
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
     with:
