@@ -192,7 +192,7 @@ export class BrowserInput {
 
   mouse(payload: Record<string, unknown>): void {
     if (!this.permission) return;
-    const type = mouseTypes.get(text(payload.type, 'move'));
+    const type = mouseTypes.get(text(payload.type) || 'move');
     if (type === undefined) return;
     const button = mouseButtons.get(text(payload.buttons)) ?? 0;
     if (type === 1 && button) this.buttons.add(button);
