@@ -40,6 +40,8 @@ use hbb_common::{
 };
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+use scrap::hwcodec::{rkmpp_codec_format, RkmppEncodeError};
 #[cfg(feature = "vram")]
 use scrap::vram::{VRamEncoder, VRamEncoderConfig};
 #[cfg(not(windows))]
@@ -65,6 +67,8 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+mod rkmpp;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -315,6 +319,12 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
     };
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    {
+        let mut failures = rkmpp::EncoderFailures::default();
+        GenericService::run(&vs, move |vs| run(vs, &mut failures));
+    }
+    #[cfg(not(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64")))]
     GenericService::run(&vs, run);
     vs.sp
 }
@@ -594,7 +604,11 @@ fn get_capturer(
     }
 }
 
-fn run(vs: VideoService) -> ResultType<()> {
+fn run(
+    vs: VideoService,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    rkmpp_failures: &mut rkmpp::EncoderFailures,
+) -> ResultType<()> {
     let mut _raii = Raii::new(vs.idx, vs.sp.name());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
@@ -658,6 +672,11 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    let mut rkmpp_fallback = {
+        let requested = Encoder::negotiated_codec();
+        rkmpp_failures.selected_codec(&sp, requested) != requested
+    };
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -667,17 +686,33 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_portable_service_running,
         vs.source,
         display_idx,
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        rkmpp_fallback,
     ) {
         Ok(result) => result,
         Err(err) => {
             log::error!("Failed to create encoder: {err:?}, fallback to VP9");
-            Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval: None,
-            }));
+            let update_global_codec = true;
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            let update_global_codec = if let Some(RkmppEncodeError::Failed(codec)) =
+                err.downcast_ref::<RkmppEncodeError>()
+            {
+                rkmpp_failures.record(&sp, *codec);
+                let requested = Encoder::negotiated_codec();
+                rkmpp_fallback = rkmpp_failures.selected_codec(&sp, requested) != requested;
+                false
+            } else {
+                update_global_codec && !rkmpp_fallback
+            };
+            if update_global_codec {
+                Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
+                    width: c.width as _,
+                    height: c.height as _,
+                    quality,
+                    codec: VpxVideoCodecId::VP9,
+                    keyframe_interval: None,
+                }));
+            }
             setup_encoder(
                 &c,
                 sp.name(),
@@ -687,9 +722,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                 last_portable_service_running,
                 vs.source,
                 display_idx,
+                #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                rkmpp_fallback,
             )?
         }
     };
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    let rkmpp_encoder = matches!(&encoder_cfg, EncoderCfg::HWRAM(hw) if rkmpp_codec_format(&hw.name).is_some());
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
@@ -756,6 +795,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut send_counter,
             &mut second_instant,
             &sp.name(),
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            rkmpp_encoder,
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
@@ -769,11 +810,14 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch to refresh");
             bail!("SWITCH");
         }
-        if codec_format != Encoder::negotiated_codec() {
+        let selected_codec = Encoder::negotiated_codec();
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        let selected_codec = rkmpp_failures.selected_codec(&sp, selected_codec);
+        if codec_format != selected_codec {
             log::info!(
                 "switch due to codec changed, {:?} -> {:?}",
                 codec_format,
-                Encoder::negotiated_codec()
+                selected_codec
             );
             bail!("SWITCH");
         }
@@ -880,7 +924,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
-                    )?;
+                    );
+                    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                    let result = rkmpp_failures.record_error(&sp, result);
+                    let result = result?;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -934,7 +981,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                        let result = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -946,8 +993,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
+                        );
+                        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                        let result = rkmpp_failures.record_error(&sp, result);
+                        let send_conn_ids = result?.send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
@@ -1073,6 +1122,8 @@ fn setup_encoder(
     last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    rkmpp_fallback: bool,
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
@@ -1087,9 +1138,22 @@ fn setup_encoder(
         client_record || record_incoming,
         last_portable_service_running,
         source,
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        rkmpp_fallback,
     );
-    Encoder::set_fallback(&encoder_cfg);
-    let codec_format = Encoder::negotiated_codec();
+    let codec_format = None;
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    let codec_format = if rkmpp_fallback {
+        Some(CodecFormat::VP9)
+    } else if let EncoderCfg::HWRAM(hw) = &encoder_cfg {
+        rkmpp_codec_format(&hw.name)
+    } else {
+        codec_format
+    };
+    let codec_format = codec_format.unwrap_or_else(|| {
+        Encoder::set_fallback(&encoder_cfg);
+        Encoder::negotiated_codec()
+    });
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
@@ -1103,6 +1167,8 @@ fn get_encoder_config(
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    rkmpp_fallback: bool,
 ) -> EncoderCfg {
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
@@ -1114,6 +1180,12 @@ fn get_encoder_config(
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    let negotiated_codec = if rkmpp_fallback {
+        CodecFormat::VP9
+    } else {
+        negotiated_codec
+    };
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
@@ -1315,6 +1387,17 @@ fn handle_one_frame(
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            if let Some(error) = e.downcast_ref::<RkmppEncodeError>() {
+                *encode_fail_counter += 1;
+                if matches!(error, RkmppEncodeError::Failed(_)) || *encode_fail_counter >= 3 {
+                    return Err(e);
+                }
+                return Ok(static_refresh::FrameEncodeResult {
+                    send_conn_ids,
+                    vpx_no_output,
+                });
+            }
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
@@ -1470,6 +1553,8 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    rkmpp_encoder: bool,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
@@ -1479,6 +1564,11 @@ fn check_qos(
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
         } else {
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            if rkmpp_encoder {
+                log::info!("Reopen RKMPP encoder to apply quality change");
+                bail!("SWITCH");
+            }
             // Now only vaapi doesn't support changing quality
             if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
                 log::info!("switch to change quality");

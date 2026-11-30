@@ -13,6 +13,7 @@ import re
 import subprocess
 import argparse
 import sys
+import tempfile
 from pathlib import Path
 
 # Captured at import, while cwd is still the repo root: before Python 3.9 the main script's __file__
@@ -124,6 +125,8 @@ def make_parser():
         help='Enable feature hwcodec' + (
             '' if windows or osx else ', need libva-dev.')
     )
+    parser.add_argument('--rkmpp', action='store_true',
+                        help='Build the Ubuntu ARM64 package with Rockchip MPP codecs')
     parser.add_argument(
         '--vram',
         action='store_true',
@@ -313,8 +316,10 @@ def linux_packaging_branch():
 
 def get_features(args):
     features = ['inline'] if not args.flutter else []
-    if args.hwcodec:
+    if args.hwcodec or args.rkmpp:
         features.append('hwcodec')
+    if args.rkmpp:
+        features.append('rkmpp')
     if args.vram:
         features.append('vram')
     if args.flutter:
@@ -653,12 +658,34 @@ def stage_libdrmtap_into_deb(so_path):
     system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/tcdesk/libdrmtap.so.0')
 
 
+def stage_rkmpp_metadata():
+    repo = Path(REPO_ROOT)
+    vcpkg_share = Path(os.environ['VCPKG_ROOT']) / 'installed' / 'arm64-linux' / 'share'
+    notices = Path('tmpdeb/usr/share/doc/tcdesk')
+    notices.mkdir(parents=True, exist_ok=True)
+    sources = notices / 'rkmpp-sources'
+    for port in ('ffmpeg', 'rockchip-mpp'):
+        shutil.copyfile(vcpkg_share / port / 'copyright', notices / f'copyright.{port}')
+        overlay = Path('res/vcpkg') / port
+        (sources / overlay.parent).mkdir(parents=True, exist_ok=True)
+        shutil.copytree(repo / overlay, sources / overlay)
+    for relative in ('Cargo.toml', 'Cargo.lock', 'vcpkg.json', 'libs/scrap/Cargo.toml',
+                     'docs/owned-dependencies.md', 'docs/rkmpp-ubuntu-arm64.md'):
+        destination = sources / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / relative, destination)
+
+
 def build_flutter_deb(version, features):
+    rkmpp = 'rkmpp' in features.split(',')
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
     os.chdir('flutter')
-    system2('flutter build linux --release')
+    if rkmpp:
+        system2('flutter-elinux build linux --release')
+    else:
+        system2('flutter build linux --release')
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
     system2('mkdir -p tmpdeb/usr/share/tcdesk/files/systemd/')
@@ -692,6 +719,9 @@ def build_flutter_deb(version, features):
         assert_staged_binary_is_drm()
         stage_libdrmtap_into_deb(build_libdrmtap_so())
 
+    if rkmpp:
+        stage_rkmpp_metadata()
+
     system2('mkdir -p tmpdeb/DEBIAN')
     generate_control_file(version)
     system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
@@ -700,7 +730,8 @@ def build_flutter_deb(version, features):
 
     system2('/bin/rm -rf tmpdeb/')
     system2('/bin/rm -rf ../res/DEBIAN/control')
-    os.rename('tcdesk.deb', '../tcdesk-%s.deb' % version)
+    artifact = f'tcdesk-{version}-arm64-rkmpp.deb' if rkmpp else f'tcdesk-{version}.deb'
+    os.rename('tcdesk.deb', f'../{artifact}')
     os.chdir("..")
 
 
@@ -892,10 +923,51 @@ def build_flutter_windows(version, features, skip_portable_pack):
         f'output location: {os.path.abspath(os.curdir)}/tcdesk-{version}-install.exe')
 
 
+def build_rkmpp_from_snapshot():
+    repo = Path(REPO_ROOT)
+    build_root = Path(os.environ.get('TCDESK_RKMPP_BUILD_DIR', repo / 'target/rkmpp')).resolve()
+    build_root.mkdir(parents=True, exist_ok=True)
+    tracked = subprocess.check_output(
+        ['git', 'ls-files', '--recurse-submodules', '--cached', '-z'], cwd=str(repo))
+    paths = {os.fsdecode(path) for path in tracked.split(b'\0') if path}
+    paths.update(('src/bridge_generated.rs', 'src/bridge_generated.io.rs',
+                  'flutter/lib/generated_bridge.dart', 'flutter/lib/generated_bridge.freezed.dart'))
+
+    with tempfile.TemporaryDirectory(prefix='source-', dir=str(build_root)) as directory:
+        snapshot = Path(directory)
+        for relative in sorted(paths):
+            source = repo / relative
+            if not source.is_file() and not source.is_symlink():
+                continue
+            destination = snapshot / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination, follow_symlinks=False)
+
+        env = os.environ.copy()
+        env['TCDESK_RKMPP_BUILD_SOURCE'] = str(snapshot)
+        env['CARGO_TARGET_DIR'] = str(snapshot / 'target')
+        env['XDG_CONFIG_HOME'] = str(snapshot / '.config')
+        for key in ('VCPKG_ROOT', 'DRMTAP_PREBUILT_DIR'):
+            if key in env:
+                env[key] = str(Path(env[key]).resolve())
+        subprocess.run([sys.executable, 'build.py', *sys.argv[1:]],
+                       cwd=directory, env=env, check=True)
+
+        packages = list(snapshot.glob('tcdesk-*-arm64-rkmpp.deb'))
+        if len(packages) != 1:
+            raise RuntimeError('Expected one ARM64 RKMPP Debian package from the isolated build')
+        package = packages[0]
+        shutil.move(str(package), str(repo / package.name))
+
+
 def main():
-    global skip_cargo
+    global skip_cargo, flutter_build_dir, flutter_build_dir_2
     parser = make_parser()
     args = parser.parse_args()
+
+    if args.rkmpp and (platform.system() != 'Linux' or platform.machine() != 'aarch64'
+                       or not args.flutter or args.skip_cargo or args.package):
+        parser.error('--rkmpp requires a native Linux ARM64 Flutter build')
 
     # Before anything with a side effect: this is a query, and a caller uses it to build the very
     # binary it will then package. `get_features` stays the single definition of what a flag
@@ -910,7 +982,16 @@ def main():
         print(feats)
         return
 
-    if os.path.exists(exe_path):
+    if args.rkmpp and os.environ.get('TCDESK_RKMPP_BUILD_SOURCE') != REPO_ROOT:
+        build_rkmpp_from_snapshot()
+        return
+
+    if args.rkmpp:
+        flutter_build_dir = 'build/linux/arm64/release/bundle/'
+        flutter_build_dir_2 = f'flutter/{flutter_build_dir}'
+        os.environ['DEB_ARCH'] = 'arm64'
+
+    if not args.rkmpp and os.path.exists(exe_path):
         os.unlink(exe_path)
     if os.path.isfile('/usr/bin/pacman'):
         system2('git checkout src/ui/common.tis')

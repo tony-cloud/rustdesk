@@ -7,7 +7,8 @@ vcpkg_from_github(
 
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
-    OPTIONS -DBUILD_TEST=OFF
+    # MPP's VP9 tables collide with the libvpx symbols used for software video.
+    OPTIONS -DBUILD_TEST=OFF -DENABLE_VP9D=OFF
 )
 vcpkg_cmake_install()
 

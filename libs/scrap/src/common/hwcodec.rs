@@ -25,6 +25,9 @@ use hwcodec::{
     },
 };
 
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+pub use hwcodec::ffmpeg_ram::rkmpp::is_codec as is_rkmpp_codec;
+
 #[cfg(all(test, windows, feature = "vram"))]
 mod tests;
 
@@ -33,6 +36,38 @@ pub const DEFAULT_FPS: i32 = 30;
 const DEFAULT_GOP: i32 = i32::MAX;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
+
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+#[derive(Debug)]
+pub enum RkmppEncodeError {
+    Pending(CodecFormat),
+    Failed(CodecFormat),
+}
+
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+impl std::fmt::Display for RkmppEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pending(_) => "RKMPP encoder has no packet yet",
+            Self::Failed(_) => "RKMPP encoder failed",
+        })
+    }
+}
+
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+impl std::error::Error for RkmppEncodeError {}
+
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+pub fn rkmpp_codec_format(name: &str) -> Option<CodecFormat> {
+    if !is_rkmpp_codec(name) {
+        return None;
+    }
+    if name.starts_with("h264") {
+        Some(CodecFormat::H264)
+    } else {
+        Some(CodecFormat::H265)
+    }
+}
 
 crate::generate_call_macro!(call_yuv, false);
 
@@ -114,10 +149,16 @@ impl EncoderApi for HwRamEncoder {
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        for frame in self
-            .encode(input.yuv()?, ms)
-            .with_context(|| "Failed to encode")?
-        {
+        let encoded = self.encode(input.yuv()?, ms);
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        let rkmpp_format = rkmpp_codec_format(&self.config.name);
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        let encoded = if let Some(format) = rkmpp_format {
+            encoded.context(RkmppEncodeError::Failed(format))
+        } else {
+            encoded
+        };
+        for frame in encoded.with_context(|| "Failed to encode")? {
             frames.push(EncodedVideoFrame {
                 data: Bytes::from(frame.data),
                 pts: frame.pts,
@@ -137,6 +178,10 @@ impl EncoderApi for HwRamEncoder {
             }
             Ok(vf)
         } else {
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            if let Some(format) = rkmpp_format {
+                return Err(RkmppEncodeError::Pending(format).into());
+            }
             Err(anyhow!("no valid frame"))
         }
     }
@@ -194,10 +239,18 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn support_changing_quality(&self) -> bool {
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        if is_rkmpp_codec(&self.config.name) {
+            return false;
+        }
         ["vaapi"].iter().all(|&x| !self.config.name.contains(x))
     }
 
     fn latency_free(&self) -> bool {
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        if is_rkmpp_codec(&self.config.name) {
+            return false;
+        }
         ["mediacodec", "videotoolbox"]
             .iter()
             .all(|&x| !self.config.name.contains(x))
@@ -310,6 +363,8 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) rkmpp_failed: bool,
 }
 
 impl HwRamDecoder {
@@ -360,13 +415,46 @@ impl HwRamDecoder {
             thread_count: codec_thread_num(16) as _,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => Ok(HwRamDecoder {
+                decoder,
+                info,
+                #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                rkmpp_failed: false,
+            }),
             Err(_) => {
+                #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                if is_rkmpp_codec(&info.name) {
+                    log::warn!("Failed to open {}, trying software decode", info.name);
+                    return Self::new_rkmpp_fallback(format);
+                }
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
+
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn new_rkmpp_fallback(format: CodecFormat) -> ResultType<Self> {
+        let codecs = CodecInfo::soft();
+        let info = match format {
+            CodecFormat::H264 => codecs.h264,
+            CodecFormat::H265 => codecs.h265,
+            _ => None,
+        }
+        .with_context(|| format!("No software decoder for {format:?}"))?;
+        let decoder = Decoder::new(DecodeContext {
+            name: info.name.clone(),
+            device_type: info.hwdevice,
+            thread_count: codec_thread_num(16) as _,
+        })
+        .map_err(|_| anyhow!("Failed to create {} software decoder", info.name))?;
+        Ok(Self {
+            decoder,
+            info,
+            rkmpp_failed: true,
+        })
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         match self.decoder.decode(data) {
             Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),

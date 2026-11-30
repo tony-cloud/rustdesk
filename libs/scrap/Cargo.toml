@@ -24,6 +24,7 @@ drm = ["wayland", "base/wayland_probe"]
 mediacodec = ["ndk"]
 linux-pkg-config = ["dep:pkg-config"]
 hwcodec = ["dep:hwcodec"]
+rkmpp = ["hwcodec", "hwcodec/rkmpp"]
 vram = ["hwcodec/vram"]
 
 [dependencies]
@@ -73,7 +74,7 @@ zbus = { version = "3.15", optional = true }
 
 [dependencies.hwcodec]
 git = "https://github.com/tony-cloud/hwcodec"
-rev = "424b1efe6fe39d9eb3f7319fc6682e19069d54c4"
+rev = "fc47b4104bb37de653b4d7134838d3ce7ad67302"
 optional = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]

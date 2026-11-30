@@ -188,6 +188,17 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn subscriber_ids(&self) -> HashSet<i32> {
+        let service = self.0.read().unwrap();
+        service
+            .subscribes
+            .keys()
+            .chain(service.new_subscribes.keys())
+            .copied()
+            .collect()
+    }
+
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
     where
         F: FnMut(ServiceSwap<T>) -> ResultType<()>,

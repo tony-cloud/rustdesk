@@ -133,6 +133,14 @@ pub enum EncodingUpdate {
 impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        if let EncoderCfg::HWRAM(hw) = &config {
+            if let Some(format) = rkmpp_codec_format(&hw.name) {
+                return HwRamEncoder::new(config, i444)
+                    .map(|hw| Encoder { codec: Box::new(hw) })
+                    .map_err(|err| err.context(RkmppEncodeError::Failed(format)));
+            }
+        }
         match config {
             EncoderCfg::VPX(_) => Ok(Encoder {
                 codec: Box::new(VpxEncoder::new(config, i444)?),
@@ -625,6 +633,68 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub fn new_rkmpp_software(format: CodecFormat) -> Decoder {
+        let fallback = match HwRamDecoder::new_rkmpp_fallback(format) {
+            Ok(decoder) => Some(decoder),
+            Err(err) => {
+                log::warn!("Failed to open software decoder ({err:#})");
+                None
+            }
+        };
+        let valid = fallback.is_some();
+        let (h264_ram, h265_ram) = match format {
+            CodecFormat::H264 => (fallback, None),
+            CodecFormat::H265 => (None, fallback),
+            _ => (None, None),
+        };
+        Decoder {
+            vp8: None,
+            vp9: None,
+            av1: None,
+            h264_ram,
+            h265_ram,
+            #[cfg(feature = "vram")]
+            h264_vram: None,
+            #[cfg(feature = "vram")]
+            h265_vram: None,
+            #[cfg(feature = "mediacodec")]
+            h264_media_codec: None,
+            #[cfg(feature = "mediacodec")]
+            h265_media_codec: None,
+            format,
+            valid,
+            i420: Vec::new(),
+        }
+    }
+
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub fn uses_rkmpp(&self) -> bool {
+        self.h264_ram
+            .as_ref()
+            .or(self.h265_ram.as_ref())
+            .is_some_and(|decoder| is_rkmpp_codec(&decoder.info.name))
+    }
+
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub fn rkmpp_failed(&self) -> bool {
+        self.h264_ram
+            .as_ref()
+            .or(self.h265_ram.as_ref())
+            .is_some_and(|decoder| decoder.rkmpp_failed)
+    }
+
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    pub fn fallback_rkmpp(&mut self) -> ResultType<()> {
+        let decoder = HwRamDecoder::new_rkmpp_fallback(self.format)?;
+        match self.format {
+            CodecFormat::H264 => self.h264_ram = Some(decoder),
+            CodecFormat::H265 => self.h265_ram = Some(decoder),
+            _ => bail!("No RKMPP decoder for {:?}", self.format),
+        }
+        Ok(())
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb

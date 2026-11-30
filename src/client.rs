@@ -102,6 +102,8 @@ mod login_method;
 mod audio_playback;
 #[cfg(target_os = "windows")]
 mod audio_playback_recovery;
+#[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+mod rkmpp;
 #[cfg(all(test, not(target_os = "linux")))]
 #[path = "client/tests/audio_state_tests.rs"]
 mod audio_state_tests;
@@ -2662,6 +2664,8 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+    rkmpp_failed: Vec<CodecFormat>,
 }
 
 impl VideoHandler {
@@ -2694,6 +2698,8 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+            rkmpp_failed: Vec::new(),
         }
     }
 
@@ -2711,6 +2717,10 @@ impl VideoHandler {
         }
         match &vf.union {
             Some(frame) => {
+                #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                if self.waiting_for_rkmpp_keyframe(frame) {
+                    return Ok(false);
+                }
                 let res = self.decoder.handle_video_frame(
                     frame,
                     &mut self.rgb,
@@ -2718,6 +2728,10 @@ impl VideoHandler {
                     pixelbuffer,
                     chroma,
                 );
+                #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+                if let Some(result) = self.recover_rkmpp(frame, &res) {
+                    return result;
+                }
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
                 } else {
@@ -2761,7 +2775,22 @@ impl VideoHandler {
         self.rgb.set_align(crate::get_dst_align_rgba());
         let luid = Self::get_adapter_luid();
         let format = format.unwrap_or(self.decoder.format());
-        self.decoder = Decoder::new(format, luid);
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        if self.decoder.rkmpp_failed() && !self.rkmpp_failed.contains(&self.decoder.format()) {
+            self.rkmpp_failed.push(self.decoder.format());
+        }
+        #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.decoder = if self.rkmpp_failed.contains(&format) {
+                Decoder::new_rkmpp_software(format)
+            } else {
+                Decoder::new(format, luid)
+            };
+        }
+        #[cfg(not(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64")))]
+        {
+            self.decoder = Decoder::new(format, luid);
+        }
         self.fail_counter = 0;
         self.first_frame = true;
     }
