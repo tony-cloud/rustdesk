@@ -121,7 +121,7 @@ pub use verified_update::{
     update_to_verified, VerifiedUpdateFile,
 };
 
-pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
+pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "TCDESK_FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
 pub const EXPLORER_EXE: &'static str = "explorer.exe";
 pub const SET_FOREGROUND_WINDOW: &'static str = "SET_FOREGROUND_WINDOW";
 
@@ -626,7 +626,7 @@ fn resolve_expected_active_session_id_for_service(session_id: u32) -> Option<u32
 fn authorize_service_scoped_ipc_connection(
     stream: &ipc::Connection,
     expected_active_session_id: Option<u32>,
-) -> bool {
+) -> Option<bool> {
     let (authorized, peer_pid, peer_session_id, peer_is_system) =
         stream.service_authorization_status_for_session(expected_active_session_id);
     if !authorized {
@@ -638,7 +638,7 @@ fn authorize_service_scoped_ipc_connection(
             peer_is_system,
             None,
         );
-        return false;
+        return None;
     }
     if let Err(err) =
         ipc::ensure_peer_executable_matches_current_by_pid_opt(peer_pid, crate::POSTFIX_SERVICE)
@@ -649,9 +649,9 @@ fn authorize_service_scoped_ipc_connection(
                 peer_pid,
                 err
             );
-        return false;
+        return None;
     }
-    true
+    Some(peer_is_system == Some(true))
 }
 
 extern "system" {
@@ -725,13 +725,17 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                     // session_id after awaiting incoming.next().
                     let expected_active_session_id =
                         resolve_expected_active_session_id_for_service(session_id);
-                    if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id)
-                    {
+                    let Some(peer_is_system) =
+                        authorize_service_scoped_ipc_connection(&stream, expected_active_session_id)
+                    else {
                         continue;
-                    }
+                    };
                     if let Ok(Some(data)) = stream.next_timeout(1000).await {
                         match data {
-                            ipc::Data::Close => {
+                            ipc::Data::Close
+                                if peer_is_system
+                                    || !crate::platform::managed_service::is_enabled() =>
+                            {
                                 log::info!("close received");
                                 break;
                             }
@@ -1250,8 +1254,8 @@ pub fn portable_service_logon_helper_paths() -> Option<(PathBuf, PathBuf)> {
         .home_dir()
         .join("AppData")
         .join("Local")
-        .join("rustdesk-sciter");
-    let dst = dir.join("rustdesk.exe");
+        .join("tcdesk-sciter");
+    let dst = dir.join("TcDesk.exe");
     Some((dir, dst))
 }
 
@@ -1355,13 +1359,13 @@ fn get_valid_subkey() -> String {
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
     }
-    let subkey = get_subkey(IS1, false);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
-    let subkey = get_subkey(IS1, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    if crate::is_rustdesk() {
+        for wow in [false, true] {
+            let subkey = get_subkey(IS1, wow);
+            if !get_reg_of(&subkey, "InstallLocation").is_empty() {
+                return subkey;
+            }
+        }
     }
     let subkey = get_subkey(&app_name, true);
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
@@ -1678,6 +1682,9 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     } else {
         exe = exe.replace(&_path, &path);
     }
+    if crate::get_app_name() == config::DEFAULT_APP_NAME {
+        installer_shell::validate_tcdesk_install_path(&path)?;
+    }
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
@@ -1913,19 +1920,37 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
 /// related command is omitted from the script.
 fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
     let (subkey, path, start_menu, _) = get_install_info();
+    let tcdesk = crate::get_app_name() == config::DEFAULT_APP_NAME;
+    if tcdesk && get_reg_of(&subkey, "InstallLocation").is_empty() {
+        if kill_self {
+            bail!("No registered TcDesk installation was found");
+        }
+        return Ok(String::new());
+    }
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
+        if tcdesk {
+            get_msi_uninstall_subkey(&product_code)?;
+        }
         return Ok(build_msi_uninstall_command(&product_code));
     }
     if installer_state == Some(true) {
         bail!("MSI product code was not found in {subkey}");
+    }
+    if tcdesk {
+        if get_reg_of(&subkey, "DisplayName") != config::DEFAULT_APP_NAME {
+            bail!("The uninstall record in {subkey} does not identify TcDesk");
+        }
+        installer_shell::validate_tcdesk_install_path(&path)?;
     }
 
     let mut uninstall_cert_cmd = "".to_string();
     let mut uninstall_printer_cmd = "".to_string();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
-            uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
+            if crate::is_rustdesk() {
+                uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
+            }
             if uninstall_printer {
                 uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
             }
@@ -2075,8 +2100,8 @@ fn get_public_base_dir() -> PathBuf {
 #[inline]
 pub fn get_custom_client_staging_dir() -> PathBuf {
     get_public_base_dir()
-        .join("RustDesk")
-        .join("RustDeskCustomClientStaging")
+        .join("TcDesk")
+        .join("TcDeskCustomClientStaging")
 }
 
 /// Removes the custom client staging directory.
@@ -4176,9 +4201,9 @@ pub fn try_remove_temp_update_files() {
             let path = entry.path();
             if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
                 // Match downloaded installers, verified copies, and abandoned handoff scripts.
-                if (file_name.starts_with("rustdesk-")
+                if (file_name.starts_with("tcdesk-")
                     && (file_name.ends_with(".msi") || file_name.ends_with(".exe")))
-                    || (file_name.starts_with("rustdesk_install_") && file_name.ends_with(".bat"))
+                    || (file_name.starts_with("tcdesk_install_") && file_name.ends_with(".bat"))
                 {
                     // Skip files modified within the last hour to avoid deleting files being downloaded
                     if let Ok(metadata) = std::fs::metadata(&path) {
@@ -4243,7 +4268,7 @@ pub fn message_box(text: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
-    let caption = "RustDesk Output"
+    let caption = "TcDesk Output"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
@@ -4342,6 +4367,10 @@ impl Drop for WallPaperRemover {
 }
 
 fn get_uninstall_amyuni_idd() -> String {
+    if crate::get_app_name() == config::DEFAULT_APP_NAME {
+        // The signed display driver is shared with other applications on this host.
+        return String::new();
+    }
     match std::env::current_exe() {
         Ok(path) => format!("\"{}\" --uninstall-amyuni-idd", path.to_str().unwrap_or("")),
         Err(e) => {

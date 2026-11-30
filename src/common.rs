@@ -2327,8 +2327,8 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
 }
 
 pub(crate) async fn secure_rendezvous_signaling(conn: &mut Stream, key: &str) -> ResultType<bool> {
-    if use_ws() {
-        return Ok(matches!(conn, Stream::WebSocket(ws) if ws.is_tls_verified()));
+    if let Stream::WebSocket(ws) = conn {
+        return Ok(ws.is_tls_verified());
     }
     Ok(key_exchange(conn, key, true).await? == Some(1))
 }
@@ -2664,7 +2664,7 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn is_custom_client() -> bool {
-    get_app_name() != "RustDesk"
+    get_app_name() != config::DEFAULT_APP_NAME
 }
 
 pub fn verify_login(_raw: &str, _id: &str) -> bool {

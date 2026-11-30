@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=TcDesk
+NoDisplay=true
+MimeType=x-scheme-handler/tcdesk;
+TryExec=tcdesk
+Exec=tcdesk %u
+Icon=tcdesk
+Terminal=false
+Type=Application
+StartupNotify=false
+StartupWMClass=tcdesk

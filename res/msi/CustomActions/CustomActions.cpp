@@ -206,7 +206,7 @@ UINT __stdcall RemoveRuntimeGeneratedFiles(
     }
 
     WcaLog(LOGMSG_STANDARD, "Removing runtime-generated files from install folder: %ls", installFolder);
-    DeleteRuntimeGeneratedFile(installFolder, L"RuntimeBroker_rustdesk.exe");
+    DeleteRuntimeGeneratedFile(installFolder, L"RuntimeBroker_tcdesk.exe");
 
 LExit:
     ReleaseStr(pwzData);
@@ -695,6 +695,10 @@ UINT __stdcall SetPropertyFromConfig(__in MSIHANDLE hInstall)
     DWORD cchConfigKey = sizeof(szConfigKey) / sizeof(szConfigKey[0]);
     wchar_t szPropertyName[500] = { 0 };
     DWORD cchPropertyName = sizeof(szPropertyName) / sizeof(szPropertyName[0]);
+    wchar_t productName[256] = { 0 };
+    DWORD productNameLength = ARRAYSIZE(productName);
+    DWORD managed = 0;
+    DWORD managedSize = sizeof(managed);
     std::wstring configValue;
 
     hr = WcaInitialize(hInstall, "SetPropertyFromConfig");
@@ -705,6 +709,17 @@ UINT __stdcall SetPropertyFromConfig(__in MSIHANDLE hInstall)
 
     MsiGetPropertyW(hInstall, L"ConfigKey", szConfigKey, &cchConfigKey);
     WcaLog(LOGMSG_STANDARD, "Try read configuration, config key : \"%ls\"", szConfigKey);
+
+    if (wcscmp(szConfigKey, L"stop-service") == 0 &&
+        MsiGetPropertyW(hInstall, L"ProductName", productName, &productNameLength) == ERROR_SUCCESS &&
+        wcscmp(productName, L"TcDesk") == 0 &&
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Policies\\TonyCloud\\TcDesk",
+                     L"ManagedService", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr,
+                     &managed, &managedSize) == ERROR_SUCCESS &&
+        managed == 1)
+    {
+        goto LExit;
+    }
 
     MsiGetPropertyW(hInstall, L"PropertyName", szPropertyName, &cchPropertyName);
     WcaLog(LOGMSG_STANDARD, "Try read configuration, property name : \"%ls\"", szPropertyName);

@@ -58,6 +58,7 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(not(all(target_os = "linux", feature = "drm")))]
     crate::load_custom_client();
+    crate::platform::managed_service::initialize();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
         // return None to terminate the process
@@ -227,6 +228,7 @@ pub fn core_main() -> Option<CoreMainAction> {
             crate::platform::try_remove_temp_update_files();
             hbb_common::config::PeerConfig::preload_peers();
         }
+        let no_server = no_server || crate::platform::managed_service::is_enabled();
         std::thread::spawn(move || crate::start_server(false, no_server));
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -316,7 +318,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]
-                hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
+                if crate::is_rustdesk() {
+                    hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
+                }
                 return None;
             } else if args[0] == "--install-idd" {
                 #[cfg(windows)]
@@ -382,14 +386,27 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             return None;
         } else if args[0] == "--install-service" {
+            if crate::platform::managed_service::is_enabled() && !is_root() {
+                println!("Administrative privileges required to start the managed service.");
+                return None;
+            }
             log::info!("start --install-service");
             crate::platform::install_service();
             return None;
         } else if args[0] == "--uninstall-service" {
+            if crate::platform::managed_service::is_enabled() && !is_root() {
+                println!("Administrative privileges required to stop the managed service.");
+                return None;
+            }
             log::info!("start --uninstall-service");
             crate::platform::uninstall_service(false, true);
             return None;
         } else if args[0] == "--service" {
+            #[cfg(target_os = "linux")]
+            if crate::platform::managed_service::is_enabled() && !is_root() {
+                println!("Administrative privileges required to start the managed service.");
+                return None;
+            }
             log::info!("start --service");
             crate::start_os_service();
             return None;
@@ -532,6 +549,10 @@ pub fn core_main() -> Option<CoreMainAction> {
                     let options = crate::ipc::get_options();
                     println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
                 } else if args.len() == 3 {
+                    if args[1] == "stop-service" && crate::platform::managed_service::is_enabled() {
+                        println!("Use the operating system's service controls for the managed service.");
+                        return None;
+                    }
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                     crate::ipc::set_option(&args[1], &args[2]);

@@ -525,22 +525,20 @@ namespace RemotePrinter
             WcaLog(LOGMSG_STANDARD, "Local port added successfully\n");
         }
 
-        if (getInstalledDriverVersion(RD_PRINTER_DRIVER_NAME) > 0)
+        const bool driverInstalled = getInstalledDriverVersion(RD_PRINTER_DRIVER_NAME) > 0;
+        if (driverInstalled)
         {
             deletePrinter(RD_PRINTER_NAME);
-            if (FALSE == uninstallDriver(RD_PRINTER_DRIVER_NAME))
+            if (appName != L"TcDesk" && FALSE == uninstallDriver(RD_PRINTER_DRIVER_NAME))
             {
                 WcaLog(LOGMSG_STANDARD, "Failed to uninstall previous printer driver, error (%d)\n", GetLastError());
             }
         }
 
-        if (FALSE == installDriver(RD_PRINTER_DRIVER_NAME, infFile.c_str()))
+        if ((!driverInstalled || appName != L"TcDesk") &&
+            FALSE == installDriver(RD_PRINTER_DRIVER_NAME, infFile.c_str()))
         {
             WcaLog(LOGMSG_STANDARD, "Driver installation failed, still try to add the printer\n");
-        }
-        else
-        {
-            WcaLog(LOGMSG_STANDARD, "Driver installed successfully\n");
         }
 
         if (FALSE == addPrinter(RD_PRINTER_NAME, RD_PRINTER_DRIVER_NAME, RD_PRINTER_PORT))
@@ -559,8 +557,11 @@ namespace RemotePrinter
 
         deletePrinter(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the printer\n");
-        uninstallDriver(RD_PRINTER_DRIVER_NAME);
-        WcaLog(LOGMSG_STANDARD, "Uninstalled the printer driver\n");
+        if (appName != L"TcDesk")
+        {
+            uninstallDriver(RD_PRINTER_DRIVER_NAME);
+            WcaLog(LOGMSG_STANDARD, "Uninstalled the printer driver\n");
+        }
         checkDeleteLocalPort(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the local port\n");
     }

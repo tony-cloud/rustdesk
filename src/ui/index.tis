@@ -17,6 +17,7 @@ const hide_server_settings = handler.get_builtin_option("hide-server-settings") 
 const hide_proxy_settings = handler.get_builtin_option("hide-proxy-settings") == "Y";
 const hide_websocket_settings = handler.get_builtin_option("hide-websocket-settings") == "Y";
 const hide_stop_service = handler.get_builtin_option("hide-stop-service") == "Y";
+const managed_service = handler.is_managed_service();
 const disable_change_permanent_password = handler.get_builtin_option("disable-change-permanent-password") == "Y";
 const disable_change_id = handler.get_builtin_option("disable-change-id") == "Y";
 
@@ -31,7 +32,7 @@ if (incoming_only) {
 var app;
 var tmp = handler.get_connect_status();
 var connect_status = tmp[0];
-var service_stopped = handler.get_option("stop-service") == "Y";
+var service_stopped = managed_service ? !handler.is_managed_service_running() : handler.get_option("stop-service") == "Y";
 var disable_udp = handler.get_option("disable-udp") == "Y";
 var using_public_server = handler.using_public_server();
 var software_update_url = "";
@@ -73,7 +74,8 @@ class ConnectStatus: Reactor.Component {
             <div .connect-status>
                 <span class={"connect-status-icon connect-status" + (service_stopped ? 0 : connect_status)} />
                 {this.getConnectStatusStr()}
-                {service_stopped ? <span .link #start-service>{translate('Start service')}</span> : ""}
+                {managed_service ? <span>{translate("Managed service")}</span> : ""}
+                {!managed_service && service_stopped ? <span .link #start-service>{translate('Start service')}</span> : ""}
             </div>;
     }
 
@@ -535,7 +537,7 @@ class MyIdMenu: Reactor.Component {
                 {!disable_settings && !using_public_server && !outgoing_only && <li #disable-udp class={disable_udp ? "selected" : "line-through"}><span>{svg_checkmark}</span>{translate('Disable UDP')}</li>}
                 {!disable_settings && !using_public_server && <li #allow-insecure-tls-fallback><span>{svg_checkmark}</span>{translate('Allow insecure TLS fallback')}</li>}
                 <div .separator />
-                {(!hide_stop_service || service_stopped) && <li #stop-service class={service_stopped ? "line-through" : "selected"}><span>{svg_checkmark}</span>{translate("Enable service")}</li>}
+                {!managed_service && (!hide_stop_service || service_stopped) && <li #stop-service class={service_stopped ? "line-through" : "selected"}><span>{svg_checkmark}</span>{translate("Enable service")}</li>}
                 {!disable_settings && is_win && handler.is_installed() ? <ShareRdp /> : ""}
                 {!disable_settings && <DirectServer />}
                 {!disable_settings && false && handler.using_public_server() && <li #allow-always-relay><span>{svg_checkmark}</span>{translate('Always connect via relay')}</li>}
@@ -684,7 +686,7 @@ function editDirectAccessPort() {
     var p0 = handler.get_option('direct-access-port');
     var greyStyle = is_opt_fixed ? grey_text_style : "";
     var port = p0 ? <input|text style={greyStyle} name='port' value={p0} disabled={is_opt_fixed ? "true" : "false"} /> :
-                    <input|text style={greyStyle} name='port' novalue={21118} disabled={is_opt_fixed ? "true" : "false"} />;
+                    <input|text style={greyStyle} name='port' novalue={22118} disabled={is_opt_fixed ? "true" : "false"} />;
     var type_str = is_opt_fixed ? "custom-direct-access-port-nook" : "custom-direct-access-port";
     msgbox(type_str, translate('Direct IP Access Settings'), <div .form .set-password>
             <div><span style={"width: 60px;" + greyStyle}>{translate('Port')}:</span>{port}</div>
@@ -710,7 +712,7 @@ class App: Reactor.Component
 
     function render() {
         var is_can_screen_recording = handler.is_can_screen_recording(false);
-        var show_install_daemon = is_win && !disable_installation && !outgoing_only && !service_stopped &&
+        var show_install_daemon = is_win && !managed_service && !disable_installation && !outgoing_only && !service_stopped &&
             handler.is_installed() && !handler.is_installed_daemon(false);
         return
             <div .app>
@@ -734,7 +736,7 @@ class App: Reactor.Component
                     {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
-                    {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
+                    {!managed_service && (is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
                     {system_error ? <SystemError /> : ""}
                     {!system_error && handler.is_login_wayland() && !handler.current_is_wayland() ? <FixWayland /> : ""}
                     {!system_error && handler.current_is_wayland() ? <ModifyDefaultLogin /> : ""}
@@ -1394,7 +1396,7 @@ function showSettings() {
 function checkConnectStatus() {
     handler.check_mouse_time(); // trigger connection status updater
     self.timer(1s, function() {
-        var tmp = handler.get_option("stop-service") == "Y";
+        var tmp = managed_service ? !handler.is_managed_service_running() : handler.get_option("stop-service") == "Y";
         if (tmp != service_stopped) {
             service_stopped = tmp;
             app.update();

@@ -34,6 +34,8 @@ class OnlineStatusWidget extends StatefulWidget {
 /// State for the connection page.
 class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcStopped = Get.find<RxBool>(tag: 'stop-service');
+  final _managedService =
+      bind.mainGetCommonSync(key: 'is-managed-service') == 'true';
   final _svcIsUsingPublicServer = true.obs;
   Timer? _updateTimer;
 
@@ -67,7 +69,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   Widget build(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     startServiceWidget() => Offstage(
-          offstage: !_svcStopped.value,
+          offstage: _managedService || !_svcStopped.value,
           child: InkWell(
                   onTap: () async {
                     await start_service(true);

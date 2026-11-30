@@ -48,7 +48,7 @@ def make_parser():
         "-d",
         "--dist-dir",
         type=str,
-        default="../../rustdesk",
+        default="../../tcdesk",
         help="The dist directory to install.",
     )
     parser.add_argument(
@@ -81,7 +81,7 @@ def make_parser():
         help='Connection type, e.g. "incoming", "outgoing". Default is empty, means incoming-outgoing',
     )
     parser.add_argument(
-        "--app-name", type=str, default="RustDesk", help="The app name."
+        "--app-name", type=str, default="TcDesk", help="The app name."
     )
     parser.add_argument(
         "-v", "--version", type=str, default="", help="The app version."
@@ -93,7 +93,7 @@ def make_parser():
         "-m",
         "--manufacturer",
         type=str,
-        default="Purslane Tech Pte. Ltd.",
+        default="TonyCloud",
         help="The app manufacturer.",
     )
     return parser
@@ -126,6 +126,10 @@ def normalize_relative(relative_path):
     while path.startswith("./"):
         path = path[2:]
     return path.lower()
+
+
+def product_upgrade_code(app_name):
+    return uuid.uuid5(uuid.NAMESPACE_OID, app_name + ".exe")
 
 
 def is_per_customer(relative_path):
@@ -184,8 +188,13 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
             # Don't generate Component Id and File Id like 'Component_{idx}' and 'File_{idx}'
             # because it will cause error
             # "Error WIX0130	The primary key 'xxxx' is duplicated in table 'Directory'"
+            component_guid = (
+                uuid.uuid5(product_upgrade_code(app_name), normalize_relative(relative))
+                if app_name == "TcDesk"
+                else uuid.uuid4()
+            )
             to_insert_lines = f"""
-{indent}<Component Guid="{uuid.uuid4()}" {dir_attr}{condition_attr}>
+{indent}<Component Guid="{component_guid}" {dir_attr}{condition_attr}>
 {indent}{g_indent_unit}<File Source="{file_path.as_posix()}" KeyPath="yes" Checksum="yes"{disk_attr} />
 {indent}</Component>
 """
@@ -243,7 +252,7 @@ def put_app_exe_on_media2():
 
 def gen_pre_vars(args, dist_dir):
     def func(lines, index_start):
-        upgrade_code = uuid.uuid5(uuid.NAMESPACE_OID, app_name + ".exe")
+        upgrade_code = product_upgrade_code(args.app_name)
 
         indent = g_indent_unit * 1
         to_insert_lines = [
@@ -276,7 +285,8 @@ def replace_app_name_in_langs(app_name):
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
         for i, line in enumerate(lines):
-            lines[i] = line.replace("RustDesk", app_name)
+            if "Value=" in line:
+                lines[i] = line.replace("RustDesk", app_name)
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
 
@@ -498,7 +508,7 @@ def init_global_vars(dist_dir, app_name, args):
 
 
 def update_license_file(app_name):
-    if app_name == "RustDesk":
+    if app_name in ("RustDesk", "TcDesk"):
         return
     license_file = Path(sys.argv[0]).parent.joinpath("Package/License.rtf")
     with open(license_file, "r", encoding="utf-8") as f:
@@ -510,7 +520,7 @@ def update_license_file(app_name):
         f.write(license_content)
 
 
-def replace_component_guids_in_wxs():
+def replace_component_guids_in_wxs(app_name):
     langs_dir = Path(sys.argv[0]).parent.joinpath("Package")
     for file_path in langs_dir.glob("**/*.wxs"):
         with open(file_path, "r", encoding="utf-8") as f:
@@ -518,9 +528,14 @@ def replace_component_guids_in_wxs():
 
         # <Component Id="Product.Registry.DefaultIcon" Guid="6DBF2690-0955-4C6A-940F-634DDA503F49">
         for i, line in enumerate(lines):
-            match = re.search(r'Component.+Guid="([^"]+)"', line)
+            match = re.search(r'<Component Id="([^"]+)".*Guid="[^"]+"', line)
             if match:
-                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{uuid.uuid4()}"', line)
+                component_guid = (
+                    uuid.uuid5(product_upgrade_code(app_name), match.group(1))
+                    if app_name == "TcDesk"
+                    else uuid.uuid4()
+                )
+                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{component_guid}"', line)
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -545,7 +560,7 @@ if __name__ == "__main__":
         sys.exit(-1)
 
     if app_name != "RustDesk":
-        replace_component_guids_in_wxs()
+        replace_component_guids_in_wxs(app_name)
 
     if not gen_upgrade_info():
         sys.exit(-1)

@@ -1,4 +1,4 @@
-name: Build the flutter version of the RustDesk
+name: Build TcDesk clients
 
 on:
   workflow_call:
@@ -91,7 +91,7 @@ jobs:
       - name: Generate SBOM
         run: |
           syft dir:. \
-            -o cyclonedx-json=rustdesk.sbom.json
+            -o cyclonedx-json=tcdesk.sbom.json
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -100,7 +100,7 @@ jobs:
           name: release-sbom
           if-no-files-found: error
           path: |
-            rustdesk.sbom.json
+            tcdesk.sbom.json
 
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
@@ -237,7 +237,6 @@ jobs:
           flutter doctor -v
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/tony-cloud/engine/releases/download/rustdesk-flutter-3.24.5-windows-x64-archive/windows-x64-release.zip -OutFile windows-x64-release.zip
-          # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
           mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
@@ -408,19 +407,19 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
+          name: tcdesk-unsigned-windows-${{ matrix.job.arch }}
           path: rustdesk
 
       - name: Verify Windows Flutter version
         if: env.UPLOAD_ARTIFACT == 'true'
         shell: powershell
         run: |
-          $reportedVersion = (& ".\rustdesk\rustdesk.exe" --version | Out-String).Trim()
+          $reportedVersion = (& ".\rustdesk\TcDesk.exe" --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) {
-            throw "rustdesk --version exited with $LASTEXITCODE"
+            throw "TcDesk --version exited with $LASTEXITCODE"
           }
           if ($reportedVersion -cne $env:VERSION) {
-            throw "RustDesk reports version '$reportedVersion', expected '$env:VERSION'"
+            throw "TcDesk reports version '$reportedVersion', expected '$env:VERSION'"
           }
 
       - name: Build self-extracted executable
@@ -430,10 +429,10 @@ jobs:
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/TcDesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
@@ -451,28 +450,27 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           pushd ./res/msi
-          python preprocess.py --arp -d ../../rustdesk
+          python preprocess.py --arp --app-name TcDesk -d ../../rustdesk
           nuget restore msi.sln
           $msiPlatform = if ('${{ matrix.job.arch }}' -eq 'aarch64') { 'ARM64' } else { 'x64' }
           msbuild msi.sln -p:Configuration=Release -p:Platform=$msiPlatform /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
-          sha256sum ../../SignOutput/rustdesk-*.msi
+          mv $msi.FullName ../../SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+          sha256sum ../../SignOutput/tcdesk-*.msi
+
+      - name: Test Windows MSI coexistence
+        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
+        shell: powershell
+        timeout-minutes: 20
+        run: ./.github/scripts/test-windows-msi-coexistence.ps1 -TcDeskMsi "./SignOutput/tcdesk-${{ env.VERSION }}-x86_64.msi"
 
       - name: Build pre-built MSI template
         # Two things this works around: preprocess.py rewrites res/msi in place, so the
         # tree is reset around this second variant; and it locates the app as
         # <app-name>.exe inside the dist, so the dist copy is renamed to match.
         #
-        # The placeholder is chosen to keep this template as close to the shipped msi as
-        # possible: eight characters like "RustDesk", and a valid 8.3 name, so WiX
-        # derives no short name for it. A longer placeholder would get one, and a patch
-        # cannot rewrite a truncated placeholder, leaving short names pointing at it.
-        #
-        # It still has to be unique, which is why "RustDesk" itself cannot be used:
-        # it also names payload that must never be renamed, such as librustdesk.dll
-        # and drivers\RustDeskPrinterDriver.
-        #
+        # RDAPPNAM fits the 8.3 limit, so WiX won't derive a truncated name that the
+        # template patch cannot replace. Keep it distinct from names in the payload.
         #
         # Building the arm64 template on the native arm64 runner makes the ARM
         # package available: the build agents are x64 and cannot run
@@ -481,7 +479,7 @@ jobs:
         run: |
           git checkout -- res/msi
           cp -r ./rustdesk ./rustdesk-msi-template
-          mv ./rustdesk-msi-template/rustdesk.exe ./rustdesk-msi-template/RDAPPNAM.exe
+          mv ./rustdesk-msi-template/TcDesk.exe ./rustdesk-msi-template/RDAPPNAM.exe
           Set-Content -Path ./rustdesk-msi-template/custom.txt -Value 'placeholder' -NoNewline
           $assets = './rustdesk-msi-template/data/flutter_assets/assets'
           New-Item -ItemType Directory -Force -Path $assets | Out-Null
@@ -496,7 +494,7 @@ jobs:
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
           popd
           mkdir ./msi-template
-          mv $msi.FullName ./msi-template/rustdesk-template-${{ matrix.job.arch }}.msi
+          mv $msi.FullName ./msi-template/tcdesk-template-${{ matrix.job.arch }}.msi
           git checkout -- res/msi
           rm -r -fo ./rustdesk-msi-template
 
@@ -504,7 +502,7 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-unsigned-msi-template-${{ matrix.job.arch }}
+          name: tcdesk-unsigned-msi-template-${{ matrix.job.arch }}
           path: ./msi-template
 
       - name: Upload release assets
@@ -514,8 +512,8 @@ jobs:
           name: release-windows-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
-            SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+            SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+            SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
 
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
@@ -623,7 +621,7 @@ jobs:
           cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
           cargo build --locked --features inline,vram,hwcodec --release --bins
           mkdir -p ./Release
-          mv ./target/release/rustdesk.exe ./Release/rustdesk.exe
+          mv ./target/release/rustdesk.exe ./Release/TcDesk.exe
           curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.win/x32/sciter.dll
           echo "285f3e6a051a7c61845cd7e4d2120781b6bdf411239f70a85c65b38a52d38f28  ./Release/sciter.dll" | sha256sum -c -
           echo "output_folder=./Release" >> $GITHUB_OUTPUT
@@ -656,19 +654,19 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
+          name: tcdesk-unsigned-windows-${{ matrix.job.arch }}
           path: Release
 
       - name: Verify Windows Sciter version
         if: env.UPLOAD_ARTIFACT == 'true'
         shell: powershell
         run: |
-          $reportedVersion = (& ".\Release\rustdesk.exe" --version | Out-String).Trim()
+          $reportedVersion = (& ".\Release\TcDesk.exe" --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) {
-            throw "rustdesk --version exited with $LASTEXITCODE"
+            throw "TcDesk --version exited with $LASTEXITCODE"
           }
           if ($reportedVersion -cne $env:VERSION) {
-            throw "RustDesk reports version '$reportedVersion', expected '$env:VERSION'"
+            throw "TcDesk reports version '$reportedVersion', expected '$env:VERSION'"
           }
 
       - name: Build self-extracted executable
@@ -677,10 +675,10 @@ jobs:
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../Release/ -o . -e ../../Release/rustdesk.exe
+          python3 ./generate.py -f ../../Release/ -o . -e ../../Release/TcDesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -689,7 +687,7 @@ jobs:
           name: release-windows-sciter-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
+            SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
 
   build-rustdesk-ios:
     if: ${{ inputs.upload-artifact }}
@@ -797,6 +795,7 @@ jobs:
           # flutter build ipa --release --obfuscate --split-debug-info=./split-debug-info --no-codesign
           # for easy debugging
           flutter build ios --release --no-codesign
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' build/ios/iphoneos/Runner.app/Info.plist)" = org.tonycloud.tcdesk
 
       - name: Generate rustdesk ipa
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -804,12 +803,12 @@ jobs:
           (cd flutter/build/ios/iphoneos && \
           mkdir Payload && \
           mv Runner.app/ Payload && \
-          zip -qq -r -9 rustdesk.ipa Payload)
+          zip -qq -r -9 tcdesk.ipa Payload)
 
       - name: Generate rustdesk ipa
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          mv flutter/build/ios/iphoneos/rustdesk.ipa rustdesk-${{ env.VERSION }}-aarch64-unsigned.ipa
+          mv flutter/build/ios/iphoneos/tcdesk.ipa tcdesk-${{ env.VERSION }}-aarch64-unsigned.ipa
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -818,7 +817,7 @@ jobs:
           name: release-ios
           if-no-files-found: error
           path: |
-            rustdesk-${{ env.VERSION }}-aarch64-unsigned.ipa
+            tcdesk-${{ env.VERSION }}-aarch64-unsigned.ipa
 
   build-for-macOS:
     name: ${{ matrix.job.target }}
@@ -1038,6 +1037,7 @@ jobs:
             echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           fi
           ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' flutter/build/macos/Build/Products/Release/TcDesk.app/Contents/Info.plist)" = org.tonycloud.tcdesk
 
       - name: Run the Rust tests
         if: ${{ !inputs.upload-artifact && matrix.job.arch == 'aarch64' }}
@@ -1055,14 +1055,14 @@ jobs:
           CREATE_DMG="$(command -v create-dmg)"
           CREATE_DMG="$(readlink -f "$CREATE_DMG")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
-          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          create-dmg --icon "TcDesk.app" 200 190 --hide-extension "TcDesk.app" --window-size 800 400 --app-drop-link 600 185 tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/TcDesk.app
 
       - name: Upload unsigned macOS app
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-unsigned-macos-${{ matrix.job.arch }}
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg # can not upload the directory directly or tar.gz, which destroy the link structure, causing the codesign failed
+          name: tcdesk-unsigned-macos-${{ matrix.job.arch }}
+          path: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg # can not upload the directory directly or tar.gz, which destroy the link structure, causing the codesign failed
 
       - name: Codesign app and create signed dmg
         if: env.MACOS_P12_BASE64 != null && env.UPLOAD_ARTIFACT == 'true'
@@ -1078,13 +1078,13 @@ jobs:
           rm -rf *.dmg || true
           # the identity secret carries its own shell quoting, so expand it inline like the dmg codesign below
           bash ./.github/scripts/sign-macos-app.sh \
-            ./flutter/build/macos/Build/Products/Release/RustDesk.app \
+            ./flutter/build/macos/Build/Products/Release/TcDesk.app \
             ${{ secrets.MACOS_CODESIGN_IDENTITY }} \
             ./flutter/macos/Runner/Release.entitlements
-          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
-          codesign --force --options runtime -s ${{ secrets.MACOS_CODESIGN_IDENTITY }} --deep --strict rustdesk-${{ env.VERSION }}.dmg -vvv
-          # notarize the rustdesk-${{ env.VERSION }}.dmg
-          rcodesign notary-submit --api-key-path ${{ github.workspace }}/rustdesk.json  --staple rustdesk-${{ env.VERSION }}.dmg
+          create-dmg --icon "TcDesk.app" 200 190 --hide-extension "TcDesk.app" --window-size 800 400 --app-drop-link 600 185 tcdesk-${{ env.VERSION }}.dmg ./flutter/build/macos/Build/Products/Release/TcDesk.app
+          codesign --force --options runtime -s ${{ secrets.MACOS_CODESIGN_IDENTITY }} --deep --strict tcdesk-${{ env.VERSION }}.dmg -vvv
+          # notarize the tcdesk-${{ env.VERSION }}.dmg
+          rcodesign notary-submit --api-key-path ${{ github.workspace }}/rustdesk.json  --staple tcdesk-${{ env.VERSION }}.dmg
 
       - name: Rename rustdesk
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -1093,15 +1093,15 @@ jobs:
           VERSION: ${{ env.VERSION }}
           ARCH: ${{ matrix.job.arch }}
         run: |
-          if [ -f "rustdesk-${VERSION}.dmg" ]; then
-              mv "rustdesk-${VERSION}.dmg" "rustdesk-${VERSION}-${ARCH}.dmg"
+          if [ -f "tcdesk-${VERSION}.dmg" ]; then
+              mv "tcdesk-${VERSION}.dmg" "tcdesk-${VERSION}-${ARCH}.dmg"
           fi
-          test -f "rustdesk-${VERSION}-${ARCH}.dmg"
+          test -f "tcdesk-${VERSION}-${ARCH}.dmg"
 
       - name: Label unsigned DMG
         if: env.MACOS_P12_BASE64 == '' && env.UPLOAD_ARTIFACT == 'true'
         run: |
-          dmg="rustdesk-${VERSION}-${{ matrix.job.arch }}.dmg"
+          dmg="tcdesk-${VERSION}-${{ matrix.job.arch }}.dmg"
           mv "$dmg" "${dmg%.dmg}-unsigned.dmg"
 
       - name: Upload release assets
@@ -1111,7 +1111,7 @@ jobs:
           name: release-macos-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}*.dmg
+            tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}*.dmg
 
   package-unsigned-desktop:
     needs:
@@ -1124,48 +1124,48 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-macos-x86_64
+          name: tcdesk-unsigned-macos-x86_64
           path: ./
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-macos-aarch64
+          name: tcdesk-unsigned-macos-aarch64
           path: ./
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-windows-x86_64
+          name: tcdesk-unsigned-windows-x86_64
           path: ./windows-x86_64/
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-windows-aarch64
+          name: tcdesk-unsigned-windows-aarch64
           path: ./windows-aarch64/
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-windows-x86
+          name: tcdesk-unsigned-windows-x86
           path: ./windows-x86/
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-msi-template-x86_64
+          name: tcdesk-unsigned-msi-template-x86_64
           path: ./msi-template/
 
       - name: Download Artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-unsigned-msi-template-aarch64
+          name: tcdesk-unsigned-msi-template-aarch64
           path: ./msi-template/
 
       - name: Combine unsigned desktop builds
         run: |
-          tar czf "rustdesk-${VERSION}-unsigned.tar.gz" *.dmg windows-x86_64 windows-aarch64 windows-x86 msi-template
+          tar czf "tcdesk-${VERSION}-unsigned.tar.gz" *.dmg windows-x86_64 windows-aarch64 windows-x86 msi-template
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -1174,7 +1174,7 @@ jobs:
           name: release-unsigned-desktop
           if-no-files-found: error
           path: |
-            rustdesk-${{ env.VERSION }}-unsigned.tar.gz
+            tcdesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-rustdesk-android:
     needs: [generate-bridge]
@@ -1418,7 +1418,7 @@ jobs:
               # build flutter
               pushd flutter
               flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
-              mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
+              mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             armv7-linux-androideabi)
               mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
@@ -1427,7 +1427,7 @@ jobs:
               # build flutter
               pushd flutter
               flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi
-              mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
+              mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             x86_64-linux-android)
               mkdir -p ./flutter/android/app/src/main/jniLibs/x86_64
@@ -1436,7 +1436,7 @@ jobs:
               # build flutter
               pushd flutter
               flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi
-              mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
+              mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             i686-linux-android)
               mkdir -p ./flutter/android/app/src/main/jniLibs/x86
@@ -1445,12 +1445,12 @@ jobs:
               # build flutter
               pushd flutter
               flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi
-              mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
+              mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
           esac
           popd
           mkdir -p signed-apk; pushd signed-apk
-          mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk .
+          mv ../tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk .
 
       # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
       - name: Setup sign tool version variable
@@ -1462,7 +1462,7 @@ jobs:
 
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        if: env.ANDROID_SIGNING_KEY != ''
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -1474,6 +1474,12 @@ jobs:
           # env.ANDROID_SIGN_TOOL_VERSION is set by Step "Setup sign tool version variable"
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
+      - name: Verify TcDesk APK identity and signer
+        if: env.ANDROID_SIGNING_KEY != ''
+        env:
+          SIGNED_APK: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: bash .github/scripts/verify-android-apk.sh "$SIGNED_APK"
+
       - name: Upload release assets
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1483,11 +1489,11 @@ jobs:
           path: |
             ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
 
-      - name: Label unsigned APK
+      - name: Label debug-signed APK
         if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
         run: |
-          apk="signed-apk/rustdesk-${VERSION}-${{ matrix.job.arch }}.apk"
-          mv "$apk" "${apk%.apk}-unsigned.apk"
+          apk="signed-apk/tcdesk-${VERSION}-${{ matrix.job.arch }}.apk"
+          mv "$apk" "${apk%.apk}-debug-signed.apk"
 
       - name: Upload release assets
         if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
@@ -1496,7 +1502,7 @@ jobs:
           name: release-android-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-unsigned.apk
+            signed-apk/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-debug-signed.apk
 
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
@@ -1639,7 +1645,7 @@ jobs:
           flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }}
           popd
           mkdir -p signed-apk
-          mv ./flutter/build/app/outputs/flutter-apk/app-${{ env.reltype }}.apk signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
+          mv ./flutter/build/app/outputs/flutter-apk/app-${{ env.reltype }}.apk signed-apk/tcdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
 
       # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
       - name: Setup sign tool version variable
@@ -1651,7 +1657,7 @@ jobs:
 
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        if: env.ANDROID_SIGNING_KEY != ''
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -1663,6 +1669,12 @@ jobs:
           # env.ANDROID_SIGN_TOOL_VERSION is set by Step "Setup sign tool version variable"
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
+      - name: Verify TcDesk APK identity and signer
+        if: env.ANDROID_SIGNING_KEY != ''
+        env:
+          SIGNED_APK: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: bash .github/scripts/verify-android-apk.sh "$SIGNED_APK"
+
       - name: Upload release assets
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1672,11 +1684,11 @@ jobs:
           path: |
             ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
 
-      - name: Label unsigned APK
+      - name: Label debug-signed APK
         if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
         run: |
-          apk="signed-apk/rustdesk-${VERSION}-universal.apk"
-          mv "$apk" "${apk%.apk}-unsigned.apk"
+          apk="signed-apk/tcdesk-${VERSION}-universal.apk"
+          mv "$apk" "${apk%.apk}-debug-signed.apk"
 
       - name: Upload release assets
         if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
@@ -1685,7 +1697,7 @@ jobs:
           name: release-android-universal
           if-no-files-found: error
           path: |
-            signed-apk/rustdesk-${{ env.VERSION }}-universal-unsigned.apk
+            signed-apk/tcdesk-${{ env.VERSION }}-universal-debug-signed.apk
 
   build-rustdesk-linux:
     needs: [generate-bridge]
@@ -2024,7 +2036,7 @@ jobs:
               flutter test --no-pub --timeout 60s || exit 1
               popd
             fi
-            for name in rustdesk*??.deb; do
+            for name in tcdesk*??.deb; do
               mv "$name" "${name%%.deb}-${{ matrix.job.arch }}.deb"
             done
 
@@ -2034,8 +2046,8 @@ jobs:
             # glibc 2.27 (the x86_64 Flutter engine needs 2.18), so on x86_64 any 2.28+ requirement
             # can only have come from libdrmtap; the aarch64 flutter-elinux engine is not measured.
             check_rpm_drm() {
-              if ! rpm -qlp "$1" | grep -qx /usr/lib/rustdesk/libdrmtap.so.0; then
-                echo "::error::$1 has no /usr/lib/rustdesk/libdrmtap.so.0"
+              if ! rpm -qlp "$1" | grep -qx /usr/lib/tcdesk/libdrmtap.so.0; then
+                echo "::error::$1 has no /usr/lib/tcdesk/libdrmtap.so.0"
                 exit 1
               fi
               if [[ "${{ matrix.job.arch }}" == "x86_64" ]] && rpm -qpR "$1" | grep -E 'GLIBC_2\.(2[89]|[3-9][0-9])'; then
@@ -2054,7 +2066,7 @@ jobs:
             esac
             HBB=`pwd` rpmbuild ./res/rpm-flutter.spec -bb
             pushd ~/rpmbuild/RPMS/${{ matrix.job.arch }}
-            for name in rustdesk*??.rpm; do
+            for name in tcdesk*??.rpm; do
                 check_rpm_drm "$name"
                 mv "$name" /workspace/"${name%%.rpm}.rpm"
             done
@@ -2069,7 +2081,7 @@ jobs:
             esac
             HBB=`pwd` rpmbuild ./res/rpm-flutter-suse.spec -bb
             pushd ~/rpmbuild/RPMS/${{ matrix.job.arch }}
-            for name in rustdesk*??.rpm; do
+            for name in tcdesk*??.rpm; do
                 check_rpm_drm "$name"
                 mv "$name" /workspace/"${name%%.rpm}-suse.rpm"
             done
@@ -2083,23 +2095,27 @@ jobs:
           # Resolve by glob, not from env.VERSION: build.py names the deb from Cargo.toml, so a
           # hardcoded name fails with a bare exit 1 the first time those two drift.
           shopt -s nullglob
-          debs=(rustdesk-*-${{ matrix.job.arch }}.deb)
+          debs=(tcdesk-*-${{ matrix.job.arch }}.deb)
           if [ "${#debs[@]}" -ne 1 ]; then
-            echo "::error::expected one rustdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}"
+            echo "::error::expected one tcdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}"
             exit 1
           fi
           deb="${debs[0]}"
+          if [[ "$(dpkg-deb -f "$deb" Package)" != tcdesk ]]; then
+            echo "::error::$deb has the wrong package name"
+            exit 1
+          fi
           contents="$(dpkg -c "$deb")"
-          if [[ ! "$contents" =~ usr/lib/rustdesk/libdrmtap\.so\.0\.[0-9]+\.[0-9]+ ]]; then
+          if [[ ! "$contents" =~ usr/lib/tcdesk/libdrmtap\.so\.0\.[0-9]+\.[0-9]+ ]]; then
             echo "::error::$deb has no versioned libdrmtap.so.0.x.y"
             exit 1
           fi
-          if [[ "$contents" != *"usr/lib/rustdesk/libdrmtap.so.0 ->"* ]]; then
+          if [[ "$contents" != *"usr/lib/tcdesk/libdrmtap.so.0 ->"* ]]; then
             echo "::error::$deb has no libdrmtap.so.0 soname symlink"
             exit 1
           fi
           rm -rf /tmp/deb && dpkg-deb -R "$deb" /tmp/deb
-          if ! grep -qF /usr/lib/rustdesk/libdrmtap.so.0 /tmp/deb/usr/share/rustdesk/lib/librustdesk.so; then
+          if ! grep -qF /usr/lib/tcdesk/libdrmtap.so.0 /tmp/deb/usr/share/tcdesk/lib/librustdesk.so; then
             echo "::error::$deb was not built with the drm feature"
             exit 1
           fi
@@ -2109,8 +2125,8 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: env.UPLOAD_ARTIFACT == 'true' || matrix.job.arch == 'x86_64'
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+          name: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+          path: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
 
       # only x86_64 for arch since we can not find newest arm64 docker image to build
       # old arch image does not make sense for arch since it is "arch" which always update to date
@@ -2137,15 +2153,15 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          pkgs=(res/rustdesk-${{ env.VERSION }}*.zst)
+          pkgs=(res/tcdesk-${{ env.VERSION }}*.zst)
           if [ "${#pkgs[@]}" -eq 0 ]; then
             echo "::error::no archlinux package was built"
             exit 1
           fi
           for pkg in "${pkgs[@]}"; do
             contents="$(tar --zstd -tf "$pkg")"
-            if ! grep -qx 'usr/lib/rustdesk/libdrmtap.so.0' <<<"$contents"; then
-              echo "::error::$pkg has no /usr/lib/rustdesk/libdrmtap.so.0"
+            if ! grep -qx 'usr/lib/tcdesk/libdrmtap.so.0' <<<"$contents"; then
+              echo "::error::$pkg has no /usr/lib/tcdesk/libdrmtap.so.0"
               exit 1
             fi
           done
@@ -2158,8 +2174,8 @@ jobs:
           name: release-linux-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
-            rustdesk-${{ env.VERSION }}-*.${{ matrix.job.arch }}*.rpm
+            tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+            tcdesk-${{ env.VERSION }}-*.${{ matrix.job.arch }}*.rpm
 
       - name: Upload release assets
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
@@ -2168,7 +2184,7 @@ jobs:
           name: release-archlinux
           if-no-files-found: error
           path: |
-            res/rustdesk-${{ env.VERSION }}*.zst
+            res/tcdesk-${{ env.VERSION }}*.zst
 
   build-rustdesk-linux-sciter:
     if: ${{ inputs.upload-artifact }}
@@ -2408,7 +2424,7 @@ jobs:
             cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs 1
             # make debian package
             mkdir -p ./Release
-            mv ./target/release/rustdesk ./Release/rustdesk
+            mv ./target/release/rustdesk ./Release/tcdesk
             wget -O ./Release/libsciter-gtk.so https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.lnx/${{ matrix.job.sciter_arch }}/libsciter-gtk.so
             case ${{ matrix.job.sciter_arch }} in
               x64) SCITER_SHA256=a1682fbf55e004f1862d6ace31b5220121d20906bdbf308d0a9237b451e4db86 ;;
@@ -2421,7 +2437,7 @@ jobs:
       - name: Rename rustdesk
         shell: bash
         run: |
-          for name in rustdesk*??.deb; do
+          for name in tcdesk*??.deb; do
               # use cp to duplicate deb files to fit other packages.
               cp "$name" "${name%%.deb}-${{ matrix.job.arch }}-sciter.deb"
           done
@@ -2432,7 +2448,7 @@ jobs:
         with:
           name: release-linux-sciter-${{ matrix.job.arch }}
           if-no-files-found: error
-          path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+          path: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}
@@ -2454,12 +2470,12 @@ jobs:
       - name: Download Binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+          name: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
           path: .
 
       - name: Rename Binary
         run: |
-          mv rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb appimage/rustdesk.deb
+          mv tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb appimage/tcdesk.deb
 
       - name: Build appimage package
         shell: bash
@@ -2477,6 +2493,7 @@ jobs:
           ./build-apprun.sh ${{ matrix.job.arch }}
           sudo appimage-builder --skip-tests --recipe ./AppImageBuilder-${{ matrix.job.arch }}.yml
           cmp AppDir/AppRun appimage-build/AppRun/v2.0.0/AppRun-Release-${{ matrix.job.arch }}
+          mv "TcDesk-${VERSION}-${{ matrix.job.arch }}.AppImage" "tcdesk-${VERSION}-${{ matrix.job.arch }}.AppImage"
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -2485,7 +2502,7 @@ jobs:
           name: release-appimage-${{ matrix.job.arch }}
           if-no-files-found: error
           path: |
-            appimage/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.AppImage
+            appimage/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.AppImage
 
   build-flatpak:
     name: Build flatpak ${{ matrix.job.target }}${{ matrix.job.suffix }}
@@ -2530,12 +2547,12 @@ jobs:
       - name: Download Binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.job.suffix == '-sciter' && format('release-linux-sciter-{0}', matrix.job.arch) || format('rustdesk-{0}-{1}.deb', env.VERSION, matrix.job.arch) }}
+          name: ${{ matrix.job.suffix == '-sciter' && format('release-linux-sciter-{0}', matrix.job.arch) || format('tcdesk-{0}-{1}.deb', env.VERSION, matrix.job.arch) }}
           path: .
 
       - name: Rename Binary
         run: |
-          mv rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.deb flatpak/rustdesk.deb
+          mv tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.deb flatpak/tcdesk.deb
 
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build rustdesk flatpak package for ${{ matrix.job.arch }}
@@ -2562,8 +2579,8 @@ jobs:
             pushd flatpak
             git clone https://github.com/flathub/shared-modules.git
             git -C shared-modules checkout 34add58f536223b780a3c9f077980cdaa51fc81f || exit 1
-            flatpak-builder --user --install-deps-from=flathub -y --force-clean --repo=repo ./build ./rustdesk.json
-            flatpak build-bundle ./repo rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak com.rustdesk.RustDesk
+            flatpak-builder --user --install-deps-from=flathub -y --force-clean --repo=repo ./build ./tcdesk.json
+            flatpak build-bundle ./repo tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak org.tonycloud.tcdesk
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -2572,4 +2589,4 @@ jobs:
           name: release-flatpak-${{ matrix.job.arch }}${{ matrix.job.suffix }}
           if-no-files-found: error
           path: |
-            flatpak/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak
+            flatpak/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak

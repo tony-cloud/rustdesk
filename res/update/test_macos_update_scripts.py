@@ -17,6 +17,9 @@ DAEMON_SCRIPT = (
 MANUAL_SCRIPT = MACOS_SOURCE.split(
     'const PRIVILEGED_UPDATE_BODY: &str = r#"', 1
 )[1].split('"#;', 1)[0]
+MANAGED_UNINSTALL_SCRIPT = (
+    REPOSITORY_ROOT / "src/platform/privileges_scripts/uninstall_managed.scpt"
+).read_text(encoding="utf-8")
 
 
 def write_bundle_id(app, bundle_id):
@@ -29,6 +32,45 @@ def write_bundle_id(app, bundle_id):
 
 class MacosUpdateScriptTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
+    def test_managed_uninstall_targets_tcdesk_jobs_in_each_login_domain(self):
+        script = MANAGED_UNINSTALL_SCRIPT.replace(
+            'do shell script sh with prompt "Remove the TcDesk service" with administrator privileges',
+            "return sh",
+        )
+        command = subprocess.check_output(
+            ["osascript", "-e", script, "501", "502"], text=True, timeout=10
+        )
+        command = command.replace("/bin/launchctl", "fake_launchctl").replace(
+            "/bin/rm", "fake_rm"
+        )
+        mocks = """
+fake_launchctl() {
+    if [ "$1 $2" = "print user/0" ]; then
+        echo '  asid = 123'
+    elif [ "$1" = bootout ]; then
+        printf '%s\n' "$2"
+    fi
+}
+fake_rm() { printf '%s\n' "$@"; }
+"""
+        jobs = subprocess.check_output(
+            ["/bin/sh", "-c", mocks + command], text=True, timeout=10
+        ).splitlines()
+        self.assertEqual(jobs, [
+            "system/org.tonycloud.TcDesk_service",
+            "gui/501/org.tonycloud.TcDesk_server",
+            "user/501/org.tonycloud.TcDesk_server",
+            "gui/502/org.tonycloud.TcDesk_server",
+            "user/502/org.tonycloud.TcDesk_server",
+            "system/org.tonycloud.TcDesk_server",
+            "user/0/org.tonycloud.TcDesk_server",
+            "login/123/org.tonycloud.TcDesk_server",
+            "-f",
+            "/Library/LaunchDaemons/org.tonycloud.TcDesk_service.plist",
+            "/Library/LaunchAgents/org.tonycloud.TcDesk_server.plist",
+        ])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
     def test_daemon_update_rejects_stale_ipc_sockets(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             for check in ("check_service", "check_agent"):
@@ -40,8 +82,8 @@ class MacosUpdateScriptTests(unittest.TestCase):
                     listener.listen(1)
                     script = DAEMON_SCRIPT.split("  set sh to", 1)[0]
                     script += f"  return {check}\nend run\n"
-                    script = script.replace("/tmp/RustDesk-service/ipc_service", path)
-                    script = script.replace("/tmp/RustDesk-$uid/ipc", path)
+                    script = script.replace("/tmp/TcDesk-service/ipc_service", path)
+                    script = script.replace("/tmp/TcDesk-$uid/ipc", path)
                     command = subprocess.check_output(
                         ["osascript", "-e", script, "test", "0", "", ""],
                         text=True,
@@ -75,12 +117,12 @@ class MacosUpdateScriptTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        bundle_id = "com.carriez.rustdesk"
+        bundle_id = "org.tonycloud.tcdesk"
         cases = (
             ("new", None, bundle_id, 0),
             ("installed", bundle_id, bundle_id, 0),
-            ("wrong_candidate", None, "example.other", 1),
-            ("wrong_destination", "example.other", bundle_id, 1),
+            ("wrong_candidate", None, "com.carriez.rustdesk", 1),
+            ("wrong_destination", "com.carriez.rustdesk", bundle_id, 1),
         )
         for name, installed_id, candidate_id, exit_code in cases:
             with self.subTest(case=name):

@@ -5,43 +5,44 @@
 # arg 1:  the new package version
 post_install() {
 	# do something here
-	cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-	cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-	cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
+	cp /usr/share/tcdesk/files/tcdesk.service /etc/systemd/system/tcdesk.service
+	cp /usr/share/tcdesk/files/tcdesk.desktop /usr/share/applications/
+	cp /usr/share/tcdesk/files/tcdesk-link.desktop /usr/share/applications/
 	systemctl daemon-reload
-	systemctl enable rustdesk
-	systemctl start rustdesk
+	systemctl enable tcdesk
+	systemctl start tcdesk
 	update-desktop-database
 }
 
 # arg 1:  the new package version
 # arg 2:  the old package version
 pre_upgrade() {
-    systemctl stop rustdesk || true
+    systemctl stop tcdesk || true
 }
 
 # arg 1:  the new package version
 # arg 2:  the old package version
 post_upgrade() {
-	cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-	cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-	cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
+	cp /usr/share/tcdesk/files/tcdesk.service /etc/systemd/system/tcdesk.service
+	cp /usr/share/tcdesk/files/tcdesk.desktop /usr/share/applications/
+	cp /usr/share/tcdesk/files/tcdesk-link.desktop /usr/share/applications/
 	systemctl daemon-reload
-	systemctl enable rustdesk
-	systemctl start rustdesk
+	if systemctl is-enabled --quiet tcdesk; then
+		systemctl start tcdesk
+	fi
 	update-desktop-database
 }
 
 # arg 1:  the old package version
 pre_remove() {
-	systemctl stop rustdesk || true
-	systemctl disable rustdesk || true
-	rm /etc/systemd/system/rustdesk.service || true
+	systemctl stop tcdesk || true
+	systemctl disable tcdesk || true
+	rm /etc/systemd/system/tcdesk.service || true
 }
 
 # arg 1:  the old package version
 post_remove() {
-	rm /usr/share/applications/rustdesk.desktop || true
-	rm /usr/share/applications/rustdesk-link.desktop || true
+	rm /usr/share/applications/tcdesk.desktop || true
+	rm /usr/share/applications/tcdesk-link.desktop || true
 	update-desktop-database
 }

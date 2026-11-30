@@ -1,4 +1,4 @@
-name: Fork client release
+name: TcDesk release
 
 on:
   workflow_dispatch:
@@ -55,6 +55,20 @@ jobs:
             exit 1
           fi
 
+      - name: Check Android release signing is configured
+        env:
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+          ANDROID_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          ANDROID_KEY_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for secret in ANDROID_SIGNING_KEY ANDROID_ALIAS ANDROID_KEY_STORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!secret}" ]]; then
+              echo "::error::Configure the repository $secret secret for Android release builds."
+              exit 1
+            fi
+          done
+
   build:
     needs: validate
     uses: ./.github/workflows/flutter-build.yml
@@ -98,7 +112,7 @@ jobs:
             fi
           }
 
-          prefix="rustdesk-$VERSION"
+          prefix="tcdesk-$VERSION"
           for arch in x86_64 aarch64; do
             require "$prefix-$arch.exe"
             require "$prefix-$arch.msi"
@@ -110,7 +124,7 @@ jobs:
             require "$prefix-$arch.flatpak"
           done
           for arch in x86_64 aarch64 armv7 universal; do
-            require "$prefix-$arch-*.apk"
+            require "$prefix-$arch-signed.apk"
           done
           require "$prefix-x86-sciter.exe"
           require "$prefix-aarch64-unsigned.ipa"
@@ -119,7 +133,7 @@ jobs:
           require "$prefix-x86_64-sciter.flatpak"
           require "$prefix-*-x86_64.pkg.tar.zst"
           require "$prefix-unsigned.tar.gz"
-          require "rustdesk.sbom.json"
+          require "tcdesk.sbom.json"
 
           LC_ALL=C sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .
@@ -139,12 +153,12 @@ jobs:
           fi
 
           cat > release-notes.md <<EOF
-          Client build from commit $RELEASE_COMMIT.
+          TcDesk build from commit $RELEASE_COMMIT.
 
-          Windows EXE and MSI packages and the iOS IPA are unsigned. macOS DMGs and Android APKs include an unsigned suffix when the corresponding signing credentials were unavailable.
+          Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned. A macOS DMG includes an unsigned suffix when signing credentials were unavailable.
 
           Check SHA256SUMS against the downloaded asset. The desktop and mobile update prompts open this repository's GitHub Releases page.
           EOF
 
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "RustDesk $RELEASE_TAG" --notes-file release-notes.md assets/*
+            --title "TcDesk $RELEASE_TAG" --notes-file release-notes.md assets/*

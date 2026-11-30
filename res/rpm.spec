@@ -1,10 +1,10 @@
-Name:       rustdesk
+Name:       tcdesk
 Version:    1.5.3
 Release:    0
 Summary:    RPM package
 License:    GPL-3.0
 URL:        https://rustdesk.com
-Vendor:     rustdesk <info@rustdesk.com>
+Vendor:     TonyCloud
 Requires:   gtk3 libxcb libXfixes alsa-lib libva2 gstreamer1-plugins-base
 Recommends: libayatana-appindicator-gtk3 libxdo
 
@@ -23,27 +23,27 @@ The best open-source remote desktop client software, written in Rust.
 
 %install
 mkdir -p %{buildroot}/usr/bin/
-mkdir -p %{buildroot}/usr/share/rustdesk/
-mkdir -p %{buildroot}/usr/share/rustdesk/files/
+mkdir -p %{buildroot}/usr/share/tcdesk/
+mkdir -p %{buildroot}/usr/share/tcdesk/files/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps/
-install -m 755 $HBB/target/release/rustdesk %{buildroot}/usr/bin/rustdesk
-install $HBB/libsciter-gtk.so %{buildroot}/usr/share/rustdesk/libsciter-gtk.so
-install $HBB/res/rustdesk.service %{buildroot}/usr/share/rustdesk/files/
-install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/rustdesk.png
-install $HBB/res/scalable.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-install $HBB/res/rustdesk.desktop %{buildroot}/usr/share/rustdesk/files/
-install $HBB/res/rustdesk-link.desktop %{buildroot}/usr/share/rustdesk/files/
+install -m 755 $HBB/target/release/rustdesk %{buildroot}/usr/bin/tcdesk
+install $HBB/libsciter-gtk.so %{buildroot}/usr/share/tcdesk/libsciter-gtk.so
+install $HBB/res/tcdesk.service %{buildroot}/usr/share/tcdesk/files/
+install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/tcdesk.png
+install $HBB/res/scalable.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/tcdesk.svg
+install $HBB/res/tcdesk.desktop %{buildroot}/usr/share/tcdesk/files/
+install $HBB/res/tcdesk-link.desktop %{buildroot}/usr/share/tcdesk/files/
 
 %files
-/usr/bin/rustdesk
-/usr/share/rustdesk/libsciter-gtk.so
-/usr/share/rustdesk/files/rustdesk.service
-/usr/share/icons/hicolor/256x256/apps/rustdesk.png
-/usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-/usr/share/rustdesk/files/rustdesk.desktop
-/usr/share/rustdesk/files/rustdesk-link.desktop
-/usr/share/rustdesk/files/__pycache__/*
+/usr/bin/tcdesk
+/usr/share/tcdesk/libsciter-gtk.so
+/usr/share/tcdesk/files/tcdesk.service
+/usr/share/icons/hicolor/256x256/apps/tcdesk.png
+/usr/share/icons/hicolor/scalable/apps/tcdesk.svg
+/usr/share/tcdesk/files/tcdesk.desktop
+/usr/share/tcdesk/files/tcdesk-link.desktop
+/usr/share/tcdesk/files/__pycache__/*
 
 %changelog
 # let's skip this for now
@@ -56,26 +56,30 @@ case "$1" in
   ;;
   2)
     # for upgrade
-    systemctl stop rustdesk || true
+    systemctl stop tcdesk || true
   ;;
 esac
 
 %post
-cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
+cp /usr/share/tcdesk/files/tcdesk.service /etc/systemd/system/tcdesk.service
+cp /usr/share/tcdesk/files/tcdesk.desktop /usr/share/applications/
+cp /usr/share/tcdesk/files/tcdesk-link.desktop /usr/share/applications/
 systemctl daemon-reload
-systemctl enable rustdesk
-systemctl start rustdesk
+if [ "$1" = 1 ]; then
+    systemctl enable tcdesk
+fi
+if systemctl is-enabled --quiet tcdesk; then
+    systemctl start tcdesk
+fi
 update-desktop-database
 
 %preun
 case "$1" in
   0)
     # for uninstall
-    systemctl stop rustdesk || true
-    systemctl disable rustdesk || true
-    rm /etc/systemd/system/rustdesk.service || true
+    systemctl stop tcdesk || true
+    systemctl disable tcdesk || true
+    rm /etc/systemd/system/tcdesk.service || true
   ;;
   1)
     # for upgrade
@@ -86,8 +90,8 @@ esac
 case "$1" in
   0)
     # for uninstall
-    rm /usr/share/applications/rustdesk.desktop || true
-    rm /usr/share/applications/rustdesk-link.desktop || true
+    rm /usr/share/applications/tcdesk.desktop || true
+    rm /usr/share/applications/tcdesk-link.desktop || true
     update-desktop-database
   ;;
   1)

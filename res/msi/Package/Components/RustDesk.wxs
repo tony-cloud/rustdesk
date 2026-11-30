@@ -22,7 +22,7 @@
 		<CustomAction Id="LaunchAppTray" ExeCommand=" --tray" Return="asyncNoWait" FileRef="App.exe" />
 		<Property Id="TerminateProcesses" Value="AppTest.exe" />
 		<CustomAction Id="TerminateProcesses.SetParam" Return="check" Property="TerminateProcesses" Value="$(var.Product).exe" />
-		<CustomAction Id="TerminateBrokers.SetParam" Return="check" Property="TerminateProcesses" Value="RuntimeBroker_rustdesk.exe" />
+		<CustomAction Id="TerminateBrokers.SetParam" Return="check" Property="TerminateProcesses" Value="RuntimeBroker_tcdesk.exe" />
 		<CustomAction Id="SetPropertyIsServiceRunning.SetParam.AppName" Return="check" Property="AppName" Value="$(var.Product)" />
 		<CustomAction Id="SetPropertyIsServiceRunning.SetParam.PropertyName" Return="check" Property="PropertyName" Value="STOP_SERVICE" />
 		<CustomAction Id="SetPropertyServiceStop.SetParam.ConfigFile" Return="check" Property="ConfigFile" Value="[AppDataFolder]$(var.Product)\config\$(var.Product)2.toml" />
@@ -40,14 +40,14 @@
 		<CustomAction Id="UninstallPrinter.SetParam" Return="check" Property="UninstallPrinter" Value="[ProductName]" />
 		<InstallExecuteSequence>
 
-			<Custom Action="SetPropertyIsServiceRunning" After="InstallInitialize" Condition="Installed" />
-			<Custom Action="SetPropertyIsServiceRunning.SetParam.AppName" Before="SetPropertyIsServiceRunning" Condition="Installed" />
-			<Custom Action="SetPropertyIsServiceRunning.SetParam.PropertyName" Before="SetPropertyIsServiceRunning" Condition="Installed" />
+			<Custom Action="SetPropertyIsServiceRunning" Before="InstallInitialize" Condition="Installed OR (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
+			<Custom Action="SetPropertyIsServiceRunning.SetParam.AppName" Before="SetPropertyIsServiceRunning" Condition="Installed OR (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
+			<Custom Action="SetPropertyIsServiceRunning.SetParam.PropertyName" Before="SetPropertyIsServiceRunning" Condition="Installed OR (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
 
-			<Custom Action="SetPropertyServiceStop" After="InstallInitialize" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.ConfigFile" Before="SetPropertyServiceStop" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.ConfigKey" Before="SetPropertyServiceStop" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.PropertyName" Before="SetPropertyServiceStop" Condition="NOT Installed" />
+			<Custom Action="SetPropertyServiceStop" After="InstallInitialize" Condition="NOT Installed AND NOT (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.ConfigFile" Before="SetPropertyServiceStop" Condition="NOT Installed AND NOT (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.ConfigKey" Before="SetPropertyServiceStop" Condition="NOT Installed AND NOT (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.PropertyName" Before="SetPropertyServiceStop" Condition="NOT Installed AND NOT (WIX_UPGRADE_DETECTED AND &quot;$(var.Product)&quot; = &quot;TcDesk&quot;)" />
 
 			<!-- Do not call CreateStartService if is uninstalling. -->
 			<!-- (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE) means uninstalling. -->
@@ -86,8 +86,9 @@
 
 			<Custom Action="RemoveRuntimeGeneratedFiles" Before="RemoveFiles" Condition="Installed AND (REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)"/>
 			<Custom Action="RemoveRuntimeGeneratedFiles.SetParam" Before="RemoveRuntimeGeneratedFiles" Condition="Installed AND (REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)"/>
-			<Custom Action="TryStopDeleteService" Before="RemoveRuntimeGeneratedFiles.SetParam" />
-			<Custom Action="TryStopDeleteService.SetParam" Before="TryStopDeleteService" />
+			<!-- Preserve a stopped TcDesk service so administrators retain its startup type and can start it after maintenance. -->
+			<Custom Action="TryStopDeleteService" Before="RemoveRuntimeGeneratedFiles.SetParam" Condition="NOT (&quot;$(var.Product)&quot; = &quot;TcDesk&quot; AND STOP_SERVICE=&quot;&apos;Y&apos;&quot; AND (WIX_UPGRADE_DETECTED OR UPGRADINGPRODUCTCODE OR (Installed AND NOT REMOVE)))" />
+			<Custom Action="TryStopDeleteService.SetParam" Before="TryStopDeleteService" Condition="NOT (&quot;$(var.Product)&quot; = &quot;TcDesk&quot; AND STOP_SERVICE=&quot;&apos;Y&apos;&quot; AND (WIX_UPGRADE_DETECTED OR UPGRADINGPRODUCTCODE OR (Installed AND NOT REMOVE)))" />
 
 			<Custom Action="RemoveFirewallRules" Before="RemoveFiles"/>
 			<Custom Action="RemoveFirewallRules.SetParam" Before="RemoveFirewallRules"/>
@@ -99,8 +100,8 @@
 			<Custom Action="TerminateProcesses.SetParam" Before="TerminateProcesses"/>
 			<Custom Action="TerminateBrokers" Before="RemoveRuntimeGeneratedFiles"/>
 			<Custom Action="TerminateBrokers.SetParam" Before="TerminateBrokers"/>
-			<Custom Action="RemoveAmyuniIdd" Before="RemoveRuntimeGeneratedFiles"/>
-			<Custom Action="RemoveAmyuniIdd.SetParam" Before="RemoveAmyuniIdd"/>
+			<Custom Action="RemoveAmyuniIdd" Before="RemoveRuntimeGeneratedFiles" Condition="&quot;$(var.Product)&quot; &lt;&gt; &quot;TcDesk&quot;"/>
+			<Custom Action="RemoveAmyuniIdd.SetParam" Before="RemoveAmyuniIdd" Condition="&quot;$(var.Product)&quot; &lt;&gt; &quot;TcDesk&quot;"/>
 		</InstallExecuteSequence>
 
 		<!-- Shortcuts -->

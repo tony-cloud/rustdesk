@@ -100,6 +100,29 @@ pub(super) fn validate_install_value(value: &str) -> ResultType<()> {
     Ok(())
 }
 
+pub(super) fn validate_tcdesk_install_path(value: &str) -> ResultType<()> {
+    validate_install_value(value)?;
+    let path = Path::new(value);
+    let is_tcdesk_directory = |path: &Path| {
+        path.is_absolute()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(hbb_common::config::DEFAULT_APP_NAME))
+    };
+    if !is_tcdesk_directory(path) {
+        bail!("The installation path must be an absolute path to a TcDesk directory");
+    }
+    match path.canonicalize() {
+        Ok(resolved) if !is_tcdesk_directory(&resolved) => {
+            bail!("The installation path resolves outside the TcDesk directory")
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn get_system_executable(relative_path: &str) -> ResultType<PathBuf> {
     let mut buffer = vec![0u16; Foundation::MAX_PATH as usize];
     let len = unsafe { SystemInformation::GetSystemDirectoryW(Some(&mut buffer)) } as usize;
@@ -267,6 +290,17 @@ pub(super) fn escape_nested_cmd_ampersands(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcdesk_install_path_rejects_official_and_relative_directories() {
+        for path in [r"C:\Program Files\RustDesk", r"C:TcDesk", r"..\TcDesk"] {
+            assert!(validate_tcdesk_install_path(path).is_err(), "{path}");
+        }
+        let path = std::env::temp_dir()
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("TcDesk");
+        assert!(validate_tcdesk_install_path(&path.to_string_lossy()).is_ok());
+    }
 
     #[test]
     fn install_values_enforce_command_safety() {

@@ -64,12 +64,13 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let mut event_loop = EventLoopBuilder::new().build();
 
     let tray_menu = Menu::new();
+    let managed = crate::platform::managed_service::is_enabled();
     let hide_stop_service = crate::ui_interface::get_builtin_option(
         keys::OPTION_HIDE_STOP_SERVICE,
     ) == "Y";
     // The tray icon is only shown when the service is running, so we don't need to check
     // the `stop-service` option here.
-    let quit_i = if !hide_stop_service {
+    let quit_i = if !hide_stop_service && !managed {
         Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
     } else {
         None
@@ -79,6 +80,12 @@ fn make_tray() -> hbb_common::ResultType<()> {
         tray_menu.append_items(&[&open_i, quit_i]).ok();
     } else {
         tray_menu.append_items(&[&open_i]).ok();
+    }
+    if managed {
+        let managed_i = MenuItem::new(translate("Managed service".to_owned()), false, None);
+        if let Err(err) = tray_menu.append(&managed_i) {
+            log::warn!("Failed to show managed service status in the tray: {err}");
+        }
     }
     let tooltip = |count: usize| {
         if count == 0 {

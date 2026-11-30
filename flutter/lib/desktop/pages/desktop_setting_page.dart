@@ -498,6 +498,14 @@ class _GeneralState extends State<_General> {
       return const Offstage();
     }
 
+    if (bind.mainGetCommonSync(key: 'is-managed-service') == 'true') {
+      return Obx(() => _Card(title: 'Managed service', children: [
+            Text(translate(serviceStop.value
+                ? 'Service is not running'
+                : 'Service is running')),
+          ]));
+    }
+
     final hideStopService =
         bind.mainGetBuildinOption(key: kOptionHideStopService) == 'Y';
 
@@ -1523,7 +1531,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                           r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
                     ],
                     decoration: const InputDecoration(
-                      hintText: '21118',
+                      hintText: kDefaultDirectAccessPort,
                       contentPadding:
                           EdgeInsets.symmetric(vertical: 12, horizontal: 12),
                     ),

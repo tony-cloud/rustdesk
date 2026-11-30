@@ -42,7 +42,7 @@ pub fn start(args: &mut [String]) {
     #[cfg(all(target_os = "linux", feature = "inline"))]
     {
         let app_dir = std::env::var("APPDIR").unwrap_or("".to_string());
-        let mut so_path = "/usr/share/rustdesk/libsciter-gtk.so".to_owned();
+        let mut so_path = "/usr/share/tcdesk/libsciter-gtk.so".to_owned();
         for (prefix, dir) in [
             ("", "/usr"),
             ("", "/app"),
@@ -51,7 +51,7 @@ pub fn start(args: &mut [String]) {
         ]
         .iter()
         {
-            let path = format!("{prefix}{dir}/share/rustdesk/libsciter-gtk.so");
+            let path = format!("{prefix}{dir}/share/tcdesk/libsciter-gtk.so");
             if std::path::Path::new(&path).exists() {
                 so_path = path;
                 break;
@@ -682,6 +682,14 @@ impl UI {
         crate::ui_interface::is_option_fixed(&key)
     }
 
+    fn is_managed_service(&self) -> bool {
+        crate::platform::managed_service::is_enabled()
+    }
+
+    fn is_managed_service_running(&self) -> bool {
+        crate::platform::managed_service::is_running()
+    }
+
     fn get_builtin_option(&self, key: String) -> String {
         crate::ui_interface::get_builtin_option(&key)
     }
@@ -795,6 +803,8 @@ impl sciter::EventHandler for UI {
         fn check_hwcodec();
         fn verify_login(String, String);
         fn is_option_fixed(String);
+        fn is_managed_service();
+        fn is_managed_service_running();
         fn get_builtin_option(String);
         fn is_remote_modify_enabled_by_control_permissions();
     }

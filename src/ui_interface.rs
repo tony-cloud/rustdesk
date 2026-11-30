@@ -466,6 +466,10 @@ pub fn set_option(key: String, value: String) {
         return;
     }
     if &key == "stop-service" {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if crate::platform::managed_service::is_enabled() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let is_stop = value == "Y";

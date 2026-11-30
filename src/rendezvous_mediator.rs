@@ -1451,12 +1451,14 @@ impl RendezvousMediator {
     }
 }
 
+pub(crate) const DEFAULT_DIRECT_ACCESS_PORT: i32 = 22118;
+
 fn get_direct_port() -> i32 {
     let mut port = Config::get_option("direct-access-port")
         .parse::<i32>()
         .unwrap_or(0);
     if port <= 0 {
-        port = RENDEZVOUS_PORT + 2;
+        port = DEFAULT_DIRECT_ACCESS_PORT;
     }
     port
 }

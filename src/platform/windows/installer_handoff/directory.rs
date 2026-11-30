@@ -35,7 +35,7 @@ pub(in crate::platform::windows) fn path() -> ResultType<PathBuf> {
     let temporary = windows.join("Temp");
     let parent = temporary_parent(&temporary)?;
     Ok(parent.join(format!(
-        "rustdesk-install-{}",
+        "tcdesk-install-{}",
         uuid::Uuid::new_v4().simple()
     )))
 }

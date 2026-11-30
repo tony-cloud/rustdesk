@@ -2754,7 +2754,14 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
-    if key == "is-printer-installed" {
+    if key == "is-managed-service" || key == "is-managed-service-running" {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return (crate::platform::managed_service::is_enabled()
+            && (key == "is-managed-service" || crate::platform::managed_service::is_running()))
+        .to_string();
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return false.to_string();
+    } else if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
             return match remote_printer::is_rd_printer_installed(&get_app_name()) {
