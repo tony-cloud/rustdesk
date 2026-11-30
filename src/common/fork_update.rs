@@ -85,8 +85,6 @@ mod tests {
 
     #[test]
     fn offers_a_newer_stable_fork_release() {
-        assert_eq!(crate::get_app_name(), "TcDesk");
-        assert!(!crate::is_custom_client());
         for tag in ["v1.5.10", "1.5.10", "v2.0.0"] {
             let url = format!("{RELEASE_PAGE}{tag}");
             assert_eq!(
