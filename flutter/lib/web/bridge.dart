@@ -121,6 +121,8 @@ class CursorShape {
 }
 
 class RustdeskImpl {
+  final _webHttpResults = <String, String>{};
+
   dynamic _setSession(UuidValue sessionId, List<Object?> args) {
     return js.context.callMethod(
       'setByName',
@@ -999,12 +1001,34 @@ class RustdeskImpl {
     required String header,
     dynamic hint,
   }) {
-    throw UnimplementedError("mainHttpRequest");
+    if (hint is! String) {
+      return Future.error(ArgumentError('Missing browser request ID'));
+    }
+    final finished = Completer<void>();
+    js.context.callMethod('setByName', [
+      'account_http',
+      jsonEncode({
+        'url': url,
+        'method': method,
+        'body': body,
+        'header': header,
+        'login': hint.startsWith('login:'),
+        'revision': hint.split(':')[1],
+      }),
+      (String? response, String? error) {
+        if (response == null) {
+          finished.completeError(StateError(error ?? 'The API request failed'));
+        } else {
+          _webHttpResults[hint] = response;
+          finished.complete();
+        }
+      },
+    ]);
+    return finished.future;
   }
 
-  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) {
-    throw UnimplementedError("mainGetHttpStatus");
-  }
+  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) =>
+      Future.value(_webHttpResults.remove(hint));
 
   String mainGetLocalOption({required String key, dynamic hint}) {
     final v = js.context.callMethod('getByName', ['option:local', key]);
@@ -1030,10 +1054,21 @@ class RustdeskImpl {
 
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', [
-          'option:local',
-          jsonEncode({'name': key, 'value': value})
-        ]));
+    void write() {
+      js.context.callMethod('setByName', [
+        'option:local',
+        jsonEncode({
+          'name': key,
+          'value': value,
+          if (hint is String) 'revision': hint,
+        })
+      ]);
+    }
+
+    if (key == 'access_token' || key == 'user_info' || key == 'verifier') {
+      return Future.sync(write);
+    }
+    return Future(write);
   }
 
   // Tell the JS-side matcher (flutter/web/js/src/shortcut_matcher.ts) to
@@ -1358,11 +1393,11 @@ class RustdeskImpl {
   }
 
   Future<void> mainSaveAb({required String json, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['save_ab', json]));
+    return Future.sync(() => js.context.callMethod('setByName', ['save_ab', json, hint]));
   }
 
   Future<void> mainClearAb({dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['clear_ab']));
+    return Future.sync(() => js.context.callMethod('setByName', ['clear_ab']));
   }
 
   Future<String> mainLoadAb({dynamic hint}) {
@@ -1382,12 +1417,12 @@ class RustdeskImpl {
   }
 
   Future<void> mainSaveGroup({required String json, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['save_group', json]));
+    return Future.sync(
+        () => js.context.callMethod('setByName', ['save_group', json, hint]));
   }
 
   Future<void> mainClearGroup({dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['clear_group']));
+    return Future.sync(() => js.context.callMethod('setByName', ['clear_group']));
   }
 
   Future<String> mainLoadGroup({dynamic hint}) {
@@ -1424,7 +1459,7 @@ class RustdeskImpl {
 
   String sessionGetAuditServerSync(
       {required UuidValue sessionId, required String typ, dynamic hint}) {
-    return js.context.callMethod('getByName', ['audit_server', typ]);
+    return js.context.callMethod('getByName', ['audit_server', typ, sessionId.toString()]);
   }
 
   Future<void> sessionSendNote(
@@ -1691,7 +1726,7 @@ class RustdeskImpl {
   }
 
   Future<void> mainAccountAuthCancel({dynamic hint}) {
-    return Future(
+    return Future.sync(
         () => js.context.callMethod('setByName', ['account_auth_cancel']));
   }
 
@@ -1972,6 +2007,9 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    if (key == 'web-account-revision') {
+      return js.context.callMethod('getByName', ['account_scope_revision']);
+    }
     if (key == 'managed-policy-status') {
       return '{"state":"unsupported","scope":"browser-session"}';
     }
@@ -2088,7 +2126,7 @@ class RustdeskImpl {
   }
 
   String sessionGetConnSessionId({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['conn_session_id']);
+    return js.context.callMethod('getByName', ['conn_session_id', '', sessionId.toString()]);
   }
 
   bool willSessionCloseCloseSession(
@@ -2097,7 +2135,7 @@ class RustdeskImpl {
   }
 
   String sessionGetLastAuditNote({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['last_audit_note']);
+    return js.context.callMethod('getByName', ['last_audit_note', '', sessionId.toString()]);
   }
 
   Future<void> sessionSetAuditGuid(
@@ -2107,7 +2145,7 @@ class RustdeskImpl {
   }
 
   String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['audit_guid']);
+    return js.context.callMethod('getByName', ['audit_guid', '', sessionId.toString()]);
   }
 
   bool mainSetCursorPosition({required int x, required int y, dynamic hint}) {

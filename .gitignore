@@ -59,6 +59,7 @@ libsciter.dylib
 !/flutter/web/index.html
 !/flutter/web/flutter_bootstrap.js
 !/flutter/web/manifest.json
+!/flutter/web/network.json
 !/flutter/web/js/
 !/flutter/web/fonts/
 # libdrmtap is cloned at build time by build.py (not a submodule)

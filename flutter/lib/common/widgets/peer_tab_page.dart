@@ -395,8 +395,13 @@ class _PeerTabPageState extends State<PeerTabPage>
         context: context,
         toolTip: translate('Delete'),
         onTap: () {
+          final webAb = isWeb && model.currentTab == PeerTabIndex.ab.index;
+          final current = webAb ? captureAbDialogScope() : null;
+          final chosen = webAb ? List.of(model.selectedPeers) : null;
           onSubmit() async {
-            final peers = model.selectedPeers;
+            if (current?.call() == false ||
+                (webAb && model.currentTab != PeerTabIndex.ab.index)) return;
+            final peers = chosen ?? model.selectedPeers;
             switch (model.currentTab) {
               case 0:
                 for (var p in peers) {
@@ -424,6 +429,7 @@ class _PeerTabPageState extends State<PeerTabPage>
               default:
                 break;
             }
+            if (current?.call() == false) return;
             gFFI.peerTabModel.setMultiSelectionMode(false);
             if (model.currentTab != 3) showToast(translate('Successful'));
           }
@@ -489,10 +495,14 @@ class _PeerTabPageState extends State<PeerTabPage>
               context: context,
               toolTip: translate('Edit Tag'),
               onTap: () {
+                final current = captureAbDialogScope();
+                final chosen = isWeb ? List.of(model.selectedPeers) : null;
                 editAbTagDialog(List.empty(), (selectedTags) async {
-                  final peers = model.selectedPeers;
+                  if (!current()) return;
+                  final peers = chosen ?? model.selectedPeers;
                   await gFFI.abModel.changeTagForPeers(
                       peers.map((p) => p.id).toList(), selectedTags);
+                  if (!current()) return;
                   model.setMultiSelectionMode(false);
                   showToast(translate('Successful'));
                 });

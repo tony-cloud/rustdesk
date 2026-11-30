@@ -146,6 +146,10 @@ class PlatformFFI {
       final uuid = Uuid();
       msgBox(SessionID(uuid.v4()), type, title, text, '', gFFI.dialogManager);
     };
+    final accountStateZone = Zone.current;
+    context['onAccountScopeChanged'] = () {
+      accountStateZone.run(gFFI.userModel.retireWebAccount);
+    };
     context['loginDialog'] = () {
       loginDialog();
     };

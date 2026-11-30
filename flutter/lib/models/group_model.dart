@@ -22,6 +22,7 @@ class GroupModel {
   var initialized = false;
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
+  String? _webPullRevision;
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -36,30 +37,45 @@ class GroupModel {
         loadEvent: LoadEvent.group);
   }
 
-  Future<void> pull({force = true, quiet = false}) async {
-    if (bind.isDisableGroupPanel()) return;
-    if (!gFFI.userModel.isLogin || groupLoading.value) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (!force && initialized) return;
-    if (!quiet) {
-      groupLoading.value = true;
-      groupLoadError.value = "";
-    }
-    try {
-      await _pull();
-      _tryHandlePullError();
-    } catch (e) {
-      print("pull accessibles error: $e");
-    }
-    groupLoading.value = false;
-    initialized = true;
-    platformFFI.tryHandle({'name': LoadEvent.group});
-    if (_statusCode == 401) {
-      gFFI.userModel.reset(resetOther: true);
-    } else {
-      _saveCache();
-    }
-  }
+  Future<void> pull({force = true, quiet = false}) =>
+      http.runWebAccountOperation(() async {
+        if (bind.isDisableGroupPanel() || !http.isCurrentWebAccount()) return;
+        final revision = http.captureWebAccountRevision();
+        final alreadyPulling = revision == null
+            ? groupLoading.value
+            : _webPullRevision == revision;
+        if (!gFFI.userModel.isLogin || alreadyPulling) return;
+        if (gFFI.userModel.networkError.isNotEmpty) return;
+        if (!force && initialized) return;
+        if (revision != null) {
+          _webPullRevision = revision;
+          _statusCode = 200;
+        }
+        if (!quiet) {
+          groupLoading.value = true;
+          groupLoadError.value = "";
+        }
+        try {
+          await _pull();
+          if (http.isCurrentWebAccount()) _tryHandlePullError();
+        } catch (e) {
+          if (http.isCurrentWebAccount()) print("pull accessibles error: $e");
+        } finally {
+          if (revision != null && _webPullRevision == revision) {
+            _webPullRevision = null;
+            groupLoading.value = false;
+          }
+        }
+        if (!http.isCurrentWebAccount()) return;
+        groupLoading.value = false;
+        initialized = true;
+        platformFFI.tryHandle({'name': LoadEvent.group});
+        if (_statusCode == 401) {
+          gFFI.userModel.reset(resetOther: true);
+        } else {
+          _saveCache();
+        }
+      });
 
   Future<void> _pull() async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
@@ -67,13 +83,14 @@ class GroupModel {
       // old hbbs doesn't support this api
       // return;
     }
+    if (!http.isCurrentWebAccount()) return;
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
-    if (!await _getUsers(tmpUsers)) {
+    if (!await _getUsers(tmpUsers) || !http.isCurrentWebAccount()) {
       return;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
-    if (!await _getPeers(tmpPeers)) {
+    if (!await _getPeers(tmpPeers) || !http.isCurrentWebAccount()) {
       return;
     }
     deviceGroups.value = tmpDeviceGroups;
@@ -119,7 +136,9 @@ class GroupModel {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
             });
+        if (!http.isCurrentWebAccount()) return false;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!http.isCurrentWebAccount()) return false;
         _statusCode = resp.statusCode;
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
@@ -149,6 +168,7 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!http.isCurrentWebAccount()) return false;
       debugPrint('get accessible device groups: $err');
       // old hbbs doesn't support this api
       // groupLoadError.value =
@@ -177,7 +197,9 @@ class GroupModel {
               'accessible': '',
               'status': '1',
             });
+        if (!http.isCurrentWebAccount()) return false;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!http.isCurrentWebAccount()) return false;
         _statusCode = resp.statusCode;
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
@@ -214,6 +236,7 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!http.isCurrentWebAccount()) return false;
       debugPrint('get accessible users: $err');
       groupLoadError.value =
           '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
@@ -242,7 +265,9 @@ class GroupModel {
             path: uri0.path,
             port: uri0.port,
             queryParameters: queryParameters);
+        if (!http.isCurrentWebAccount()) return false;
         final resp = await http.get(uri, headers: getHttpHeaders());
+        if (!http.isCurrentWebAccount()) return false;
         _statusCode = resp.statusCode;
 
         Map<String, dynamic> json =
@@ -274,6 +299,7 @@ class GroupModel {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
+      if (!http.isCurrentWebAccount()) return false;
       debugPrint('get accessible peers: $err');
       groupLoadError.value =
           '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
@@ -302,44 +328,65 @@ class GroupModel {
         "users": users.map((e) => e.toGroupCacheJson()).toList(),
         'peers': peers.map((e) => e.toGroupCacheJson()).toList()
       });
-      bind.mainSaveGroup(json: jsonEncode(map));
+      final json = jsonEncode(map);
+      if (!http.isCurrentWebAccount()) return;
+      bind.mainSaveGroup(json: json, hint: http.webAccountOperationRevision());
     } catch (e) {
       debugPrint('group save:$e');
     }
   }
 
-  Future<void> loadCache() async {
-    try {
-      if (_cacheLoadOnceFlag || groupLoading.value || initialized) return;
-      _cacheLoadOnceFlag = true;
-      final access_token = bind.mainGetLocalOption(key: 'access_token');
-      if (access_token.isEmpty) return;
-      final cache = await bind.mainLoadGroup();
-      if (groupLoading.value) return;
-      final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
-      deviceGroups.clear();
-      users.clear();
-      peers.clear();
-      if (data['device_groups'] is List) {
-        for (var u in data['device_groups']) {
-          deviceGroups.add(DeviceGroupPayload.fromJson(u));
+  Future<void> loadCache() =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return;
+        try {
+          if (_cacheLoadOnceFlag || groupLoading.value || initialized) return;
+          _cacheLoadOnceFlag = true;
+          final access_token = bind.mainGetLocalOption(key: 'access_token');
+          if (access_token.isEmpty) return;
+          final cache = await bind.mainLoadGroup();
+          if (groupLoading.value || !http.isCurrentWebAccount()) return;
+          final data = jsonDecode(cache);
+          if (data == null || data['access_token'] != access_token) return;
+          deviceGroups.clear();
+          users.clear();
+          peers.clear();
+          if (data['device_groups'] is List) {
+            for (var u in data['device_groups']) {
+              deviceGroups.add(DeviceGroupPayload.fromJson(u));
+            }
+          }
+          if (data['users'] is List) {
+            for (var u in data['users']) {
+              users.add(UserPayload.fromJson(u));
+            }
+          }
+          if (data['peers'] is List) {
+            for (final peer in data['peers']) {
+              peers.add(Peer.fromJson(peer));
+            }
+            _callbackPeerUpdate();
+          }
+        } catch (e) {
+          if (http.isCurrentWebAccount()) debugPrint("load group cache: $e");
         }
-      }
-      if (data['users'] is List) {
-        for (var u in data['users']) {
-          users.add(UserPayload.fromJson(u));
-        }
-      }
-      if (data['peers'] is List) {
-        for (final peer in data['peers']) {
-          peers.add(Peer.fromJson(peer));
-        }
-        _callbackPeerUpdate();
-      }
-    } catch (e) {
-      debugPrint("load group cache: $e");
-    }
+      });
+
+  void retireWebAccount() {
+    _webPullRevision = null;
+    _statusCode = 200;
+    _cacheLoadOnceFlag = false;
+    initialized = false;
+    groupLoading.value = false;
+    groupLoadError.value = '';
+    deviceGroups.clear();
+    users.clear();
+    peers.clear();
+    isSelectedDeviceGroup.value = false;
+    selectedAccessibleItemName.value = '';
+    searchAccessibleItemNameText.value = '';
+    _callbackPeerUpdate();
+    platformFFI.tryHandle({'name': LoadEvent.group});
   }
 
   reset() async {

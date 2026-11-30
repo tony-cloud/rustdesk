@@ -53,7 +53,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
             shutil.copytree(ROOT / "flutter" / folder, project / folder)
         for name in ("pubspec.yaml", "pubspec.lock"):
             shutil.copy2(ROOT / "flutter" / name, project / name)
-        for name in ("index.html", "flutter_bootstrap.js", "manifest.json", "favicon.svg"):
+        for name in ("index.html", "flutter_bootstrap.js", "manifest.json", "favicon.svg", "network.json"):
             shutil.copy2(ROOT / "flutter/web" / name, web / name)
         (web / "fonts").mkdir()
         shutil.copy2(ROOT / "flutter/web/fonts/sync_fonts.py", web / "fonts")

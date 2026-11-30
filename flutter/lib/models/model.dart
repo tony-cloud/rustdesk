@@ -1377,7 +1377,11 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  void _queryAuditGuid(String peerId) async {
+  void _queryAuditGuid(String peerId) {
+    unawaited(http.runWebAccountOperation(() => _queryAuditGuidForAccount(peerId)));
+  }
+
+  Future<void> _queryAuditGuidForAccount(String peerId) async {
     try {
       if (bind.isDisableAccount()) {
         return;
@@ -1415,6 +1419,7 @@ class FfiModel with ChangeNotifier {
       const retryIntervals = [1, 1, 2, 2, 3, 3];
 
       for (int attempt = 1; attempt <= retryIntervals.length; attempt++) {
+        if (!http.isCurrentWebAccount()) return;
         final currentConnSessionId =
             bind.sessionGetConnSessionId(sessionId: sessionId);
         if (currentConnSessionId != initialConnSessionId) {
@@ -1436,6 +1441,7 @@ class FfiModel with ChangeNotifier {
             headers: headers,
           );
 
+          if (!http.isCurrentWebAccount()) return;
           if (response.statusCode == 200) {
             final guid = jsonDecode(response.body) as String?;
             if (guid != null && guid.isNotEmpty) {
@@ -1449,6 +1455,7 @@ class FfiModel with ChangeNotifier {
             return;
           }
         } catch (e) {
+          if (!http.isCurrentWebAccount()) return;
           debugPrint('Error querying audit GUID (attempt $attempt): $e');
         }
 

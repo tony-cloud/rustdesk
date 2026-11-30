@@ -78,6 +78,7 @@ export class BrowserSession {
     private localPlatform: string,
     private decoding: SupportedDecoding,
     private browserMedia: { audio: boolean; clipboard: boolean } = { audio: false, clipboard: false },
+    private accountToken: (server: URL) => string = () => '',
   ) {
     this.preset = request.password;
     request.password = '';
@@ -145,7 +146,7 @@ export class BrowserSession {
         rendezvous.send(RendezvousMessage.encode({
           union: { $case: 'punch_hole_request', value: PunchHoleRequest.fromPartial({
             id, conn_type: mode, nat_type: NatType.SYMMETRIC, licence_key: this.options.key,
-            version, force_relay: true,
+            version, force_relay: true, token: this.accountToken(address),
           }) },
         }).finish());
         let received = RendezvousMessage.decode(await rendezvous.read()).union;

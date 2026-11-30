@@ -39,6 +39,7 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
+  String? _webRefreshRevision;
 
   UserModel(this.parent) {
     userName.listen((p0) {
@@ -50,8 +51,13 @@ class UserModel {
     });
   }
 
-  void refreshCurrentUser() async {
-    if (bind.isDisableAccount()) return;
+  void refreshCurrentUser() {
+    unawaited(http.runWebAccountOperation(_refreshCurrentUser));
+  }
+
+  Future<void> _refreshCurrentUser() async {
+    if (bind.isDisableAccount() || !http.isCurrentWebAccount()) return;
+    final revision = http.captureWebAccountRevision();
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
@@ -65,9 +71,15 @@ class UserModel {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser) return;
-    try {
+    if (!http.isCurrentWebAccount()) return;
+    if (revision == null) {
+      if (refreshingUser) return;
       refreshingUser = true;
+    } else {
+      if (_webRefreshRevision == revision) return;
+      _webRefreshRevision = revision;
+    }
+    try {
       final http.Response response;
       try {
         response = await http.post(Uri.parse('$url/api/currentUser'),
@@ -77,10 +89,11 @@ class UserModel {
             },
             body: json.encode(body));
       } catch (e) {
-        networkError.value = e.toString();
+        if (http.isCurrentWebAccount()) networkError.value = e.toString();
         rethrow;
       }
-      refreshingUser = false;
+      if (revision == null) refreshingUser = false;
+      if (!http.isCurrentWebAccount()) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
         reset(resetOther: status == 401);
@@ -99,6 +112,7 @@ class UserModel {
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
     } catch (e) {
+      if (!http.isCurrentWebAccount()) return;
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
@@ -108,8 +122,13 @@ class UserModel {
         networkError.value = e.toString();
       }
     } finally {
-      refreshingUser = false;
-      await updateOtherModels();
+      if (revision == null) {
+        refreshingUser = false;
+        await updateOtherModels();
+      } else if (_webRefreshRevision == revision) {
+        _webRefreshRevision = null;
+        if (http.isCurrentWebAccount()) await updateOtherModels();
+      }
     }
   }
 
@@ -136,6 +155,15 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
+    if (!http.isCurrentWebAccount()) return;
+    if (isWeb) {
+      await bind.mainSetLocalOption(
+          key: 'access_token',
+          value: '',
+          hint: http.webAccountOperationRevision() ??
+              http.captureWebAccountRevision());
+      return;
+    }
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
@@ -147,53 +175,87 @@ class UserModel {
     avatar.value = '';
   }
 
+  void retireWebAccount() {
+    _webRefreshRevision = null;
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
+    isAdmin.value = false;
+    networkError.value = '';
+    networkErrorFromServer.value = false;
+    gFFI.abModel.retireWebAccount();
+    gFFI.groupModel.retireWebAccount();
+  }
+
+  bool publishWebLogin(LoginResponse response) {
+    final token = response.access_token;
+    if (token == null || bind.mainGetLocalOption(key: 'access_token') != token) {
+      return false;
+    }
+    final user = response.user;
+    if (user != null) _parseAndUpdateUser(user);
+    return true;
+  }
+
   _parseAndUpdateUser(UserPayload user) {
+    if (!http.isCurrentWebAccount()) return;
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
+    final revision =
+        http.webAccountOperationRevision() ?? http.captureWebAccountRevision();
+    bind.mainSetLocalOption(
+        key: 'user_info', value: jsonEncode(user), hint: revision);
     if (isWeb) {
-      // ugly here, tmp solution
-      bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
+      bind.mainSetLocalOption(
+          key: 'verifier', value: user.verifier ?? '', hint: revision);
     }
   }
 
   // update ab and group status
-  static Future<void> updateOtherModels() async {
-    await Future.wait([
-      gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
-      gFFI.groupModel.pull()
-    ]);
-  }
+  static Future<void> updateOtherModels() =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return;
+        await Future.wait([
+          gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
+          gFFI.groupModel.pull()
+        ]);
+      });
 
-  Future<void> logOut({String? apiServer}) async {
-    final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
-    try {
-      final url = apiServer ?? await bind.mainGetApiServer();
-      final authHeaders = getHttpHeaders();
-      authHeaders['Content-Type'] = "application/json";
-      await http
-          .post(Uri.parse('$url/api/logout'),
-              body: jsonEncode({
-                'id': await bind.mainGetMyId(),
-                'uuid': await bind.mainGetUuid(),
-              }),
-              headers: authHeaders)
-          .timeout(Duration(seconds: 2));
-    } catch (e) {
-      debugPrint("request /api/logout failed: err=$e");
-    } finally {
-      await reset(resetOther: true);
-      gFFI.dialogManager.dismissByTag(tag);
-    }
-  }
+  Future<void> logOut({String? apiServer}) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return;
+        final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
+        try {
+          final url = apiServer ?? await bind.mainGetApiServer();
+          if (!http.isCurrentWebAccount()) return;
+          final authHeaders = getHttpHeaders();
+          authHeaders['Content-Type'] = "application/json";
+          await http
+              .post(Uri.parse('$url/api/logout'),
+                  body: jsonEncode({
+                    'id': await bind.mainGetMyId(),
+                    'uuid': await bind.mainGetUuid(),
+                  }),
+                  headers: authHeaders)
+              .timeout(Duration(seconds: 2));
+        } catch (e) {
+          if (http.isCurrentWebAccount()) debugPrint("request /api/logout failed: err=$e");
+        } finally {
+          if (http.isCurrentWebAccount()) await reset(resetOther: true);
+          gFFI.dialogManager.dismissByTag(tag);
+        }
+      });
 
   /// throw [RequestException]
-  Future<LoginResponse> login(LoginRequest loginRequest) async {
+  Future<LoginResponse> login(LoginRequest loginRequest,
+      {String? accountRevision}) async {
     final url = await bind.mainGetApiServer();
     final resp = await http.post(Uri.parse('$url/api/login'),
-        body: jsonEncode(loginRequest.toJson()));
+        body: jsonEncode(loginRequest.toJson()),
+        accountLogin: true,
+        accountRevision: accountRevision);
 
     final Map<String, dynamic> body;
     try {
@@ -227,7 +289,7 @@ class UserModel {
 
     final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
         loginResponse.access_token != null;
-    if (isLogInDone && loginResponse.user != null) {
+    if (!isWeb && isLogInDone && loginResponse.user != null) {
       _parseAndUpdateUser(loginResponse.user!);
     }
 

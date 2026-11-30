@@ -486,6 +486,7 @@ class _AddressBookState extends State<AddressBook> {
     if (gFFI.abModel.isCurrentAbFull(true)) {
       return;
     }
+    final current = captureAbDialogScope();
     var isInProgress = false;
     var passwordVisible = false;
     IDTextEditingController idController = IDTextEditingController(text: '');
@@ -500,6 +501,10 @@ class _AddressBookState extends State<AddressBook> {
 
     gFFI.dialogManager.show((setState, close, context) {
       submit() async {
+        if (!current()) {
+          close();
+          return;
+        }
         setState(() {
           isInProgress = true;
           errorMsg = null;
@@ -525,6 +530,10 @@ class _AddressBookState extends State<AddressBook> {
               password,
               selectedTag,
               noteController.text);
+          if (!current()) {
+            close();
+            return;
+          }
           if (errMsg2 != null) {
             setState(() {
               isInProgress = false;
@@ -703,12 +712,17 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void abAddTag() async {
+    final current = captureAbDialogScope();
     var field = "";
     var msg = "";
     var isInProgress = false;
     TextEditingController controller = TextEditingController(text: field);
     gFFI.dialogManager.show((setState, close, context) {
       submit() async {
+        if (!current()) {
+          close();
+          return;
+        }
         setState(() {
           msg = "";
           isInProgress = true;
@@ -842,8 +856,10 @@ class AddressBookTag extends StatelessWidget {
   }
 
   void _showMenu(BuildContext context, RelativeRect pos) {
+    final current = captureAbDialogScope();
     final items = [
       getEntry(translate("Rename"), () {
+        if (!current()) return;
         renameDialog(
             oldName: name,
             validator: (String? newName) {
@@ -857,7 +873,7 @@ class AddressBookTag extends StatelessWidget {
               return null;
             },
             onSubmit: (String newName) {
-              if (name != newName) {
+              if (current() && name != newName) {
                 gFFI.abModel.renameTag(name, newName);
               }
               Future.delayed(Duration.zero, () => Get.back());
@@ -867,6 +883,7 @@ class AddressBookTag extends StatelessWidget {
             });
       }),
       getEntry(translate(translate('Change Color')), () async {
+        if (!current()) return;
         final model = gFFI.abModel;
         Color oldColor = model.getCurrentAbTagColor(name);
         Color newColor = await showColorPickerDialog(
@@ -885,12 +902,12 @@ class AddressBookTag extends StatelessWidget {
               dialogCancelButtonLabel: translate("Cancel")),
           showColorCode: true,
         );
-        if (oldColor != newColor) {
+        if (current() && oldColor != newColor) {
           model.setTagColor(name, newColor);
         }
       }),
       getEntry(translate("Delete"), () {
-        gFFI.abModel.deleteTag(name);
+        if (current()) gFFI.abModel.deleteTag(name);
         Future.delayed(Duration.zero, () => Get.back());
       }),
     ];

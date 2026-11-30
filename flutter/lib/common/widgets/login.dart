@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../common.dart';
 import '../../consts.dart';
 import './dialog.dart';
+import '../../utils/http_service.dart' as http;
 import './oidc_auth_status.dart';
 
 const kOpSvgList = [
@@ -737,6 +738,8 @@ Future<bool?> _openLoginDialog() async {
   var isInProgress = false;
   final oidcAuth = _OidcAuthController();
   final curOP = oidcAuth.curOP;
+  var verificationHandoff = false;
+  var dialogOpen = true;
   // Track hover state for the close icon
   bool isCloseHovered = false;
 
@@ -772,6 +775,8 @@ Future<bool?> _openLoginDialog() async {
     });
 
     onDialogCancel() {
+      dialogOpen = false;
+      if (isWeb) unawaited(bind.mainAccountAuthCancel());
       isInProgress = false;
       close(false);
     }
@@ -784,10 +789,14 @@ Future<bool?> _openLoginDialog() async {
             if (storeIfAccessToken) {
               await bind.mainSetLocalOption(
                   key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
+              if (!isWeb) {
+                await bind.mainSetLocalOption(
+                    key: 'user_info', value: jsonEncode(resp.user ?? {}));
+              }
             }
+            if (isWeb && !gFFI.userModel.publishWebLogin(resp)) return;
             if (close != null) {
+              dialogOpen = false;
               close(true);
             }
             return;
@@ -813,7 +822,11 @@ Future<bool?> _openLoginDialog() async {
               // Workaround for web, close the dialog first, then show the verification code dialog.
               // Otherwise, the text field will keep selecting the text and we can't input the code.
               // Not sure why this happens.
-              if (isWeb && close != null) close(null);
+              if (isWeb && close != null) {
+                verificationHandoff = true;
+                dialogOpen = false;
+                close(null);
+              }
               final res = await verificationCodeDialog(
                   resp.user, resp.secret, isEmailVerification);
               if (res == true) {
@@ -842,6 +855,7 @@ Future<bool?> _openLoginDialog() async {
         setState(() => passwordMsg = translate('Password missed'));
         return;
       }
+      final accountRevision = http.captureWebAccountRevision();
       curOP.value = 'rustdesk';
       setState(() => isInProgress = true);
       try {
@@ -851,15 +865,19 @@ Future<bool?> _openLoginDialog() async {
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: true,
-            type: HttpType.kAuthReqTypeAccount));
+            type: HttpType.kAuthReqTypeAccount),
+            accountRevision: accountRevision);
+        if (isWeb && !dialogOpen) return;
         await handleLoginResponse(resp, true, close);
       } on RequestException catch (err) {
         passwordMsg = translate(err.cause);
       } catch (err) {
         passwordMsg = "Unknown Error: $err";
       }
-      curOP.value = '';
-      setState(() => isInProgress = false);
+      if (!isWeb || dialogOpen) {
+        curOP.value = '';
+        setState(() => isInProgress = false);
+      }
     }
 
     thirdAuthWidget() => Obx(() {
@@ -926,17 +944,22 @@ Future<bool?> _openLoginDialog() async {
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
                   cbLogin: (Map<String, dynamic> authBody) async {
+                    if (isWeb && !dialogOpen) return;
                     LoginResponse? resp;
                     try {
                       // access_token is already stored in the rust side.
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
-                      debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                      debugPrint(isWeb
+                          ? 'Failed to parse account sign-in response'
+                          : 'Failed to parse oidc login body: "$authBody"');
+                    }
+                    if (isWeb) {
+                      if (resp != null) await handleLoginResponse(resp, false, close);
+                      return;
                     }
                     close(true);
-
                     if (resp != null) {
                       handleLoginResponse(resp, false, null);
                     }
@@ -1007,10 +1030,18 @@ Future<bool?> _openLoginDialog() async {
       onCancel: onDialogCancel,
       onSubmit: hideAccountPasswordLogin ? null : onLogin,
     );
-  }).whenComplete(oidcAuth.close);
+  }).whenComplete(() async {
+    dialogOpen = false;
+    await oidcAuth.close();
+    if (isWeb && !verificationHandoff) await bind.mainAccountAuthCancel();
+  });
 
   if (res != null) {
-    await UserModel.updateOtherModels();
+    if (isWeb) {
+      unawaited(UserModel.updateOtherModels());
+    } else {
+      await UserModel.updateOtherModels();
+    }
   }
 
   return res;
@@ -1020,12 +1051,14 @@ Future<bool?> verificationCodeDialog(
     UserPayload? user, String? secret, bool isEmailVerification) async {
   var autoLogin = true;
   var isInProgress = false;
+  var dialogOpen = true;
   String? errorText;
 
   final code = TextEditingController();
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
     void onVerify() async {
+      final accountRevision = http.captureWebAccountRevision();
       setState(() => isInProgress = true);
 
       try {
@@ -1037,13 +1070,17 @@ Future<bool?> verificationCodeDialog(
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: autoLogin,
-            type: HttpType.kAuthReqTypeEmailCode));
+            type: HttpType.kAuthReqTypeEmailCode),
+            accountRevision: accountRevision);
+        if (isWeb && !dialogOpen) return;
 
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
               await bind.mainSetLocalOption(
                   key: 'access_token', value: resp.access_token!);
+              if (isWeb && !gFFI.userModel.publishWebLogin(resp)) return;
+              dialogOpen = false;
               close(true);
               return;
             }
@@ -1058,7 +1095,7 @@ Future<bool?> verificationCodeDialog(
         errorText = "Unknown Error: $err";
       }
 
-      setState(() => isInProgress = false);
+      if (!isWeb || dialogOpen) setState(() => isInProgress = false);
     }
 
     final codeField = isEmailVerification
@@ -1076,6 +1113,12 @@ Future<bool?> verificationCodeDialog(
           );
 
     getOnSubmit() => codeField.isReady ? onVerify : null;
+
+    void onCancel() {
+      dialogOpen = false;
+      if (isWeb) unawaited(bind.mainAccountAuthCancel());
+      close();
+    }
 
     return CustomAlertDialog(
         title: Text(translate("Verification code")),
@@ -1111,17 +1154,23 @@ Future<bool?> verificationCodeDialog(
             if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
-        onCancel: close,
+        onCancel: onCancel,
         onSubmit: getOnSubmit(),
         actions: [
-          dialogButton("Cancel", onPressed: close, isOutline: true),
+          dialogButton("Cancel", onPressed: onCancel, isOutline: true),
           dialogButton("Verify", onPressed: getOnSubmit()),
         ]);
+  }).whenComplete(() async {
+    dialogOpen = false;
+    if (isWeb) await bind.mainAccountAuthCancel();
   });
-  // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
-  // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.
-  if (isMobile && res == true) {
-    await UserModel.updateOtherModels();
+  // Mobile and Web close the login dialog before verification.
+  if (res == true) {
+    if (isWeb) {
+      unawaited(UserModel.updateOtherModels());
+    } else if (isMobile) {
+      await UserModel.updateOtherModels();
+    }
   }
 
   return res;

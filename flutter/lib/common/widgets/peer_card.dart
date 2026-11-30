@@ -890,13 +890,17 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
+        final current = tab == PeerTabIndex.ab ? captureAbDialogScope() : null;
         String oldName = await _getAlias(id);
+        if (current?.call() == false) return;
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
               if (newName != oldName) {
                 if (tab == PeerTabIndex.ab) {
+                  if (current?.call() == false) return;
                   await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  if (current?.call() == false) return;
                   await bind.mainSetPeerAlias(id: id, alias: newName);
                 } else {
                   await bind.mainSetPeerAlias(id: id, alias: newName);
@@ -931,6 +935,7 @@ abstract class BasePeerCard extends StatelessWidget {
         ],
       ),
       proc: () {
+        final current = tab == PeerTabIndex.ab ? captureAbDialogScope() : null;
         onSubmit() async {
           switch (tab) {
             case PeerTabIndex.recent:
@@ -949,6 +954,7 @@ abstract class BasePeerCard extends StatelessWidget {
               bind.mainLoadLanPeers();
               break;
             case PeerTabIndex.ab:
+              if (current?.call() == false) return;
               await gFFI.abModel.deletePeers([id]);
               break;
             case PeerTabIndex.group:
@@ -975,7 +981,9 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
+        final current = captureAbDialogScope(bindCurrentBook: false);
         bool succ = await gFFI.abModel.changePersonalHashPassword(id, '');
+        if (!current()) return;
         await bind.mainForgetPassword(id: id);
         if (succ) {
           showToast(translate('Successful'));
@@ -1270,7 +1278,9 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
+        final current = captureAbDialogScope();
         editAbTagDialog(gFFI.abModel.getPeerTags(id), (selectedTag) async {
+          if (!current()) return;
           await gFFI.abModel.changeTagForPeers([id], selectedTag);
         });
       },

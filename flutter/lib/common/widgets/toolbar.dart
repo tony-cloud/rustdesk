@@ -614,25 +614,40 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
   // note
   if (isDefaultConn && !bind.isDisableAccount()) {
+    bool hasSessionAudit() =>
+        bind.sessionGetAuditServerSync(sessionId: ffi.sessionId, typ: 'conn')
+            .isNotEmpty;
+    final webAuditUnavailable = isWeb && !hasSessionAudit();
     v.add(
       TTextMenu(
-          child: Text(translate('Note')),
-          onPressed: () async {
-            bool isLogin =
-                bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
-            if (!isLogin) {
-              final res = await loginDialog();
-              if (res != true) return;
-              // Desktop: send message to main window to refresh login status
-              // Web: login is required before connection, so no need to refresh
-              // Mobile: same isolate, no need to send message
-              if (isDesktop) {
-                rustDeskWinManager.call(
-                    WindowType.Main, kWindowRefreshCurrentUser, "");
-              }
-            }
-            showAuditDialog(ffi);
-          }),
+          child: webAuditUnavailable
+              ? Tooltip(
+                  message:
+                      translate('Sign in before connecting to add session notes'),
+                  child: Text(translate('Note')),
+                )
+              : Text(translate('Note')),
+          onPressed: webAuditUnavailable
+              ? null
+              : () async {
+                  if (isWeb) {
+                    if (hasSessionAudit()) showAuditDialog(ffi);
+                    return;
+                  }
+                  bool isLogin =
+                      bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+                  if (!isLogin) {
+                    final res = await loginDialog();
+                    if (res != true) return;
+                    // Desktop: send message to main window to refresh login status
+                    // Mobile: same isolate, no need to send message
+                    if (isDesktop) {
+                      rustDeskWinManager.call(
+                          WindowType.Main, kWindowRefreshCurrentUser, "");
+                    }
+                  }
+                  showAuditDialog(ffi);
+                }),
     );
   }
   // divider

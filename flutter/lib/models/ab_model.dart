@@ -31,6 +31,7 @@ bool filterAbTagByIntersection() {
 
 const _personalAddressBookName = "My address book";
 const _legacyAddressBookName = "Legacy address book";
+const _accountChanged = 'The account changed';
 
 const kUntagged = "Untagged";
 
@@ -43,7 +44,7 @@ class AbModel {
   final addressbooks = Map<String, BaseAb>.fromEntries([]).obs;
   final RxString _currentName = ''.obs;
   RxString get currentName => _currentName;
-  final _dummyAb = DummyAb();
+  var _dummyAb = DummyAb();
   BaseAb get current => addressbooks[_currentName.value] ?? _dummyAb;
 
   RxList<Peer> get currentAbPeers => current.peers;
@@ -67,6 +68,7 @@ class AbModel {
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
+  String? _syncRevision;
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
@@ -105,6 +107,27 @@ class AbModel {
     listInitialized = false;
   }
 
+  void retireWebAccount() {
+    if (!isWeb) return;
+    _pulling = false;
+    _pullRevision = null;
+    _syncFromRecentLock = false;
+    _syncRevision = null;
+    _syncAllFromRecent = true;
+    _timerCounter = 0;
+    _cacheLoadOnceFlag = false;
+    _pulledOnce = false;
+    listInitialized = false;
+    _personalAbGuid = null;
+    _maxPeerOneAb = 0;
+    _dummyAb = DummyAb();
+    addressbooks.clear();
+    _currentName.value = '';
+    _listPullError.value = '';
+    legacyMode.value = false;
+    platformFFI.tryHandle({'name': LoadEvent.addressBook});
+  }
+
   void clearPullErrors() {
     _listPullError.value = '';
     current.pullError.value = '';
@@ -117,16 +140,23 @@ class AbModel {
   /// If `force` is `ForcePullAb.current`, the function will only pull the current address book.
   /// If `quiet` is true, the function will not display any notifications or errors.
   var _pulling = false;
-  Future<void> pullAb(
+  String? _pullRevision;
+  Future<void> pullAb({required ForcePullAb? force, required bool quiet}) =>
+      http.runWebAccountOperation(() => _pullOnce(force: force, quiet: quiet));
+
+  Future<void> _pullOnce(
       {required ForcePullAb? force, required bool quiet}) async {
+    final revision = http.captureWebAccountRevision();
+    if (!http.isCurrentWebAccount()) return;
     if (bind.isDisableAb()) return;
     if (!gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (_pulling) return;
+    if (_pulling && _pullRevision == revision) return;
     if (force == null && _pulledOnce) {
       return;
     }
     _pulling = true;
+    _pullRevision = revision;
     if (!quiet) {
       _listPullError.value = '';
       current.pullError.value = '';
@@ -135,8 +165,9 @@ class AbModel {
       await _pullAb(force: force, quiet: quiet);
       _refreshTab();
     } catch (_) {}
+    if (_pullRevision != revision) return;
     _pulling = false;
-    _pulledOnce = true;
+    if (http.isCurrentWebAccount()) _pulledOnce = true;
   }
 
   Future<void> _pullAb(
@@ -151,9 +182,11 @@ class AbModel {
         if (!await _getPersonalAbGuid(quiet: quiet)) {
           return;
         }
+        if (!http.isCurrentWebAccount()) return;
         legacyMode.value = _personalAbGuid == null;
         if (!legacyMode.value && _maxPeerOneAb == 0) {
           await _getAbSettings(quiet: quiet);
+          if (!http.isCurrentWebAccount()) return;
         }
         if (_personalAbGuid != null) {
           debugPrint("pull ab list");
@@ -162,6 +195,7 @@ class AbModel {
               gFFI.userModel.userName.value, null, ShareRule.read.value, null));
           // get all address book name
           await _getSharedAbProfiles(abProfiles, quiet: quiet);
+          if (!http.isCurrentWebAccount()) return;
           addressbooks.removeWhere((key, value) =>
               abProfiles.firstWhereOrNull((e) => e.name == key) == null);
           for (int i = 0; i < abProfiles.length; i++) {
@@ -185,13 +219,15 @@ class AbModel {
           listInitialized = true;
           trySetCurrentToLast();
         }
+        Future<void>? selectingBook;
         if (!addressbooks.containsKey(_currentName.value)) {
-          setCurrentName(legacyMode.value
+          selectingBook = setCurrentName(legacyMode.value
               ? _legacyAddressBookName
               : _personalAddressBookName);
         }
         // pull current address book
-        await current.pullAb(quiet: quiet);
+        await ((isWeb ? selectingBook : null) ?? current.pullAb(quiet: quiet));
+        if (!http.isCurrentWebAccount()) return;
         // try initialize personal address book
         if (!current.isPersonal()) {
           final personalAb = addressbooks[_personalAddressBookName];
@@ -218,11 +254,12 @@ class AbModel {
   }
 
   void _setListPullError(Object err, {required bool quiet, int? statusCode}) {
+    if (!http.isCurrentWebAccount()) return;
     if (!quiet) {
       _listPullError.value =
           '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
     }
-    if (statusCode == 401) {
+    if (statusCode == 401 && http.isCurrentWebAccount()) {
       gFFI.userModel.reset(resetOther: true);
     }
   }
@@ -231,10 +268,12 @@ class AbModel {
     int? statusCode;
     try {
       final api = "${await bind.mainGetApiServer()}/api/ab/settings";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(Uri.parse(api), headers: headers);
+      if (!http.isCurrentWebAccount()) return false;
       statusCode = resp.statusCode;
       if (statusCode == 404) {
         debugPrint("HTTP 404, api server doesn't support shared address book");
@@ -263,10 +302,12 @@ class AbModel {
     int? statusCode;
     try {
       final api = "${await bind.mainGetApiServer()}/api/ab/personal";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(Uri.parse(api), headers: headers);
+      if (!http.isCurrentWebAccount()) return false;
       statusCode = resp.statusCode;
       if (statusCode == 404) {
         debugPrint("HTTP 404, current api server is legacy mode");
@@ -295,6 +336,7 @@ class AbModel {
   Future<bool> _getSharedAbProfiles(List<AbProfile> profiles,
       {required bool quiet}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/shared/profiles";
+    if (!http.isCurrentWebAccount()) return false;
     int? statusCode;
     try {
       var uri0 = Uri.parse(api);
@@ -316,6 +358,7 @@ class AbModel {
         headers['Content-Type'] = "application/json";
         _setEmptyBody(headers);
         final resp = await http.post(uri, headers: headers);
+        if (!http.isCurrentWebAccount()) return false;
         statusCode = resp.statusCode;
         if (statusCode == 404) {
           debugPrint(
@@ -373,176 +416,234 @@ class AbModel {
 
 // #region peer
   Future<String?> addIdToCurrent(String id, String alias, String password,
-      List<dynamic> tags, String note) async {
-    if (currentAbPeers.where((element) => element.id == id).isNotEmpty) {
-      return "$id already exists in address book $_currentName";
-    }
-    Map<String, dynamic> peer = {
-      'id': id,
-      'alias': alias,
-      'tags': tags,
-    };
-    // avoid set existing password to empty
-    if (password.isNotEmpty) {
-      peer['password'] = password;
-    }
-    if (note.isNotEmpty) {
-      peer['note'] = note;
-    }
-    final ret = await addPeersTo([peer], _currentName.value);
-    _syncAllFromRecent = true;
-    return ret;
-  }
+          List<dynamic> tags, String note) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return _accountChanged;
+        if (currentAbPeers.where((element) => element.id == id).isNotEmpty) {
+          return "$id already exists in address book $_currentName";
+        }
+        Map<String, dynamic> peer = {
+          'id': id,
+          'alias': alias,
+          'tags': tags,
+        };
+        // avoid set existing password to empty
+        if (password.isNotEmpty) {
+          peer['password'] = password;
+        }
+        if (note.isNotEmpty) {
+          peer['note'] = note;
+        }
+        final ret = await addPeersTo([peer], _currentName.value);
+        if (!http.isCurrentWebAccount()) return _accountChanged;
+        _syncAllFromRecent = true;
+        return ret;
+      });
 
   // Use Map<String, dynamic> rather than Peer to distinguish between empty and null
   Future<String?> addPeersTo(
     List<Map<String, dynamic>> ps,
     String name,
-  ) async {
-    final ab = addressbooks[name];
-    if (ab == null) {
-      return 'no such addressbook: $name';
-    }
-    for (var p in ps) {
-      ab.removeNonExistentTags(p);
-    }
-    String? errMsg = await ab.addPeers(ps);
-    await pullNonLegacyAfterChange(name: name);
-    if (name == _currentName.value) {
-      _refreshTab();
-    }
-    _syncAllFromRecent = true;
-    _saveCache();
-    return errMsg;
-  }
+  ) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return _accountChanged;
+        final ab = addressbooks[name];
+        if (ab == null) {
+          return 'no such addressbook: $name';
+        }
+        for (var p in ps) {
+          ab.removeNonExistentTags(p);
+        }
+        String? errMsg = await ab.addPeers(ps);
+        if (!http.isCurrentWebAccount()) return _accountChanged;
+        await _pullAfterMutation(ab, name: name);
+        if (!http.isCurrentWebAccount()) return _accountChanged;
+        if (name == _currentName.value) {
+          _refreshTab();
+        }
+        _syncAllFromRecent = true;
+        _saveCache();
+        return http.isCurrentWebAccount() ? errMsg : _accountChanged;
+      });
 
-  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
-    bool ret = await current.changeTagForPeers(ids, tags);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        bool ret = await ab.changeTagForPeers(ids, tags);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        (isWeb ? ab.peers : currentAbPeers).refresh();
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
+      });
 
-  Future<bool> changeAlias({required String id, required String alias}) async {
-    bool res = await current.changeAlias(id: id, alias: alias);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    _saveCache();
-    return res;
-  }
+  Future<bool> changeAlias({required String id, required String alias}) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        bool res = await ab.changeAlias(id: id, alias: alias);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        (isWeb ? ab.peers : currentAbPeers).refresh();
+        _saveCache();
+        return http.isCurrentWebAccount() && res;
+      });
 
-  Future<bool> changeNote({required String id, required String note}) async {
-    bool res = await current.changeNote(id: id, note: note);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    // no need to save cache
-    return res;
-  }
+  Future<bool> changeNote({required String id, required String note}) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        bool res = await ab.changeNote(id: id, note: note);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        (isWeb ? ab.peers : currentAbPeers).refresh();
+        // no need to save cache
+        return http.isCurrentWebAccount() && res;
+      });
 
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
-    var ret = false;
-    final personalAb = addressbooks[_personalAddressBookName];
-    if (personalAb != null) {
-      ret = await personalAb.changePersonalHashPassword(id, hash);
-      await personalAb.pullAb(quiet: true);
-    } else {
-      final legacyAb = addressbooks[_legacyAddressBookName];
-      if (legacyAb != null) {
-        ret = await legacyAb.changePersonalHashPassword(id, hash);
-      }
-    }
-    _saveCache();
-    return ret;
-  }
-
-  Future<bool> changeSharedPassword(
-      String abName, String id, String password) async {
-    final ab = addressbooks[abName];
-    if (ab == null) return false;
-    final ret = await ab.changeSharedPassword(id, password);
-    await ab.pullAb(quiet: true);
-    return ret;
-  }
-
-  Future<bool> deletePeers(List<String> ids) async {
-    final ret = await current.deletePeers(ids);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    _refreshTab();
-    _saveCache();
-    if (legacyMode.value && current.isPersonal()) {
-      // non-legacy mode not add peers automatically
-      Future.delayed(Duration(seconds: 2), () async {
-        if (!shouldSyncAb()) return;
-        var hasSynced = false;
-        for (var id in ids) {
-          if (await bind.mainPeerExists(id: id)) {
-            hasSynced = true;
-            break;
+  Future<bool> changePersonalHashPassword(String id, String hash) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        var ret = false;
+        final personalAb = addressbooks[_personalAddressBookName];
+        if (personalAb != null) {
+          ret = await personalAb.changePersonalHashPassword(id, hash);
+          if (!http.isCurrentWebAccount()) return false;
+          await personalAb.pullAb(quiet: true);
+        } else {
+          final legacyAb = addressbooks[_legacyAddressBookName];
+          if (legacyAb != null) {
+            ret = await legacyAb.changePersonalHashPassword(id, hash);
           }
         }
-        if (hasSynced) {
-          BotToast.showText(
-              contentColor: Colors.lightBlue,
-              text: translate('synced_peer_readded_tip'));
-          _syncAllFromRecent = true;
-        }
+        if (!http.isCurrentWebAccount()) return false;
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
       });
-    }
-    _callbackPeerUpdate();
-    return ret;
-  }
+
+  Future<bool> changeSharedPassword(
+          String abName, String id, String password) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = addressbooks[abName];
+        if (ab == null) return false;
+        final ret = await ab.changeSharedPassword(id, password);
+        if (!http.isCurrentWebAccount()) return false;
+        await ab.pullAb(quiet: true);
+        return http.isCurrentWebAccount() && ret;
+      });
+
+  Future<bool> deletePeers(List<String> ids) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        final ret = await ab.deletePeers(ids);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        (isWeb ? ab.peers : currentAbPeers).refresh();
+        _refreshTab();
+        _saveCache();
+        if (legacyMode.value && (isWeb ? ab : current).isPersonal()) {
+          // non-legacy mode not add peers automatically
+          Future.delayed(Duration(seconds: 2), () async {
+            if (!http.isCurrentWebAccount()) return;
+            if (!shouldSyncAb()) return;
+            var hasSynced = false;
+            for (var id in ids) {
+              final exists = await bind.mainPeerExists(id: id);
+              if (!http.isCurrentWebAccount()) return;
+              if (exists) {
+                hasSynced = true;
+                break;
+              }
+            }
+            if (hasSynced && (!isWeb || identical(current, ab))) {
+              BotToast.showText(
+                  contentColor: Colors.lightBlue,
+                  text: translate('synced_peer_readded_tip'));
+              _syncAllFromRecent = true;
+            }
+          });
+        }
+        _callbackPeerUpdate();
+        return http.isCurrentWebAccount() && ret;
+      });
 
 // #endregion
 
 // #region tags
-  Future<bool> addTags(List<String> tagList) async {
-    tagList.removeWhere((e) => e == kUntagged);
-    final ret = await current.addTags(tagList, {});
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> addTags(List<String> tagList) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        tagList.removeWhere((e) => e == kUntagged);
+        final ret = await ab.addTags(tagList, {});
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
+      });
 
-  Future<bool> renameTag(String oldTag, String newTag) async {
-    final ret = await current.renameTag(oldTag, newTag);
-    await pullNonLegacyAfterChange();
-    selectedTags.value = selectedTags.map((e) {
-      if (e == oldTag) {
-        return newTag;
-      } else {
-        return e;
-      }
-    }).toList();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> renameTag(String oldTag, String newTag) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        final ret = await ab.renameTag(oldTag, newTag);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        final selection = isWeb ? ab.selectedTags : selectedTags;
+        selection.value = selection.map((e) {
+          if (e == oldTag) {
+            return newTag;
+          } else {
+            return e;
+          }
+        }).toList();
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
+      });
 
-  Future<bool> setTagColor(String tag, Color color) async {
-    final ret = await current.setTagColor(tag, color);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> setTagColor(String tag, Color color) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        final ret = await ab.setTagColor(tag, color);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
+      });
 
-  Future<bool> deleteTag(String tag) async {
-    final ret = await current.deleteTag(tag);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> deleteTag(String tag) => http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return false;
+        final ab = current;
+        final ret = await ab.deleteTag(tag);
+        await _pullAfterMutation(ab);
+        if (!http.isCurrentWebAccount()) return false;
+        _saveCache();
+        return http.isCurrentWebAccount() && ret;
+      });
 
 // #endregion
 
 // #region sync from recent
-  Future<void> _syncFromRecent({bool push = true}) async {
-    if (!_syncFromRecentLock) {
-      _syncFromRecentLock = true;
-      await _syncFromRecentWithoutLock(push: push);
-      _syncFromRecentLock = false;
-    }
-  }
+  Future<void> _syncFromRecent({bool push = true}) =>
+      http.runWebAccountOperation(() async {
+        final revision = http.captureWebAccountRevision();
+        if (!http.isCurrentWebAccount()) return;
+        if (!_syncFromRecentLock || _syncRevision != revision) {
+          _syncFromRecentLock = true;
+          _syncRevision = revision;
+          try {
+            await _syncFromRecentWithoutLock(push: push);
+          } finally {
+            if (_syncRevision == revision) {
+              _syncFromRecentLock = false;
+            }
+          }
+        }
+      });
 
   Future<void> _syncFromRecentWithoutLock({bool push = true}) async {
     Future<List<Peer>> getRecentPeers() async {
@@ -553,6 +654,7 @@ class AbModel {
           filteredPeerIDs = [];
         } else {
           final new_stored_str = await bind.mainGetNewStoredPeers();
+          if (!http.isCurrentWebAccount()) return [];
           if (new_stored_str.isEmpty) return [];
           filteredPeerIDs = (jsonDecode(new_stored_str) as List<dynamic>)
               .map((e) => e.toString())
@@ -561,7 +663,7 @@ class AbModel {
         }
         final loadStr = await bind.mainLoadRecentPeersForAb(
             filter: jsonEncode(filteredPeerIDs));
-        if (loadStr.isEmpty) {
+        if (!http.isCurrentWebAccount() || loadStr.isEmpty) {
           return [];
         }
         List<dynamic> mapPeers = jsonDecode(loadStr);
@@ -580,11 +682,13 @@ class AbModel {
 
     try {
       if (!shouldSyncAb()) return;
+      final webTarget = isWeb ? current : null;
       final recents = await getRecentPeers();
-      if (recents.isEmpty) return;
+      if (!http.isCurrentWebAccount() || recents.isEmpty) return;
       debugPrint("sync from recent, len: ${recents.length}");
-      if (current.canWrite() && current.initialized) {
-        await current.syncFromRecent(recents);
+      final ab = webTarget ?? current;
+      if (ab.canWrite() && ab.initialized) {
+        await ab.syncFromRecent(recents);
       }
     } catch (e) {
       debugPrint('_syncFromRecentWithoutLock: $e');
@@ -592,23 +696,32 @@ class AbModel {
   }
 
   void setShouldAsync(bool v) async {
-    await bind.mainSetLocalOption(
-        key: syncAbOption, value: v ? 'Y' : defaultOptionNo);
-    _syncAllFromRecent = true;
-    _timerCounter = 0;
+    await http.runWebAccountOperation(() async {
+      if (!http.isCurrentWebAccount()) return;
+      await bind.mainSetLocalOption(
+          key: syncAbOption, value: v ? 'Y' : defaultOptionNo);
+      if (!http.isCurrentWebAccount()) return;
+      _syncAllFromRecent = true;
+      _timerCounter = 0;
+    });
   }
 
 // #endregion
 
 // #region cache
   _saveCache() {
+    if (!http.isCurrentWebAccount()) return;
     try {
       var ab_entries = _serializeCache();
       Map<String, dynamic> m = <String, dynamic>{
         "access_token": bind.mainGetLocalOption(key: 'access_token'),
         "ab_entries": ab_entries,
       };
-      bind.mainSaveAb(json: jsonEncode(m));
+      final encoded = jsonEncode(m);
+      if (http.isCurrentWebAccount()) {
+        bind.mainSaveAb(
+            json: encoded, hint: http.webAccountOperationRevision());
+      }
     } catch (e) {
       debugPrint('ab save:$e');
     }
@@ -638,27 +751,30 @@ class AbModel {
     }
   }
 
-  Future<void> loadCache() async {
-    try {
-      if (_cacheLoadOnceFlag || currentAbLoading.value) return;
-      _cacheLoadOnceFlag = true;
-      final access_token = bind.mainGetLocalOption(key: 'access_token');
-      if (access_token.isEmpty) return;
-      final cache = await bind.mainLoadAb();
-      if (currentAbLoading.value) return;
-      final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
-      _deserializeCache(data);
-      legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
-      trySetCurrentToLast();
-    } catch (e) {
-      debugPrint("load ab cache: $e");
-    }
-  }
+  Future<void> loadCache() => http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return;
+        try {
+          if (_cacheLoadOnceFlag || currentAbLoading.value) return;
+          _cacheLoadOnceFlag = true;
+          final access_token = bind.mainGetLocalOption(key: 'access_token');
+          if (access_token.isEmpty) return;
+          final cache = await bind.mainLoadAb();
+          if (!http.isCurrentWebAccount() || currentAbLoading.value) return;
+          if (isWeb && (_pulling || listInitialized)) return;
+          final data = jsonDecode(cache);
+          if (data == null || data['access_token'] != access_token) return;
+          _deserializeCache(data);
+          if (!http.isCurrentWebAccount()) return;
+          legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
+          trySetCurrentToLast();
+        } catch (e) {
+          debugPrint("load ab cache: $e");
+        }
+      });
 
   _deserializeCache(dynamic data) {
     if (data == null) return;
-    reset();
+    if (!isWeb) reset();
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
       for (var i = 0; i < abEntries.length; i++) {
@@ -750,28 +866,31 @@ class AbModel {
     return _personalAddressBookName;
   }
 
-  Future<void> setCurrentName(String name) async {
-    final oldName = _currentName.value;
-    if (addressbooks.containsKey(name)) {
-      _currentName.value = name;
-    } else {
-      if (addressbooks.containsKey(_personalAddressBookName)) {
-        _currentName.value = _personalAddressBookName;
-      } else if (addressbooks.containsKey(_legacyAddressBookName)) {
-        _currentName.value = _legacyAddressBookName;
-      } else {
-        _currentName.value = '';
-      }
-    }
-    if (!current.initialized) {
-      await current.pullAb(quiet: false);
-    }
-    _refreshTab();
-    if (oldName != _currentName.value) {
-      _syncAllFromRecent = true;
-      _saveCache();
-    }
-  }
+  Future<void> setCurrentName(String name) =>
+      http.runWebAccountOperation(() async {
+        if (!http.isCurrentWebAccount()) return;
+        final oldName = _currentName.value;
+        if (addressbooks.containsKey(name)) {
+          _currentName.value = name;
+        } else {
+          if (addressbooks.containsKey(_personalAddressBookName)) {
+            _currentName.value = _personalAddressBookName;
+          } else if (addressbooks.containsKey(_legacyAddressBookName)) {
+            _currentName.value = _legacyAddressBookName;
+          } else {
+            _currentName.value = '';
+          }
+        }
+        if (!current.initialized) {
+          await current.pullAb(quiet: false);
+        }
+        if (!http.isCurrentWebAccount()) return;
+        _refreshTab();
+        if (oldName != _currentName.value) {
+          _syncAllFromRecent = true;
+          _saveCache();
+        }
+      });
 
   bool isCurrentAbFull(bool warn) {
     final res = current.isFull();
@@ -783,7 +902,14 @@ class AbModel {
   }
 
   void _refreshTab() {
+    if (!http.isCurrentWebAccount()) return;
     platformFFI.tryHandle({'name': LoadEvent.addressBook});
+  }
+
+  Future<void> _pullAfterMutation(BaseAb ab, {String? name}) {
+    if (!isWeb) return pullNonLegacyAfterChange(name: name);
+    if (!http.isCurrentWebAccount() || ab.isLegacy()) return Future.value();
+    return ab.pullAb(quiet: true);
   }
 
   // should not call this function in a loop call stack
@@ -827,6 +953,7 @@ class AbModel {
   }
 
   void _callbackPeerUpdate() {
+    if (!http.isCurrentWebAccount()) return;
     for (var listener in _peerIdUpdateListeners.values) {
       listener();
     }
@@ -877,6 +1004,7 @@ abstract class BaseAb {
       .obs; // Indicates whether the UI should show a loading state for the address book.
   var abPulling =
       false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
+  String? _pullRevision;
   bool initialized = false;
 
   String name();
@@ -890,24 +1018,32 @@ abstract class BaseAb {
     return name() == _legacyAddressBookName;
   }
 
-  Future<void> pullAb({quiet = false}) async {
-    if (abPulling) return;
-    abPulling = true;
-    if (!quiet) {
-      abLoading.value = true;
-      pullError.value = "";
-    }
-    initialized = false;
-    debugPrint("pull ab \"${name()}\"");
-    try {
-      initialized = await pullAbImpl(quiet: quiet);
-    } catch (e) {
-      debugPrint("Error occurred while pulling address book: $e");
-    } finally {
-      abLoading.value = false;
-      abPulling = false;
-    }
-  }
+  Future<void> pullAb({quiet = false}) => http.runWebAccountOperation(() async {
+        final revision = http.captureWebAccountRevision();
+        if (!http.isCurrentWebAccount()) return;
+        if (abPulling && _pullRevision == revision) return;
+        abPulling = true;
+        _pullRevision = revision;
+        if (!quiet) {
+          abLoading.value = true;
+          pullError.value = "";
+        }
+        initialized = false;
+        debugPrint("pull ab \"${name()}\"");
+        try {
+          final result = await pullAbImpl(quiet: quiet);
+          if (http.isCurrentWebAccount() && _pullRevision == revision) {
+            initialized = result;
+          }
+        } catch (e) {
+          debugPrint("Error occurred while pulling address book: $e");
+        } finally {
+          if (_pullRevision == revision) {
+            abLoading.value = false;
+            abPulling = false;
+          }
+        }
+      });
 
   Future<bool> pullAbImpl({quiet = false});
 
@@ -1008,12 +1144,14 @@ class LegacyAb extends BaseAb {
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = false;
     final api = "${await bind.mainGetApiServer()}/api/ab";
+    if (!http.isCurrentWebAccount()) return false;
     int? statusCode;
     try {
       var authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       authHeaders['Accept-Encoding'] = "gzip";
       final resp = await http.get(Uri.parse(api), headers: authHeaders);
+      if (!http.isCurrentWebAccount()) return false;
       statusCode = resp.statusCode;
       if (resp.body.toLowerCase() == "null") {
         // normal reply, empty ab return null
@@ -1038,12 +1176,12 @@ class LegacyAb extends BaseAb {
         }
       }
     } catch (err) {
-      if (!quiet) {
+      if (http.isCurrentWebAccount() && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
+      if (http.isCurrentWebAccount() && pullError.isNotEmpty) {
         if (statusCode == 401) {
           gFFI.userModel.reset(resetOther: true);
         }
@@ -1055,18 +1193,20 @@ class LegacyAb extends BaseAb {
   Future<bool> pushAb(
       {bool toastIfFail = true, bool toastIfSucc = true}) async {
     debugPrint("pushAb: toastIfFail:$toastIfFail, toastIfSucc:$toastIfSucc");
-    if (!gFFI.userModel.isLogin) return false;
+    if (!http.isCurrentWebAccount() || !gFFI.userModel.isLogin) return false;
     pushError.value = '';
     bool ret = false;
     try {
       //https: //stackoverflow.com/questions/68249333/flutter-getx-updating-item-in-children-list-is-not-reactive
       peers.refresh();
       final api = "${await bind.mainGetApiServer()}/api/ab";
+      if (!http.isCurrentWebAccount()) return false;
       var authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       final body = jsonEncode({"data": jsonEncode(_serialize())});
       http.Response resp =
           await http.post(Uri.parse(api), headers: authHeaders, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       if (resp.statusCode == 200 &&
           (resp.body.isEmpty || resp.body.toLowerCase() == 'null')) {
         ret = true;
@@ -1082,6 +1222,7 @@ class LegacyAb extends BaseAb {
         }
       }
     } catch (e) {
+      if (!http.isCurrentWebAccount()) return false;
       pushError.value =
           '${translate('push_ab_failed_tip')}: ${translate(e.toString())}';
     }
@@ -1290,7 +1431,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> deleteTag(String tag) async {
-    gFFI.abModel.selectedTags.remove(tag);
+    (isWeb ? selectedTags : gFFI.abModel.selectedTags).remove(tag);
     tags.removeWhere((element) => element == tag);
     tagColors.remove(tag);
     for (var peer in peers) {
@@ -1411,15 +1552,18 @@ class Ab extends BaseAb {
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = true;
+    final webGuid = isWeb ? profile.guid : null;
     List<Peer> tmpPeers = [];
-    if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
+    if (!await _fetchPeers(tmpPeers, quiet: quiet, webGuid: webGuid)) {
       ret = false;
     }
+    if (!http.isCurrentWebAccount()) return false;
     peers.value = tmpPeers;
     List<AbTag> tmpTags = [];
-    if (!await _fetchTags(tmpTags, quiet: quiet)) {
+    if (!await _fetchTags(tmpTags, quiet: quiet, webGuid: webGuid)) {
       ret = false;
     }
+    if (!http.isCurrentWebAccount()) return false;
     tags.value = tmpTags.map((e) => e.name).toList();
     Map<String, int> tmpTagColors = {};
     for (var t in tmpTags) {
@@ -1429,8 +1573,10 @@ class Ab extends BaseAb {
     return ret;
   }
 
-  Future<bool> _fetchPeers(List<Peer> tmpPeers, {quiet = false}) async {
+  Future<bool> _fetchPeers(List<Peer> tmpPeers,
+      {quiet = false, String? webGuid}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/peers";
+    if (!http.isCurrentWebAccount()) return false;
     int? statusCode;
     try {
       var uri0 = Uri.parse(api);
@@ -1447,12 +1593,13 @@ class Ab extends BaseAb {
             queryParameters: {
               'current': current.toString(),
               'pageSize': pageSize.toString(),
-              'ab': profile.guid,
+              'ab': webGuid ?? profile.guid,
             });
         var headers = getHttpHeaders();
         headers['Content-Type'] = "application/json";
         _setEmptyBody(headers);
         final resp = await http.post(uri, headers: headers);
+        if (!http.isCurrentWebAccount()) return false;
         statusCode = resp.statusCode;
         Map<String, dynamic> json =
             _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
@@ -1482,12 +1629,12 @@ class Ab extends BaseAb {
       } while (current * pageSize < total);
       return true;
     } catch (err) {
-      if (!quiet) {
+      if (http.isCurrentWebAccount() && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
+      if (http.isCurrentWebAccount() && pullError.isNotEmpty) {
         if (statusCode == 401) {
           gFFI.userModel.reset(resetOther: true);
         }
@@ -1496,8 +1643,11 @@ class Ab extends BaseAb {
     return false;
   }
 
-  Future<bool> _fetchTags(List<AbTag> tmpTags, {quiet = false}) async {
-    final api = "${await bind.mainGetApiServer()}/api/ab/tags/${profile.guid}";
+  Future<bool> _fetchTags(List<AbTag> tmpTags,
+      {quiet = false, String? webGuid}) async {
+    final api =
+        "${await bind.mainGetApiServer()}/api/ab/tags/${webGuid ?? profile.guid}";
+    if (!http.isCurrentWebAccount()) return false;
     int? statusCode;
     try {
       var uri0 = Uri.parse(api);
@@ -1511,6 +1661,7 @@ class Ab extends BaseAb {
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(uri, headers: headers);
+      if (!http.isCurrentWebAccount()) return false;
       statusCode = resp.statusCode;
       List<dynamic> json =
           _jsonDecodeRespList(decode_http_response(resp), resp.statusCode);
@@ -1529,12 +1680,12 @@ class Ab extends BaseAb {
       }
       return true;
     } catch (err) {
-      if (!quiet) {
+      if (http.isCurrentWebAccount() && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
+      if (http.isCurrentWebAccount() && pullError.isNotEmpty) {
         if (statusCode == 401) {
           gFFI.userModel.reset(resetOther: true);
         }
@@ -1547,8 +1698,10 @@ class Ab extends BaseAb {
   @override
   Future<String?> addPeers(List<Map<String, dynamic>> ps) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/add/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/add/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return _accountChanged;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       for (var p in ps) {
@@ -1566,6 +1719,7 @@ class Ab extends BaseAb {
         String body = jsonEncode(p);
         final resp =
             await http.post(Uri.parse(api), headers: headers, body: body);
+        if (!http.isCurrentWebAccount()) return _accountChanged;
         final errMsg = _jsonDecodeActionResp(resp);
         if (errMsg.isNotEmpty) {
           return errMsg;
@@ -1580,8 +1734,10 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       var ret = true;
@@ -1589,6 +1745,7 @@ class Ab extends BaseAb {
         final body = jsonEncode({"id": id, "tags": tags});
         final resp =
             await http.put(Uri.parse(api), headers: headers, body: body);
+        if (!http.isCurrentWebAccount()) return false;
         final errMsg = _jsonDecodeActionResp(resp);
         if (errMsg.isNotEmpty) {
           BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1606,12 +1763,15 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeAlias({required String id, required String alias}) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode({"id": id, "alias": alias});
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1627,12 +1787,15 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeNote({required String id, required String note}) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode({"id": id, "note": note});
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1647,12 +1810,15 @@ class Ab extends BaseAb {
 
   Future<bool> _setPassword(Object bodyContent) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode(bodyContent);
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1682,8 +1848,10 @@ class Ab extends BaseAb {
   Future<void> syncFromRecent(List<Peer> recents) async {
     bool uiUpdate = false;
     bool saveCache = false;
+    final webGuid = isWeb ? profile.guid : null;
     final api =
-        "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
+        "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
+    if (!http.isCurrentWebAccount()) return;
     var headers = getHttpHeaders();
     headers['Content-Type'] = "application/json";
 
@@ -1719,6 +1887,7 @@ class Ab extends BaseAb {
       map['id'] = p.id;
       final body = jsonEncode(map);
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         debugPrint('syncOnePeer errMsg: $errMsg');
@@ -1734,6 +1903,7 @@ class Ab extends BaseAb {
         Peer? r = recents.firstWhereOrNull((e) => e.id == p.id);
         if (r != null) {
           await trySyncOnePeer(p, r);
+          if (!http.isCurrentWebAccount()) return;
         }
       }
       // Pull cannot be used for sync to avoid cyclic sync.
@@ -1751,13 +1921,16 @@ class Ab extends BaseAb {
   @override
   Future<bool> deletePeers(List<String> ids) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/peer/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode(ids);
       final resp =
           await http.delete(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1776,8 +1949,10 @@ class Ab extends BaseAb {
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/tag/add/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/tag/add/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       for (var t in tagList) {
@@ -1788,6 +1963,7 @@ class Ab extends BaseAb {
         });
         final resp =
             await http.post(Uri.parse(api), headers: headers, body: body);
+        if (!http.isCurrentWebAccount()) return false;
         final errMsg = _jsonDecodeActionResp(resp);
         if (errMsg.isNotEmpty) {
           BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1809,8 +1985,10 @@ class Ab extends BaseAb {
       return false;
     }
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/tag/rename/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/tag/rename/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode({
@@ -1818,6 +1996,7 @@ class Ab extends BaseAb {
         "new": newTag,
       });
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1833,8 +2012,10 @@ class Ab extends BaseAb {
   @override
   Future<bool> setTagColor(String tag, Color color) async {
     try {
+      final webGuid = isWeb ? profile.guid : null;
       final api =
-          "${await bind.mainGetApiServer()}/api/ab/tag/update/${profile.guid}";
+          "${await bind.mainGetApiServer()}/api/ab/tag/update/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode({
@@ -1842,6 +2023,7 @@ class Ab extends BaseAb {
         "color": color.value,
       });
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);
@@ -1857,12 +2039,16 @@ class Ab extends BaseAb {
   @override
   Future<bool> deleteTag(String tag) async {
     try {
-      final api = "${await bind.mainGetApiServer()}/api/ab/tag/${profile.guid}";
+      final webGuid = isWeb ? profile.guid : null;
+      final api =
+          "${await bind.mainGetApiServer()}/api/ab/tag/${webGuid ?? profile.guid}";
+      if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
       final body = jsonEncode([tag]);
       final resp =
           await http.delete(Uri.parse(api), headers: headers, body: body);
+      if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
         BotToast.showText(contentColor: Colors.red, text: errMsg);

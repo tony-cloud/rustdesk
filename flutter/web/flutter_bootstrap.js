@@ -27,6 +27,8 @@
   } catch (error) {
     console.error('TcDesk Web startup failed', error);
     status.setAttribute('role', 'alert');
-    status.textContent = 'TcDesk Web could not start. Reload the page. If the problem continues, check that the web assets are installed and browser storage is available.';
+    status.textContent = error?.name === 'WebNetworkConfigError'
+      ? 'TcDesk Web could not read its network settings. Ask the administrator to check network.json.'
+      : 'TcDesk Web could not start. Reload the page. If the problem continues, check that the web assets are installed and browser storage is available.';
   }
 })();

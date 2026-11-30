@@ -1571,12 +1571,15 @@ Widget buildNoteTextField({
 }
 
 showAuditDialog(FFI ffi) async {
+  final accountRevision = http.captureWebAccountRevision();
   final controller = TextEditingController(
       text: bind.sessionGetLastAuditNote(sessionId: ffi.sessionId));
   ffi.dialogManager.show((setState, close, context) {
     submit() {
       var text = controller.text;
-      bind.sessionSendNote(sessionId: ffi.sessionId, note: text);
+      if (http.isCurrentWebAccount(accountRevision)) {
+        bind.sessionSendNote(sessionId: ffi.sessionId, note: text);
+      }
       close();
     }
 
@@ -1659,10 +1662,14 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
   }
   ffi.dialogManager.dismissAll();
 
-  Future<void> updateAuditNoteByGuid(String auditGuid, String note) async {
+  final accountRevision = http.captureWebAccountRevision();
+  Future<void> updateAuditNoteByGuid(String auditGuid, String note) =>
+      http.runWebAccountOperation(() async {
+    if (!http.isCurrentWebAccount(accountRevision)) return;
     debugPrint('Updating audit note for GUID: $auditGuid, note: $note');
     try {
       final apiServer = await bind.mainGetApiServer();
+      if (!http.isCurrentWebAccount(accountRevision)) return;
       if (apiServer.isEmpty) {
         debugPrint('API server is empty, cannot update audit note');
         return;
@@ -1681,6 +1688,7 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
         body: body,
       );
 
+      if (!http.isCurrentWebAccount(accountRevision)) return;
       if (response.statusCode == 200) {
         debugPrint('Successfully updated audit note for GUID: $auditGuid');
       } else {
@@ -1688,9 +1696,9 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
             'Failed to update audit note. Status: ${response.statusCode}, Body: ${response.body}');
       }
     } catch (e) {
-      debugPrint('Error updating audit note: $e');
+      if (http.isCurrentWebAccount(accountRevision)) debugPrint('Error updating audit note: $e');
     }
-  }
+  });
 
   final controller = TextEditingController();
   bool askForNote =
@@ -2117,13 +2125,25 @@ void editAbTagDialog(
   });
 }
 
+bool Function() captureAbDialogScope({bool bindCurrentBook = true}) {
+  final revision = http.captureWebAccountRevision();
+  final book = revision != null && bindCurrentBook ? gFFI.abModel.current : null;
+  return () => http.isCurrentWebAccount(revision) &&
+      (book == null || identical(book, gFFI.abModel.current));
+}
+
 void editAbPeerNoteDialog(String id) {
+  final current = captureAbDialogScope();
   var isInProgress = false;
   final currentNote = gFFI.abModel.getPeerNote(id);
   var controller = TextEditingController(text: currentNote);
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (!current()) {
+        close();
+        return;
+      }
       setState(() {
         isInProgress = true;
       });
@@ -2481,7 +2501,9 @@ void showWindowsSessionsDialog(
 void addPeersToAbDialog(
   List<Peer> peers,
 ) async {
+  final current = captureAbDialogScope(bindCurrentBook: false);
   Future<bool> addTo(String abname) async {
+    if (!current()) return false;
     final mapList = peers.map((e) {
       var json = e.toJson();
       // remove password when add to another address book to avoid re-share
@@ -2490,6 +2512,7 @@ void addPeersToAbDialog(
       return json;
     }).toList();
     final errMsg = await gFFI.abModel.addPeersTo(mapList, abname);
+    if (!current()) return false;
     if (errMsg == null) {
       showToast(translate('Successful'));
       return true;
@@ -2522,6 +2545,10 @@ void addPeersToAbDialog(
   }
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (!current()) {
+        close();
+        return;
+      }
       if (controller.text != gFFI.abModel.translatedName(currentName.value)) {
         BotToast.showText(
             text: 'illegal address book name: ${controller.text}',
@@ -2591,6 +2618,7 @@ void addPeersToAbDialog(
 }
 
 void setSharedAbPasswordDialog(String abName, Peer peer) {
+  final current = captureAbDialogScope(bindCurrentBook: false);
   TextEditingController controller = TextEditingController(text: '');
   RxBool isInProgress = false.obs;
   RxBool isInputEmpty = true.obs;
@@ -2600,9 +2628,17 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
   });
   gFFI.dialogManager.show((setState, close, context) {
     change(String password) async {
+      if (!current()) {
+        close();
+        return;
+      }
       isInProgress.value = true;
       bool res =
           await gFFI.abModel.changeSharedPassword(abName, peer.id, password);
+      if (!current()) {
+        close();
+        return;
+      }
       isInProgress.value = false;
       if (res) {
         showToast(translate('Successful'));

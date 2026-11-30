@@ -1,3 +1,6 @@
+import { AccountAuth } from './account';
+import { AccountHttp } from './account_http';
+import { AccountScope, type Authority } from './account_scope';
 import { BrowserAudio, probeOpus } from './audio';
 import { BrowserClipboard, TerminalClipboard } from './clipboard';
 import { stringifyBigInt, stringResult, translate, versionNumber } from './common';
@@ -23,11 +26,12 @@ type CursorCallback = (hotx: number, hoty: number, width: number, height: number
 export interface RuntimeWindow extends Window {
   isMobile?: () => boolean;
   init?: () => Promise<void>;
-  getByName?: (name: string, arg?: string) => string;
+  getByName?: (name: string, arg?: string, sessionId?: string) => string;
   setByName?: (name: string, value?: unknown, extra?: unknown, sessionId?: string) => unknown;
   reloadShortcuts?: (config: string) => void;
   getCursorShape?: (id: string, callback: CursorCallback) => void;
   onInitFinished?: () => void;
+  onAccountScopeChanged?: () => void;
   dialog?: (type: string, title: string, message: string) => void;
   onRegisteredEvent?: (message: string) => void;
   onGlobalEvent?: (message: string) => void;
@@ -49,10 +53,20 @@ interface ActiveSession {
   clipboard?: BrowserClipboard;
   files?: BrowserFiles;
   terminal?: BrowserTerminal;
+  auditAuthority?: Authority;
+  auditRevision: number;
+  auditGuid?: string;
+  lastNote?: string;
 }
 
-export function installBridge(browser: RuntimeWindow): Promise<void> {
-  const settings = new BrowserSettings(browser.localStorage, browser.crypto);
+export function installBridge(browser: RuntimeWindow, networkDefaults: Record<string, string> = {}): Promise<void> {
+  const settings = new BrowserSettings(browser.localStorage, browser.crypto, networkDefaults);
+  const accountScope = new AccountScope(settings, browser.location, networkOptions, (external) => {
+    if (external) accountAuth.serverChanged();
+    browser.onAccountScopeChanged?.();
+  });
+  const accountAuth = new AccountAuth(browser, settings, accountScope);
+  const accountHttp = new AccountHttp(browser, accountScope);
   const localPlatform = browserPlatform(browser.navigator.userAgent);
   const shortcuts = new ShortcutMatcher(['Mac OS', 'iOS'].includes(localPlatform), (action) => browser.onShortcutTriggered?.(action));
   const terminalClipboard = new TerminalClipboard(browser);
@@ -73,7 +87,6 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     softwareAudio = software.opus && typeof AudioContext === 'function';
   });
   let initialized = false;
-  let accountAuthError = '';
   let active: ActiveSession | undefined;
   let rejectedSession: { id: string; error: string } | undefined;
   let presenceQuery: AbortController | undefined;
@@ -83,6 +96,12 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       rendezvous: settings.get('custom-rendezvous-server'), relay: settings.get('relay-server'),
       key: settings.get('key'), websocketPort: settings.get('websocket-port'),
     };
+  }
+
+  function updateNetwork(options: [string, string][]) {
+    const previous = accountScope.authority();
+    for (const [key, value] of options) settings.set(key, value);
+    if (accountScope.clearOnChange(previous)) accountAuth.serverChanged();
   }
 
   async function queryPresence(json: string) {
@@ -171,6 +190,8 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     const terminal = mode === ConnType.TERMINAL ? new BrowserTerminal(
       (packet) => session.send(packet), rawEvent, (id) => session.setOption('terminal-service-id', id),
     ) : undefined;
+    const auditRevision = accountScope.revision;
+    const auditAuthority = accountScope.authority();
     const session: BrowserSession = new BrowserSession({
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
       sharedPassword: payload.is_shared_password === true, loginMethod: text(payload.login_method),
@@ -206,9 +227,11 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
           case 'file_response': files?.receive(message); break;
         }
       },
-    }, localPlatform, sessionDecoding(availableDecoders), { audio: audio !== undefined, clipboard: clipboard !== undefined });
+    }, localPlatform, sessionDecoding(availableDecoders), { audio: audio !== undefined, clipboard: clipboard !== undefined },
+    (server) => accountScope.revision === auditRevision && accountScope.matches(auditAuthority)
+      ? accountScope.rendezvousToken(server) : '');
     session.setDecoding(sessionDecoding(availableDecoders, session.getOption('codec-preference')));
-    active = { session, input, video, cursors, audio, clipboard, files, terminal };
+    active = { session, input, video, cursors, audio, clipboard, files, terminal, auditAuthority, auditRevision };
     return '';
   }
 
@@ -226,6 +249,13 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     browser.onRegisteredEvent?.(JSON.stringify({ name, peers: JSON.stringify(peers) }));
   }
 
+  function auditServer(route: string): string {
+    if (!active || active.auditRevision !== accountScope.revision || !['conn', 'conn/active'].includes(route) ||
+      !accountScope.matches(active.auditAuthority) || !accountScope.token()) return '';
+    const authority = active.auditAuthority;
+    return authority && authority.issuer !== 'https://admin.rustdesk.com' ? `${authority.issuer}/api/audit/${route}` : '';
+  }
+
   function read(name: string, arg: string): unknown {
     switch (name) {
       case 'app-name': return appName;
@@ -239,6 +269,8 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       case 'option': return settings.get(arg);
       case 'options': return Object.fromEntries(serverOptions.map((key) => [key, settings.get(key)]).filter(([, value]) => value));
       case 'option:local':
+        if (arg === 'access_token') return accountScope.token();
+        return settings.get(`option:local:${arg}`);
       case 'option:flutter:local':
       case 'option:flutter:peer':
       case 'envvar': return settings.get(`${name}:${arg}`);
@@ -283,7 +315,8 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       case 'main_display': return { w: browser.screen.availWidth, h: browser.screen.availHeight, scaleFactor: browser.devicePixelRatio };
       case 'enable_trusted_devices': return 'N';
       case 'alternative_codecs': return Object.fromEntries((['vp8s', 'vp9s', 'av1s', 'h264s', 'h265s'] as const).map((codec) => [codec.slice(0, -1), availableDecoders.has(codec)]));
-      case 'account_auth_result': return accountAuthError ? { state_msg: '', failed_msg: accountAuthError } : '';
+      case 'account_auth_result': return accountAuth.result() ?? '';
+      case 'account_scope_revision': return accountScope.revision;
       case 'resolve_avatar_url': {
         if (!arg) return '';
         const apiServer = settings.apiServer(browser.location);
@@ -291,9 +324,9 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
         const url = new URL(arg, `${apiServer}/`);
         return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
       }
-      case 'audit_server':
-      case 'audit_guid':
-      case 'last_audit_note': return '';
+      case 'audit_server': return auditServer(arg);
+      case 'audit_guid': return auditServer('conn') ? active?.auditGuid ?? '' : '';
+      case 'last_audit_note': return auditServer('conn') ? active?.lastNote ?? '' : '';
       case 'conn_session_id': return active?.session.sessionId;
       case 'login_method': return active?.session.request.loginMethod;
       case 'platform': return active?.session.platform;
@@ -328,12 +361,23 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
         const payload = parseObject(value);
         const key = text(payload.name);
         if (!key) throw new Error('Missing option name');
-        settings.set(name === 'option' ? key : `${name}:${key}`, text(payload.value));
+        if (name === 'option:local') {
+          if (key === 'access_token') {
+            const token = text(payload.value);
+            if (!token && text(payload.revision) !== String(accountScope.revision)) return;
+            if (!accountScope.save(token)) throw new Error('Sign in to your account again');
+            return;
+          }
+          if ((key === 'user_info' || key === 'verifier') &&
+            text(payload.revision) !== String(accountScope.revision)) return;
+        }
+        if (name === 'option' && serverOptions.includes(key)) updateNetwork([[key, text(payload.value)]]);
+        else settings.set(name === 'option' ? key : `${name}:${key}`, text(payload.value));
         return;
       }
       case 'options': {
         const options = parseObject(value);
-        for (const key of serverOptions) settings.set(key, text(options[key]));
+        updateNetwork(serverOptions.map((key) => [key, text(options[key])]));
         return;
       }
       case 'option:user:default': {
@@ -368,7 +412,7 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
         browser.onLoadAbFinished?.(settings.get('ab'));
         return;
       case 'save_ab':
-        settings.set('ab', value);
+        if (text(extra) === String(accountScope.revision)) settings.set('ab', value);
         return;
       case 'clear_ab':
         settings.set('ab', '');
@@ -377,17 +421,31 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
         browser.onLoadGroupFinished?.(settings.get('group'));
         return;
       case 'save_group':
-        settings.set('group', value);
+        if (text(extra) === String(accountScope.revision)) settings.set('group', value);
         return;
       case 'clear_group':
         settings.set('group', '');
         return;
-      case 'account_auth':
-        accountAuthError = 'Browser account authorization is unavailable in this build.';
+      case 'account_auth': {
+        const payload = parseObject(value);
+        accountAuth.start(text(payload.op), payload.remember === true);
         return;
+      }
       case 'account_auth_cancel':
-        accountAuthError = '';
+        accountAuth.cancel();
+        accountScope.cancelAttempt();
         return;
+      case 'account_http': {
+        if (typeof extra !== 'function') return;
+        void accountHttp.request(parseObject(value)).then(
+          (response) => {
+            if (response.revision === accountScope.revision) extra(JSON.stringify(response), null);
+            else extra(null, 'The account server changed. Sign in again.');
+          },
+          (error: unknown) => extra(null, error instanceof Error ? error.message : 'The API request failed'),
+        );
+        return;
+      }
       case 'prepare_terminal_clipboard':
         if (active?.terminal && active.session.hasPermission('clipboard')) terminalClipboard.prepare();
         return;
@@ -541,6 +599,24 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
       case 'restart':
         if (active?.session.hasPermission('restart')) sendMisc({ $case: 'restart_remote_device', value: true });
         return;
+      case 'audit_guid':
+        if (active && auditServer('conn')) active.auditGuid = value;
+        return;
+      case 'send_note': {
+        const current = active;
+        const url = auditServer('conn');
+        if (!current || !url) return;
+        void accountHttp.request({
+          url, method: 'post', revision: String(current.auditRevision), header: JSON.stringify({ 'Content-Type': 'application/json', Authorization: `Bearer ${accountScope.token()}` }),
+          body: JSON.stringify({ id: current.session.request.id, session_id: Number(current.session.sessionId), note: value }),
+        }).then((response) => {
+          if (response.status_code < 200 || response.status_code >= 300) throw new Error('Could not save the session note');
+          if (current === active) current.lastNote = value;
+        }).catch(() => {
+          if (current === active) event('toast', { text: 'Could not save the session note' });
+        });
+        return;
+      }
       case 'open_terminal':
       case 'send_terminal_input':
       case 'resize_terminal':
@@ -562,7 +638,8 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     }
   }
 
-  browser.getByName = (name, arg = '') => stringResult(read(name, arg));
+  browser.getByName = (name, arg = '', sessionId = '') =>
+    !sessionId || sessionId === active?.session.request.sessionId ? stringResult(read(name, arg)) : '';
   browser.setByName = (name, value = '', extra?, sessionId = '') => write(name, value, extra, sessionId);
   browser.isMobile = () => /Android|iPhone|iPad|iPod|Mobile/i.test(browser.navigator.userAgent) ||
     (localPlatform === 'Mac OS' && browser.navigator.maxTouchPoints > 1);
@@ -580,8 +657,10 @@ export function installBridge(browser: RuntimeWindow): Promise<void> {
     browser.document.addEventListener('fullscreenchange', () => {
       browser.onFullscreenChanged?.(browser.document.fullscreenElement !== null);
     });
+    browser.addEventListener('storage', () => { void accountScope.revision; });
     browser.addEventListener('pagehide', () => {
       presenceQuery?.abort();
+      accountAuth.cancel();
       closeSession();
     });
     browser.onInitFinished?.();

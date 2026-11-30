@@ -1,12 +1,36 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
 export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
+
+final _webAccountRevisionKey = Object();
+
+String? captureWebAccountRevision() =>
+    isWeb || kIsWeb ? bind.mainGetCommonSync(key: 'web-account-revision') : null;
+
+String? webAccountOperationRevision() =>
+    Zone.current[_webAccountRevisionKey] as String?;
+
+bool isCurrentWebAccount([String? expectedRevision]) {
+  final revision = expectedRevision ?? webAccountOperationRevision();
+  return revision == null || revision == captureWebAccountRevision();
+}
+
+Future<T> runWebAccountOperation<T>(Future<T> Function() action) {
+  if ((!isWeb && !kIsWeb) || webAccountOperationRevision() != null) {
+    return action();
+  }
+  return runZoned(action, zoneValues: {
+    _webAccountRevisionKey: captureWebAccountRevision(),
+  });
+}
 
 class HttpService {
   Future<http.Response> sendRequest(
@@ -14,8 +38,32 @@ class HttpService {
     HttpMethod method, {
     Map<String, String>? headers,
     dynamic body,
+    bool accountLogin = false,
+    String? accountRevision,
   }) async {
     headers ??= {'Content-Type': 'application/json'};
+
+    if ((isWeb || kIsWeb) &&
+        (accountLogin ||
+            headers.keys.any((key) => key.toLowerCase() == 'authorization'))) {
+      final purpose = accountLogin ? 'login' : 'account';
+      final revision = accountRevision ??
+          webAccountOperationRevision() ??
+          captureWebAccountRevision();
+      final requestId = '$purpose:$revision:${const Uuid().v4()}';
+      await bind.mainHttpRequest(
+          url: url.toString(),
+          method: method.name,
+          body: body,
+          header: jsonEncode(headers),
+          hint: requestId);
+      final result =
+          await bind.mainGetHttpStatus(url: url.toString(), hint: requestId);
+      if (result == null) {
+        throw StateError('The API request failed');
+      }
+      return _parseHttpResponse(result);
+    }
 
     // Use Rust HTTP implementation for non-web platforms for consistency.
     var useFlutterHttp = (isWeb || kIsWeb);
@@ -116,6 +164,9 @@ class HttpService {
       int statusCode = parsedJson['status_code'];
       return http.Response(body, statusCode, headers: headers);
     } catch (e) {
+      if (isWeb || kIsWeb) {
+        throw const FormatException('The account server returned an invalid response');
+      }
       print('Failed to parse response\n$responseJson\nError:\n$e');
       throw Exception('Failed to parse response.\n$responseJson');
     }
@@ -127,9 +178,14 @@ Future<http.Response> get(Uri url, {Map<String, String>? headers}) async {
 }
 
 Future<http.Response> post(Uri url,
-    {Map<String, String>? headers, Object? body, Encoding? encoding}) async {
-  return await HttpService()
-      .sendRequest(url, HttpMethod.post, body: body, headers: headers);
+    {Map<String, String>? headers,
+    Object? body,
+    Encoding? encoding,
+    bool accountLogin = false,
+    String? accountRevision}) async {
+  return await HttpService().sendRequest(url, HttpMethod.post,
+      body: body, headers: headers, accountLogin: accountLogin,
+      accountRevision: accountRevision);
 }
 
 Future<http.Response> put(Uri url,

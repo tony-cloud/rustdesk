@@ -26,7 +26,30 @@ The JS build regenerates types from `libs/base/protos/message.proto` and `libs/h
 
 For a self-hosted server, open Network settings and enter the ID server and its public key. Set Relay Server explicitly when the relay uses a different hostname, port, or path. The browser uses `/ws/id` for rendezvous and `/ws/relay` for the relay unless the supplied URL includes a path. A host name alone uses secure WebSockets. An explicit `ws://` endpoint is available on loopback for test deployments.
 
-The server can launch the controller with `?id=<device-id>` on the Web application URL. Web launches accept the peer ID and supported session mode. Enter peer credentials in the session dialog. The browser verifies the signed peer ID and negotiates the session cipher before responding to a password challenge. Use a browser-trusted certificate on the public WebSocket endpoints and forward binary WebSocket frames to the rendezvous and relay services. For classic rendezvous behind a TLS proxy, set `HBBS_TRUSTED_WSS_PROXY` to the proxy address as seen by hbbs. Set `X-Forwarded-Proto`, `X-Real-IP`, and `X-Real-Port` on the proxy from the TLS connection, replacing values supplied by clients. Routes that require API account authorization need an issuer-scoped sign-in flow before the browser can send an account token.
+The server can launch the controller with `?id=<device-id>` on the Web application URL. Web launches accept the peer ID and supported session mode. Enter peer credentials in the session dialog. The browser verifies the signed peer ID and negotiates the session cipher before responding to a password challenge. Use a browser-trusted certificate on the public WebSocket endpoints and forward binary WebSocket frames to the rendezvous and relay services. For classic rendezvous behind a TLS proxy, set `HBBS_TRUSTED_WSS_PROXY` to the proxy address as seen by hbbs. Set `X-Forwarded-Proto`, `X-Real-IP`, and `X-Real-Port` on the proxy from the TLS connection, replacing values supplied by clients. When the server requires an account, sign in through the configured API. Account tokens stay bound to the API path and the full secure WebSocket rendezvous URL that were configured when sign-in began. Changing either setting calls for a fresh sign-in.
+
+Sign in before connecting to add notes to a session on an API server that supports auditing. The session keeps its original account, and the Note action is disabled if that account is no longer active.
+
+## Host the browser build
+
+Build with the base path where the application will be served. For `/webui/`, copy the contents of the build output to that route and keep `network.json` beside `index.html`. Serve both JavaScript extensions (`.js`, `.mjs`) as JavaScript and `.wasm` as `application/wasm`. Serve assets from the same origin, including fonts, CanvasKit, and the codec files.
+
+Update `network.json` in the deployed directory to preconfigure the controller. Omit settings the browser should fill in with its defaults. Use the public rendezvous signing key from the server setup. Network settings saved on the device override the deployment values.
+
+```json
+{
+  "custom-rendezvous-server": "wss://remote.example.org/ws/id",
+  "relay-server": "wss://remote.example.org/ws/relay",
+  "api-server": "https://remote.example.org",
+  "key": "PUBLIC_RENDEZVOUS_SIGNING_KEY"
+}
+```
+
+Route the public `/ws/id` WebSocket to hbbs port 21118 and `/ws/relay` to hbbr port 21119. Enable WebSocket upgrades and use a certificate trusted by each controller browser. For custom public paths, supply the full addresses in Network settings or `network.json`. Restrict the rendezvous WebSocket backend to the trusted TLS proxy. [Rendezvous proxy configuration](https://github.com/tony-cloud/rustdesk-server/blob/main/docs/rendezvous-signaling.md#wss-behind-a-tls-proxy)
+
+Set `WEB_CLIENT_URL=https://remote.example.org/webui/` on the server to use the controller from the console. The console appends the device ID through `?id=` or fills a configured `{id}` placeholder. When the API and web app have different origins, add the complete controller origin (scheme, host and port) to the server's `API_CORS_ALLOWED_ORIGINS`. Use HTTPS API addresses for public deployments. [Server deployment documentation](https://github.com/tony-cloud/rustdesk-server/blob/main/docs/deployment.md)
+
+When mounting the API under a URL prefix, also route the server’s OAuth callback at `/api/oidc/callback`. The owned server’s OIDC provider registration uses that root path.
 
 ## Browser capabilities
 

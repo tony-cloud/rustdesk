@@ -28,17 +28,17 @@ export function serverAddress(input: string): URL {
   const withScheme = value.includes('://') ? value : `https://${
     !value.startsWith('[') && value.split(':').length > 2 ? `[${value}]` : value}`;
   const url = new URL(withScheme);
-  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) || url.username || url.password || value.includes('#')) {
     throw new TypeError('Invalid server address');
   }
   return url;
 }
 
 export class BrowserSettings {
-  constructor(private storage: Storage, private crypto: Crypto) {}
+  constructor(private storage: Storage, private crypto: Crypto, private defaults: Record<string, string> = {}) {}
 
   get(key: string): string {
-    return this.storage.getItem(key) ?? '';
+    return this.storage.getItem(key) ?? (Object.hasOwn(this.defaults, key) ? this.defaults[key] : '');
   }
 
   set(key: string, value: string): void {
@@ -112,6 +112,7 @@ export class BrowserSettings {
 
   apiServer(page: Location, rendezvous = ''): string {
     const configured = this.get('api-server');
+    if (configured.includes('?')) return '';
     const custom = rendezvous || this.get('custom-rendezvous-server');
     if (!configured && !custom) return 'https://admin.rustdesk.com';
     let endpoint: URL;
