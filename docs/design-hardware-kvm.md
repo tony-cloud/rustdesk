@@ -8,6 +8,35 @@ Start with one configured physical target on Linux, including Ubuntu arm64. The 
 
 Profile version 1 records the enabled flag, target label, video and serial device identities, baud rate and unicast address. Optional video settings select a supported fourcc, frame size and frame rate. The first release supports one input picture filling one target display. A configured active rectangle may exclude bars added by the capture device. All fields are local machine settings. The managed settings API, peer configuration messages and connections cannot write them. The local UI shows the selected target, both device identities and capture and input status independently. The remote viewer sees the target label and readiness, without host device paths.
 
+Example `/etc/tcdesk/hardware-kvm.toml` with the KVM disabled. Replace both example links with the selected devices. Confirm the CH9329's binary protocol mode at the adapter before setting `protocol_confirmed` and `enabled` to `true`. Leave the file and its directories writable only by root. The host service account needs read access to the profile and read/write access to the selected devices.
+
+```toml
+version = 1
+enabled = false
+target = "Target PC"
+video_device = "/dev/v4l/by-path/pci-capture-video-index0"
+serial_device = "/dev/serial/by-id/usb-uart-adapter"
+baud_rate = 9600
+address = 0
+protocol_confirmed = false
+
+# Omit this section to select an advertised mode automatically.
+[video_mode]
+fourcc = "MJPG"
+width = 1920
+height = 1080
+fps = 30
+
+# Omit this section to use the entire captured image.
+[active_rect]
+x = 0
+y = 0
+width = 1920
+height = 1080
+```
+
+The explicit board-UART paths supported by version 1 are `/dev/ttyS<N>`, `/dev/ttyAMA<N>`, `/dev/ttyTHS<N>` and `/dev/ttyFIQ<N>`, where `<N>` is the port number. Prefer a `/dev/serial/by-id/` link with a unique serial number for a USB adapter. A by-path link identifies the physical port. Disable KVM before replacing the adapter or changing its wiring, straps or stored configuration. Confirm binary mode before re-enabling it. Dedicate the UART to KVM and exclude it from serial consoles, getty and ModemManager. An exclusive open cannot evict a process that already holds the port.
+
 ## K1. CH9329 driver
 
 Implement the typed report codec and the Linux serial transport under `src/server/hardware_kvm/`. The installed gateway already depends on Linux `nix` with the `term` feature. Use a dedicated serial owner with bounded I/O, raw 8N1 and flow control off. Open exclusively and bidirectionally. Select only the configured rate and address. WCH lists factory settings of 9600 baud and address zero. Confirm the adapter's **protocol transmission** strap/configuration before probing. In ASCII mode incoming serial bytes can type characters. Use a compatible USB-to-UART adapter or a voltage-compatible board UART according to the module's wiring guide. [WCH CH9329 datasheet](https://www.wch-ic.com/downloads/CH9329DS1_PDF.html)

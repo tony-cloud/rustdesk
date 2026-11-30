@@ -71,6 +71,8 @@ pub mod input_service {
 }
 
 mod connection;
+#[cfg(target_os = "linux")]
+mod hardware_kvm;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
