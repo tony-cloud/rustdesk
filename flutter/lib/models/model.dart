@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
+import 'package:flutter_hbb/models/hardware_kvm_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -132,6 +133,122 @@ class FfiModel with ChangeNotifier {
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
+  final hardwareKvmStatus = Rxn<HardwareKvmStatus>();
+  final hardwareKvmFrame = Rxn<HardwareKvmFrame>();
+  final hardwareKvmImagePainted = false.obs;
+  bool _hardwareKvmRequested = false;
+  int _hardwareKvmImageEpoch = 0;
+  int get hardwareKvmImageEpoch => _hardwareKvmImageEpoch;
+  int? _hardwareKvmRound;
+  int _hardwareKvmReceipt = 0;
+  int? _hardwareKvmPaintPending;
+  bool _hardwareKvmRetired = false;
+
+  void _resetHardwareKvmImage() {
+    _hardwareKvmImageEpoch++;
+    _hardwareKvmReceipt = 0;
+    hardwareKvmFrame.value = null;
+    hardwareKvmImagePainted.value = false;
+    _pi.isSet.value = false;
+    _rect = null;
+    parent.target?.imageModel.disposeImage();
+  }
+
+  bool _acceptHardwareKvmOffer(int round, int receipt) {
+    if (_hardwareKvmRound != round || _hardwareKvmRetired ||
+        !_pi.isSet.value || hardwareKvmStatus.value?.captureLive != true ||
+        receipt <= _hardwareKvmReceipt) {
+      return false;
+    }
+    _hardwareKvmReceipt = receipt;
+    return true;
+  }
+
+  bool _currentHardwareKvmOffer(int round, int receipt) =>
+      _hardwareKvmRound == round && !_hardwareKvmRetired &&
+      _pi.isSet.value && hardwareKvmStatus.value?.captureLive == true &&
+      _hardwareKvmReceipt == receipt;
+
+  void _onHardwareKvmWebImage(int epoch) {
+    if (epoch == _hardwareKvmImageEpoch && _pi.isSet.value &&
+        hardwareKvmStatus.value?.captureLive == true) {
+      hardwareKvmFrame.value = HardwareKvmFrame(_hardwareKvmRound, ++_hardwareKvmReceipt, false);
+    }
+  }
+
+  Future<void> hardwareKvmFramePainted(HardwareKvmFrame frame) async {
+    final epoch = _hardwareKvmImageEpoch;
+    if (!identical(hardwareKvmFrame.value, frame) || hardwareKvmImagePainted.value ||
+        _hardwareKvmPaintPending == epoch || hardwareKvmStatus.value?.captureLive != true) return;
+    _hardwareKvmPaintPending = epoch;
+    try {
+      await _sendHardwareKvmFrameReceipt('frame_ready', frame.round, frame.receipt);
+      if (_hardwareKvmImageEpoch == epoch && hardwareKvmStatus.value?.captureLive == true) {
+        hardwareKvmImagePainted.value = true;
+      }
+    } catch (err) {
+      debugPrint('Hardware KVM paint receipt failed: $err');
+    } finally {
+      if (_hardwareKvmPaintPending == epoch) _hardwareKvmPaintPending = null;
+    }
+  }
+
+  Future<void> _sendHardwareKvmFrameReceipt(String action, int? round, int receipt) =>
+      bind.sessionSendMouse(sessionId: sessionId, msg: jsonEncode({
+        'hardware_kvm': action,
+        'round': round?.toString() ?? '',
+        'receipt': '$receipt',
+      }));
+
+  void _handleHardwareKvmStatus(Map<String, dynamic> event) {
+    if (!_hardwareKvmRequested) return;
+    final round = int.tryParse(event['round']?.toString() ?? '');
+    final previous = _hardwareKvmRound;
+    if (round == null || (previous != null && round < previous)) return;
+    if (round != previous) {
+      _resetHardwareKvmImage();
+      _hardwareKvmRound = round;
+      _hardwareKvmRetired = false;
+    }
+    if (_hardwareKvmRetired) return;
+    hardwareKvmStatus.value = HardwareKvmStatus.fromEvent(event);
+    if (hardwareKvmStatus.value?.captureLive != true) {
+      _hardwareKvmRetired = true;
+      _resetHardwareKvmImage();
+      return;
+    }
+    if (_pi.isSet.value) return;
+    final width = int.tryParse(event['width']?.toString() ?? '');
+    final height = int.tryParse(event['height']?.toString() ?? '');
+    if (width == null || height == null || width <= 0 || height <= 0) return;
+    _pi.currentDisplay = 0;
+    _pi.primaryDisplay = 0;
+    final display = Display()
+      ..width = width
+      ..height = height;
+    _pi.displays.assignAll([display]);
+    _pi.displaysCount.value = 1;
+    _rect = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+    waitForFirstImage.value = true;
+    _reconnects = 1;
+    _offlineReconnectStartTime = null;
+    isRefreshing = false;
+    _pi.isSet.value = true;
+    _updateSessionWidthHeight(sessionId);
+  }
+
+  Future<void> _handleHardwareKvmTexture(Map<String, dynamic> event) async {
+    final round = int.tryParse(event['round']?.toString() ?? '');
+    final receipt = int.tryParse(event['receipt']?.toString() ?? '');
+    final ffi = parent.target;
+    if (round == null || receipt == null || ffi == null || !_acceptHardwareKvmOffer(round, receipt)) return;
+    ffi.textureModel.setTextureType(display: 0, gpuTexture: event['gpu_texture'] == true);
+    await ffi.onEvent2UIRgba();
+    if (_currentHardwareKvmOffer(round, receipt) &&
+        ffi.textureModel.getTextureId(0).value >= 0) {
+      hardwareKvmFrame.value = HardwareKvmFrame(round, receipt, true);
+    }
+  }
   bool isRefreshing = false;
 
   Timer? timerScreenshot;
@@ -338,12 +455,21 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'set_multiple_windows_session') {
         handleMultipleWindowsSession(evt, sessionId, peerId);
       } else if (name == 'peer_info') {
-        handlePeerInfo(evt, peerId, false);
+        if (!_hardwareKvmRequested) handlePeerInfo(evt, peerId, false);
+      } else if (name == 'hardware_kvm_status') {
+        _handleHardwareKvmStatus(evt);
+      } else if (name == 'hardware_kvm_texture') {
+        await _handleHardwareKvmTexture(evt);
       } else if (name == 'sync_peer_info') {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        if (isWeb && hardwareKvmStatus.value != null) {
+          _resetHardwareKvmImage();
+          hardwareKvmStatus.value = null;
+          _hardwareKvmRound = null;
+        }
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -1984,7 +2110,7 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  decodeAndUpdate(int display, Uint8List rgba, {bool Function()? isCurrentSession}) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final image = await img.decodeImageFromPixels(
@@ -1995,11 +2121,11 @@ class ImageModel with ChangeNotifier {
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
     );
-    if (parent.target?.id != pid) {
+    if (parent.target?.id != pid || isCurrentSession?.call() == false) {
       image?.dispose();
       return;
     }
-    await update(image);
+    await update(image, isCurrentSession: isCurrentSession);
   }
 
   Future<void> update(ui.Image? image,
@@ -2011,7 +2137,7 @@ class ImageModel with ChangeNotifier {
         await parent.target?.canvasModel.updateScrollStyle();
         await parent.target?.canvasModel.initializeEdgeScrollEdgeThickness();
       }
-      if (parent.target != null) {
+      if (parent.target?.ffiModel._hardwareKvmRequested == false) {
         await initializeCursorAndCanvas(parent.target!);
       }
     }
@@ -2344,7 +2470,18 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
+  Size? _hardwareKvmViewport;
+
+  bool setHardwareKvmViewport(Size size) {
+    if (_hardwareKvmViewport == size) return false;
+    _hardwareKvmViewport = size;
+    updateViewStyle(refreshMousePos: false);
+    return true;
+  }
+
   Size getSize() {
+    final kvmViewport = _hardwareKvmViewport;
+    if (kvmViewport != null) return kvmViewport;
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -4135,6 +4272,8 @@ class FFI {
     String loginMethod = '',
   }) {
     closed = false;
+    final kvmSession = isHardwareKvmLoginMethod(loginMethod);
+    ffiModel._hardwareKvmRequested = kvmSession;
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&
@@ -4226,18 +4365,54 @@ class FFI {
 
     if (isWeb) {
       platformFFI.setCursorDataCallback(ffiModel.handleCursorData);
-      platformFFI.setRgbaCallback((int display, Uint8List data) {
-        onEvent2UIRgba();
-        imageModel.onRgba(display, data);
-      });
+      if (kvmSession) {
+        platformFFI.setRgbaCallback((int display, Uint8List data) async {
+          final epoch = ffiModel._hardwareKvmImageEpoch;
+          final previous = imageModel.image;
+          bool current() => !closed && ffiModel._hardwareKvmImageEpoch == epoch &&
+              ffiModel.pi.isSet.value &&
+              ffiModel.hardwareKvmStatus.value?.captureLive == true;
+          if (!current()) return;
+          await imageModel.decodeAndUpdate(display, data, isCurrentSession: current);
+          if (imageModel.image != null &&
+              !identical(imageModel.image, previous) && current()) {
+            await onEvent2UIRgba();
+            ffiModel._onHardwareKvmWebImage(epoch);
+          }
+        });
+      } else {
+        platformFFI.setRgbaCallback((int display, Uint8List data) {
+          onEvent2UIRgba();
+          imageModel.onRgba(display, data);
+        });
+      }
       platformFFI.setVideoFrameCallback((int display, ui.Image image,
           bool Function() isCurrentSession) async {
         if (!isCurrentSession()) {
           image.dispose();
           return;
         }
-        await onEvent2UIRgba();
-        await imageModel.onImage(display, image, isCurrentSession);
+        final kvmEpoch = kvmSession ? ffiModel._hardwareKvmImageEpoch : null;
+        if (kvmEpoch == null) {
+          await onEvent2UIRgba();
+          await imageModel.onImage(display, image, isCurrentSession);
+        } else {
+          bool current() => !closed && isCurrentSession() &&
+              ffiModel._hardwareKvmImageEpoch == kvmEpoch &&
+              ffiModel.pi.isSet.value &&
+              ffiModel.hardwareKvmStatus.value?.captureLive == true;
+          final dimensions = ffiModel.rect;
+          if (dimensions?.width != image.width ||
+              dimensions?.height != image.height) {
+            image.dispose();
+            return;
+          }
+          await imageModel.onImage(display, image, current);
+          if (current() && identical(imageModel.image, image)) {
+            await onEvent2UIRgba();
+            ffiModel._onHardwareKvmWebImage(kvmEpoch);
+          }
+        }
       });
       this.id = id;
       return;
@@ -4279,6 +4454,7 @@ class FFI {
       () async {
         if (message is EventToUI_Event) {
           if (message.field0 == "close") {
+            if (kvmSession) ffiModel._resetHardwareKvmImage();
             closed = true;
             debugPrint('Exit session event loop');
             return;
@@ -4293,7 +4469,10 @@ class FFI {
           if (event != null) {
             await cb(event);
           }
+        } else if (message is EventToUI_HardwareKvmRgba) {
+          if (kvmSession) await _handleHardwareKvmRgba(message);
         } else if (message is EventToUI_Rgba) {
+          if (kvmSession) return;
           final display = message.field0;
           // Fetch the image buffer from rust codes.
           final sz = platformFFI.getRgbaSize(sessionId, display);
@@ -4312,6 +4491,7 @@ class FFI {
           await ffiModel.handleCursorData(message.id, message.hotx,
               message.hoty, message.width, message.height, message.colors);
         } else if (message is EventToUI_Texture) {
+          if (kvmSession) return;
           final display = message.field0;
           final gpuTexture = message.field1;
           debugPrint(
@@ -4327,6 +4507,38 @@ class FFI {
     });
     // every instance will bind a stream
     this.id = id;
+  }
+
+  Future<void> _handleHardwareKvmRgba(EventToUI_HardwareKvmRgba event) async {
+    final round = event.round;
+    final receipt = event.receipt;
+    try {
+      final dimensions = ffiModel.rect;
+      if (dimensions?.width != event.width ||
+          dimensions?.height != event.height) {
+        return;
+      }
+      if (!ffiModel._acceptHardwareKvmOffer(round, receipt)) return;
+      bool current() => !closed && ffiModel._currentHardwareKvmOffer(round, receipt);
+      final image = await img.decodeImageFromPixels(
+        event.data, event.width, event.height,
+        event.bgra ? ui.PixelFormat.bgra8888 : ui.PixelFormat.rgba8888,
+        rowBytes: event.rowBytes,
+      );
+      if (image == null) return;
+      await imageModel.update(image, isCurrentSession: current);
+      if (!current() || !identical(imageModel.image, image)) return;
+      await onEvent2UIRgba();
+      if (current()) {
+        ffiModel.hardwareKvmFrame.value = HardwareKvmFrame(round, receipt, false);
+      }
+    } finally {
+      try {
+        await ffiModel._sendHardwareKvmFrameReceipt('frame_done', round, receipt);
+      } catch (err) {
+        debugPrint('Hardware KVM frame receipt failed: $err');
+      }
+    }
   }
 
   Future<void> onEvent2UIRgba() async {

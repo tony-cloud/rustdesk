@@ -73,6 +73,8 @@ use std::{
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
+    kvm: super::hardware_kvm::Round,
+    kvm_native: Option<Arc<super::hardware_kvm::native::NativeRound>>,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
     sender: mpsc::UnboundedSender<Data>,
@@ -129,8 +131,11 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        let kvm = super::hardware_kvm::Round::new(handler.lc.read().unwrap().request_kvm_input());
         Self {
             handler,
+            kvm,
+            kvm_native: None,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
             sender,
@@ -162,6 +167,13 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        if let Some(session) = &self.handler.hardware_kvm {
+            let state = self.handler.connection_round_state.lock().unwrap();
+            if state.is_round_gt(round) {
+                return;
+            }
+            self.kvm_native = Some(session.begin(round));
+        }
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -205,6 +217,9 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                if self.kvm_native.is_some() {
+                    peer.set_send_timeout(750);
+                }
                 self.handler
                     .connection_round_state
                     .lock()
@@ -239,7 +254,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
-                    && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
+                    && !self.confirm_insecure_connection().await
                 {
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
@@ -290,8 +305,21 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
+                let kvm_native = self.kvm_native.clone();
                 loop {
                     tokio::select! {
+                        _ = async {
+                            match kvm_native.as_ref() {
+                                Some(round) => round.ready().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(round) = &kvm_native {
+                                if !self.send_kvm_input(round, &mut peer).await {
+                                    break;
+                                }
+                            }
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -426,6 +454,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                if let Some(native) = &self.kvm_native {
+                    native.retire();
+                    if let Some(status) = self.kvm.disconnected_status() {
+                        self.handler.set_hardware_kvm_status(round, &status, None);
+                    }
+                }
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
@@ -464,6 +498,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&self, round: u32) {
+        if let Some(native) = &self.kvm_native {
+            native.retire();
+        }
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -471,7 +508,6 @@ impl<T: InvokeUiSession> Remote<T> {
             .lock()
             .unwrap()
             .set_disconnected(round);
-
         #[cfg(not(target_os = "ios"))]
         if self.handler.is_default() && _set_disconnected_ok {
             // Other sessions may keep the listener running after this one disconnects.
@@ -488,6 +524,52 @@ impl<T: InvokeUiSession> Remote<T> {
             // unmounted. Keep this async path for other file-clipboard platforms.
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Client, self.client_conn_id);
         }
+    }
+
+    async fn confirm_insecure_connection(&mut self) -> bool {
+        let confirm = client::confirm_insecure_connection(&self.handler, &mut self.receiver);
+        if let Some(round) = &self.kvm_native {
+            tokio::select! {
+                confirm = confirm => confirm,
+                _ = round.ready() => false,
+            }
+        } else {
+            confirm.await
+        }
+    }
+
+    async fn send_kvm_input(
+        &mut self,
+        round: &super::hardware_kvm::native::NativeRound,
+        peer: &mut Stream,
+    ) -> bool {
+        use super::hardware_kvm::native::{release_all, Output};
+
+        let (message, close) = match round.next() {
+            Some(Output::Input(message)) => (Some(message), false),
+            Some(Output::Close { release }) => (release.then(release_all), true),
+            None => return true,
+        };
+        if let Some(mut input) = message {
+            if self.kvm.allow_outgoing(&mut input, self.first_frame)
+                && !matches!(time::timeout(Duration::from_millis(750), peer.send(&input)).await, Ok(Ok(())))
+            {
+                round.retire();
+                self.sent_close_reason = true;
+                self.handler.on_error("Input unavailable");
+                return false;
+            }
+        }
+        if close {
+            if time::timeout(Duration::from_millis(750), self.send_close_reason(peer, ""))
+                .await
+                .is_err()
+            {
+                log::trace!("Hardware KVM close notification timed out");
+                self.sent_close_reason = true;
+            }
+        }
+        !close
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -755,6 +837,11 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        if self.kvm.requested()
+            && !matches!(&data, Data::Close | Data::Login(_) | Data::Message(_) | Data::ResetDecoder(_))
+        {
+            return true;
+        }
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
@@ -797,7 +884,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     allow_err!(peer.send(&msg).await);
                 }
             }
-            Data::Message(msg) => {
+            Data::Message(mut msg) => {
+                if self.kvm.requested()
+                    && (matches!(msg.union, Some(message::Union::HardwareKvmInput(_)))
+                        || !self.kvm.allow_outgoing(&mut msg, self.first_frame))
+                {
+                    return true;
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -1695,14 +1788,22 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            if self.kvm.requested() && !super::hardware_kvm::Round::allow_incoming(&msg_in) {
+                return true;
+            }
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    if self.kvm.requested() && (!self.kvm.is_live() || vf.display != 0) {
+                        return true;
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
-                        self.send_toggle_privacy_mode_msg(peer).await;
+                        if !self.kvm.requested() {
+                            self.send_toggle_virtual_display_msg(peer).await;
+                            self.send_toggle_privacy_mode_msg(peer).await;
+                        }
                     }
                     self.video_format = CodecFormat::from(&vf);
 
@@ -1754,6 +1855,29 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        if self.kvm.requested() {
+                            let Some(status) = self.kvm.acknowledge(&pi).cloned() else {
+                                self.handler.on_error("Hardware KVM is unavailable");
+                                return false;
+                            };
+                            let Some(native) = &self.kvm_native else { return false };
+                            if !super::hardware_kvm::Round::capture_live(&status)
+                                || pi.current_display != 0
+                                || pi.displays.len() != 1
+                                || pi.displays[0].width <= 0
+                                || pi.displays[0].height <= 0
+                            {
+                                self.handler.set_hardware_kvm_status(native.id, &status, None);
+                                self.handler.on_error("Hardware KVM capture is unavailable");
+                                return false;
+                            }
+                            self.handler.set_hardware_kvm_status(native.id, &status, pi.displays.first());
+                            native.set_live(self.kvm.has_control());
+                            self.set_peer_info(&pi);
+                            self.handler.handle_peer_info(pi);
+                            self.is_connected = true;
+                            return true;
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);
@@ -1824,6 +1948,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     _ => {}
                 },
+                Some(message::Union::HardwareKvmStatus(status)) if self.kvm.requested() => {
+                    let Some(native) = &self.kvm_native else { return false };
+                    if !self.kvm.update(status.clone()) {
+                        native.retire();
+                        self.handler.set_hardware_kvm_status(native.id, &KvmStatus::default(), None);
+                        self.handler.on_error("Hardware KVM is unavailable");
+                        return false;
+                    }
+                    if self.kvm.is_live() {
+                        native.set_live(self.kvm.has_control());
+                    } else {
+                        native.retire();
+                    }
+                    self.handler.set_hardware_kvm_status(native.id, &status, None);
+                }
                 Some(message::Union::CursorData(cd)) if self.dedupes_cursors() => {
                     self.set_cursor_data_by_content(cd);
                 }
@@ -2901,6 +3040,7 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        let kvm_native = self.kvm_native.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2914,6 +3054,10 @@ impl<T: InvokeUiSession> Remote<T> {
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
                 *frame_count.write().unwrap() += 1;
+                if let Some(round) = &kvm_native {
+                    handler.publish_hardware_kvm_frame(round, display, data, _texture, pixelbuffer);
+                    return;
+                }
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
@@ -2923,7 +3067,7 @@ impl<T: InvokeUiSession> Remote<T> {
             },
         );
         self.video_threads.insert(display, video_thread);
-        if self.video_threads.len() == 1 {
+        if self.video_threads.len() == 1 && !self.kvm.requested() {
             let auto_record = LocalConfig::get_bool_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
             self.handler.lc.write().unwrap().record_state = auto_record;
             self.update_record_state();

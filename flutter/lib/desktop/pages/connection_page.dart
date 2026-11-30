@@ -19,6 +19,7 @@ import '../../common/formatter/id_formatter.dart';
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
 import '../../models/platform_model.dart';
+import '../../models/hardware_kvm_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 
 class OnlineStatusWidget extends StatefulWidget {
@@ -628,6 +629,26 @@ class _ConnectionPageState extends State<ConnectionPage>
                                             dismissOnClicked: true,
                                           ))
                                       .followedBy([
+                                        if (isDesktop || isWebDesktop)
+                                          MenuEntrySubMenu<String>(
+                                            text: translate('Hardware KVM'),
+                                            dismissParentOnCanceled: true,
+                                            padding: EdgeInsets.symmetric(horizontal: kDesktopMenuPadding.left),
+                                            arrowScale: MenuConfig.iconScale,
+                                            entries: [
+                                              for (final (label, method) in [
+                                                ('Control target', kHardwareKvmControl),
+                                                ('View only', kHardwareKvmView),
+                                              ])
+                                                MenuEntryButton<String>(
+                                                  childBuilder: (style) => Text(translate(label), style: style),
+                                                  proc: () => connect(context, _idController.id,
+                                                    isViewCamera: true, loginMethod: method),
+                                                  padding: EdgeInsets.symmetric(horizontal: kDesktopMenuPadding.left),
+                                                  dismissOnClicked: true,
+                                                ),
+                                            ],
+                                          ),
                                         MenuEntryDivider<String>(),
                                         _requestApprovalMenu(context),
                                       ])

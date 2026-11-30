@@ -368,12 +368,15 @@ Widget buildConnectionCard(Client client) {
       key: ValueKey(client.id),
       children: [
         _CmHeader(client: client),
-        client.type_() == ClientType.file ||
-                client.type_() == ClientType.portForward ||
-                client.type_() == ClientType.terminal ||
-                client.disconnected
-            ? Offstage()
-            : _PrivilegeBoard(client: client),
+        if (client.hardwareKvm != null)
+          _HardwareKvmPanel(client: client)
+        else
+          client.type_() == ClientType.file ||
+                  client.type_() == ClientType.portForward ||
+                  client.type_() == ClientType.terminal ||
+                  client.disconnected
+              ? Offstage()
+              : _PrivilegeBoard(client: client),
         Expanded(
           child: Align(
             alignment: Alignment.bottomCenter,
@@ -383,6 +386,69 @@ Widget buildConnectionCard(Client client) {
       ],
     ).paddingSymmetric(vertical: 4.0, horizontal: 8.0),
   );
+}
+
+class _HardwareKvmPanel extends StatelessWidget {
+  final Client client;
+
+  const _HardwareKvmPanel({required this.client});
+
+  @override
+  Widget build(BuildContext context) {
+    final kvm = client.hardwareKvm!;
+    final capture = switch (kvm['capture']) {
+      2 => 'Video stream active (HDMI signal unknown)',
+      3 => 'HDMI signal locked',
+      4 => 'Capture unavailable',
+      5 => 'HDMI signal lost',
+      _ => 'Waiting for capture',
+    };
+    final input = switch (kvm['input']) {
+      1 => 'Waiting for input',
+      2 => 'Input active',
+      3 => 'Input is busy',
+      4 => 'Input denied',
+      5 => 'Input unavailable',
+      6 => 'Target USB is not enumerated',
+      7 => 'Input release unconfirmed',
+      _ => 'View only',
+    };
+    final canRevoke = client.authorized &&
+        !client.disconnected &&
+        (kvm['input'] == 1 || kvm['input'] == 2) &&
+        bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) !=
+            'N';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('${translate('Hardware KVM')} · ${kvm['target']}'),
+          Text(translate(kvm['request_input'] == true ? 'Control target' : 'View only')),
+          _device('Video capture', kvm['video_device'] as String),
+          _device('Serial input', kvm['serial_device'] as String),
+          if (client.authorized) ...[
+            Text(translate(capture)),
+            Text(translate(input)),
+          ],
+          if (canRevoke)
+            OutlinedButton(
+              onPressed: () => checkClickTime(client.id, () {
+                bind.cmSwitchPermission(
+                    connId: client.id, name: 'keyboard', enabled: false);
+              }),
+              child: Text(translate('Revoke input')),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _device(String label, String device) => Tooltip(
+        message: device,
+        child: Text('${translate(label)} · $device',
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+      );
 }
 
 class _AppIcon extends StatelessWidget {

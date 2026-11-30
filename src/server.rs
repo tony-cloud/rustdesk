@@ -428,6 +428,10 @@ async fn create_relay_connection_(
 
 impl Server {
     fn is_video_service_name(name: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        if name.starts_with(VideoSource::HardwareKvm.service_name_prefix()) {
+            return true;
+        }
         name.starts_with(VideoSource::Monitor.service_name_prefix())
             || name.starts_with(VideoSource::Camera.service_name_prefix())
     }
@@ -466,6 +470,30 @@ impl Server {
             }
         }
         self.connections.insert(conn.id(), conn);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add_hardware_kvm_connection(&mut self, conn: ConnInner, generation: usize) {
+        let name = video_service::get_service_name(VideoSource::HardwareKvm, generation);
+        if !self.contains(&name) {
+            self.add_service(Box::new(video_service::new(VideoSource::HardwareKvm, generation)));
+        }
+        self.subscribe(&name, conn.clone(), true);
+        self.connections.insert(conn.id(), conn);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_hardware_kvm_connection(&mut self, conn: &ConnInner) {
+        self.remove_connection(conn);
+        let prefix = VideoSource::HardwareKvm.service_name_prefix();
+        let retired: Vec<_> = self.services.iter().filter_map(|(name, service)| {
+            (name.starts_with(prefix) && !service.ok()).then_some(name.clone())
+        }).collect();
+        for name in retired {
+            if let Some(service) = self.services.remove(&name) {
+                tokio::task::spawn_blocking(move || service.join());
+            }
+        }
     }
 
     pub fn add_monitor_connection(
@@ -547,6 +575,10 @@ impl Server {
         value: &str,
     ) {
         for (k, v) in self.services.iter() {
+            #[cfg(target_os = "linux")]
+            if display.is_none() && k.starts_with(VideoSource::HardwareKvm.service_name_prefix()) {
+                continue;
+            }
             if let Some((source, display)) = display {
                 if k != &video_service::get_service_name(source, display) {
                     continue;

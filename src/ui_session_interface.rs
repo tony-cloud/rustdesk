@@ -71,6 +71,7 @@ pub struct Session<T: InvokeUiSession> {
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
     pub last_change_display: Arc<Mutex<ChangeDisplayRecord>>,
     pub connection_round_state: Arc<Mutex<ConnectionRoundState>>,
+    pub(crate) hardware_kvm: Option<Arc<crate::client::hardware_kvm::native::NativeSession>>,
     pub printer_names: Arc<RwLock<HashMap<i32, String>>>,
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
@@ -1326,9 +1327,15 @@ impl<T: InvokeUiSession> Session<T> {
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
-                ConnectionState::Connected => self.send(Data::Close),
-                ConnectionState::Disconnected => {}
+                ConnectionState::Connected if self.hardware_kvm.is_none() => {
+                    self.send(Data::Close)
+                }
+                ConnectionState::Connected | ConnectionState::Disconnected => {}
             }
+        }
+        if let Some(round) = self.hardware_kvm.as_ref().and_then(|kvm| kvm.close()) {
+            self.ui_handler
+                .set_hardware_kvm_status(round, &base::message_proto::KvmStatus::default(), None);
         }
         let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
@@ -1435,6 +1442,9 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        if self.hardware_kvm.as_ref().and_then(|kvm| kvm.close()).is_some() {
+            return;
+        }
         self.send(Data::Close);
     }
 
@@ -1717,6 +1727,20 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_display(&self, x: i32, y: i32, w: i32, h: i32, cursor_embedded: bool, scale: f64);
     fn switch_display(&self, display: &SwitchDisplay);
     fn set_peer_info(&self, peer_info: &PeerInfo); // flutter
+    fn set_hardware_kvm_status(
+        &self,
+        _round: u32,
+        _status: &base::message_proto::KvmStatus,
+        _display: Option<&DisplayInfo>,
+    ) {}
+    fn publish_hardware_kvm_frame(
+        &self,
+        _round: &crate::client::hardware_kvm::native::NativeRound,
+        _display: usize,
+        _image: &mut scrap::ImageRgb,
+        _texture: *mut std::ffi::c_void,
+        _pixelbuffer: bool,
+    ) {}
     fn set_displays(&self, displays: &Vec<DisplayInfo>);
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);

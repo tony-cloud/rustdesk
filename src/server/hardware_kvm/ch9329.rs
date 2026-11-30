@@ -1,4 +1,7 @@
-use super::{config::Profile, serial::Serial};
+use super::{
+    config::Profile,
+    serial::{PortIdentity, Serial},
+};
 use hbb_common::{anyhow::Context, bail, ResultType};
 use std::io;
 
@@ -138,7 +141,31 @@ impl Ch9329 {
         profile: &Profile,
         absolute_position: Option<AbsolutePosition>,
     ) -> ResultType<Self> {
-        let serial = Serial::configure(profile.open_serial()?, profile.baud_rate)
+        Self::configured(profile, profile.open_serial()?, absolute_position)
+    }
+
+    pub fn reopen_same(
+        profile: &Profile,
+        position: Option<AbsolutePosition>,
+        identity: PortIdentity,
+    ) -> ResultType<Self> {
+        let port = profile.open_serial()?;
+        if PortIdentity::read(&port)? != identity {
+            bail!("Selected KVM serial device changed during input release recovery");
+        }
+        Self::configured(profile, port, position)
+    }
+
+    pub fn identity(&self) -> io::Result<PortIdentity> {
+        self.serial.identity()
+    }
+
+    fn configured(
+        profile: &Profile,
+        port: std::fs::File,
+        absolute_position: Option<AbsolutePosition>,
+    ) -> ResultType<Self> {
+        let serial = Serial::configure(port, profile.baud_rate)
             .context("Configuring the CH9329 serial port")?;
         Ok(Self {
             serial,
@@ -187,6 +214,14 @@ impl Ch9329 {
             firmware: info[0],
             usb_enumerated: info[1] == 1,
         })
+    }
+
+    pub fn prepare_for_control(&mut self) -> ResultType<bool> {
+        if !self.probe()?.usb_enumerated {
+            return Ok(false);
+        }
+        self.neutralize()?;
+        Ok(self.info()?.usb_enumerated)
     }
 
     pub fn keyboard(&mut self, report: KeyboardReport) -> ResultType<()> {
@@ -318,6 +353,11 @@ fn invalid_reply(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::Write,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn matches_wch_keyboard_and_pointer_examples() {
@@ -361,5 +401,61 @@ mod tests {
         assert!(keyboard.set_key(0x0007_00E0, false));
         assert!(keyboard.set_key(0x0007_0006, false));
         assert_eq!(keyboard.0, [0x10, 0, 4, 5, 0, 7, 8, 9]);
+    }
+
+    #[test]
+    fn requires_target_usb_and_every_neutral_ack_before_control() {
+        use super::super::serial::{read_until, tests::fixture_port};
+
+        for (usb, status, ready) in [(0, 0, Some(false)), (1, 0, Some(true)), (1, 0x23, None)] {
+            let (serial, mut master) = fixture_port();
+            let mut driver = Ch9329 {
+                serial,
+                address: 0,
+                baud_rate: 9600,
+                absolute_position: None,
+                probed: false,
+            };
+            thread::scope(|scope| {
+                let (done, keep_open) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let mut parameters = [0; 50];
+                    parameters[..7].copy_from_slice(&[0x80, 0x00, 0, 0, 0, 0x25, 0x80]);
+                    let info = [0x30, usb, 0, 0, 0, 0, 0, 0];
+                    let mut response = [0; MAX_FRAME];
+                    let mut transact = |command, request: &[u8], data: &[u8]| {
+                        let mut frame = [0; MAX_FRAME];
+                        let expected = encode_frame(&mut frame, 0, command, request).unwrap();
+                        let mut received = [0; MAX_FRAME];
+                        read_until(
+                            &master,
+                            &mut received[..expected.len()],
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                        .unwrap();
+                        assert_eq!(&received[..expected.len()], expected);
+                        master
+                            .write_all(
+                                encode_frame(&mut response, 0, command | 0x80, data).unwrap(),
+                            )
+                            .unwrap();
+                    };
+                    transact(GET_PARA_CFG, &[], &parameters);
+                    transact(GET_INFO, &[], &info);
+                    if usb == 1 {
+                        transact(KEYBOARD, &[0; 8], &[status]);
+                        transact(RELATIVE_POINTER, &[1, 0, 0, 0, 0], &[0]);
+                        transact(ABSOLUTE_POINTER, &[2, 0, 0, 8, 0, 8, 0], &[0]);
+                        if status == 0 {
+                            transact(GET_INFO, &[], &info);
+                        }
+                    }
+                    keep_open.recv().unwrap();
+                });
+                let result = driver.prepare_for_control();
+                done.send(()).unwrap();
+                assert_eq!(result.ok(), ready);
+            });
+        }
     }
 }

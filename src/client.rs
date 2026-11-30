@@ -97,6 +97,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+pub(crate) mod hardware_kvm;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -3856,13 +3857,15 @@ impl LoginConfigHandler {
             self.version = hbb_common::get_version_number(&pi.version);
         }
         self.features = pi.features.clone().into_option();
-        let serde = PeerInfoSerde {
-            username: pi.username.clone(),
-            hostname: pi.hostname.clone(),
-            platform: pi.platform.clone(),
-        };
         let mut config = self.load_config();
-        config.info = serde;
+        let hardware_kvm = self.request_kvm_input().is_some();
+        if !hardware_kvm {
+            config.info = PeerInfoSerde {
+                username: pi.username.clone(),
+                hostname: pi.hostname.clone(),
+                platform: pi.platform.clone(),
+            };
+        }
         let password = self.password.clone();
         let password0 = config.password.clone();
         let remember = self.remember;
@@ -3919,22 +3922,23 @@ impl LoginConfigHandler {
                 crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
             }
         }
-        if config.keyboard_mode.is_empty() {
-            if is_keyboard_mode_supported(
-                &KeyboardMode::Map,
-                get_version_number(&pi.version),
-                &pi.platform,
-            ) {
-                config.keyboard_mode = KeyboardMode::Map.to_string();
+        if !hardware_kvm {
+            if config.keyboard_mode.is_empty() {
+                if is_keyboard_mode_supported(
+                    &KeyboardMode::Map,
+                    get_version_number(&pi.version),
+                    &pi.platform,
+                ) {
+                    config.keyboard_mode = KeyboardMode::Map.to_string();
+                } else {
+                    config.keyboard_mode = KeyboardMode::Legacy.to_string();
+                }
             } else {
-                config.keyboard_mode = KeyboardMode::Legacy.to_string();
-            }
-        } else {
-            let keyboard_modes =
-                crate::get_supported_keyboard_modes(get_version_number(&pi.version), &pi.platform);
-            let current_mode = &KeyboardMode::from_str(&config.keyboard_mode).unwrap_or_default();
-            if !keyboard_modes.contains(current_mode) {
-                config.keyboard_mode = KeyboardMode::Legacy.to_string();
+                let keyboard_modes = crate::get_supported_keyboard_modes(get_version_number(&pi.version), &pi.platform);
+                let current_mode = &KeyboardMode::from_str(&config.keyboard_mode).unwrap_or_default();
+                if !keyboard_modes.contains(current_mode) {
+                    config.keyboard_mode = KeyboardMode::Legacy.to_string();
+                }
             }
         }
         // no matter if change, for update file time
@@ -4066,7 +4070,12 @@ impl LoginConfigHandler {
                 show_hidden: !self.get_option("remote_show_hidden").is_empty(),
                 ..Default::default()
             }),
-            ConnType::VIEW_CAMERA => lr.set_view_camera(Default::default()),
+            ConnType::VIEW_CAMERA => {
+                lr.set_view_camera(self.camera_request());
+                if self.request_kvm_input().is_some() {
+                    lr.option = lr.option.as_ref().map(hardware_kvm::video_option).into();
+                }
+            }
             ConnType::PORT_FORWARD | ConnType::RDP => lr.set_port_forward(PortForward {
                 host: self.port_forward.0.clone(),
                 port: self.port_forward.1,

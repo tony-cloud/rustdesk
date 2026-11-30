@@ -7,11 +7,29 @@ use nix::sys::termios::{self, ControlFlags, InputFlags, SpecialCharacterIndices,
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     time::{Duration, Instant},
 };
 
 pub(super) const RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PortIdentity {
+    filesystem: u64,
+    inode: u64,
+    device: u64,
+}
+
+impl PortIdentity {
+    pub fn read(port: &File) -> io::Result<Self> {
+        let metadata = port.metadata()?;
+        Ok(Self {
+            filesystem: metadata.dev(),
+            inode: metadata.ino(),
+            device: metadata.rdev(),
+        })
+    }
+}
 
 pub(super) struct Serial {
     port: File,
@@ -67,6 +85,10 @@ impl Serial {
         }
     }
 
+    pub fn identity(&self) -> io::Result<PortIdentity> {
+        PortIdentity::read(&self.port)
+    }
+
     fn exchange_frame(
         &self,
         address: u8,
@@ -113,7 +135,11 @@ fn configure_raw(parameters: &mut Termios) {
     parameters.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
 }
 
-fn read_until(mut file: &File, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
+pub(super) fn read_until(
+    mut file: &File,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !bytes.is_empty() {
         wait_for(file, libc::POLLIN, deadline)?;
         match file.read(bytes) {
@@ -196,7 +222,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nix::pty::openpty;
     use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, thread};
@@ -204,8 +230,10 @@ mod tests {
     const REQUEST: [u8; 6] = [0x57, 0xAB, 0x23, 0x01, 0x00, 0x26];
     const STATUS: [u8; 8] = [0x30, 0x01, 0, 0, 0, 0, 0, 0];
 
-    fn fixture_port() -> (Serial, File) {
+    pub(in super::super) fn fixture_port() -> (Serial, File) {
         let pty = openpty(None, None).unwrap();
+        check(unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })
+            .unwrap();
         let slave = OpenOptions::new()
             .read(true)
             .write(true)
@@ -296,5 +324,15 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn distinguishes_a_replacement_tty_from_the_verified_port() {
+        let (original, _original_master) = fixture_port();
+        let (replacement, _replacement_master) = fixture_port();
+        assert_ne!(
+            original.identity().unwrap(),
+            replacement.identity().unwrap()
+        );
     }
 }

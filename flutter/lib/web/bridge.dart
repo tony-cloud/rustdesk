@@ -35,6 +35,15 @@ sealed class EventToUI {
     required int height,
     required Uint8List colors,
   }) = EventToUI_Cursor;
+  const factory EventToUI.hardwareKvmRgba({
+    required int round,
+    required int receipt,
+    required int width,
+    required int height,
+    required int rowBytes,
+    required bool bgra,
+    required Uint8List data,
+  }) = EventToUI_HardwareKvmRgba;
 }
 
 class EventToUI_Event implements EventToUI {
@@ -74,6 +83,25 @@ class EventToUI_Cursor implements EventToUI {
   final int width;
   final int height;
   final Uint8List colors;
+}
+
+class EventToUI_HardwareKvmRgba implements EventToUI {
+  const EventToUI_HardwareKvmRgba({
+    required this.round,
+    required this.receipt,
+    required this.width,
+    required this.height,
+    required this.rowBytes,
+    required this.bgra,
+    required this.data,
+  });
+  final int round;
+  final int receipt;
+  final int width;
+  final int height;
+  final int rowBytes;
+  final bool bgra;
+  final Uint8List data;
 }
 
 class CursorShape {

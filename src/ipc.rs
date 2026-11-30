@@ -340,6 +340,17 @@ pub enum SwitchSidesUuidAction {
     Consume,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct HardwareKvmConsent {
+    pub target: String,
+    pub request_input: bool,
+    pub video_device: String,
+    pub serial_device: String,
+    pub capture: i32,
+    pub input: i32,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -347,6 +358,9 @@ pub enum Data {
         id: i32,
         is_file_transfer: bool,
         is_view_camera: bool,
+        #[cfg(target_os = "linux")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware_kvm: Option<HardwareKvmConsent>,
         is_terminal: bool,
         peer_id: String,
         name: String,
@@ -367,6 +381,8 @@ pub enum Data {
         managed_denials: Vec<String>,
         from_switch: bool,
     },
+    #[cfg(target_os = "linux")]
+    HardwareKvmStatus { capture: i32, input: i32 },
     ChatMessage {
         text: String,
     },

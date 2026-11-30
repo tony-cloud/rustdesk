@@ -58,7 +58,14 @@ message FileTransfer {
   bool show_hidden = 2;
 }
 
-message ViewCamera {}
+message HardwareKvmRequest {
+  uint32 version = 1;
+  bool request_input = 2;
+}
+
+message ViewCamera {
+  HardwareKvmRequest hardware_kvm = 1;
+}
 
 message OSLogin {
   string username = 1;
@@ -137,6 +144,32 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  KvmStatus hardware_kvm = 14;
+}
+
+message KvmStatus {
+  enum Capture {
+    CaptureUnknown = 0;
+    Starting = 1;
+    Streaming = 2;
+    SignalLocked = 3;
+    Offline = 4;
+    SignalLost = 5;
+  }
+  enum Input {
+    ViewOnly = 0;
+    Waiting = 1;
+    Controlling = 2;
+    Busy = 3;
+    Denied = 4;
+    Unavailable = 5;
+    TargetUsbNotEnumerated = 6;
+    ReleaseUnconfirmed = 7;
+  }
+  uint32 version = 1;
+  string target = 2;
+  Capture capture = 3;
+  Input input = 4;
 }
 
 message WindowsSession {  
@@ -199,6 +232,20 @@ message MouseEvent {
   sint32 x = 2;
   sint32 y = 3;
   repeated ControlKey modifiers = 4;
+}
+
+message HardwareKvmKey {
+  // The high 16 bits are the USB HID usage page. The low 16 bits are the usage ID.
+  uint32 usage = 1;
+  bool down = 2;
+}
+
+message HardwareKvmInput {
+  oneof union {
+    HardwareKvmKey key = 1;
+    MouseEvent mouse = 2;
+    bool release_all = 3;
+  }
 }
 
 enum KeyboardMode{
@@ -1037,5 +1084,7 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    HardwareKvmInput hardware_kvm_input = 35;
+    KvmStatus hardware_kvm_status = 36;
   }
 }

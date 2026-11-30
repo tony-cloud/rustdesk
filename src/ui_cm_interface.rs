@@ -133,6 +133,9 @@ pub struct Client {
     pub disconnected: bool,
     pub is_file_transfer: bool,
     pub is_view_camera: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_kvm: Option<ipc::HardwareKvmConsent>,
     pub is_terminal: bool,
     pub port_forward: String,
     pub name: String,
@@ -223,6 +226,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         id: i32,
         is_file_transfer: bool,
         is_view_camera: bool,
+        #[cfg(target_os = "linux")] hardware_kvm: Option<ipc::HardwareKvmConsent>,
         is_terminal: bool,
         port_forward: String,
         peer_id: String,
@@ -247,6 +251,8 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             disconnected: false,
             is_file_transfer,
             is_view_camera,
+            #[cfg(target_os = "linux")]
+            hardware_kvm,
             is_terminal,
             port_forward,
             name: name.clone(),
@@ -560,9 +566,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         Ok(Some(data)) => {
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
+                                Data::Login{id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -589,6 +595,21 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 Data::ChatMessage { text } => {
                                     self.cm.new_message(self.conn_id, text);
+                                }
+                                #[cfg(target_os = "linux")]
+                                Data::HardwareKvmStatus { capture, input } => {
+                                    let client = {
+                                        let mut clients = CLIENTS.write().unwrap();
+                                        clients.get_mut(&self.conn_id).and_then(|client| {
+                                            let kvm = client.hardware_kvm.as_mut()?;
+                                            kvm.capture = capture;
+                                            kvm.input = input;
+                                            Some(client.clone())
+                                        })
+                                    };
+                                    if let Some(client) = client {
+                                        self.cm.ui_handler.add_connection(&client);
+                                    }
                                 }
                                 Data::SwitchPermission { name, enabled } => {
                                     // Keep this branch scoped to privacy mode rollback.

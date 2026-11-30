@@ -543,11 +543,17 @@ class ServerModel with ChangeNotifier {
         } else {
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
+            if (client.hardwareKvm != null) {
+              _clients[index].hardwareKvm = client.hardwareKvm;
+            }
             notifyListeners();
             return;
           }
           _clients[index].authorized = true;
           _clients[index].privacyMode = client.privacyMode;
+          if (client.hardwareKvm != null) {
+            _clients[index].hardwareKvm = client.hardwareKvm;
+          }
         }
       } else {
         final index = _clients.indexWhere((c) => c.id == client.id);
@@ -802,6 +808,7 @@ enum ClientType {
   remote,
   file,
   camera,
+  hardwareKvm,
   portForward,
   terminal,
 }
@@ -811,6 +818,7 @@ class Client {
   bool authorized = false;
   bool isFileTransfer = false;
   bool isViewCamera = false;
+  Map<String, dynamic>? hardwareKvm;
   bool isTerminal = false;
   String portForward = "";
   String name = "";
@@ -841,6 +849,7 @@ class Client {
     isFileTransfer = json['is_file_transfer'];
     // TODO: no entry then default.
     isViewCamera = json['is_view_camera'];
+    hardwareKvm = json['hardware_kvm'] as Map<String, dynamic>?;
     isTerminal = json['is_terminal'] ?? false;
     portForward = json['port_forward'];
     name = json['name'];
@@ -867,6 +876,7 @@ class Client {
     data['authorized'] = authorized;
     data['is_file_transfer'] = isFileTransfer;
     data['is_view_camera'] = isViewCamera;
+    if (hardwareKvm != null) data['hardware_kvm'] = hardwareKvm;
     data['is_terminal'] = isTerminal;
     data['port_forward'] = portForward;
     data['name'] = name;
@@ -889,7 +899,9 @@ class Client {
   }
 
   ClientType type_() {
-    if (isFileTransfer) {
+    if (hardwareKvm != null) {
+      return ClientType.hardwareKvm;
+    } else if (isFileTransfer) {
       return ClientType.file;
     } else if (isViewCamera) {
       return ClientType.camera;

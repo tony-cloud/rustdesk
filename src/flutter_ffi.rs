@@ -6,7 +6,7 @@ use crate::{
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
 use crate::{
-    client::file_trait::FileManager,
+    client::{file_trait::FileManager, Interface},
     common::{make_fd_to_json, make_vec_fd_to_json},
     flutter::{
         self, session_add, session_add_existed, session_start_, sessions, try_sync_peer_option,
@@ -110,6 +110,15 @@ pub enum EventToUI {
         width: i32,
         height: i32,
         colors: Vec<u8>,
+    },
+    HardwareKvmRgba {
+        round: u32,
+        receipt: u32,
+        width: i32,
+        height: i32,
+        row_bytes: i32,
+        bgra: bool,
+        data: Vec<u8>,
     },
 }
 
@@ -1990,6 +1999,33 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// legitimate mouse events may be silently dropped by the early-return logic below.
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
+        if m.contains_key("hardware_kvm") {
+            if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+                let round = m.get("round").and_then(|round| round.parse().ok());
+                let round = round.and_then(|id| session.hardware_kvm.as_ref()?.round(id));
+                if let Some(round) = round {
+                    match m.get("hardware_kvm").map(String::as_str) {
+                        Some(action @ ("frame_ready" | "frame_done")) => {
+                            if let Some(receipt) = m.get("receipt").and_then(|receipt| receipt.parse().ok()) {
+                                if action == "frame_ready" {
+                                    round.frame_ready(receipt);
+                                } else {
+                                    round.frame_done(receipt);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(input) = crate::client::hardware_kvm::input_message(&m) {
+                                if round.push(input) {
+                                    session.on_error("Input unavailable");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Relative mouse mode marker validation (Flutter-only).
         // This only validates and filters markers; the server tracks per-connection
         // relative-movement processing state but not mode activation/deactivation.

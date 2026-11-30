@@ -373,6 +373,46 @@ impl Default for VideoRenderer {
 }
 
 impl VideoRenderer {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn submit_hardware_kvm_rgba(&self, display: usize, image: &scrap::ImageRgb) -> bool {
+        let Some(renderer) = &self.on_rgba_func else {
+            return false;
+        };
+        let sessions = self.map_display_sessions.read().unwrap();
+        let Some(info) = sessions.get(&display) else {
+            return false;
+        };
+        if info.texture_rgba_ptr == 0 || info.size != (image.w, image.h) {
+            return false;
+        }
+        unsafe {
+            renderer(
+                info.texture_rgba_ptr as _,
+                image.raw.as_ptr(),
+                image.raw.len() as _,
+                image.w as _,
+                image.h as _,
+                image.align() as _,
+            )
+        };
+        true
+    }
+
+    #[cfg(feature = "vram")]
+    fn submit_hardware_kvm_texture(&self, display: usize, texture: *mut c_void) -> bool {
+        let Some(renderer) = &self.on_texture_func else {
+            return false;
+        };
+        let sessions = self.map_display_sessions.read().unwrap();
+        let Some(info) = sessions.get(&display) else {
+            return false;
+        };
+        if info.gpu_output_ptr == 0 || texture.is_null() {
+            return false;
+        }
+        unsafe { renderer(info.gpu_output_ptr as _, texture) };
+        true
+    }
     #[inline]
     fn set_size(&mut self, display: usize, width: usize, height: usize) {
         let mut sessions_lock = self.map_display_sessions.write().unwrap();
@@ -939,6 +979,100 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn set_hardware_kvm_status(
+        &self,
+        round: u32,
+        status: &base::message_proto::KvmStatus,
+        display: Option<&DisplayInfo>,
+    ) {
+        self.push_event(
+            "hardware_kvm_status",
+            &[
+                ("round", &round.to_string()),
+                ("version", &status.version.to_string()),
+                ("target", &status.target),
+                ("capture", &status.capture.value().to_string()),
+                ("input", &status.input.value().to_string()),
+                ("width", &display.map(|d| d.width.to_string()).unwrap_or_default()),
+                ("height", &display.map(|d| d.height.to_string()).unwrap_or_default()),
+            ],
+            &[],
+        );
+    }
+
+    fn publish_hardware_kvm_frame(
+        &self,
+        round: &crate::client::hardware_kvm::native::NativeRound,
+        display: usize,
+        image: &mut scrap::ImageRgb,
+        _texture: *mut c_void,
+        pixelbuffer: bool,
+    ) {
+        if display != 0 {
+            return;
+        }
+        let sessions = self.session_handlers.read().unwrap();
+        let Some(session) = sessions.values().next() else {
+            return;
+        };
+        let Some(stream) = session.event_stream.as_ref() else {
+            return;
+        };
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.use_texture_render.load(Ordering::Relaxed) {
+            let gpu_texture = !pixelbuffer;
+            let submit = || {
+                if pixelbuffer {
+                    return session.renderer.submit_hardware_kvm_rgba(display, image);
+                }
+                #[cfg(feature = "vram")]
+                return session.renderer.submit_hardware_kvm_texture(display, _texture);
+                #[cfg(not(feature = "vram"))]
+                false
+            };
+            let offered = round.offer_texture(gpu_texture, submit, |receipt| {
+                stream.add(EventToUI::Event(json!({
+                    "name": "hardware_kvm_texture",
+                    "round": round.id.to_string(),
+                    "receipt": receipt.to_string(),
+                    "gpu_texture": gpu_texture,
+                }).to_string()))
+            });
+            if offered {
+                return;
+            }
+        }
+        if pixelbuffer {
+            round.offer_software(|receipt| {
+                let row_bytes = image.raw.len().checked_div(image.h).unwrap_or(0);
+                let (Ok(width), Ok(height), Ok(row_bytes)) = (
+                    i32::try_from(image.w), i32::try_from(image.h), i32::try_from(row_bytes),
+                ) else {
+                    return false;
+                };
+                if width <= 0 || height <= 0 || row_bytes < width.saturating_mul(4) {
+                    return false;
+                }
+                // libyuv names the packed formats by register order.
+                let bgra = match image.fmt {
+                    scrap::ImageFormat::ABGR => false,
+                    scrap::ImageFormat::ARGB => true,
+                    scrap::ImageFormat::Raw => return false,
+                };
+                stream.add(EventToUI::HardwareKvmRgba {
+                    round: round.id,
+                    receipt,
+                    width,
+                    height,
+                    row_bytes,
+                    bgra,
+                    data: std::mem::take(&mut image.raw),
+                })
+            });
+        }
+    }
+
     fn set_displays(&self, displays: &Vec<DisplayInfo>) {
         self.peer_info.write().unwrap().displays = displays.clone();
         self.push_event(
@@ -1334,6 +1468,12 @@ pub fn session_add(
         ConnType::DEFAULT_CONN
     };
 
+    if matches!(login_method, crate::client::hardware_kvm::VIEW | crate::client::hardware_kvm::CONTROL)
+        && conn_type != ConnType::VIEW_CAMERA
+    {
+        bail!("Hardware KVM requires a camera connection");
+    }
+
     // to-do: check the same id session.
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         if session.lc.read().unwrap().conn_type != conn_type {
@@ -1354,7 +1494,7 @@ pub fn session_add(
         None
     };
 
-    let session: Session<FlutterHandler> = Session {
+    let mut session: Session<FlutterHandler> = Session {
         password: preset_password,
         server_keyboard_enabled: Arc::new(RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(RwLock::new(true)),
@@ -1379,6 +1519,9 @@ pub fn session_add(
         conn_token,
         login_method,
     );
+    if session.lc.read().unwrap().request_kvm_input().is_some() {
+        session.hardware_kvm = Some(Arc::new(Default::default()));
+    }
 
     let session = Arc::new(session.clone());
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
@@ -2055,9 +2198,15 @@ pub mod sessions {
 
     use super::*;
 
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum SessionKey {
+        Peer(String, ConnType),
+        HardwareKvm(SessionID),
+    }
+
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
-        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+        static ref SESSIONS: RwLock<HashMap<SessionKey, FlutterSession>> = Default::default();
     }
 
     #[inline]
@@ -2065,7 +2214,7 @@ pub mod sessions {
         SESSIONS
             .read()
             .unwrap()
-            .get(&(peer_id, conn_type))
+            .get(&SessionKey::Peer(peer_id, conn_type))
             .map(|s| s.ui_handler.session_handlers.read().unwrap().len())
             .unwrap_or(0)
     }
@@ -2076,7 +2225,8 @@ pub mod sessions {
             .read()
             .unwrap()
             .iter()
-            .find_map(|((peer_id, t), s)| {
+            .find_map(|(key, s)| {
+                let SessionKey::Peer(peer_id, t) = key else { return None };
                 if *t == conn_type
                     && s.ui_handler
                         .session_handlers
@@ -2109,7 +2259,7 @@ pub mod sessions {
 
     #[inline]
     pub fn get_session_by_peer_id(peer_id: String, conn_type: ConnType) -> Option<FlutterSession> {
-        SESSIONS.read().unwrap().get(&(peer_id, conn_type)).cloned()
+        SESSIONS.read().unwrap().get(&SessionKey::Peer(peer_id, conn_type)).cloned()
     }
 
     #[inline]
@@ -2284,10 +2434,15 @@ pub mod sessions {
 
     #[inline]
     pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
+        let key = if session.lc.read().unwrap().request_kvm_input().is_some() {
+            SessionKey::HardwareKvm(session_id)
+        } else {
+            SessionKey::Peer(session.get_id(), conn_type)
+        };
         SESSIONS
             .write()
             .unwrap()
-            .entry((session.get_id(), conn_type))
+            .entry(key)
             .or_insert(session)
             .ui_handler
             .session_handlers
@@ -2311,7 +2466,7 @@ pub mod sessions {
         session_id: SessionID,
         displays: Vec<i32>,
     ) -> bool {
-        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type)) {
+        if let Some(s) = SESSIONS.read().unwrap().get(&SessionKey::Peer(peer_id, conn_type)) {
             let mut h = SessionHandler::default();
             h.displays = displays.iter().map(|x| *x as usize).collect::<_>();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2346,17 +2501,18 @@ pub mod sessions {
     #[inline]
     #[cfg(not(target_os = "ios"))]
     pub fn has_sessions_running(conn_type: ConnType) -> bool {
-        SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
-            *r#type == conn_type && s.session_handlers.read().unwrap().len() != 0
+        SESSIONS.read().unwrap().iter().any(|(key, s)| {
+            matches!(key, SessionKey::Peer(_, typ) if *typ == conn_type)
+                && !s.session_handlers.read().unwrap().is_empty()
         })
     }
 
     #[inline]
     #[cfg(not(target_os = "ios"))]
     pub fn has_connected_sessions_running(conn_type: ConnType) -> bool {
-        SESSIONS.read().unwrap().iter().any(|((_, r#type), s)| {
-            *r#type == conn_type
-                && s.session_handlers.read().unwrap().len() != 0
+        SESSIONS.read().unwrap().iter().any(|(key, s)| {
+            matches!(key, SessionKey::Peer(_, typ) if *typ == conn_type)
+                && !s.session_handlers.read().unwrap().is_empty()
                 && s.connection_round_state.lock().unwrap().is_connected()
         })
     }

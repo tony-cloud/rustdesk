@@ -257,6 +257,8 @@ impl VideoFrameController {
 pub enum VideoSource {
     Monitor,
     Camera,
+    #[cfg(target_os = "linux")]
+    HardwareKvm,
 }
 
 impl VideoSource {
@@ -264,6 +266,8 @@ impl VideoSource {
         match self {
             VideoSource::Monitor => "monitor",
             VideoSource::Camera => "camera",
+            #[cfg(target_os = "linux")]
+            VideoSource::HardwareKvm => "hardware_kvm",
         }
     }
 
@@ -273,6 +277,21 @@ impl VideoSource {
 
     pub fn is_camera(&self) -> bool {
         matches!(self, VideoSource::Camera)
+    }
+
+    pub fn frame_feedback_key(self, display: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        if self == VideoSource::HardwareKvm {
+            return super::hardware_kvm::frame_key(display);
+        }
+        display
+    }
+
+    fn is_hardware_kvm(self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self == VideoSource::HardwareKvm;
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 }
 
@@ -304,14 +323,16 @@ pub fn get_service_name(source: VideoSource, idx: usize) -> String {
 }
 
 pub fn new(source: VideoSource, idx: usize) -> GenericService {
-    let _ = FRAME_FETCHED_NOTIFIERS
-        .lock()
-        .unwrap()
-        .entry(idx)
-        .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
-        });
+    if !source.is_hardware_kvm() {
+        let _ = FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .entry(idx)
+            .or_insert_with(|| {
+                let (tx, rx) = unbounded_channel();
+                (tx, Arc::new(TokioMutex::new(rx)))
+            });
+    }
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
@@ -601,6 +622,8 @@ fn get_capturer(
     match source {
         VideoSource::Monitor => get_capturer_monitor(current, portable_service_running),
         VideoSource::Camera => get_capturer_camera(current),
+        #[cfg(target_os = "linux")]
+        VideoSource::HardwareKvm => super::hardware_kvm::capturer_info(current),
     }
 }
 
@@ -609,20 +632,27 @@ fn run(
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
     rkmpp_failures: &mut rkmpp::EncoderFailures,
 ) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let frame_key = vs.source.frame_feedback_key(vs.idx);
+    #[cfg(target_os = "linux")]
+    if vs.source.is_hardware_kvm() {
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().entry(frame_key).or_insert_with(|| {
+            let (tx, rx) = unbounded_channel();
+            (tx, Arc::new(TokioMutex::new(rx)))
+        });
+    }
+    let mut _raii = Raii::new(frame_key, vs.sp.name());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
     // to-do: wayland ensure_inited should pass current display index.
     // But for now, we do not support multi-screen capture on wayland.
     #[cfg(target_os = "linux")]
-    super::wayland::ensure_inited()?;
-    #[cfg(target_os = "linux")]
-    let _wayland_call_on_ret = {
+    let _wayland_call_on_ret = if !vs.source.is_hardware_kvm() {
+        super::wayland::ensure_inited()?;
         // Increment active display count when starting
         let _display_count = super::wayland::increment_active_display_count();
 
-        SimpleCallOnReturn {
+        Some(SimpleCallOnReturn {
             b: true,
             f: Box::new(|| {
                 // Decrement active display count and only clear if this was the last display
@@ -631,7 +661,9 @@ fn run(
                     super::wayland::clear();
                 }
             }),
-        }
+        })
+    } else {
+        None
     };
 
     #[cfg(windows)]
@@ -639,11 +671,11 @@ fn run(
     #[cfg(not(windows))]
     let last_portable_service_running = false;
 
-    let display_idx = vs.idx;
+    let display_idx = if vs.source.is_hardware_kvm() { 0 } else { vs.idx };
     #[cfg(windows)]
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
-    let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
+    let mut c = get_capturer(vs.source, vs.idx, last_portable_service_running)?;
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
     // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
@@ -666,11 +698,11 @@ fn run(
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
-    let record_incoming = config::option2bool(
+    let record_incoming = !vs.source.is_hardware_kvm() && config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
     );
-    let client_record = video_qos.record();
+    let client_record = !vs.source.is_hardware_kvm() && video_qos.record();
     drop(video_qos);
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
     let mut rkmpp_fallback = {
@@ -749,7 +781,7 @@ fn run(
         sp.set_option_bool(OPTION_REFRESH, false);
     }
 
-    let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut frame_controller = VideoFrameController::new(frame_key);
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -964,7 +996,7 @@ fn run(
                 #[cfg(target_os = "linux")]
                 {
                     would_block_count += 1;
-                    if !is_x11() {
+                    if !vs.source.is_hardware_kvm() && !is_x11() {
                         if would_block_count >= 100 {
                             // to-do: Unknown reason for WouldBlock 100 times (seconds = 100 * 1 / fps)
                             // https://github.com/rustdesk/rustdesk/blob/63e6b2f8ab51743e77a151e2b7ff18816f5fa2fb/libs/scrap/src/common/wayland.rs#L81
@@ -1056,19 +1088,24 @@ fn run(
         }
 
         let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
+        let timeout_millis = if vs.source.is_hardware_kvm() { 900 } else { 3_000u64 };
         let wait_begin = Instant::now();
         while wait_begin.elapsed().as_millis() < timeout_millis as _ {
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
+            let wait_millis = if vs.source.is_hardware_kvm() {
+                300.min(timeout_millis.saturating_sub(wait_begin.elapsed().as_millis() as u64))
+            } else {
+                300
+            };
+            frame_controller.try_wait_next(&mut fetched_conn_ids, wait_millis);
             // break if all connections have received current frame
             if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
                 break;
             }
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        DISPLAY_CONN_IDS.lock().unwrap().remove(&frame_key);
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1110,6 +1147,10 @@ impl Drop for Raii {
         Encoder::update(scrap::codec::EncodingUpdate::Check);
         VIDEO_QOS.lock().unwrap().remove_display(&self.name);
         DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
+        #[cfg(target_os = "linux")]
+        if self.display_idx & super::hardware_kvm::FRAME_KEY_FLAG != 0 {
+            FRAME_FETCHED_NOTIFIERS.lock().unwrap().remove(&self.display_idx);
+        }
     }
 }
 
@@ -1506,6 +1547,8 @@ pub fn make_display_changed_msg(
             VideoSource::Camera => camera::Cameras::get_sync_cameras()
                 .get(display_idx)?
                 .clone(),
+            #[cfg(target_os = "linux")]
+            VideoSource::HardwareKvm => return None,
         },
     };
     let mut misc = Misc::new();
@@ -1518,6 +1561,8 @@ pub fn make_display_changed_msg(
         cursor_embedded: match source {
             VideoSource::Monitor => display_service::capture_cursor_embedded(),
             VideoSource::Camera => false,
+            #[cfg(target_os = "linux")]
+            VideoSource::HardwareKvm => true,
         },
         #[cfg(not(target_os = "android"))]
         resolutions: Some(SupportedResolutions {
@@ -1533,6 +1578,8 @@ pub fn make_display_changed_msg(
                     .ok()
                     .into_iter()
                     .collect(),
+                #[cfg(target_os = "linux")]
+                VideoSource::HardwareKvm => vec![],
             },
             ..SupportedResolutions::default()
         })

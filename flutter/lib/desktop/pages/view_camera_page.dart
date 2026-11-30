@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
@@ -14,6 +17,7 @@ import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
+import '../../models/hardware_kvm_model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
@@ -55,6 +59,7 @@ class ViewCameraPage extends StatefulWidget {
   final List<int>? displays;
   final String? password;
   final String loginMethod;
+  bool get isHardwareKvm => isHardwareKvmLoginMethod(loginMethod);
   final ToolbarState toolbarState;
   final bool? forceRelay;
   final bool? isSharedPassword;
@@ -99,12 +104,253 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   void _initStates(String id) {}
 
+  bool _kvmRelative = false;
+  int _kvmButtons = 0;
+  final _kvmInputs = Queue<Map<String, String>>();
+  bool _kvmSending = false;
+  int _kvmInputEpoch = -1;
+
+  bool get _kvmCanControl =>
+      widget.loginMethod == kHardwareKvmControl &&
+      _ffi.ffiModel.hardwareKvmStatus.value?.controlling == true &&
+      _ffi.ffiModel.hardwareKvmImagePainted.value;
+
+  void _kvmSend(Map<String, String> input) {
+    if (!_kvmCanControl) return;
+    final epoch = _ffi.ffiModel.hardwareKvmImageEpoch;
+    if (_kvmInputEpoch != epoch) {
+      _kvmInputs.clear();
+      _kvmInputEpoch = epoch;
+    }
+    if (input['hardware_kvm'] == 'release_all') {
+      _kvmInputs.clear();
+    } else if (input['mask'] == '0' &&
+        _kvmInputs.isNotEmpty &&
+        _kvmInputs.last['mask'] == '0') {
+      _kvmInputs.removeLast();
+    }
+    if (_kvmInputs.length >= 32) {
+      _kvmInputs.clear();
+      _kvmButtons = 0;
+      input = {'hardware_kvm': 'release_all'};
+    }
+    final round = _ffi.ffiModel.hardwareKvmFrame.value?.round;
+    _kvmInputs.add({...input, 'round': round?.toString() ?? ''});
+    unawaited(_flushKvmInput());
+  }
+
+  Future<void> _flushKvmInput() async {
+    if (_kvmSending) return;
+    _kvmSending = true;
+    try {
+      while (_kvmInputs.isNotEmpty &&
+          _kvmCanControl &&
+          _kvmInputEpoch == _ffi.ffiModel.hardwareKvmImageEpoch) {
+        final input = _kvmInputs.removeFirst();
+        await bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg: jsonEncode(input),
+        );
+      }
+    } catch (error) {
+      debugPrint('Could not send hardware KVM input: $error');
+    } finally {
+      _kvmInputs.clear();
+      _kvmSending = false;
+    }
+  }
+
+  void _kvmRelease() {
+    _kvmSend({'hardware_kvm': 'release_all'});
+    _kvmButtons = 0;
+  }
+
+  void _kvmMouse(int mask, int x, int y) {
+    _kvmSend({'hardware_kvm': 'mouse', 'mask': '$mask', 'x': '$x', 'y': '$y'});
+  }
+
+  KeyEventResult _kvmKey(FocusNode node, KeyEvent event) {
+    if (!_kvmCanControl) return KeyEventResult.ignored;
+    final usage = event.physicalKey.usbHidUsage;
+    if (usage >> 16 != 0x07) return KeyEventResult.ignored;
+    if (event is KeyDownEvent || event is KeyUpEvent) {
+      _kvmSend({
+        'hardware_kvm': 'key',
+        'usage': '$usage',
+        'down': event is KeyDownEvent ? '1' : '0',
+      });
+    }
+    return KeyEventResult.handled;
+  }
+
+  Widget _kvmPointer(Widget child, Rect picture, double scale) {
+    final physicalPixel = 1.0 / View.of(context).devicePixelRatio;
+    Offset? pixel(PointerEvent event) {
+      final point = event.localPosition;
+      if (!picture.contains(point)) return null;
+      final source = (point - picture.topLeft) / scale;
+      final x = picture.right - point.dx <= physicalPixel
+          ? (picture.width / scale).round() - 1.0
+          : source.dx;
+      final y = picture.bottom - point.dy <= physicalPixel
+          ? (picture.height / scale).round() - 1.0
+          : source.dy;
+      return Offset(x, y);
+    }
+
+    void sendButtons(PointerEvent event, {bool allowPress = true}) {
+      final pos = pixel(event);
+      final x = pos?.dx.floor() ?? -1;
+      final y = pos?.dy.floor() ?? -1;
+      var buttons = event.buttons & 7;
+      if (event is PointerUpEvent && buttons == _kvmButtons) {
+        buttons = 0;
+      }
+      for (final button in [1, 2, 4]) {
+        final wasDown = (_kvmButtons & button) != 0;
+        final down = (buttons & button) != 0;
+        if (wasDown == down || (down && (!allowPress || pos == null))) continue;
+        _kvmMouse((button << 3) | (down ? 1 : 2), x, y);
+        _kvmButtons = down ? _kvmButtons | button : _kvmButtons & ~button;
+      }
+    }
+
+    void move(PointerEvent event) {
+      if (!_kvmCanControl || !_rawKeyFocusNode.hasFocus) return;
+      sendButtons(event);
+      final pos = pixel(event);
+      if (_kvmRelative && pos != null) {
+        _kvmMouse(5, event.delta.dx.round(), event.delta.dy.round());
+      } else if (pos != null) {
+        _kvmMouse(0, pos.dx.floor(), pos.dy.floor());
+      }
+    }
+
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerHover: move,
+      onPointerMove: move,
+      onPointerDown: (event) {
+        if (!_kvmCanControl || pixel(event) == null) return;
+        _rawKeyFocusNode.requestFocus();
+        if (_kvmRelative && _kvmButtons == 0) _kvmMouse(5, 0, 0);
+        sendButtons(event);
+      },
+      onPointerUp: (event) {
+        if (_kvmCanControl && _rawKeyFocusNode.hasFocus) {
+          sendButtons(event, allowPress: false);
+        }
+      },
+      onPointerCancel: (_) => _kvmRelease(),
+      onPointerSignal: (event) {
+        if (_rawKeyFocusNode.hasFocus &&
+            event is PointerScrollEvent &&
+            pixel(event) != null &&
+            event.scrollDelta.dy != 0) {
+          _kvmMouse(3, 0, event.scrollDelta.dy < 0 ? 1 : -1);
+        }
+      },
+      child: child,
+    );
+  }
+
+  Widget _hardwareKvmBody(BuildContext context) {
+    return Scaffold(
+      body: Obx(() {
+        final status = _ffi.ffiModel.hardwareKvmStatus.value;
+        final frame = _ffi.ffiModel.hardwareKvmFrame.value;
+        final live =
+            status?.captureLive == true &&
+            frame != null &&
+            _ffi.ffiModel.pi.isSet.isTrue;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Wrap(
+                spacing: 16,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(status?.target ?? translate('Hardware KVM')),
+                  Text(
+                    translate(status?.captureLabel ?? 'Waiting for capture'),
+                  ),
+                  if (status != null) Text(translate(status.inputLabel)),
+                  if (_kvmCanControl)
+                    FilterChip(
+                      label: Text(translate('Relative pointer')),
+                      selected: _kvmRelative,
+                      onSelected: (relative) {
+                        _kvmRelease();
+                        setState(() => _kvmRelative = relative);
+                        if (relative) _kvmMouse(5, 0, 0);
+                        _rawKeyFocusNode.requestFocus();
+                      },
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: ColoredBox(
+                color: kColorCanvas,
+                child: live
+                    ? Focus(
+                        focusNode: _rawKeyFocusNode,
+                        onKeyEvent: _kvmKey,
+                        onFocusChange: (focused) {
+                          if (!focused) _kvmRelease();
+                        },
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final candidate = frame;
+                            final canvas = Provider.of<CanvasModel>(
+                              context,
+                              listen: false,
+                            );
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted &&
+                                  canvas.setHardwareKvmViewport(
+                                    constraints.biggest,
+                                  )) {
+                                _kvmRelease();
+                              }
+                            });
+                            return ImagePaint(
+                              id: widget.id,
+                              ffi: _ffi,
+                              cursorOverImage: _cursorOverImage,
+                              kvmPointerBuilder: _kvmCanControl
+                                  ? _kvmPointer
+                                  : null,
+                              kvmTexture: candidate.texture,
+                              onKvmPainted: () => unawaited(
+                                _ffi.ffiModel
+                                    .hardwareKvmFramePainted(candidate),
+                              ),
+                            );
+                          },
+                        ),
+                      )
+                    : const SizedBox.expand(),
+              ),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (widget.isHardwareKvm) {
+        _ffi.dialogManager.dismissAll();
+        return;
+      }
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
       _ffi.recordingModel
@@ -155,6 +401,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   @override
   void onWindowBlur() {
     super.onWindowBlur();
+    if (widget.isHardwareKvm) {
+      _kvmRelease();
+      _rawKeyFocusNode.unfocus();
+    }
     // On windows, we use `focus` way to handle keyboard better.
     // Now on Linux, there's some rdev issues which will break the input.
     // We disable the `focus` way for non-Windows temporarily.
@@ -198,6 +448,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   @override
   void onWindowMinimize() {
     super.onWindowMinimize();
+    if (widget.isHardwareKvm) _kvmRelease();
     WakelockManager.disable(_uniqueKey);
   }
 
@@ -223,6 +474,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
+    if (widget.isHardwareKvm) _kvmRelease();
     debugPrint("VIEW CAMERA PAGE dispose session $sessionId ${widget.id}");
     _ffi.textureModel.onViewCameraPageDispose(closeSession);
     if (closeSession) {
@@ -256,6 +508,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       );
 
   Widget buildBody(BuildContext context) {
+    if (widget.isHardwareKvm) return _hardwareKvmBody(context);
     remoteToolbar(BuildContext context) => RemoteToolbar(
           id: widget.id,
           ffi: _ffi,
@@ -492,14 +745,20 @@ class ImagePaint extends StatefulWidget {
   final String id;
   final RxBool cursorOverImage;
   final Widget Function(Widget)? listenerBuilder;
+  final Widget Function(Widget, Rect, double)? kvmPointerBuilder;
+  final bool? kvmTexture;
+  final VoidCallback? onKvmPainted;
 
-  ImagePaint(
-      {Key? key,
-      required this.ffi,
-      required this.id,
-      required this.cursorOverImage,
-      this.listenerBuilder})
-      : super(key: key);
+  ImagePaint({
+    Key? key,
+    required this.ffi,
+    required this.id,
+    required this.cursorOverImage,
+    this.listenerBuilder,
+    this.kvmPointerBuilder,
+    this.kvmTexture,
+    this.onKvmPainted,
+  }) : super(key: key);
 
   @override
   State<StatefulWidget> createState() => _ImagePaintState();
@@ -515,6 +774,8 @@ class _ImagePaintState extends State<ImagePaint> {
     final m = Provider.of<ImageModel>(context);
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
+    final texture = widget.kvmTexture ??
+        (m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender);
 
     bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
 
@@ -522,8 +783,7 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
       final paintSize = Size(paintWidth, paintHeight);
-      final paintWidget =
-          m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
+      final paintWidget = texture
               ? _BuildPaintTextureRender(
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
@@ -535,7 +795,7 @@ class _ImagePaintState extends State<ImagePaint> {
         child: Container(
             child: _buildCrossScrollbarFromLayout(
           context,
-          _buildListener(paintWidget),
+          _buildListener(paintWidget, Offset.zero & paintSize, s),
           c.size,
           paintSize,
           c.scrollHorizontal,
@@ -544,19 +804,22 @@ class _ImagePaintState extends State<ImagePaint> {
       );
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
-        final paintWidget =
-            m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
-                ? _BuildPaintTextureRender(
-                    c,
-                    s,
-                    Offset(
-                      isLinux ? c.x.toInt().toDouble() : c.x,
-                      isLinux ? c.y.toInt().toDouble() : c.y,
-                    ),
-                    c.size,
-                    isViewOriginal())
-                : _buildScrollAutoNonTextureRender(m, c, s);
-        return Container(child: _buildListener(paintWidget));
+        final origin = texture
+            ? Offset(isLinux ? c.x.toInt().toDouble() : c.x,
+                isLinux ? c.y.toInt().toDouble() : c.y)
+            : s > 0
+                ? Offset((c.x / s).toInt() * s, (c.y / s).toInt() * s)
+                : Offset.zero;
+        final paintWidget = texture
+            ? _BuildPaintTextureRender(c, s, origin, c.size, isViewOriginal())
+            : _buildScrollAutoNonTextureRender(m, c, s);
+        return Container(
+          child: _buildListener(
+            paintWidget,
+            origin & Size(c.getDisplayWidth() * s, c.getDisplayHeight() * s),
+            s,
+          ),
+        );
       } else {
         return Container();
       }
@@ -709,7 +972,15 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  Widget _buildListener(Widget child) {
+  Widget _buildListener(Widget child, Rect picture, double scale) {
+    if (widget.onKvmPainted case final painted? when !picture.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) painted();
+      });
+    }
+    if (widget.kvmPointerBuilder case final kvm?) {
+      return kvm(child, picture, scale);
+    }
     if (listenerBuilder != null) {
       return listenerBuilder!(child);
     } else {

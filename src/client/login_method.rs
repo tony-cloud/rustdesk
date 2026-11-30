@@ -5,25 +5,37 @@ pub(super) enum LoginMethod {
     #[default]
     Automatic,
     RequestApproval,
+    HardwareKvm(bool),
 }
 
 impl LoginConfigHandler {
     pub(crate) fn set_login_method(&mut self, method: &str) -> bool {
         self.login_method = match method {
             "request-approval" => LoginMethod::RequestApproval,
+            super::hardware_kvm::VIEW if self.conn_type == hbb_common::rendezvous_proto::ConnType::VIEW_CAMERA => LoginMethod::HardwareKvm(false),
+            super::hardware_kvm::CONTROL if self.conn_type == hbb_common::rendezvous_proto::ConnType::VIEW_CAMERA => LoginMethod::HardwareKvm(true),
             _ => return false,
         };
         true
     }
 
     pub(crate) fn skips_saved_password(&self) -> bool {
-        self.login_method != LoginMethod::Automatic
+        self.login_method == LoginMethod::RequestApproval
     }
 
     pub(crate) fn get_login_method(&self) -> &'static str {
         match self.login_method {
             LoginMethod::Automatic => "",
             LoginMethod::RequestApproval => "request-approval",
+            LoginMethod::HardwareKvm(false) => super::hardware_kvm::VIEW,
+            LoginMethod::HardwareKvm(true) => super::hardware_kvm::CONTROL,
+        }
+    }
+
+    pub(crate) fn request_kvm_input(&self) -> Option<bool> {
+        match self.login_method {
+            LoginMethod::HardwareKvm(input) => Some(input),
+            _ => None,
         }
     }
 }
@@ -109,6 +121,34 @@ mod tests {
                 method == "request-approval"
             );
         }
+    }
+
+    #[test]
+    fn camera_and_kvm_roles_get_separate_connections_for_one_peer() {
+        use crate::{client::hardware_kvm, flutter::sessions};
+        use std::sync::Arc;
+
+        let previous = hbb_common::config::LocalConfig::get_remote_id();
+        let peer = format!("kvm-session-key-test-{}", uuid::Uuid::new_v4());
+        let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+        for (session_id, method) in ids.into_iter().zip(["", hardware_kvm::VIEW, hardware_kvm::CONTROL]) {
+            let result = crate::flutter_ffi::session_add_sync(
+                session_id, peer.clone(), false, true, false, false, false,
+                String::new(), false, String::new(), false, None, method.to_owned(),
+            );
+            assert!(result.0.is_empty(), "{}", result.0);
+        }
+        let [camera, view, control] = ids.map(|id| sessions::get_session_by_session_id(&id).unwrap());
+        assert_eq!(camera.lc.read().unwrap().request_kvm_input(), None);
+        assert_eq!(view.lc.read().unwrap().request_kvm_input(), Some(false));
+        assert_eq!(control.lc.read().unwrap().request_kvm_input(), Some(true));
+        assert!(!Arc::ptr_eq(&camera, &view));
+        assert!(!Arc::ptr_eq(&view, &control));
+        assert_eq!(sessions::get_session_count(peer, ConnType::VIEW_CAMERA), 1);
+        for id in ids {
+            sessions::remove_session_by_session_id(&id).unwrap();
+        }
+        hbb_common::config::LocalConfig::set_remote_id(&previous);
     }
 
     #[tokio::test]

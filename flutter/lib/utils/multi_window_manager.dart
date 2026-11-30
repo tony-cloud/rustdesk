@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/hardware_kvm_model.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -63,6 +64,7 @@ class RustDeskMultiWindowManager {
   final List<int> _remoteDesktopWindows = List.empty(growable: true);
   final List<int> _fileTransferWindows = List.empty(growable: true);
   final List<int> _viewCameraWindows = List.empty(growable: true);
+  final List<int> _hardwareKvmWindows = [];
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
 
@@ -322,6 +324,24 @@ class RustDeskMultiWindowManager {
     bool? forceRelay,
     String? connToken,
   }) async {
+    if (isHardwareKvmLoginMethod(loginMethod)) {
+      return _newSession(
+        false,
+        WindowType.ViewCamera,
+        kWindowEventNewViewCamera,
+        remoteId,
+        _hardwareKvmWindows,
+        jsonEncode({
+          'type': WindowType.ViewCamera.index,
+          'id': remoteId,
+          'loginMethod': loginMethod,
+          'password': password,
+          'forceRelay': forceRelay,
+          'isSharedPassword': isSharedPassword,
+          'connToken': connToken,
+        }),
+      );
+    }
     return await newSession(
       WindowType.ViewCamera,
       kWindowEventNewViewCamera,
@@ -449,6 +469,7 @@ class RustDeskMultiWindowManager {
         break;
       case WindowType.ViewCamera:
         _viewCameraWindows.clear();
+        _hardwareKvmWindows.clear();
         break;
       case WindowType.PortForward:
         _portForwardWindows.clear();
@@ -478,6 +499,9 @@ class RustDeskMultiWindowManager {
     List<int> windows = [];
     try {
       windows = _findWindowsByType(type);
+      if (type == WindowType.ViewCamera) {
+        windows = [...windows, ..._hardwareKvmWindows];
+      }
     } catch (e) {
       debugPrint('Failed to getAllSubWindowIds of $type, $e');
       return;

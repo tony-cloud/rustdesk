@@ -75,6 +75,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
+mod hardware_kvm;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -256,6 +257,8 @@ struct InputMouse {
 }
 
 enum MessageInput {
+    #[cfg(target_os = "linux")]
+    EndForHardwareKvm,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -292,6 +295,7 @@ pub enum AuthConnType {
     FileTransfer,
     PortForward,
     ViewCamera,
+    HardwareKvm,
     Terminal,
 }
 
@@ -302,6 +306,7 @@ impl AuthConnType {
             AuthConnType::FileTransfer => "file_transfer",
             AuthConnType::PortForward => "port_forward",
             AuthConnType::ViewCamera => "view_camera",
+            AuthConnType::HardwareKvm => "hardware_kvm",
             AuthConnType::Terminal => "terminal",
         }
     }
@@ -366,6 +371,7 @@ pub struct Connection {
     file_timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
     view_camera: bool,
+    kvm: hardware_kvm::KvmConnection,
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
@@ -599,6 +605,7 @@ impl Connection {
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
             view_camera: false,
+            kvm: hardware_kvm::KvmConnection::default(),
             terminal: false,
             port_forward_socket: None,
             port_forward_mux: None,
@@ -769,7 +776,19 @@ impl Connection {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
+                status = conn.kvm.changed() => {
+                    if !conn.send_hardware_kvm_status(status).await {
+                        break;
+                    }
+                }
                 Some(data) = rx_from_cm.recv() => {
+                    #[cfg(target_os = "linux")]
+                    if conn.kvm.requested() && !matches!(&data,
+                        ipc::Data::Authorize | ipc::Data::Close | ipc::Data::CmWindowClosed
+                            | ipc::Data::CmErr(_) | ipc::Data::SwitchPermission { .. }
+                    ) {
+                        continue;
+                    }
                     match data {
                         ipc::Data::Authorize => {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
@@ -822,6 +841,19 @@ impl Connection {
                         ipc::Data::SwitchPermission{name, enabled} => {
                             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                             if enabled && managed_denials.blocks_switch(&name) {
+                                continue;
+                            }
+                            if conn.kvm.requested() {
+                                if name == "keyboard" {
+                                    conn.keyboard = enabled;
+                                    if !enabled {
+                                        conn.kvm.revoke();
+                                    }
+                                } else if name == "camera" && !enabled {
+                                    conn.send_close_reason_no_retry("Hardware KVM is unavailable").await;
+                                    conn.on_close("Hardware KVM camera permission revoked", false).await;
+                                    break;
+                                }
                                 continue;
                             }
                             log::info!("Change permission {} -> {}", name, enabled);
@@ -1114,7 +1146,10 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
+                    if conn.kvm.requested() && !conn.kvm.frame_ready() {
+                        continue;
+                    }
+                    if !conn.kvm.requested() && !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
@@ -1122,6 +1157,10 @@ impl Connection {
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                    if let (Some(key), Some(message::Union::VideoFrame(_))) = (conn.kvm.frame_key(), value.union.as_ref()) {
+                        video_service::notify_video_frame_fetched(key, id, Some(instant.into()));
+                        conn.kvm.mark_frame_sent();
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1252,7 +1291,7 @@ impl Connection {
                         });
                         conn.send(msg_out.into()).await;
                     }
-                    if conn.is_authed_remote_conn() || conn.view_camera {
+                    if conn.is_authed_remote_conn() || conn.view_camera || conn.kvm.requested() {
                         if let Some(last_test_delay) = conn.last_test_delay {
                             video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
                         }
@@ -1261,7 +1300,7 @@ impl Connection {
                 clip_file = rx_clip.recv() => match clip_file {
                     Some(_clip) => {
                         #[cfg(feature = "unix-file-copy-paste")]
-                        if crate::is_support_file_copy_paste(&conn.lr.version)
+                        if !conn.kvm.requested() && crate::is_support_file_copy_paste(&conn.lr.version)
                         {
                             conn.handle_file_clip(_clip).await;
                         }
@@ -1274,7 +1313,7 @@ impl Connection {
         }
 
         #[cfg(feature = "unix-file-copy-paste")]
-        {
+        if !matches!(conn.lr.union.as_ref(), Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some()) {
             conn.try_empty_file_clipboard();
         }
 
@@ -1294,9 +1333,15 @@ impl Connection {
         }));
         if let Some(s) = conn.server.upgrade() {
             let mut s = s.write().unwrap();
-            s.remove_connection(&conn.inner);
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            try_stop_record_cursor_pos();
+            #[cfg(target_os = "linux")]
+            if conn.kvm.requested() {
+                s.remove_hardware_kvm_connection(&conn.inner);
+            }
+            if !conn.kvm.requested() {
+                s.remove_connection(&conn.inner);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                try_stop_record_cursor_pos();
+            }
         }
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
@@ -1315,6 +1360,8 @@ impl Connection {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
+                    #[cfg(target_os = "linux")]
+                    MessageInput::EndForHardwareKvm => return,
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
                             &mouse_input.msg,
@@ -1957,6 +2004,13 @@ impl Connection {
         if !self.check_trusted_device().await {
             return false;
         }
+        if self.kvm.requested()
+            && (!Self::permission(keys::OPTION_ENABLE_CAMERA, &self.control_permissions)
+                || !self.kvm.profile_unchanged().await)
+        {
+            self.send_login_error("Hardware KVM is unavailable").await;
+            return false;
+        }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -1971,6 +2025,8 @@ impl Connection {
             (1, AuthConnType::FileTransfer)
         } else if self.is_port_forward() {
             (2, AuthConnType::PortForward)
+        } else if self.kvm.requested() {
+            (5, AuthConnType::HardwareKvm)
         } else if self.view_camera {
             (3, AuthConnType::ViewCamera)
         } else if self.terminal {
@@ -1985,11 +2041,13 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
-        self.session_last_recv_time = SESSIONS
-            .lock()
-            .unwrap()
-            .get(&self.session_key())
-            .map(|s| s.last_recv_time.clone());
+        if !self.kvm.requested() {
+            self.session_last_recv_time = SESSIONS
+                .lock()
+                .unwrap()
+                .get(&self.session_key())
+                .map(|s| s.last_recv_time.clone());
+        }
         self.normalize_conn_audit_auth_fields();
         let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});
         if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
@@ -1999,6 +2057,10 @@ impl Connection {
             audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
         }
         self.post_conn_audit(audit);
+        #[cfg(target_os = "linux")]
+        if self.kvm.requested() {
+            return self.respond_to_kvm_login().await;
+        }
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
         let mut res = LoginResponse::new();
@@ -2327,6 +2389,7 @@ impl Connection {
         self.file_transfer.is_none()
             && !self.is_port_forward()
             && !self.view_camera
+            && !self.kvm.requested()
             && !self.terminal
     }
 
@@ -2454,6 +2517,8 @@ impl Connection {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
             is_view_camera: self.view_camera,
+            #[cfg(target_os = "linux")]
+            hardware_kvm: self.kvm.consent(),
             is_terminal: self.terminal,
             port_forward: self.port_forward_address.clone(),
             peer_id,
@@ -2702,11 +2767,13 @@ impl Connection {
             let password = password::temporary_password();
             if self.validate_password_plain(&password) {
                 self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
-                raii::AuthedConnID::update_or_insert_session(
-                    self.session_key(),
-                    Some(password),
-                    Some(false),
-                );
+                if !self.kvm.requested() {
+                    raii::AuthedConnID::update_or_insert_session(
+                        self.session_key(),
+                        Some(password),
+                        Some(false),
+                    );
+                }
                 self.check_update_temporary_password(true);
                 return true;
             }
@@ -2750,6 +2817,10 @@ impl Connection {
     }
 
     fn is_recent_session(&mut self, tfa: bool) -> bool {
+        // KVM authorization belongs to the profile and role selected for this connection.
+        if self.kvm.requested() {
+            return false;
+        }
         SESSIONS
             .lock()
             .unwrap()
@@ -2795,7 +2866,7 @@ impl Connection {
         )
     }
 
-    fn permission(
+    pub(super) fn permission(
         enable_prefix_option: &str,
         control_permissions: &Option<ControlPermissions>,
     ) -> bool {
@@ -2872,8 +2943,15 @@ impl Connection {
                 push(&[*show_hidden as u8]);
             }
             Some(login_request::Union::ViewCamera(vc)) => {
-                let ViewCamera { special_fields: _ } = vc;
-                push(b"view_camera");
+                let ViewCamera { hardware_kvm, special_fields: _ } = vc;
+                if let Some(request) = hardware_kvm.as_ref() {
+                    let HardwareKvmRequest { version, request_input, special_fields: _ } = request;
+                    push(b"hardware_kvm");
+                    push(&version.to_le_bytes());
+                    push(&[*request_input as u8]);
+                } else {
+                    push(b"view_camera");
+                }
             }
             Some(login_request::Union::Terminal(t)) => {
                 let Terminal {
@@ -2905,6 +2983,7 @@ impl Connection {
     fn login_scope_kind(lr: &LoginRequest) -> &'static str {
         match lr.union.as_ref() {
             Some(login_request::Union::FileTransfer(_)) => "file_transfer",
+            Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some() => "hardware_kvm",
             Some(login_request::Union::ViewCamera(_)) => "view_camera",
             Some(login_request::Union::Terminal(_)) => "terminal",
             Some(login_request::Union::PortForward(_)) => "port_forward",
@@ -3019,14 +3098,25 @@ impl Connection {
                     }
                     self.file_transfer = Some((ft.dir, ft.show_hidden));
                 }
-                Some(login_request::Union::ViewCamera(_vc)) => {
+                Some(login_request::Union::ViewCamera(vc)) => {
+                    #[cfg(target_os = "linux")]
+                    if vc.hardware_kvm.is_some() {
+                        self.tx_input.send(MessageInput::EndForHardwareKvm).ok();
+                    }
                     if !Self::permission(keys::OPTION_ENABLE_CAMERA, &self.control_permissions) {
                         self.send_login_error("No permission of viewing camera")
                             .await;
                         sleep(1.).await;
                         return false;
                     }
-                    self.view_camera = true;
+                    if let Some(request) = vc.hardware_kvm.as_ref() {
+                        if !self.kvm.bind(request).await {
+                            self.send_login_error("Hardware KVM is unavailable").await;
+                            return false;
+                        }
+                    } else {
+                        self.view_camera = true;
+                    }
                 }
                 Some(login_request::Union::Terminal(terminal)) => {
                     if !Self::permission(keys::OPTION_ENABLE_TERMINAL, &self.control_permissions) {
@@ -3198,7 +3288,9 @@ impl Connection {
                         if let Some(attempt) = self.trusted_device.as_mut() {
                             attempt.enroll = tfa.trust_this_device;
                         }
-                        raii::AuthedConnID::set_session_2fa(self.session_key());
+                        if !self.kvm.requested() {
+                            raii::AuthedConnID::set_session_2fa(self.session_key());
+                        }
                         if !self.send_logon_response_and_keep_alive().await {
                             return false;
                         }
@@ -3231,6 +3323,10 @@ impl Connection {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+            if self.kvm.requested() {
+                self.send_login_error("Connection not allowed").await;
+                return false;
+            }
             #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(lr) = _s.lr.clone().take() {
@@ -3274,6 +3370,10 @@ impl Connection {
                 }
             }
         } else if self.authorized {
+            #[cfg(target_os = "linux")]
+            if self.kvm.requested() {
+                return self.dispatch_kvm_message(msg).await;
+            }
             if self.port_forward_socket.is_some() {
                 return true;
             }
@@ -4739,10 +4839,16 @@ impl Connection {
         match video_source {
             VideoSource::Monitor => display_service::get_sync_displays().len(),
             VideoSource::Camera => camera::Cameras::get_sync_cameras().len(),
+            #[cfg(target_os = "linux")]
+            VideoSource::HardwareKvm => 1,
         }
     }
 
     fn video_source(&self) -> VideoSource {
+        #[cfg(target_os = "linux")]
+        if self.kvm.requested() {
+            return VideoSource::HardwareKvm;
+        }
         if self.view_camera {
             VideoSource::Camera
         } else {
@@ -5476,6 +5582,12 @@ impl Connection {
             return;
         }
         self.closed = true;
+        if self.kvm.requested() {
+            self.kvm.end();
+            self.tx_to_cm.send(ipc::Data::Close).ok();
+            log::info!("#{} Hardware KVM connection closed: {}", self.inner.id(), reason);
+            return;
+        }
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -5516,6 +5628,7 @@ impl Connection {
 
     // The `reason` should be consistent with `check_if_retry` if not empty
     async fn send_close_reason_no_retry(&mut self, reason: &str) {
+        self.kvm.end();
         let mut misc = Misc::new();
         if reason.is_empty() {
             misc.set_close_reason("Closed manually by the peer".to_string());
@@ -5525,7 +5638,9 @@ impl Connection {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         self.send(msg_out).await;
-        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+        if !self.kvm.requested() {
+            raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+        }
     }
 
     async fn handle_read_job_init_result(
@@ -6012,7 +6127,7 @@ impl Connection {
         match self.authed_conn_type() {
             Some(AuthConnType::ViewCamera) => Self::scoped_view_camera_option(option).0,
             Some(AuthConnType::Terminal) => Self::scoped_terminal_login_option(option).0,
-            Some(AuthConnType::Remote | AuthConnType::FileTransfer | AuthConnType::PortForward)
+            Some(AuthConnType::Remote | AuthConnType::FileTransfer | AuthConnType::PortForward | AuthConnType::HardwareKvm)
             | None => None,
         }
     }
@@ -6090,6 +6205,7 @@ impl Connection {
         match conn_type {
             AuthConnType::Remote => (Some(option.clone()), None),
             AuthConnType::ViewCamera => Self::scoped_view_camera_option(option),
+            AuthConnType::HardwareKvm => (Some(Self::kvm_video_option(option)), None),
             AuthConnType::Terminal => Self::scoped_terminal_login_option(option),
             AuthConnType::FileTransfer | AuthConnType::PortForward => {
                 let violation = Self::option_has_any_field(option).then_some("login.option");
@@ -6121,6 +6237,12 @@ impl Connection {
         if Self::is_connection_housekeeping_message(msg) {
             return None;
         }
+        if conn_type == AuthConnType::HardwareKvm {
+            return (!Self::is_kvm_message(msg)).then(|| Self::message_family(msg));
+        }
+        if matches!(msg.union.as_ref(), Some(message::Union::HardwareKvmInput(_) | message::Union::HardwareKvmStatus(_))) {
+            return Some(Self::message_family(msg));
+        }
         // Legacy clients can broadcast render-refresh messages to all opened sessions.
         // Clipboard messages may also be broadcast to FileTransfer/Terminal sessions while
         // the client still considers text clipboard sync required, and handlers ignore them.
@@ -6141,6 +6263,7 @@ impl Connection {
             AuthConnType::FileTransfer => Self::is_file_transfer_scoped_message(msg),
             AuthConnType::PortForward => Self::is_port_forward_scoped_message(msg),
             AuthConnType::ViewCamera => Self::is_view_camera_scoped_message(msg),
+            AuthConnType::HardwareKvm => false,
             AuthConnType::Terminal => Self::is_terminal_scoped_message(msg),
         };
         (!allowed).then(|| Self::message_family(msg))
@@ -6372,6 +6495,8 @@ impl Connection {
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
+            Some(message::Union::HardwareKvmInput(_)) => "hardware_kvm.input",
+            Some(message::Union::HardwareKvmStatus(_)) => "hardware_kvm.status",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
             Some(_) => "message.other",
             None => "empty",
@@ -6958,6 +7083,8 @@ impl Drop for Connection {
 }
 
 extern "C" fn connection_shutdown_hook() {
+    #[cfg(target_os = "linux")]
+    super::hardware_kvm::shutdown();
     // https://stackoverflow.com/questions/35980148/why-does-an-atexit-handler-panic-when-it-accesses-stdout
     // Please make sure there is no print in the call stack
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -7129,7 +7256,7 @@ mod raii {
             _ONCE.call_once(|| {
                 shutdown_hooks::add_shutdown_hook(connection_shutdown_hook);
             });
-            if conn_type == AuthConnType::Remote || conn_type == AuthConnType::ViewCamera {
+            if matches!(conn_type, AuthConnType::Remote | AuthConnType::ViewCamera | AuthConnType::HardwareKvm) {
                 video_service::VIDEO_QOS
                     .lock()
                     .unwrap()
@@ -7250,12 +7377,17 @@ mod raii {
 
     impl Drop for AuthedConnID {
         fn drop(&mut self) {
-            if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
+            if matches!(self.1, AuthConnType::Remote | AuthConnType::ViewCamera | AuthConnType::HardwareKvm) {
                 scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Remove(self.0));
                 video_service::VIDEO_QOS
                     .lock()
                     .unwrap()
                     .on_connection_close(self.0);
+            }
+            if self.1 == AuthConnType::HardwareKvm {
+                AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
+                Self::check_wake_lock();
+                return;
             }
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

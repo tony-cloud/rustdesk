@@ -12,6 +12,7 @@ import 'package:provider/provider.dart';
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../models/peer_model.dart';
+import '../../models/hardware_kvm_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
@@ -579,6 +580,27 @@ abstract class BasePeerCard extends StatelessWidget {
       _connectAction(context),
       _transferFileAction(context),
       _viewCameraAction(context),
+      if (isDesktop || isWebDesktop)
+        MenuEntrySubMenu<String>(
+          text: translate('Hardware KVM'),
+          dismissParentOnCanceled: true,
+          arrowScale: 1.0,
+          padding: menuPadding,
+          entries: [
+            _connectCommonAction(
+              context,
+              translate('Control target'),
+              isViewCamera: true,
+              loginMethod: kHardwareKvmControl,
+            ),
+            _connectCommonAction(
+              context,
+              translate('View only'),
+              isViewCamera: true,
+              loginMethod: kHardwareKvmView,
+            ),
+          ],
+        ),
       _terminalAction(context),
     ];
 

@@ -196,7 +196,8 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
                 final viewCameraPage = tabController.state.value.tabs
                     .firstWhere((tab) => tab.key == key)
                     .page as ViewCameraPage;
-                if (viewCameraPage.ffi.ffiModel.pi.isSet.isTrue &&
+                if (!viewCameraPage.isHardwareKvm &&
+                    viewCameraPage.ffi.ffiModel.pi.isSet.isTrue &&
                     e.buttons == 2) {
                   showRightMenu(
                     (CancelFunc cancelFunc) {
