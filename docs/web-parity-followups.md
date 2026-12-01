@@ -58,7 +58,7 @@ Automatic sync only exports recent sessions that authenticated under the current
 
 - A browser picker that returns files only cannot discover empty local directories. Downloads have a 128 MiB aggregate cap across active jobs and cannot resume. Browser guards keep native filesystem stubs unreachable.
 - Voice calls, session recording, screenshots, switching sides, local SOCKS, and trusted-device enrollment stay gated in the browser.
-- The separate action to hide the entire toolbar still lacks a Web dispatcher handler.
+- Control Actions includes **Hide toolbar**. The **Show toolbar** button restores it, and the browser remembers the setting per peer.
 - Source-built software video decoding supports VP8 and VP9. AV1, H.264, and HEVC require a supported WebCodecs profile and can be unavailable in some engines. Record the actual engine and profile when reporting codec coverage.
 
 [Browser capabilities and restrictions](web-client.md#browser-capabilities)

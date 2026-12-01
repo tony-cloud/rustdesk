@@ -699,8 +699,20 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
           !_dockingOptionsInitialized.value) {
         return const SizedBox.shrink();
       }
-      // If toolbar is hidden, return empty widget
       if (hide.value) {
+        if (isWeb) {
+          return Align(
+            alignment: Alignment.topCenter,
+            child: Material(
+              elevation: _ToolbarTheme.elevation,
+              borderRadius: _collapseHandleBorderRadius(_ToolbarEdge.top),
+              child: TextButton(
+                onPressed: () => widget.state.switchHide(widget.ffi.sessionId),
+                child: Text(translate('Show Toolbar')),
+              ),
+            ),
+          );
+        }
         return const SizedBox.shrink();
       }
       final edge = _edge.value;
@@ -1364,7 +1376,15 @@ class _ControlMenu extends StatelessWidget {
                     ffi: ffi,
                     trailingIcon: e.trailingIcon);
               }
-            }).toList());
+            }).toList()
+              ..addAll([
+                if (isWeb)
+                  MenuButton(
+                    child: Text(translate('Hide Toolbar')),
+                    onPressed: () => state.switchHide(ffi.sessionId),
+                    ffi: ffi,
+                  ),
+              ]));
   }
 }
 

@@ -193,6 +193,38 @@ test('a retired Dart session cannot send commands to its replacement', async () 
   }
 });
 
+test('the toolbar can be hidden and restored per peer across reloads', async () => {
+  const decoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = {
+    isConfigSupported: async () => ({ supported: true }),
+  } as unknown as typeof VideoDecoder;
+  try {
+    const browser = makeBrowser();
+    const open = (id: string, sessionId: string) => {
+      expect(browser.setByName?.('session_add_sync', JSON.stringify({ id, sessionId }))).toBe('');
+    };
+    const hidden = (sessionId: string) => browser.getByName?.('option:toggle', 'hide-toolbar', sessionId);
+    const toggle = (sessionId: string) => browser.setByName?.('option:toggle', 'hide-toolbar', null, sessionId);
+    await installBridge(browser);
+    open('first-host', 'initial');
+    expect(hidden('initial')).toBe('false');
+    toggle('initial');
+    expect(hidden('initial')).toBe('true');
+    browser.setByName?.('session_close', 'initial');
+    await installBridge(browser);
+    open('next-host', 'other-peer');
+    expect(hidden('other-peer')).toBe('false');
+    open('first-host', 'reloaded');
+    expect(hidden('reloaded')).toBe('true');
+    toggle('reloaded');
+    expect(hidden('reloaded')).toBe('false');
+    expect(browser.dialog).not.toHaveBeenCalled();
+    browser.setByName?.('session_close', 'reloaded');
+  } finally {
+    globalThis.VideoDecoder = decoder;
+  }
+});
+
 test('a retired normal terminal cannot send input, resize, or close a same-peer administrator terminal', async () => {
   const browser = makeBrowser();
   await installBridge(browser);

@@ -637,6 +637,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'block-input': controls?.blockLocalInput(true); return;
           case 'unblock-input': controls?.blockLocalInput(false); return;
           case 'privacy-mode': controls?.togglePrivacy('', enabled); return;
+          case 'hide-toolbar':
           case 'collapse_toolbar': break;
           case 'view-only':
             if (active) {
