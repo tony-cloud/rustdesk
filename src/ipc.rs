@@ -228,6 +228,24 @@ pub enum FS {
         path: String,
         new_name: String,
     },
+    #[cfg(windows)]
+    OpenWindowedRead {
+        conn_id: i32,
+        id: i32,
+        path: String,
+        include_hidden: bool,
+    },
+    #[cfg(windows)]
+    NextReadWindow {
+        conn_id: i32,
+        id: i32,
+        written_blocks: u64,
+    },
+    #[cfg(windows)]
+    StopWindowedRead {
+        conn_id: i32,
+        id: i32,
+    },
     // CM-side file reading operations (Windows only)
     // These enable Connection Manager to read files and stream them back to Connection
     ReadFile {
@@ -357,6 +375,9 @@ pub enum Data {
     Login {
         id: i32,
         is_file_transfer: bool,
+        #[cfg(windows)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_windowed_read: Option<bool>,
         is_view_camera: bool,
         #[cfg(target_os = "linux")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +472,25 @@ pub enum Data {
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
+    #[cfg(windows)]
+    WindowedReadReady {
+        conn_id: i32,
+    },
+    #[cfg(windows)]
+    WindowedReadOpened {
+        conn_id: i32,
+        id: i32,
+        result: Result<Vec<u8>, String>,
+    },
+    #[cfg(windows)]
+    WindowedReadStopped {
+        conn_id: i32,
+        id: i32,
+    },
+    // Local notification from the connection's IPC pump after its socket closes.
+    #[cfg(windows)]
+    #[serde(skip)]
+    WindowedReadCmLost,
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -2811,5 +2851,52 @@ mod test {
     #[test]
     fn test_select_server_uid_fails_when_multiple_servers_are_ambiguous() {
         assert!(select_server_uid_for_user_main_ipc(&[501, 502], None, false).is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windowed_read_tests {
+    use super::Data;
+    use serde_json::json;
+
+    #[test]
+    fn windowed_read_login_interoperates_with_the_released_shape() {
+        #[derive(serde::Deserialize)]
+        struct ReleasedLogin {
+            is_file_transfer: bool,
+        }
+        let mut login = json!({"t": "Login", "c": {
+            "id": 8, "is_file_transfer": true, "is_view_camera": false, "is_terminal": false,
+            "peer_id": "", "name": "", "avatar": "", "authorized": false, "port_forward": "",
+            "keyboard": false, "clipboard": false, "audio": false, "file": true,
+            "file_transfer_enabled": true, "restart": false, "recording": false,
+            "block_input": false, "privacy_mode": false, "from_switch": false
+        }});
+        let old: Data = serde_json::from_value(login.clone()).unwrap();
+        assert!(matches!(
+            &old,
+            Data::Login {
+                probe_windowed_read: None,
+                ..
+            }
+        ));
+        assert!(serde_json::to_value(old).unwrap()["c"]
+            .get("probe_windowed_read")
+            .is_none());
+        login["c"]["probe_windowed_read"] = json!(true);
+        let new: Data = serde_json::from_value(login).unwrap();
+        assert!(matches!(
+            &new,
+            Data::Login {
+                probe_windowed_read: Some(true),
+                ..
+            }
+        ));
+        let encoded = serde_json::to_value(new).unwrap();
+        assert!(
+            serde_json::from_value::<ReleasedLogin>(encoded["c"].clone())
+                .unwrap()
+                .is_file_transfer
+        );
     }
 }

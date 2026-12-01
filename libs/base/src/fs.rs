@@ -37,6 +37,8 @@ mod android_transfer;
 mod android_descriptor;
 
 pub mod download;
+mod windowed_read;
+pub use windowed_read::ReadWindow;
 
 #[cfg(test)]
 #[path = "fs/download_tests.rs"]
@@ -458,6 +460,8 @@ pub struct TransferJob {
     digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    #[serde(skip)]
+    pub read_window: Option<ReadWindow>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -1105,12 +1109,22 @@ impl TransferJob {
             self.finished_size += offset as u64;
             if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
                 let tmp = compress(&buf);
-                if tmp.len() < buf.len() {
+                if tmp.len() < buf.len() && (self.read_window.is_none() || !tmp.is_empty()) {
                     buf = tmp;
                     compressed = true;
                 }
             }
             self.transferred += buf.len() as u64;
+        }
+        if let Some(window) = &mut self.read_window {
+            if self.finished_size > self.total_size
+                || (offset == 0 && self.finished_size != self.total_size)
+            {
+                bail!("Source file size changed");
+            }
+            if offset != 0 {
+                window.charge()?;
+            }
         }
         Ok(Some(FileTransferBlock {
             id: self.id,
@@ -1460,7 +1474,8 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
 
 async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        // Negotiated headers describe an already-open file.
+        if job.is_last_job || job.read_window.is_some() {
             continue;
         }
         if let Err(err) = job.init_data_stream(stream).await {
@@ -1481,11 +1496,15 @@ pub async fn handle_read_jobs(
     let mut job_log = Default::default();
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || !job.read_eligible() {
             continue;
         }
         match job.read().await {
             Err(err) => {
+                if job.read_window.is_some() {
+                    job_log = serialize_transfer_job(job, false, false, &err.to_string());
+                    finished.push(job.id());
+                }
                 stream
                     .send(&new_error(job.id(), err, job.file_num()))
                     .await?;
@@ -1734,6 +1753,88 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), timestamp))
+    }
+
+    #[tokio::test]
+    async fn windowed_read_bounds_production_and_allows_other_jobs() {
+        use hbb_common::{protobuf::Message as _, tcp::FramedStream};
+
+        let tmp = TestTempDir::new("rustdesk_window");
+        std::fs::create_dir_all(&tmp.path).unwrap();
+        let path = tmp.join("source.bin");
+        std::fs::write(&path, vec![7; 32 * 128 * 1024]).unwrap();
+        let mut jobs = vec![TransferJob::new_windowed_read(1, get_string(&path), false)
+            .await
+            .unwrap()];
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut sender = Stream::Tcp(FramedStream::from(a, addr));
+        let mut peer = Stream::Tcp(FramedStream::from(b, addr));
+        async fn response(peer: &mut Stream) -> FileResponse {
+            let bytes = tokio::time::timeout(Duration::from_secs(3), peer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match Message::parse_from_bytes(&bytes).unwrap().union.unwrap() {
+                message::Union::FileResponse(fr) => fr,
+                _ => panic!("Expected a file response"),
+            }
+        }
+
+        // The ordinary read can progress while the negotiated job waits for its first grant.
+        let empty = tmp.join("empty");
+        std::fs::write(&empty, []).unwrap();
+        jobs.push(
+            TransferJob::new_read(
+                2,
+                JobType::Generic,
+                String::new(),
+                DataSource::FilePath(empty.clone()),
+                0,
+                false,
+                true,
+                false,
+            )
+            .unwrap(),
+        );
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        assert_eq!(response(&mut peer).await.block().id, 2);
+        let window = jobs[0].read_window.as_mut().unwrap();
+        assert!(window.grant(32).is_err());
+        assert!(window.grant(0).unwrap());
+        assert!(!window.grant(0).unwrap());
+        assert!(window.grant(32).is_err());
+        for _ in 0..32 {
+            handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+            let fr = response(&mut peer).await;
+            assert_eq!(fr.block().id, 1);
+            assert_eq!(decompress(&fr.block().data).len(), 128 * 1024);
+        }
+        // EOF itself requires the next grant at an exact window boundary.
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        assert_eq!(response(&mut peer).await.done().id, 2);
+        let window = jobs[0].read_window.as_mut().unwrap();
+        assert!(!window.grant(0).unwrap());
+        assert!(window.grant(64).is_err());
+        assert!(window.grant(32).unwrap());
+        assert!(!window.grant(32).unwrap());
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        let eof = response(&mut peer).await;
+        assert_eq!(eof.block().id, 1);
+        assert!(eof.block().data.is_empty());
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        assert_eq!(response(&mut peer).await.done().id, 1);
+
+        let mut empty_job = TransferJob::new_windowed_read(3, get_string(&empty), false)
+            .await
+            .unwrap();
+        empty_job.read_window.as_mut().unwrap().grant(0).unwrap();
+        jobs.push(empty_job);
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        assert!(response(&mut peer).await.block().data.is_empty());
+        handle_read_jobs(&mut jobs, &mut sender).await.unwrap();
+        assert_eq!(response(&mut peer).await.done().id, 3);
     }
 
     fn new_file_entry(name: &str) -> FileEntry {

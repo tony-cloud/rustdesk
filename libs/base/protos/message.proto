@@ -466,7 +466,14 @@ message FileAction {
     FileTransferSendConfirmRequest send_confirm = 9;
     FileRename rename = 10;
     ReadEmptyDirs read_empty_dirs = 11;
+    FileTransferSendRequest open_windowed_read = 12;
+    NextReadWindow next_read_window = 13;
   }
+}
+
+message NextReadWindow {
+  int32 id = 1;
+  uint64 written_blocks = 2;
 }
 
 message FileTransferCancel { int32 id = 1; }
@@ -479,6 +486,7 @@ message FileResponse {
     FileTransferDone done = 4;
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
+    bool windowed_read_supported = 7;
   }
 }
 

@@ -566,13 +566,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         Ok(Some(data)) => {
                             match data {
-                                Data::Login{id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
+                                Data::Login{id, is_file_transfer, #[cfg(windows)] probe_windowed_read, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
                                     log::debug!("conn_id: {}", id);
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
                                         self.file_transfer_enabled = _file_transfer_enabled;
+                                        if is_file_transfer && probe_windowed_read == Some(true) {
+                                            if self.tx.send(Data::WindowedReadReady { conn_id: id }).is_err() {
+                                                return;
+                                            }
+                                        }
                                     }
                                     self.running = true;
                                     break;
@@ -830,7 +835,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     self.cm.ui_handler.file_transfer_log("transfer", &job_log);
                 }
                 _ = file_timer.tick() => {
-                    if !self.read_jobs.is_empty() {
+                    if self.read_jobs.iter().any(fs::TransferJob::read_eligible) {
                         let conn_id = self.conn_id;
                         if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id).await {
                             log::error!("Error processing read jobs: {}", e);
@@ -1295,6 +1300,83 @@ async fn handle_fs(
         ipc::FS::Rename { id, path, new_name } => {
             rename_file(path, new_name, id, tx).await;
         }
+        #[cfg(windows)]
+        ipc::FS::OpenWindowedRead {
+            id,
+            conn_id,
+            path,
+            include_hidden,
+        } if conn_id == _conn_id => {
+            let result = async {
+                if read_jobs
+                    .iter()
+                    .any(|job| job.id == id || job.read_window.is_some())
+                {
+                    hbb_common::bail!("Read job already active");
+                }
+                let mut job =
+                    fs::TransferJob::new_windowed_read(id, path.clone(), include_hidden).await?;
+                job.conn_id = conn_id;
+                let dir = FileDirectory {
+                    id,
+                    path,
+                    entries: job.files().clone(),
+                    ..Default::default()
+                };
+                let header = dir.write_to_bytes()?;
+                read_jobs.push(job);
+                Ok(header)
+            }
+            .await;
+            let result = result.map_err(|err: hbb_common::anyhow::Error| err.to_string());
+            if let Err(err) = tx.send(Data::WindowedReadOpened {
+                conn_id,
+                id,
+                result,
+            }) {
+                log::trace!("Windowed read IPC closed: {err}");
+            }
+        }
+        #[cfg(windows)]
+        ipc::FS::NextReadWindow {
+            id,
+            conn_id,
+            written_blocks,
+        } if conn_id == _conn_id => {
+            if let Some(window) =
+                fs::get_job(id, read_jobs).and_then(|job| job.read_window.as_mut())
+            {
+                if let Err(err) = window.grant(written_blocks) {
+                    fs::remove_job(id, read_jobs);
+                    if let Err(err) = tx.send(Data::FileReadError {
+                        id,
+                        conn_id,
+                        file_num: 0,
+                        err: err.to_string(),
+                    }) {
+                        log::trace!("Windowed read IPC closed: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        ipc::FS::StopWindowedRead { id, conn_id } if conn_id == _conn_id => {
+            if let Some(index) = read_jobs
+                .iter()
+                .position(|job| job.id == id && job.read_window.is_some())
+            {
+                let job = read_jobs.remove(index);
+                if let Some(tx) = tx_log {
+                    if let Err(err) = tx.send(serialize_transfer_job(&job, false, true, "")) {
+                        log::trace!("Windowed read log closed: {err}");
+                    }
+                }
+            }
+            // All blocks previously produced by this task precede the fence in the same queue.
+            if let Err(err) = tx.send(Data::WindowedReadStopped { conn_id, id }) {
+                log::trace!("Windowed read IPC closed: {err}");
+            }
+        }
         ipc::FS::ReadFile {
             path,
             id,
@@ -1498,7 +1580,7 @@ async fn handle_read_jobs_tick(
     let mut finished = Vec::new();
 
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || !job.read_eligible() {
             continue;
         }
 

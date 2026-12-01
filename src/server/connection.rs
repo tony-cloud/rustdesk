@@ -77,6 +77,7 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 mod hardware_kvm;
 mod trusted_devices;
+mod windowed_read;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -475,6 +476,7 @@ pub struct Connection {
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
     // cancelled or unknown jobs.
     cm_read_job_ids: HashSet<i32>,
+    windowed_reads: windowed_read::WindowedReads,
     terminal_service_id: String,
     terminal_persistent: bool,
     // Used to avoid too many repeated scope violation warnings.
@@ -706,6 +708,7 @@ impl Connection {
             printer_data: Vec::new(),
             tx_post_seq,
             cm_read_job_ids: HashSet::new(),
+            windowed_reads: Default::default(),
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
             scope_violation_messages: HashSet::new(),
@@ -933,6 +936,7 @@ impl Connection {
                                 }
                             } else if &name == "file" {
                                 conn.file = enabled;
+                                conn.update_windowed_read_support().await;
                                 conn.send_permission(Permission::File, enabled).await;
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !enabled {
@@ -1086,6 +1090,24 @@ impl Connection {
                             let msg = new_voice_call_request(false);
                             conn.send(msg).await;
                         }
+                        #[cfg(windows)]
+                        ipc::Data::WindowedReadReady { conn_id } if conn_id == conn.inner.id() && conn.file_transfer.is_some() => {
+                            conn.windowed_reads.cm_ready = true;
+                            conn.update_windowed_read_support().await;
+                        }
+                        #[cfg(windows)]
+                        ipc::Data::WindowedReadCmLost => conn.windowed_cm_lost().await,
+                        #[cfg(windows)]
+                        ipc::Data::WindowedReadOpened { conn_id, id, result } if conn_id == conn.inner.id() => {
+                            if let Err(err) = conn.windowed_opened(id, result).await {
+                                conn.on_close(&err.to_string(), false).await;
+                                break;
+                            }
+                        }
+                        #[cfg(windows)]
+                        ipc::Data::WindowedReadStopped { conn_id, id } if conn_id == conn.inner.id() => {
+                            conn.windowed_reads.finish_windowed_read(id, true);
+                        }
                         ipc::Data::ReadJobInitResult { id, file_num, include_hidden, conn_id, result } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_read_job_init_result(id, file_num, include_hidden, result).await;
@@ -1093,16 +1115,38 @@ impl Connection {
                         }
                         ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
                             if conn_id == conn.inner.id() {
+                                #[cfg(windows)]
+                                if conn.windowed_reads.owns_delegated_read(id) {
+                                    if let Err(err) = conn.windowed_block(id, file_num, data, compressed).await {
+                                        conn.on_close(&err.to_string(), false).await;
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 conn.handle_file_block_from_cm(id, file_num, data, compressed).await;
                             }
                         }
                         ipc::Data::FileReadDone { id, file_num, conn_id } => {
                             if conn_id == conn.inner.id() {
+                                #[cfg(windows)]
+                                if conn.windowed_reads.owns_delegated_read(id) {
+                                    if conn.windowed_reads.finish_windowed_read(id, false) {
+                                        conn.send(fs::new_done(id, file_num)).await;
+                                    }
+                                    continue;
+                                }
                                 conn.handle_file_read_done(id, file_num).await;
                             }
                         }
                         ipc::Data::FileReadError { id, file_num, err, conn_id } => {
                             if conn_id == conn.inner.id() {
+                                #[cfg(windows)]
+                                if conn.windowed_reads.owns_delegated_read(id) {
+                                    if conn.windowed_reads.finish_windowed_read(id, false) {
+                                        conn.send(fs::new_error(id, err, 0)).await;
+                                    }
+                                    continue;
+                                }
                                 conn.handle_file_read_error(id, file_num, err).await;
                             }
                         }
@@ -1149,7 +1193,7 @@ impl Connection {
                     }
                 },
                 _ = conn.file_timer.tick() => {
-                    if !conn.read_jobs.is_empty() {
+                    if conn.read_jobs.iter().any(fs::TransferJob::read_eligible) {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
                         match fs::handle_read_jobs(&mut conn.read_jobs, &mut conn.stream).await {
                             Ok(log) => {
@@ -2387,6 +2431,8 @@ impl Connection {
             } else {
                 self.delayed_read_dir = Some((dir.to_owned(), show_hidden));
             }
+            self.windowed_reads.login_ready = true;
+            self.update_windowed_read_support().await;
         } else if self.terminal {
             self.keyboard = false;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2553,6 +2599,10 @@ impl Connection {
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
+            #[cfg(windows)]
+            probe_windowed_read: (self.file_transfer.is_some()
+                && crate::common::need_fs_cm_send_files())
+            .then_some(true),
             is_view_camera: self.view_camera,
             #[cfg(target_os = "linux")]
             hardware_kvm: self.kvm.consent(),
@@ -3069,6 +3119,8 @@ impl Connection {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
+                    #[cfg(windows)]
+                    let _ = tx_from_cm_clone.send(Data::WindowedReadCmLost);
                     log::warn!("ipc to connection manager exit: {}", err);
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
@@ -3800,6 +3852,9 @@ impl Connection {
                                 Some(file_action::Union::AllFiles(f)) => {
                                     Some((f.path.as_str(), f.id, false))
                                 }
+                                Some(file_action::Union::OpenWindowedRead(s)) => {
+                                    Some((&s.path, s.id, false))
+                                }
                                 Some(file_action::Union::Send(s)) => {
                                     // Printer jobs read from memory, `path` is only a lookup key.
                                     if JobType::from_proto(s.file_type) == JobType::Generic {
@@ -3913,7 +3968,21 @@ impl Connection {
                                     }
                                 }
                             }
+                            Some(file_action::Union::OpenWindowedRead(s)) => {
+                                if let Err(err) = self.open_windowed_read(s).await {
+                                    self.on_close(&err.to_string(), false).await;
+                                    return false;
+                                }
+                            }
+                            Some(file_action::Union::NextReadWindow(r)) => {
+                                self.next_read_window(r).await
+                            }
                             Some(file_action::Union::Send(s)) => {
+                                if self.windowed_read_id() == Some(s.id) {
+                                    self.send(fs::new_error(s.id, "Read job already active", 0))
+                                        .await;
+                                    return true;
+                                }
                                 // server to client
                                 let id = s.id;
                                 let path = s.path.clone();
@@ -3982,6 +4051,11 @@ impl Connection {
                                 self.file_transferred = true;
                             }
                             Some(file_action::Union::Receive(r)) => {
+                                if self.windowed_read_id() == Some(r.id) {
+                                    self.send(fs::new_error(r.id, "Read job already active", 0))
+                                        .await;
+                                    return true;
+                                }
                                 // client to server
                                 // note: 1.1.10 introduced identical file detection, which breaks original logic of send/recv files
                                 // whenever got send/recv request, check peer version to ensure old version of rustdesk
@@ -4043,6 +4117,11 @@ impl Connection {
                                 )));
                             }
                             Some(file_action::Union::Cancel(c)) => {
+                                if self.windowed_read_id() == Some(c.id) {
+                                    self.send_fs(ipc::FS::CancelWrite { id: c.id });
+                                    self.stop_windowed_read(c.id).await;
+                                    return true;
+                                }
                                 self.send_fs(ipc::FS::CancelWrite { id: c.id });
                                 let _ = self.cm_read_job_ids.remove(&c.id);
                                 self.send_fs(ipc::FS::CancelRead {
@@ -4057,6 +4136,9 @@ impl Connection {
                                 }
                             }
                             Some(file_action::Union::SendConfirm(r)) => {
+                                if self.windowed_read_id() == Some(r.id) {
+                                    return true;
+                                }
                                 if let Some(job) = fs::get_job(r.id, &mut self.read_jobs) {
                                     job.confirm(&r).await;
                                 } else if self.cm_read_job_ids.contains(&r.id) {
@@ -4282,6 +4364,7 @@ impl Connection {
                             if self.file_transfer.is_some() {
                                 if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
                                     self.read_dir(&dir, show_hidden);
+                                    self.update_windowed_read_support().await;
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
@@ -7498,7 +7581,7 @@ fn id_whitelist_allows(id_whitelist: &[String], my_id: &str) -> bool {
 
 fn one_way_file_error(action: &FileAction) -> Option<Message> {
     let job_id = match action.union.as_ref()? {
-        file_action::Union::Send(job) => job.id,
+        file_action::Union::Send(job) | file_action::Union::OpenWindowedRead(job) => job.id,
         file_action::Union::RemoveFile(job) => job.id,
         file_action::Union::RemoveDir(job) => job.id,
         file_action::Union::Rename(job) => job.id,
