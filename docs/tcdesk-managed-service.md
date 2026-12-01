@@ -38,3 +38,7 @@ The desktop settings page shows the saved preference in the current profile. The
 The `enable-audio` permission controls capture of the host's audio for the remote session. Incoming voice calls use the host's existing call prompt and playback controls.
 
 For explicit device key rotation, clear enrollment, remove the private key as an OS administrator, run `--policy identity` again and approve the new fingerprint. Keep this key in administrator-controlled storage. A missing or corrupted identity requires local recovery. The private Unix file is `policy-identity.key` beside `managed-policy.json` under `/etc/tcdesk` on Linux or `/private/var/db/tcdesk` on macOS. Windows uses the 64-bit machine registry under `HKLM\Software`, with `SigningKey` in `TonyCloud.TcDesk.PolicyIdentity` and the public `State` in `TonyCloud.TcDesk.ManagedPolicy`. For a storage-permission repair, restore the OS-admin protection of these locations before running the command.
+
+### Windows ARM64 enrollment prompt
+
+The prompt restores the console mode after a read error. Pressing Ctrl+C may terminate TcDesk before it restores the mode. If typing stops appearing in your terminal, open a new terminal window.

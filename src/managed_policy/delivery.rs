@@ -22,6 +22,9 @@ use std::{
 };
 use url::Url;
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod windows_console;
+
 pub(super) fn device_guid() -> ResultType<String> {
     static MACHINE_GUID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(guid) = MACHINE_GUID.get() {
@@ -165,7 +168,10 @@ fn enroll(input: &str) -> ResultType<()> {
         guid,
         digest(&public_key.0)
     );
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     let ticket = rpassword::read_password_from_tty(Some("Enrollment ticket: "))?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let ticket = windows_console::prompt_password("Enrollment ticket: ")?;
     ensure!(
         URL_SAFE_NO_PAD.decode(&ticket).is_ok_and(|b| b.len() == 32),
         "invalid ticket format"

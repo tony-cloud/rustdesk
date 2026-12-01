@@ -1,1 +1,4 @@
 * text=auto
+
+# Managed policy signatures refer to hashes of the catalog bytes.
+libs/base/policy/catalog-v*.json text eol=lf
