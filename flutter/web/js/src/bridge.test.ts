@@ -7,6 +7,7 @@ import { translations } from './generated/translations';
 import { BrowserSettings } from './settings';
 import { BrowserTerminal } from './terminal';
 import { BrowserVideo } from './video';
+import { emptyDecoders } from './video_formats';
 
 function makeBrowser() {
   const storage = new Map<string, string>();
@@ -316,7 +317,7 @@ test('a retired normal terminal cannot send input, resize, or close a same-peer 
 
 test('only an authenticated display in the selected capture can deliver video', () => {
   const error = jest.fn();
-  const video = new BrowserVideo(makeBrowser(), new Set(), new Set(), jest.fn(), error);
+  const video = new BrowserVideo(makeBrowser(), { native: emptyDecoders(), software: emptyDecoders() }, jest.fn(), error, jest.fn());
   const frame = WireVideoFrame.fromPartial({
     display: 1, union: { $case: 'vp9s', value: { frames: [{ key: true, data: new Uint8Array([1]) }] } },
   });
@@ -327,4 +328,30 @@ test('only an authenticated display in the selected capture can deliver video', 
   expect(video.selectDisplays([1, 100])).toEqual([1]);
   video.push(frame);
   expect(error).toHaveBeenCalledWith('This browser cannot decode VP9');
+});
+
+test('hardware KVM display toggles last for the current session only', async () => {
+  const decoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = { isConfigSupported: async () => ({ supported: true }) } as unknown as typeof VideoDecoder;
+  const browser = makeBrowser();
+  const open = (sessionId: string) => browser.setByName?.('session_add_sync', JSON.stringify({
+    id: 'camera-host', sessionId, isViewCamera: true, login_method: 'hardware-kvm-view',
+  }));
+  const localOptions = ['show-quality-monitor', 'i444'];
+  try {
+    await installBridge(browser);
+    expect(open('first')).toBe('');
+    for (const option of localOptions) {
+      browser.setByName?.('option:toggle', option, null, 'first');
+      expect(browser.getByName?.('option:toggle', option, 'first')).toBe('true');
+    }
+    browser.setByName?.('option:session', 'codec-preference', 'vp8', 'first');
+    expect(browser.getByName?.('option:session', 'codec-preference', 'first')).toBe('auto');
+    expect(browser.localStorage.getItem('peers')).toBeNull();
+    expect(open('replacement')).toBe('');
+    for (const option of localOptions) expect(browser.getByName?.('option:toggle', option, 'replacement')).toBe('false');
+  } finally {
+    browser.setByName?.('session_close', 'replacement');
+    globalThis.VideoDecoder = decoder;
+  }
 });

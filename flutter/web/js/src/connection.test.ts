@@ -1,11 +1,12 @@
 import sodium from 'libsodium-wrappers';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
-import { DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, SupportedDecoding } from './generated/message';
+import { Chroma, DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, SupportedDecoding, SupportedEncoding, VideoFrame as WireVideoFrame } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
 import type { BrowserGrant } from './trusted_devices';
+import type { RuntimeWindow } from './bridge';
 
 const mockBrowserGrant = jest.fn(jest.requireActual<typeof import('./trusted_devices')>('./trusted_devices').browserGrant);
 jest.doMock('./trusted_devices', () => ({ browserGrant: mockBrowserGrant }));
@@ -35,6 +36,8 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
   let clientCode = '';
   const hardwareInputs: HardwareKvmInput[] = [];
   let ordinaryInputs = 0;
+  const decodingUpdates: SupportedDecoding[] = [];
+  let sendFromPeer: ((union: NonNullable<Message['union']>) => number) | undefined;
   const signedHost = sodium.crypto_sign(IdPk.encode(IdPk.fromPartial({ id: signedId, pk: host.publicKey })).finish(), server.privateKey);
 
   class Socket extends EventTarget {
@@ -77,6 +80,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
         } else {
           this.cipher = new SessionCipher(master);
         }
+        sendFromPeer = (union) => this.message(union);
         this.message({ $case: 'hash', value: { salt, challenge } });
       } else {
         const request = Message.decode(this.cipher.open(data)).union;
@@ -113,6 +117,9 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           hardwareInputs.push(request.value);
         } else if (request?.$case === 'key_event') {
           ordinaryInputs++;
+        } else if (request?.$case === 'misc' && request.value.union?.$case === 'option') {
+          const decoding = request.value.union.value.supported_decoding;
+          if (decoding) decodingUpdates.push(decoding);
         } else if (request?.$case === 'auth_2fa') {
           clientCode = request.value.code;
           expect(request.value.hwid).toHaveLength(0);
@@ -147,9 +154,10 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
       this.dispatchEvent(new Event('close'));
     }
 
-    private message(union: NonNullable<Message['union']>): void {
+    private message(union: NonNullable<Message['union']>): number {
       const packet = Message.encode({ union }).finish();
       this.reply(this.cipher?.seal(packet) ?? packet);
+      return packet.byteLength;
     }
 
     private reply(bytes: Uint8Array): void {
@@ -163,6 +171,11 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
     stats: () => ({ relayConnections, clientKeyVersion, clientCode }),
     hardwareInputs: () => hardwareInputs,
     ordinaryInputs: () => ordinaryInputs,
+    decodingUpdates,
+    sendFromPeer: (union: NonNullable<Message['union']>) => {
+      if (!sendFromPeer) throw new Error('The signed peer session is unavailable');
+      return sendFromPeer(union);
+    },
   };
 }
 
@@ -180,6 +193,113 @@ function session(key: string, event: (name: string, content?: Record<string, unk
     trustedDevice: trustCurrent && { current: trustCurrent, origin: 'https://page.invalid', owner: '' } },
   'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }), { audio: false, clipboard: mode === ConnType.DEFAULT_CONN });
 }
+
+test('the signed Web session offers saved chroma and samples peer payloads and delivered frames while the overlay is hidden', async () => {
+  await cryptoReady;
+  const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
+  const login = jest.fn<void, [LoginRequest]>();
+  const display = DisplayInfo.fromPartial({ width: 64, height: 48 });
+  const peer = pair(peerId, 1, login, false, undefined, {
+    hostname: peerId, platform: 'Linux', version: '1.4.7', displays: [display, display],
+    encoding: SupportedEncoding.fromPartial({ vp8: true }),
+  });
+  const storage = new Map([['user-default-options', JSON.stringify({ i444: 'Y' })]]);
+  const events: Array<Record<string, unknown>> = [];
+  let ready: (() => void) | undefined;
+  const render = jest.fn();
+  const browser = {
+    localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
+    crypto: globalThis.crypto, navigator: { userAgent: 'Windows NT' }, location: new URL('https://page.invalid/webui/'),
+    document: { addEventListener: jest.fn() }, addEventListener: jest.fn(), onVideoFrame: render,
+    onGlobalEvent: (value: string) => {
+      const event = JSON.parse(value);
+      events.push(event);
+      if (event.name === 'peer_info') ready?.();
+    },
+  } as unknown as RuntimeWindow;
+  class Decoder {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    constructor(private callbacks: VideoDecoderInit) {}
+    configure() { this.state = 'configured'; }
+    decode() {
+      this.callbacks.output({ codedWidth: 64, codedHeight: 48, displayWidth: 64, displayHeight: 48, format: 'I420', close: jest.fn() } as unknown as VideoFrame);
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  }
+  const decoder = globalThis.VideoDecoder;
+  const chunk = globalThis.EncodedVideoChunk;
+  globalThis.VideoDecoder = Decoder as unknown as typeof VideoDecoder;
+  globalThis.EncodedVideoChunk = class {} as unknown as typeof EncodedVideoChunk;
+  jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+  let now = 100;
+  const clock = jest.spyOn(performance, 'now').mockImplementation(() => now);
+  async function open(sessionId: string) {
+    const connected = new Promise<void>((resolve) => { ready = resolve; });
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: peerId, sessionId, password: 'test' }))).toBe('');
+    browser.setByName?.('session_start', JSON.stringify({ sessionId }));
+    await connected;
+  }
+  const samples = () => events.filter((event) => event.name === 'update_quality_status');
+  const menu = () => JSON.parse(browser.getByName?.('alternative_codecs') ?? '{}');
+  try {
+    await installBridge(browser, { 'custom-rendezvous-server': 'wss://test.invalid', key: peer.key });
+    await open('initial');
+    expect(login.mock.calls[0][0].option?.supported_decoding?.prefer_chroma).toBe(Chroma.I444);
+    expect(menu()).toEqual({ vp8: true, vp9: true, av1: false, h264: false, h265: false });
+    expect(browser.getByName?.('option:toggle', 'show-quality-monitor', 'initial')).toBe('false');
+    browser.setByName?.('option:toggle', 'i444', null, 'initial');
+    expect(peer.decodingUpdates).toHaveLength(0);
+    browser.setByName?.('change_prefer_codec', '', null, 'initial');
+    expect(peer.decodingUpdates.map((offer) => offer.prefer_chroma)).toEqual([Chroma.I420]);
+    browser.setByName?.('switch_display', JSON.stringify({ value: [0, 1] }), null, 'initial');
+
+    const bytes = peer.sendFromPeer({ $case: 'misc', value: { union: {
+      $case: 'supported_encoding', value: SupportedEncoding.fromPartial({ av1: true }),
+    } } }) + peer.sendFromPeer({ $case: 'video_frame', value: WireVideoFrame.fromPartial({
+      display: 0, union: { $case: 'vp9s', value: { frames: Array.from({ length: 5 }, (_, index) => ({
+        key: index === 0, data: new Uint8Array(100),
+      })) } },
+    }) }) + peer.sendFromPeer({ $case: 'audio_frame', value: { data: new Uint8Array(1024) } }) +
+      peer.sendFromPeer({ $case: 'test_delay', value: { time: 0n, from_client: false, last_delay: 26, target_bitrate: 1200 } });
+    now += 2500;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(render).toHaveBeenCalledTimes(5);
+    expect(menu()).toEqual({ vp8: false, vp9: true, av1: true, h264: false, h265: false });
+    expect(samples()).toEqual([
+      { name: 'update_quality_status', delay: '26', target_bitrate: '1200' },
+      { name: 'update_quality_status', speed: `${(bytes / 1024 / 2.5).toFixed(2)}kB/s`, fps: '{"0":2,"1":0}', codec_format: 'VP9', chroma: '4:2:0' },
+    ]);
+
+    browser.setByName?.('option:toggle', 'show-quality-monitor', null, 'initial');
+    expect(browser.getByName?.('option:toggle', 'show-quality-monitor', 'initial')).toBe('true');
+    expect(peer.decodingUpdates).toHaveLength(1);
+    now += 1000;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(samples().at(-1)).toMatchObject({ speed: '0.00kB/s', fps: '{"0":0,"1":0}' });
+
+    await open('replacement');
+    expect(login.mock.calls[1][0].option?.supported_decoding?.prefer_chroma).toBe(Chroma.I420);
+    expect(JSON.parse(storage.get('peers') ?? '{}')[peerId].i444).toBe('');
+    now += 1000;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(samples()).toHaveLength(4);
+    expect(samples().at(-1)).toMatchObject({ speed: '0.00kB/s', fps: '{"0":0}', codec_format: '-', chroma: '-' });
+    browser.setByName?.('session_close', 'replacement');
+    now += 1000;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(samples()).toHaveLength(4);
+  } finally {
+    browser.setByName?.('session_close', 'initial');
+    browser.setByName?.('session_close', 'replacement');
+    clock.mockRestore();
+    jest.useRealTimers();
+    globalThis.VideoDecoder = decoder;
+    globalThis.EncodedVideoChunk = chunk;
+  }
+});
 
 test.each([[0, false], [1, true]] as const)('key exchange v%i with View Mode=%s completes password and 2FA retry', async (version, viewOnly) => {
   await cryptoReady;

@@ -4,7 +4,7 @@ import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './end
 import { publicServerKey, version } from './generated/metadata';
 import {
   DisplayInfo, Hash, ImageQuality, KvmStatus, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
-  PermissionInfo_Permission, SupportedDecoding, ViewCamera,
+  PermissionInfo_Permission, SupportedDecoding, type SupportedEncoding, ViewCamera,
 } from './generated/message';
 import {
   ConnType, NatType, PunchHoleRequest, PunchHoleResponse_Failure, RendezvousMessage, RequestRelay,
@@ -15,6 +15,8 @@ import { BrowserPeerControls, isAdministratorTerminal, isApprovalLogin } from '.
 import { BrowserSettings, text, webDeviceName } from './settings';
 import { BinarySocket, SocketFailure } from './transport';
 import { browserGrant, type BrowserGrant } from './trusted_devices';
+import type { VideoQualitySample } from './video';
+import type { WireCodec } from './video_formats';
 
 const receiveTimeout = 35_000;
 let nextAttempt = 0;
@@ -41,6 +43,7 @@ interface SessionCallbacks {
   clear: () => void;
   inputAllowed: (allowed: boolean) => void;
   displayLayout: (displays: DisplayInfo[], initial?: number) => void;
+  videoSample?: (elapsedSeconds: number) => VideoQualitySample;
   addressBookOwner?: () => string;
   trustedDevice?: { origin: string; owner: string; current: () => boolean };
 }
@@ -92,6 +95,9 @@ export class BrowserSession {
   private rememberPassword = false;
   private rememberAddressBookPassword = false;
   private readonly kvm?: HardwareKvmGate;
+  private readonly kvmDisplayOptions = new Map<string, string>();
+  private peerEncoding?: SupportedEncoding;
+  private quality?: { since: number; bytes: number; timer: ReturnType<typeof setTimeout> };
 
   constructor(
     readonly request: SessionRequest,
@@ -99,7 +105,7 @@ export class BrowserSession {
     private settings: BrowserSettings,
     private callbacks: SessionCallbacks,
     private localPlatform: string,
-    private decoding: SupportedDecoding,
+    private readonly decoding: SupportedDecoding | (() => SupportedDecoding),
     private browserMedia: { audio: boolean; clipboard: boolean } = { audio: false, clipboard: false },
     private accountToken: (server: URL) => string = () => '',
   ) {
@@ -134,6 +140,12 @@ export class BrowserSession {
 
   hasPermission(name: string): boolean {
     return this.authenticated && this.permissions.get(name) !== false;
+  }
+
+  peerSupportsCodec(codec: WireCodec): boolean {
+    if (!this.authenticated || codec === 'vp9s') return true;
+    const field = codec.slice(0, -1) as Exclude<keyof SupportedEncoding, 'i444'>;
+    return this.peerEncoding?.[field] === true;
   }
 
   start(): void {
@@ -185,6 +197,9 @@ export class BrowserSession {
   }
 
   private reset(): void {
+    if (this.quality) clearTimeout(this.quality.timer);
+    this.quality = undefined;
+    this.peerEncoding = undefined;
     const peerControls = this.peerControls;
     this.peerControls = undefined;
     this.releaseHardwareKvm();
@@ -272,6 +287,7 @@ export class BrowserSession {
       const bytes = await relay.read(receiveTimeout);
       attempt.signal.throwIfAborted();
       if (bytes.length === 0) continue;
+      if (this.quality) this.quality.bytes += bytes.byteLength;
       const message = Message.decode(bytes);
       if (!this.connected) {
         this.connected = true;
@@ -339,21 +355,51 @@ export class BrowserSession {
   }
 
   setOption(name: string, value: string): void {
-    if (this.kvm || ['os-password', 'auto-login', 'privacy-mode', 'privacy-mode-impl-key'].includes(name)) return;
+    if (this.kvm) {
+      if (name === 'show-quality-monitor' || name === 'i444') this.kvmDisplayOptions.set(name, value);
+      return;
+    }
+    if (['os-password', 'auto-login', 'privacy-mode', 'privacy-mode-impl-key'].includes(name)) return;
     this.settings.setPeer(this.request.id, { ...this.settings.getPeer(this.request.id), [name]: value });
     if (name === 'view-only' && value === 'Y') this.peerControls?.permissionChanged();
   }
 
-  setDecoding(decoding: SupportedDecoding): void {
-    this.decoding = decoding;
-    this.send({ $case: 'misc', value: { union: { $case: 'option', value: OptionMessage.fromPartial({ supported_decoding: decoding }) } } });
+  updateDecoding(): void {
+    this.send({ $case: 'misc', value: { union: { $case: 'option', value: OptionMessage.fromPartial({ supported_decoding: this.decodingOffer() }) } } });
+  }
+
+  private decodingOffer(): SupportedDecoding {
+    return typeof this.decoding === 'function' ? this.decoding() : this.decoding;
   }
 
   getOption(name: string): string {
     if (name === 'os-password' || name === 'auto-login') return '';
     if (name === 'privacy-mode') return this.peerControls?.privacyImplementation ? 'Y' : '';
     if (name === 'privacy-mode-impl-key') return this.peerControls?.privacyImplementation ?? '';
-    return text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
+    return this.kvmDisplayOptions.get(name) ?? text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
+  }
+
+  private startVideoQuality(): void {
+    const attempt = this.attempt;
+    const sample = this.callbacks.videoSample;
+    if (!attempt || !sample || this.quality) return;
+    const tick = () => {
+      if (this.attempt !== attempt || !this.authenticated || this.quality !== quality) return;
+      const now = performance.now();
+      const elapsed = now - quality.since;
+      if (elapsed < 1000) {
+        quality.timer = setTimeout(tick, Math.ceil(1000 - elapsed));
+        return;
+      }
+      const seconds = elapsed / 1000;
+      const speed = `${(quality.bytes / 1024 / seconds).toFixed(2)}kB/s`;
+      quality.since = now;
+      quality.bytes = 0;
+      quality.timer = setTimeout(tick, 1000);
+      this.callbacks.event('update_quality_status', { speed, ...sample(seconds) });
+    };
+    const quality = { since: performance.now(), bytes: 0, timer: setTimeout(tick, 1000) };
+    this.quality = quality;
   }
 
   hardwareKvmFrameDecoded(): void {
@@ -428,6 +474,7 @@ export class BrowserSession {
         break;
       case 'peer_info':
         if (this.authenticated && !this.kvm) {
+          if (command.value.encoding) this.peerEncoding = command.value.encoding;
           this.peerControls?.syncPeer(command.value);
           this.callbacks.displayLayout(command.value.displays);
           this.callbacks.event('sync_peer_info', { displays: command.value.displays.map(displayEvent) });
@@ -530,7 +577,7 @@ export class BrowserSession {
       password, version, session_id: this.wireSessionId,
       option: OptionMessage.fromPartial({
         ...(this.request.mode === ConnType.DEFAULT_CONN || this.request.mode === ConnType.VIEW_CAMERA ? this.imageQuality() : {}),
-        supported_decoding: this.decoding,
+        supported_decoding: this.decodingOffer(),
         ...(this.kvm ? {} : {
           disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
           disable_clipboard: this.browserMedia.clipboard && this.getOption('view-only') !== 'Y' && this.getOption('disable-clipboard') !== 'Y'
@@ -623,7 +670,9 @@ export class BrowserSession {
       }
     }
     this.peer = info;
+    this.peerEncoding = info.encoding;
     this.authenticated = true;
+    this.startVideoQuality();
     if (this.kvm && info.hardware_kvm) {
       this.receiveHardwareKvmStatus(info.hardware_kvm, true);
       if (requested) this.rememberBrowser(response, requested === 'sent');
@@ -676,6 +725,10 @@ export class BrowserSession {
 
   private receiveMisc(misc: Misc): void {
     const update = misc.union;
+    if (update?.$case === 'supported_encoding') {
+      if (this.authenticated) this.peerEncoding = update.value;
+      return;
+    }
     if (this.kvm && update?.$case !== 'close_reason') return;
     switch (update?.$case) {
       case 'permission_info': {

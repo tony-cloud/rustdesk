@@ -10,7 +10,7 @@ import { CursorShapes } from './cursors';
 import { rendezvousEndpoint } from './endpoints';
 import { BrowserFiles } from './files';
 import { appName, buildDate, version } from './generated/metadata';
-import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, SwitchDisplay } from './generated/message';
+import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, type SupportedDecoding, SwitchDisplay } from './generated/message';
 import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvous';
 import { languages } from './generated/translations';
 import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
@@ -18,11 +18,12 @@ import { hardwareKvmRequest } from './kvm';
 import { isAdministratorTerminal } from './peer_controls';
 import { browserPlatform, BrowserSettings, parseObject, previewApiServer, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
-import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
+import { probeSoftwareDecoders } from './software_decode';
 import { BrowserTerminal } from './terminal';
 import { BinarySocket } from './transport';
 import { forgetBrowserGrants } from './trusted_devices';
 import { BrowserVideo, maxDisplayDecoders, probeDecoders, sessionDecoding } from './video';
+import { type VideoCapabilities, emptyDecoders, supportsCodec, wireCodecs } from './video_formats';
 
 type CursorCallback = (hotx: number, hoty: number, width: number, height: number, pixels: Uint8Array | null) => void;
 
@@ -63,6 +64,12 @@ interface ActiveSession {
   lastNote?: string;
 }
 
+function probePageVideo() {
+  return Promise.all([probeDecoders(), probeSoftwareDecoders()]);
+}
+
+let pageVideoProbes: ReturnType<typeof probePageVideo> | undefined;
+
 export function installBridge(browser: RuntimeWindow, networkDefaults: Record<string, string> = {}): Promise<void> {
   const settings = new BrowserSettings(browser.localStorage, browser.crypto, networkDefaults);
   const accountScope = new AccountScope(settings, browser.location, networkOptions, (external) => {
@@ -76,19 +83,15 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const applePrimaryKey = ['Mac OS', 'iOS'].includes(localPlatform);
   const shortcuts = new ShortcutMatcher(applePrimaryKey, (action) => browser.onShortcutTriggered?.(action));
   const terminalClipboard = new TerminalClipboard(browser);
-  let nativeDecoders: Awaited<ReturnType<typeof probeDecoders>> = new Set();
-  let softwareDecoders = new Set<SoftwareVideoCodec>();
-  let availableDecoders: Awaited<ReturnType<typeof probeDecoders>> = new Set();
+  let capabilities: VideoCapabilities = { native: emptyDecoders(), software: emptyDecoders() };
   let nativeAudio = false;
   let softwareAudio = false;
-  const runtimeReady = Promise.all([
-    cryptoReady, probeDecoders(), probeOpus(),
-    typeof document === 'undefined' ? { video: new Set<SoftwareVideoCodec>(), opus: false } : probeSoftwareDecoders(),
-  ]).then(([, native, audio, software]) => {
+  const videoReady = typeof document === 'undefined'
+    ? Promise.all([probeDecoders(), { video: emptyDecoders(), opus: false }])
+    : (pageVideoProbes ??= probePageVideo());
+  const runtimeReady = Promise.all([cryptoReady, videoReady, probeOpus()]).then(([, [native, software], audio]) => {
     settings.identity();
-    nativeDecoders = native;
-    softwareDecoders = software.video;
-    availableDecoders = new Set([...native, ...software.video]);
+    capabilities = { native, software: software.video };
     nativeAudio = audio;
     softwareAudio = software.opus && typeof AudioContext === 'function';
   });
@@ -187,14 +190,19 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     }
     const kvm = hardwareKvmRequest(loginMethod);
     if (kvm && mode !== ConnType.VIEW_CAMERA) return 'Select a hardware KVM session';
-    if (!availableDecoders.size && (mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA)) return 'This browser cannot decode remote video';
-    const video = new BrowserVideo(browser, new Set(nativeDecoders), softwareDecoders,
+    const videoSession = mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA;
+    if (videoSession && !wireCodecs.some((codec) => supportsCodec(capabilities, codec))) return 'This browser cannot decode remote video';
+    const video = new BrowserVideo(browser, capabilities,
       (display) => session.send({ $case: 'misc', value: { union: { $case: 'refresh_video_display', value: display } } }),
       (message) => event('msgbox', { type: 'error', title: 'Remote video', text: message, link: '' }),
+      () => session.updateDecoding(),
       kvm ? {
         frameDecoded: () => session.hardwareKvmFrameDecoded(),
         geometryMismatch: () => session.hardwareKvmGeometryMismatch(),
       } : undefined,
+    );
+    const decoding = (): SupportedDecoding => sessionDecoding(
+      video.capabilities, session.getOption('codec-preference'), session.getOption('i444') === 'Y',
     );
     const input: BrowserInput = new BrowserInput(browser, (message) => session.send(message),
       (key) => shortcuts.consume(key), (meta) => ownsLocalPaste(clipboard, meta), (name) => {
@@ -257,6 +265,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         terminalClipboard.cancel();
       },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
+      videoSample: videoSession ? (elapsed) => video.sample(elapsed) : undefined,
       addressBookOwner: () => accountScope.revision === auditRevision ? addressBookOwner : '',
       trustedDevice: {
         origin: browser.location.origin, owner: addressBookOwner,
@@ -285,10 +294,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'file_response': files?.receive(message); break;
         }
       },
-    }, localPlatform, sessionDecoding(availableDecoders), { audio: audio !== undefined, clipboard: clipboard !== undefined },
+    }, localPlatform, decoding, { audio: audio !== undefined, clipboard: clipboard !== undefined },
     (server) => accountScope.revision === auditRevision && accountScope.matches(auditAuthority)
       ? accountScope.rendezvousToken(server) : '');
-    session.setDecoding(sessionDecoding(availableDecoders, session.getOption('codec-preference')));
     active = { session, input, video, cursors, audio, clipboard, files, terminal, auditAuthority, auditRevision };
     return '';
   }
@@ -398,7 +406,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       case 'enable_trusted_devices': return active?.session.canTrustBrowser ? 'Y' : 'N';
       case 'verification_prompt': return active?.session.verificationPrompt ?? '';
       case 'can_reconnect_with_code': return active?.session.canReconnectWithCode ?? false;
-      case 'alternative_codecs': return Object.fromEntries((['vp8s', 'vp9s', 'av1s', 'h264s', 'h265s'] as const).map((codec) => [codec.slice(0, -1), availableDecoders.has(codec)]));
+      case 'alternative_codecs': return Object.fromEntries(wireCodecs.map((codec) => [codec.slice(0, -1),
+        supportsCodec(active?.video.capabilities ?? capabilities, codec) && (active?.session.peerSupportsCodec(codec) ?? true)]));
       case 'account_auth_result': return accountAuth.result() ?? '';
       case 'account_scope_revision': return accountScope.revision;
       case 'resolve_avatar_url': {
@@ -654,6 +663,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'privacy-mode': controls?.togglePrivacy('', enabled); return;
           case 'hide-toolbar':
           case 'zoom-cursor':
+          case 'show-quality-monitor':
+          case 'i444':
           case 'allow_swap_key':
           case 'swap-left-right-mouse':
           case 'collapse_toolbar': break;
@@ -688,11 +699,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         return;
       }
       case 'image_quality': active?.session.changeImageQuality(value); return;
-      case 'change_prefer_codec': {
-        const session = active?.session;
-        if (session) session.setDecoding(sessionDecoding(availableDecoders, session.getOption('codec-preference')));
-        return;
-      }
+      case 'change_prefer_codec': active?.session.updateDecoding(); return;
       case 'custom-fps': {
         const fps = Number(raw);
         if (!Number.isFinite(fps) || fps < 1 || fps > 240) return;
