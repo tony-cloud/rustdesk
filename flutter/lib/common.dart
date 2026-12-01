@@ -1605,6 +1605,7 @@ FFI get gFFI => _globalFFI;
 Future<void> initGlobalFFI() async {
   debugPrint("_globalFFI init");
   _globalFFI = FFI(null);
+  if (isWeb) _globalFFI.abModel.startWebRecentSync();
   debugPrint("_globalFFI init end");
   // after `put`, can also be globally found by Get.find<FFI>();
   Get.put<FFI>(_globalFFI, permanent: true);

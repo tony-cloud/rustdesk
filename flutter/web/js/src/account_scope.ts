@@ -1,3 +1,4 @@
+import sha256 from 'fast-sha256';
 import { ConnectionOptions, rendezvousEndpoint } from './endpoints';
 import { BrowserSettings } from './settings';
 
@@ -149,6 +150,17 @@ export class AccountScope {
 
   rendezvousToken(socket: URL): string {
     return socket.protocol === 'wss:' && this.authority()?.rendezvous === socket.href ? this.token() : '';
+  }
+
+  recentPeerOwner(): string {
+    const token = this.token();
+    if (!token) return '';
+    const identity = new TextEncoder().encode(JSON.stringify([this.authority(), token]));
+    try {
+      return btoa(String.fromCharCode(...sha256(identity)));
+    } finally {
+      identity.fill(0);
+    }
   }
 
   clearOnChange(previous: Authority | undefined): boolean {

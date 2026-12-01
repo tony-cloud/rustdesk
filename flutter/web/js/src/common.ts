@@ -2,7 +2,7 @@ import { appName } from './generated/metadata';
 import { translations } from './generated/translations';
 
 const languageAliases = new Map([
-  ['kk', 'kz'], ['ka', 'ge'], ['iw', 'he'], ['in', 'id'], ['no', 'nb'], ['nn', 'nb'],
+  ['kk', 'kz'], ['ka', 'ge'], ['iw', 'he'], ['in', 'id'], ['no', 'nb'], ['nn', 'nb'], ['br', 'pt-br'],
 ]);
 
 // Locale aliases match src/lang.rs. Portuguese and Chinese use regional tables.
@@ -18,7 +18,8 @@ function languageFor(locale: string): string {
 }
 
 export function translate(locale: string, text: string, savedLanguage: string): string {
-  const table = translations[languageFor(savedLanguage || locale)];
+  const selected = savedLanguage.toLowerCase();
+  const table = translations[languageFor(selected && selected !== 'default' ? selected : locale)];
   const placeholder = /\{(.*?)\}/.exec(text);
   const key = text.replace(/\{.*?\}/, '{}');
   const value = (table && Object.hasOwn(table, key) && table[key]) ||

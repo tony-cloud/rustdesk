@@ -36,6 +36,7 @@ interface SessionCallbacks {
   clear: () => void;
   inputAllowed: (allowed: boolean) => void;
   displayLayout: (displays: DisplayInfo[], initial?: number) => void;
+  addressBookOwner?: () => string;
 }
 
 const permissionNames = new Map([
@@ -76,6 +77,7 @@ export class BrowserSession {
   private administratorSubmitted = false;
   private connected = false;
   private rememberPassword = false;
+  private rememberAddressBookPassword = false;
   private readonly kvm?: HardwareKvmGate;
 
   constructor(
@@ -172,6 +174,7 @@ export class BrowserSession {
     this.connected = false;
     this.authenticated = false;
     this.administratorSubmitted = false;
+    this.rememberAddressBookPassword = false;
     this.permissions.clear();
     peerControls?.retire();
   }
@@ -251,10 +254,12 @@ export class BrowserSession {
       this.password?.fill(0);
       this.password = saltedPassword(payload.password, this.challenge.salt);
       this.rememberPassword = payload.remember;
+      this.rememberAddressBookPassword = payload.remember;
     } else if (!this.isAdministratorTerminal) {
       this.password?.fill(0);
       this.password = undefined;
       this.rememberPassword = payload.remember;
+      this.rememberAddressBookPassword = false;
     }
     this.sendLogin(payload.osUsername, payload.osPassword);
     if (this.isAdministratorTerminal) this.administratorSubmitted = true;
@@ -540,17 +545,25 @@ export class BrowserSession {
     }
     this.peerControls?.initialize(info);
     this.callbacks.displayLayout(info.displays, info.current_display);
+    const owner = this.callbacks.addressBookOwner?.() ?? '';
     const stored = { ...this.settings.getPeer(this.request.id), info, tm: Date.now() } as Record<string, unknown>;
     if (!isApprovalLogin(this.request.loginMethod) && this.password && this.challenge && !this.request.sharedPassword) {
       if (this.rememberPassword) {
-        stored.password = sodium.to_base64(this.password, sodium.base64_variants.ORIGINAL);
+        const hash = sodium.to_base64(this.password, sodium.base64_variants.ORIGINAL);
+        if (owner && this.rememberAddressBookPassword) {
+          stored.addressBookPasswordOwner = owner;
+        } else if (stored.password !== hash || stored.password_salt !== this.challenge.salt) {
+          delete stored.addressBookPasswordOwner;
+        }
+        stored.password = hash;
         stored.password_salt = this.challenge.salt;
       } else {
         delete stored.password;
         delete stored.password_salt;
+        delete stored.addressBookPasswordOwner;
       }
     }
-    this.settings.setPeer(this.request.id, stored);
+    this.settings.storeRecentPeer(this.request.id, stored, owner);
     const { displays, features, resolutions, ...peerInfo } = info;
     this.callbacks.event('peer_info', {
       ...peerInfo, displays: displays.map(displayEvent), features: features ?? {}, resolutions: resolutions?.resolutions ?? [],

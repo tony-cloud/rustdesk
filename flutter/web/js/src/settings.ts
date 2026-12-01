@@ -34,7 +34,47 @@ export function serverAddress(input: string): URL {
   return url;
 }
 
+function resolveApiServer(page: Location, configured: string, custom: string): { url: string } | { error: string } {
+  if (!configured && !custom) return { url: 'https://admin.rustdesk.com' };
+  const error = { error: 'Invalid API server address' };
+  if (configured.includes('?')) return error;
+  let endpoint: URL;
+  try {
+    endpoint = serverAddress(configured || custom);
+  } catch {
+    return error;
+  }
+  if (configured) {
+    return ['http:', 'https:'].includes(endpoint.protocol) ? { url: endpoint.href.replace(/\/$/, '') } : error;
+  }
+  if (page.protocol !== 'https:' && endpoint.protocol !== 'wss:') {
+    endpoint.protocol = 'http:';
+    endpoint.port = String(endpoint.port ? Number(endpoint.port) - 2 : 21114);
+  } else if (endpoint.protocol === 'wss:') {
+    endpoint.protocol = 'https:';
+  } else {
+    endpoint.protocol = 'https:';
+    if (endpoint.port === '21116') endpoint.port = '';
+  }
+  return { url: endpoint.origin };
+}
+
+export function previewApiServer(page: Location, args: string): { url: string } | { error: string } {
+  const error = { error: 'Expected API and ID server addresses' };
+  try {
+    const values: unknown = JSON.parse(args);
+    if (Array.isArray(values) && values.length === 2 && typeof values[0] === 'string' && typeof values[1] === 'string') {
+      return resolveApiServer(page, values[0].trim(), values[1].trim());
+    }
+  } catch {
+    return error;
+  }
+  return error;
+}
+
 export class BrowserSettings {
+  private readonly changedRecentPeers = new Map<string, string>();
+
   constructor(private storage: Storage, private crypto: Crypto, private defaults: Record<string, string> = {}) {}
 
   get(key: string): string {
@@ -64,16 +104,31 @@ export class BrowserSettings {
   }
 
   setPeer(id: string, value: Dictionary): void {
-    this.set('peers', JSON.stringify({ ...this.object('peers'), [id]: value }));
+    const peers = this.object('peers');
+    const previous = peers[id] as Dictionary | undefined;
+    this.set('peers', JSON.stringify({ ...peers, [id]: value }));
+    const owner = text(value.addressBookOwner);
+    if (owner && value.addressBookAliasOwner === owner &&
+      (previous?.addressBookAliasOwner !== owner || text(previous?.alias) !== text(value.alias))) {
+      this.changedRecentPeers.set(id, owner);
+    }
+  }
+
+  storeRecentPeer(id: string, value: Dictionary, owner: string): void {
+    if (owner) value.addressBookOwner = owner;
+    else delete value.addressBookOwner;
+    this.setPeer(id, value);
+    if (owner) this.changedRecentPeers.set(id, owner);
   }
 
   removePeer(id: string): void {
     const peers = this.object('peers');
     delete peers[id];
     this.set('peers', JSON.stringify(peers));
+    this.changedRecentPeers.delete(id);
   }
 
-  recentPeers() {
+  private recentPeerRecords() {
     const peers = Object.entries(this.object('peers'));
     return peers.flatMap(([id, value]) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
@@ -82,9 +137,39 @@ export class BrowserSettings {
       const info = object(peer.info);
       return [{
         tm: peer.tm, id, username: text(info.username), hostname: text(info.hostname),
-        platform: text(info.platform), alias: text(peer.alias),
+        platform: text(info.platform), alias: text(peer.alias), stored: peer,
       }];
-    }).sort((a, b) => b.tm - a.tm).map(({ tm: _, ...peer }) => peer);
+    }).sort((a, b) => b.tm - a.tm);
+  }
+
+  recentPeers() {
+    return this.recentPeerRecords().map(({ tm: _, stored: __, ...peer }) => peer);
+  }
+
+  drainRecentChanges(owner: string): string[] {
+    const ids: string[] = [];
+    for (const [id, changedOwner] of this.changedRecentPeers) {
+      if (owner !== changedOwner) continue;
+      ids.push(id);
+      this.changedRecentPeers.delete(id);
+    }
+    return ids;
+  }
+
+  clearRecentChanges(): void {
+    this.changedRecentPeers.clear();
+  }
+
+  recentPeersForAddressBook(owner: string, filter: string[]) {
+    const ids = new Set(filter);
+    if (!ids.size) this.drainRecentChanges(owner);
+    return this.recentPeerRecords().flatMap(({ tm: _, stored, alias, ...peer }) => {
+      if (stored.addressBookOwner !== owner || (ids.size && !ids.has(peer.id))) return [];
+      const hash = text(stored.password);
+      const candidate = { ...peer, alias: stored.addressBookAliasOwner === owner ? alias : '' };
+      return [stored.addressBookPasswordOwner === owner && /^[A-Za-z0-9+/]{43}=$/.test(hash)
+        ? { ...candidate, hash } : candidate];
+    });
   }
 
   favorites(): string[] {
@@ -111,29 +196,8 @@ export class BrowserSettings {
   }
 
   apiServer(page: Location, rendezvous = ''): string {
-    const configured = this.get('api-server');
-    if (configured.includes('?')) return '';
-    const custom = rendezvous || this.get('custom-rendezvous-server');
-    if (!configured && !custom) return 'https://admin.rustdesk.com';
-    let endpoint: URL;
-    try {
-      endpoint = serverAddress(configured || custom);
-    } catch {
-      return '';
-    }
-    if (configured) {
-      return ['http:', 'https:'].includes(endpoint.protocol) ? endpoint.href.replace(/\/$/, '') : '';
-    }
-    if (page.protocol !== 'https:' && endpoint.protocol !== 'wss:') {
-      endpoint.protocol = 'http:';
-      endpoint.port = String(endpoint.port ? Number(endpoint.port) - 2 : 21114);
-    } else if (endpoint.protocol === 'wss:') {
-      endpoint.protocol = 'https:';
-    } else {
-      endpoint.protocol = 'https:';
-      if (endpoint.port === '21116') endpoint.port = '';
-    }
-    return endpoint.origin;
+    const result = resolveApiServer(page, this.get('api-server'), rendezvous || this.get('custom-rendezvous-server'));
+    return 'url' in result ? result.url : '';
   }
 }
 

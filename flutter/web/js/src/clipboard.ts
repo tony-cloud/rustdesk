@@ -5,13 +5,14 @@ import { maxPendingSendBytes } from './transport';
 const maxClipboardBytes = 16 * 1024 * 1024;
 const maxClipboardPasteBytes = 4 * 1024 * 1024;
 const clipboardEnvelopeBytes = 1024;
+const writeDenied = 'Could not update the clipboard. Check this site’s clipboard permission.';
 
 type SendPacket = (message: NonNullable<Message['union']>) => void;
 
 export class BrowserClipboard {
   private readonly events = new AbortController();
   private epoch = 0;
-  private notified = false;
+  private notice?: string;
 
   constructor(
     private browser: Window,
@@ -33,38 +34,67 @@ export class BrowserClipboard {
 
   clear(): void {
     ++this.epoch;
-    this.notified = false;
+    this.notice = undefined;
   }
 
   async receive(clipboards: WireClipboard[]): Promise<void> {
+    if (!clipboards.length || !this.eligible()) return;
     const clipboard = this.browser.navigator.clipboard;
-    if (!this.eligible()) return;
     if (!clipboard) {
-      this.fail('Clipboard access requires a secure context and browser permission');
+      this.fail('This browser cannot write to the clipboard on this page');
       return;
     }
     const epoch = this.epoch;
+    const current = () => epoch === this.epoch && this.eligible();
+    const text = clipboards.find((value) => value.format === ClipboardFormat.Text);
+    const image = clipboards.find((value) => value.format === ClipboardFormat.ImagePng) ??
+      clipboards.find((value) => value.format === ClipboardFormat.ImageRgba);
+    const canWriteItems = typeof clipboard.write === 'function' && typeof ClipboardItem !== 'undefined';
+    let plain: string | undefined;
+    if (text) {
+      try {
+        plain = new TextDecoder('utf-8', { fatal: true }).decode(this.bytes(text));
+      } catch {
+        this.fail('Could not convert the remote clipboard text');
+        if (!image) return;
+      }
+    }
+    let imageError: string | undefined;
+    if (image && canWriteItems) {
+      let png: Blob | undefined;
+      try {
+        png = await this.png(image);
+      } catch {
+        imageError = 'Could not convert the remote clipboard image';
+      }
+      if (!current()) return;
+      if (png) {
+        const items: Record<string, Blob> = { 'image/png': png };
+        if (plain !== undefined) items['text/plain'] = new Blob([plain], { type: 'text/plain' });
+        try {
+          await clipboard.write([new ClipboardItem(items)]);
+          if (current()) this.notice = undefined;
+          return;
+        } catch {
+          imageError = 'Could not write the clipboard image. Check this site’s clipboard permission.';
+        }
+      }
+    } else if (image) {
+      imageError = 'This browser cannot write clipboard images';
+    }
+    if (!current()) return;
+    if (plain === undefined || (typeof clipboard.writeText !== 'function' && !canWriteItems)) {
+      this.fail(imageError ?? 'This browser cannot write the remote clipboard format');
+      return;
+    }
     try {
-      const items: Record<string, Blob> = {};
-      const plain = clipboards.find((value) => value.format === ClipboardFormat.Text);
-      const image = clipboards.find((value) => value.format === ClipboardFormat.ImagePng) ??
-        clipboards.find((value) => value.format === ClipboardFormat.ImageRgba);
-      if (plain) items['text/plain'] = new Blob([new Uint8Array(this.bytes(plain))], { type: 'text/plain' });
-      if (image && typeof clipboard.write === 'function' && typeof ClipboardItem !== 'undefined') {
-        items['image/png'] = await this.png(image);
-      }
-      if (epoch !== this.epoch || !this.eligible()) return;
-      if (Object.keys(items).length === 0) return;
-      if (items['image/png']) {
-        await clipboard.write([new ClipboardItem(items)]);
-      } else {
-        const value = await items['text/plain'].text();
-        if (epoch !== this.epoch || !this.eligible()) return;
-        await clipboard.writeText(value);
-      }
-      this.notified = false;
+      if (typeof clipboard.writeText === 'function') await clipboard.writeText(plain);
+      else await clipboard.write([new ClipboardItem({ 'text/plain': new Blob([plain], { type: 'text/plain' }) })]);
+      if (!current()) return;
+      if (imageError) this.fail(imageError);
+      else this.notice = undefined;
     } catch {
-      if (epoch === this.epoch) this.fail('Could not update the clipboard. Check this site’s clipboard permission.');
+      if (current()) this.fail(writeDenied);
     }
   }
 
@@ -73,29 +103,51 @@ export class BrowserClipboard {
   }
 
   private paste = (event: ClipboardEvent): void => {
-    if (!this.allowsLocalPaste() || !event.clipboardData) return;
+    if (event.defaultPrevented || !this.allowsLocalPaste()) return;
     const target = event.target;
     if (!this.ownsTextInput(target) && target instanceof HTMLElement &&
       (target.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
-    const plain = event.clipboardData.getData('text/plain');
-    const image = [...event.clipboardData.files].find((file) => file.type === 'image/png');
-    if (!plain && !image) return;
     event.preventDefault();
+    if (!event.clipboardData) {
+      this.fail('This browser did not provide clipboard data for paste');
+      return;
+    }
+    const plain = event.clipboardData.getData('text/plain');
+    const files = Array.from(event.clipboardData.files);
+    const image = files.find((file) => file.type === 'image/png') ?? files.find((file) => file.type.startsWith('image/'));
+    if (!plain && !image) {
+      this.fail('The clipboard has no supported text or image to paste');
+      return;
+    }
     void this.sendPaste(plain, image);
   };
 
   private async sendPaste(plain: string, image?: File): Promise<void> {
     const epoch = this.epoch;
+    const current = () => epoch === this.epoch && this.allowsLocalPaste();
     try {
       const content = plain ? new TextEncoder().encode(plain) : new Uint8Array();
-      const size = content.byteLength + (image?.size ?? 0);
-      if (size > maxClipboardPasteBytes) throw new Error('Clipboard paste exceeds 4 MiB');
+      if (content.byteLength > maxClipboardPasteBytes) throw new Error('Clipboard paste exceeds 4 MiB');
       const clipboards: WireClipboard[] = [];
       if (content.length) clipboards.push(WireClipboard.fromPartial({ content }));
+      let imageError: string | undefined;
+      let size = content.byteLength;
       if (image) {
-        clipboards.push(WireClipboard.fromPartial({ format: ClipboardFormat.ImagePng, content: new Uint8Array(await image.arrayBuffer()) }));
+        try {
+          if (size + image.size > maxClipboardPasteBytes) throw new Error('Clipboard paste exceeds 4 MiB');
+          const png = await this.localPng(image);
+          if (!current()) return;
+          if (size + png.size > maxClipboardPasteBytes) throw new Error('Clipboard paste exceeds 4 MiB');
+          const bytes = new Uint8Array(await png.arrayBuffer());
+          clipboards.push(WireClipboard.fromPartial({ format: ClipboardFormat.ImagePng, content: bytes }));
+          size += bytes.byteLength;
+        } catch (error) {
+          imageError = error instanceof Error ? error.message : 'Could not convert the local clipboard image';
+        }
       }
-      if (epoch !== this.epoch || !this.allowsLocalPaste()) return;
+      if (!current()) return;
+      if (imageError) this.fail(imageError);
+      else this.notice = undefined;
       if (size + this.queuedBytes() + clipboardEnvelopeBytes > maxPendingSendBytes) {
         throw new Error('The connection is busy. Try the clipboard paste again.');
       }
@@ -106,7 +158,7 @@ export class BrowserClipboard {
       }
       if (clipboards.length) this.pasteRemote();
     } catch (error) {
-      if (epoch === this.epoch) this.fail(error instanceof Error ? error.message : 'Could not send the clipboard');
+      if (current()) this.fail(error instanceof Error ? error.message : 'Could not send the clipboard');
     }
   }
 
@@ -126,14 +178,38 @@ export class BrowserClipboard {
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Cannot convert clipboard image');
     context.putImageData(new ImageData(new Uint8ClampedArray(bytes), width, height), 0, 0);
+    return this.canvasPng(canvas);
+  }
+
+  private async localPng(image: File): Promise<Blob> {
+    if (image.type === 'image/png') return image;
+    if (typeof this.browser.createImageBitmap !== 'function') throw new Error('This browser cannot convert the clipboard image');
+    const bitmap = await this.browser.createImageBitmap(image).catch(() => {
+      throw new Error('Could not convert the local clipboard image');
+    });
+    try {
+      if (bitmap.width * bitmap.height * 4 > maxClipboardBytes) throw new Error('Clipboard image is too large');
+      const canvas = this.browser.document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Could not convert the local clipboard image');
+      context.drawImage(bitmap, 0, 0);
+      return this.canvasPng(canvas);
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  private canvasPng(canvas: HTMLCanvasElement): Promise<Blob> {
     return new Promise((resolve, reject) => {
       canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Cannot convert clipboard image')), 'image/png');
     });
   }
 
   private fail(message: string): void {
-    if (this.notified) return;
-    this.notified = true;
+    if (this.notice === message) return;
+    this.notice = message;
     this.notify(message);
   }
 }

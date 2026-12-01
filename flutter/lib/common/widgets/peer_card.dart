@@ -16,6 +16,7 @@ import '../../models/hardware_kvm_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
+import '../../utils/http_service.dart' as http;
 import 'dart:math' as math;
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
@@ -896,19 +897,23 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () async {
         final current = tab == PeerTabIndex.ab ? captureAbDialogScope() : null;
+        final aliasRevision = http.captureWebAccountRevision();
         String oldName = await _getAlias(id);
-        if (current?.call() == false) return;
+        if (!http.isCurrentWebAccount(aliasRevision) ||
+            current?.call() == false) return;
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
-              if (newName != oldName) {
+              if (newName != oldName && http.isCurrentWebAccount(aliasRevision)) {
                 if (tab == PeerTabIndex.ab) {
                   if (current?.call() == false) return;
                   await gFFI.abModel.changeAlias(id: id, alias: newName);
                   if (current?.call() == false) return;
-                  await bind.mainSetPeerAlias(id: id, alias: newName);
+                  await bind.mainSetPeerAlias(
+                      id: id, alias: newName, hint: aliasRevision);
                 } else {
-                  await bind.mainSetPeerAlias(id: id, alias: newName);
+                  await bind.mainSetPeerAlias(
+                      id: id, alias: newName, hint: aliasRevision);
                   showToast(translate('Successful'));
                   _update();
                 }

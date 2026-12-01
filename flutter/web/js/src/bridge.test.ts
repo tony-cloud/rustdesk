@@ -1,6 +1,9 @@
 import { webcrypto } from 'node:crypto';
+import { AccountScope } from './account_scope';
 import { installBridge, RuntimeWindow } from './bridge';
 import { DisplayInfo, VideoFrame as WireVideoFrame } from './generated/message';
+import { translations } from './generated/translations';
+import { BrowserSettings } from './settings';
 import { BrowserTerminal } from './terminal';
 import { BrowserVideo } from './video';
 
@@ -14,7 +17,7 @@ function makeBrowser() {
     crypto: webcrypto,
     navigator: { userAgent: 'Windows NT' },
     location: new URL('https://controller.example/webui/'),
-    document: { addEventListener: jest.fn() },
+    document: { addEventListener: jest.fn(), baseURI: 'https://controller.example/webui/' },
     addEventListener: jest.fn(),
     onInitFinished: jest.fn(),
     onRegisteredEvent: jest.fn(),
@@ -62,6 +65,105 @@ test('a malformed saved server can be replaced without falling back to the publi
   expect(browser.getByName?.('api_server')).toBe('https://example.test');
 });
 
+test('draft API settings leave the active server and revision intact', async () => {
+  const browser = makeBrowser();
+  browser.localStorage.setItem('api-server', 'https://current.test/tenant');
+  await installBridge(browser);
+  const revision = browser.getByName?.('account_scope_revision');
+  const preview = (args: unknown[]) => JSON.parse(browser.getByName?.('preview_api_server', JSON.stringify(args)) ?? '');
+  expect(preview(['http://draft.test/tenant/', 'ignored.test'])).toEqual({ url: 'http://draft.test/tenant' });
+  expect(preview(['', 'wss://draft.test/ws/id'])).toEqual({ url: 'https://draft.test' });
+  expect(preview(['', ''])).toEqual({ url: 'https://admin.rustdesk.com' });
+  expect(preview(['https://draft.test?token=sensitive', ''])).toEqual({ error: 'Invalid API server address' });
+  expect(preview(['one argument'])).toEqual({ error: 'Expected API and ID server addresses' });
+  expect(browser.getByName?.('account_scope_revision')).toBe(revision);
+  expect(browser.getByName?.('api_server')).toBe('https://current.test/tenant');
+  expect(browser.localStorage.getItem('custom-rendezvous-server')).toBeNull();
+});
+
+test('saved language aliases and the default locale use generated tables, and About honors the document base', async () => {
+  const browser = makeBrowser();
+  await installBridge(browser);
+  const key = 'Connection Error';
+  const read = (locale: string) => browser.getByName?.('translate', JSON.stringify({ locale, text: key }));
+  const select = (value: string) => browser.setByName?.('option:local', JSON.stringify({ name: 'lang', value }));
+  select('default');
+  expect(read('de-DE')).toBe(translations.de[key]);
+  expect(read('zh-Hant')).toBe(translations['zh-tw'][key]);
+  expect(read('pt-AO')).toBe(translations['pt-pt'][key]);
+  select('br');
+  expect(read('en-US')).toBe(translations['pt-br'][key]);
+  expect(browser.getByName?.('license_notices_url')).toBe('https://controller.example/webui/js/dist/LICENSES.txt');
+});
+
+test('recent address-book export keeps metadata, hash, changed IDs and delayed writes in the authorized account', async () => {
+  const browser = makeBrowser();
+  const settings = new BrowserSettings(browser.localStorage, browser.crypto);
+  settings.set('api-server', 'https://account.test/tenant');
+  const network = { rendezvous: '', relay: '', key: '', websocketPort: '' };
+  const scope = new AccountScope(settings, browser.location, () => network);
+  const signIn = (token: string) => {
+    expect(scope.rememberIssued(scope.begin(), token)).toBe(true);
+    expect(scope.save(token)).toBe(true);
+  };
+  signIn('first-test-account');
+  await installBridge(browser);
+  const oldRevision = browser.getByName?.('account_scope_revision');
+  const firstOwner = scope.recentPeerOwner();
+  const ref = { username: 'User', hostname: 'Host', platform: 'Linux' };
+  const hash = `${'A'.repeat(43)}=`;
+  settings.storeRecentPeer('remote', {
+    info: { ...ref, unrelated: 'internal data' }, tm: 1, alias: 'Remote', password: hash,
+    password_salt: 'non-exported salt', addressBookAliasOwner: firstOwner,
+    addressBookPasswordOwner: firstOwner, secret: 'internal data',
+  }, firstOwner);
+  settings.storeRecentPeer('legacy', { info: ref, tm: 2, password: hash }, '');
+  settings.storeRecentPeer('no-hash', { info: ref, tm: 3, password: hash }, firstOwner);
+  const exportPeers = (revision: string | undefined, filter: string[]) => JSON.parse(browser.getByName?.(
+    'load_recent_peers_for_ab', JSON.stringify({ revision, filter })) ?? '');
+  expect(browser.getByName?.('peer_exists', 'legacy')).toBe('true');
+  expect(browser.getByName?.('peer_exists', 'missing')).toBe('false');
+  expect(exportPeers(oldRevision, ['remote'])).toEqual([{ id: 'remote', ...ref, alias: 'Remote', hash }]);
+  expect(exportPeers(oldRevision, [])).toEqual([
+    { id: 'no-hash', ...ref, alias: '' }, { id: 'remote', ...ref, alias: 'Remote', hash },
+  ]);
+  const rename = (value: string, revision?: string) => browser.setByName?.('option:peer',
+    JSON.stringify({ id: 'remote', name: 'alias', value, revision }));
+  rename('Changed by A', oldRevision);
+  expect(browser.getByName?.('new_stored_peers', 'retired')).toBe('[]');
+  expect(browser.getByName?.('new_stored_peers', oldRevision)).toBe('["remote"]');
+  expect(browser.getByName?.('new_stored_peers', oldRevision)).toBe('[]');
+
+  let finish!: (response: Response) => void;
+  browser.fetch = jest.fn(() => new Promise<Response>((resolve) => { finish = resolve; }));
+  const oldWrite = new Promise((resolve) => browser.setByName?.('account_http', JSON.stringify({
+    url: 'https://account.test/tenant/api/ab/peer/update/old-book', method: 'put',
+    revision: oldRevision, header: JSON.stringify({ Authorization: 'Bearer first-test-account' }),
+    body: JSON.stringify(exportPeers(oldRevision, ['remote'])[0]),
+  }), (value: string | null) => resolve(value)));
+  expect(browser.fetch).toHaveBeenCalledTimes(1);
+  signIn('second-test-account');
+  const newRevision = browser.getByName?.('account_scope_revision');
+  expect(newRevision).not.toBe(oldRevision);
+  expect(exportPeers(oldRevision, [])).toEqual([]);
+  expect(exportPeers(newRevision, [])).toEqual([]);
+  expect(browser.getByName?.('peer_exists', 'remote')).toBe('true');
+  const fresh = { ...ref, hostname: 'Fresh host' };
+  settings.storeRecentPeer('remote', { ...settings.getPeer('remote'), tm: 4, info: fresh }, scope.recentPeerOwner());
+  expect(exportPeers(newRevision, ['remote'])).toEqual([{ id: 'remote', ...fresh, alias: '' }]);
+  rename('Stale rename', oldRevision);
+  expect(settings.getPeer('remote')?.alias).toBe('Changed by A');
+  rename('Copied local alias');
+  expect(exportPeers(newRevision, ['remote'])).toEqual([{ id: 'remote', ...fresh, alias: '' }]);
+  rename('Renamed by B', newRevision);
+  expect(exportPeers(newRevision, ['remote'])).toEqual([{ id: 'remote', ...fresh, alias: 'Renamed by B' }]);
+  browser.setByName?.('save_ab', 'current cache', newRevision);
+  finish(new Response('', { status: 200 }));
+  expect(await oldWrite).toBeNull();
+  browser.setByName?.('save_ab', 'retired cache', oldRevision);
+  expect(settings.get('ab')).toBe('current cache');
+});
+
 test('a retired Dart session cannot send commands to its replacement', async () => {
   const decoder = globalThis.VideoDecoder;
   globalThis.VideoDecoder = {
@@ -77,6 +179,15 @@ test('a retired Dart session cannot send commands to its replacement', async () 
     expect(browser.getByName?.('image_quality')).toBe('balanced');
     browser.setByName?.('image_quality', 'best', null, 'current');
     expect(browser.getByName?.('image_quality')).toBe('best');
+    browser.setByName?.('option:toggle', 'collapse_toolbar', null, 'current');
+    expect(browser.getByName?.('option:toggle', 'collapse_toolbar', 'current')).toBe('true');
+    browser.setByName?.('session_close', 'current');
+    await installBridge(browser);
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: 'next-host', sessionId: 'reloaded' }))).toBe('');
+    expect(browser.getByName?.('option:toggle', 'collapse_toolbar', 'reloaded')).toBe('true');
+    browser.setByName?.('option:toggle', 'collapse_toolbar', null, 'reloaded');
+    expect(browser.getByName?.('option:toggle', 'collapse_toolbar', 'reloaded')).toBe('false');
+    expect(browser.dialog).not.toHaveBeenCalled();
   } finally {
     globalThis.VideoDecoder = decoder;
   }

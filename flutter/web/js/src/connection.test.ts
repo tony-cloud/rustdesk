@@ -138,7 +138,8 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
 }
 
 function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
-  loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN, password = 'wrong') {
+  loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN, password = 'wrong',
+  addressBookOwner?: () => string) {
   const storage = {
     getItem: (key: string) => map.get(key) ?? null,
     setItem: (key: string, value: string) => map.set(key, value),
@@ -146,7 +147,7 @@ function session(key: string, event: (name: string, content?: Record<string, unk
   return new BrowserSession({
     id: peerId, sessionId: 'ui-session', password, sharedPassword: false, mode, loginMethod,
   }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
-  new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn() },
+  new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn(), addressBookOwner },
   'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }));
 }
 
@@ -155,6 +156,7 @@ test.each([0, 1])('verified proxy pairing uses key exchange v%i and completes pa
   const loginAttempts = jest.fn();
   const { key, stats } = pair(peerId, version, loginAttempts);
   const events: string[] = [];
+  const storage = new Map<string, string>();
   let controller: BrowserSession | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
@@ -169,13 +171,16 @@ test.each([0, 1])('verified proxy pairing uses key exchange v%i and completes pa
         } else if (event === 'peer_info') {
           resolve();
         }
-      });
+      }, '', storage, ConnType.DEFAULT_CONN, 'wrong', () => 'current-account');
       controller.start();
     });
     expect(stats()).toEqual({ relayConnections: 1, clientKeyVersion: version, clientCode: '123456' });
     expect(loginAttempts).toHaveBeenCalledTimes(2);
     expect(events[0]).toBe('connection_ready');
     expect(controller?.hasPermission('keyboard')).toBe(true);
+    expect(JSON.parse(storage.get('peers') ?? '{}')[peerId]).toMatchObject({
+      addressBookOwner: 'current-account', addressBookPasswordOwner: 'current-account',
+    });
   } finally {
     controller?.close();
   }
@@ -202,23 +207,31 @@ test('a signed identity for a different peer never opens the relay or sends cred
   }
 });
 
-test('approval preserves a remembered password and an explicit remote close does not retry', async () => {
+test('approval preserves local peer settings without exporting the prior account alias and hash', async () => {
   await cryptoReady;
   const login = jest.fn();
   const { key, stats } = pair(peerId, 1, login, true);
-  const saved = { password: 'remembered-hash', password_salt: salt };
+  const saved = {
+    alias: 'Prior account alias', password: `${'A'.repeat(43)}=`, password_salt: salt,
+    addressBookAliasOwner: 'previous', addressBookPasswordOwner: 'previous',
+  };
   const storage = new Map([['peers', JSON.stringify({ [peerId]: saved })]]);
   let controller: BrowserSession | undefined;
   try {
     const response = await new Promise<Record<string, unknown> | undefined>((resolve) => {
       controller = session(key, (event, content) => {
         if (event === 'msgbox' && content?.title === 'Connection closed') resolve(content);
-      }, 'request-approval', storage);
+      }, 'request-approval', storage, ConnType.DEFAULT_CONN, '', () => 'current');
       controller.start();
     });
     expect(login).toHaveBeenCalledTimes(1);
     expect(login.mock.calls[0][0].password).toHaveLength(0);
-    expect(JSON.parse(storage.get('peers') ?? '{}')[peerId]).toMatchObject(saved);
+    const settings = new BrowserSettings({ getItem: (key: string) => storage.get(key) ?? null } as Storage, globalThis.crypto);
+    expect(settings.getPeer(peerId)).toMatchObject(saved);
+    expect(settings.recentPeersForAddressBook('current', [peerId])).toEqual([
+      { id: peerId, username: 'Tester', hostname: peerId, platform: '', alias: '' },
+    ]);
+    expect(settings.recentPeers()[0].alias).toBe(saved.alias);
     expect(response?.hasRetry).toBe(false);
     expect(stats().relayConnections).toBe(1);
   } finally {

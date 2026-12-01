@@ -52,10 +52,13 @@ Protocol fixtures must cover accepted, rejected, and stale responses, permission
 
 Acceptance requires a delayed recent-peer sync during an account swap, with the retired account unable to populate the replacement account's book or cache. Exercise filtered export, changed-ID draining, and both boolean results from `mainPeerExists`. Verify About from a non-root deployment, API preview without persisted changes or account retirement, and clipboard fallback or visible errors on browsers with different API capabilities.
 
+Automatic sync only exports recent sessions that authenticated under the current browser account credential. Legacy entries remain visible in Recent, together with entries from a prior sign-in. After signing in with a new credential, start a new session to sync the peer's details. A local alias must be set under that sign-in to sync automatically. To sync the remembered password hash, re-enter the password and choose to remember it.
+
 ## Browser limits
 
 - A browser picker that returns files only cannot discover empty local directories. Downloads have a 128 MiB aggregate cap across active jobs and cannot resume. Browser guards keep native filesystem stubs unreachable.
 - Voice calls, session recording, screenshots, switching sides, local SOCKS, and trusted-device enrollment stay gated in the browser.
+- The separate action to hide the entire toolbar still lacks a Web dispatcher handler.
 - Source-built software video decoding supports VP8 and VP9. AV1, H.264, and HEVC require a supported WebCodecs profile and can be unavailable in some engines. Record the actual engine and profile when reporting codec coverage.
 
 [Browser capabilities and restrictions](web-client.md#browser-capabilities)

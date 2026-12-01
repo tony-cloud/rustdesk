@@ -1,3 +1,4 @@
+import { BrowserClipboard } from './clipboard';
 import { ControlKey, KeyboardMode, Message } from './generated/message';
 import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
 
@@ -174,17 +175,26 @@ test('Keyboard availability follows the selected source, peer capability, and in
   enableClipboard();
   const flutterListener = jest.fn();
   browser.addEventListener('keydown', flutterListener);
+  const clipboard = new BrowserClipboard(browser as unknown as Window, () => true, () => input.hasFocus(),
+    () => input.pasteClipboard(false), () => 0, (packet) => sent.push(packet), jest.fn(), () => true);
   for (const source of [defaultKeyboardSource, flutterKeyboardSource]) {
     input.setKeyboardSource(source);
     const paste = key('keydown', 'KeyV', 'v', { ctrlKey: true });
     expect(paste.defaultPrevented).toBe(false);
     key('keyup', 'KeyV', 'v', { ctrlKey: true });
     expect(sent).toHaveLength(0);
-    input.pasteClipboard(false);
-    expect(sent.splice(0)).toEqual([{ $case: 'key_event', value: {
+    const event = Object.assign(new Event('paste', { cancelable: true }), {
+      clipboardData: { getData: () => '你好', files: [] },
+    });
+    browser.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(sent.splice(0)).toEqual([{ $case: 'clipboard', value: {
+      format: 0, width: 0, height: 0, special_name: '', compress: false, content: new TextEncoder().encode('你好'),
+    } }, { $case: 'key_event', value: {
       mode: KeyboardMode.Legacy, down: true, press: true, modifiers: [ControlKey.Control], union: { $case: 'chr', value: 118 },
     } }]);
   }
+  clipboard.close();
   expect(flutterListener).toHaveBeenCalledTimes(1);
   input.allow(false);
   expect(input.keyboardMode()).toBe('');

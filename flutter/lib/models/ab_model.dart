@@ -628,6 +628,11 @@ class AbModel {
 // #endregion
 
 // #region sync from recent
+  void startWebRecentSync() {
+    Timer.periodic(
+        const Duration(seconds: 3), (_) => unawaited(_syncFromRecent()));
+  }
+
   Future<void> _syncFromRecent({bool push = true}) =>
       http.runWebAccountOperation(() async {
         final revision = http.captureWebAccountRevision();
@@ -646,6 +651,8 @@ class AbModel {
       });
 
   Future<void> _syncFromRecentWithoutLock({bool push = true}) async {
+    final revision = http.webAccountOperationRevision();
+
     Future<List<Peer>> getRecentPeers() async {
       try {
         List<String> filteredPeerIDs;
@@ -653,7 +660,8 @@ class AbModel {
           _syncAllFromRecent = false;
           filteredPeerIDs = [];
         } else {
-          final new_stored_str = await bind.mainGetNewStoredPeers();
+          final new_stored_str =
+              await bind.mainGetNewStoredPeers(hint: revision);
           if (!http.isCurrentWebAccount()) return [];
           if (new_stored_str.isEmpty) return [];
           filteredPeerIDs = (jsonDecode(new_stored_str) as List<dynamic>)
@@ -662,7 +670,7 @@ class AbModel {
           if (filteredPeerIDs.isEmpty) return [];
         }
         final loadStr = await bind.mainLoadRecentPeersForAb(
-            filter: jsonEncode(filteredPeerIDs));
+            filter: jsonEncode(filteredPeerIDs), hint: revision);
         if (!http.isCurrentWebAccount() || loadStr.isEmpty) {
           return [];
         }
@@ -675,7 +683,9 @@ class AbModel {
         }
         return recents;
       } catch (e) {
-        debugPrint('getRecentPeers: $e');
+        debugPrint(isWeb
+            ? 'Could not load recent peers for sync'
+            : 'getRecentPeers: $e');
       }
       return [];
     }
@@ -683,15 +693,24 @@ class AbModel {
     try {
       if (!shouldSyncAb()) return;
       final webTarget = isWeb ? current : null;
+      if (webTarget != null &&
+          (!gFFI.userModel.isLogin ||
+              !listInitialized ||
+              !webTarget.initialized ||
+              !webTarget.canWrite())) return;
       final recents = await getRecentPeers();
       if (!http.isCurrentWebAccount() || recents.isEmpty) return;
+      if (webTarget != null &&
+          (!identical(webTarget, current) || !shouldSyncAb())) return;
       debugPrint("sync from recent, len: ${recents.length}");
       final ab = webTarget ?? current;
       if (ab.canWrite() && ab.initialized) {
         await ab.syncFromRecent(recents);
       }
     } catch (e) {
-      debugPrint('_syncFromRecentWithoutLock: $e');
+      debugPrint(isWeb
+          ? 'Could not sync recent peers'
+          : '_syncFromRecentWithoutLock: $e');
     }
   }
 

@@ -16,7 +16,7 @@ import { languages } from './generated/translations';
 import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
 import { hardwareKvmRequest } from './kvm';
 import { isAdministratorTerminal } from './peer_controls';
-import { browserPlatform, BrowserSettings, parseObject, serverAddress, serverOptions, text, webDeviceName } from './settings';
+import { browserPlatform, BrowserSettings, parseObject, previewApiServer, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
 import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
 import { BrowserTerminal } from './terminal';
@@ -65,6 +65,7 @@ interface ActiveSession {
 export function installBridge(browser: RuntimeWindow, networkDefaults: Record<string, string> = {}): Promise<void> {
   const settings = new BrowserSettings(browser.localStorage, browser.crypto, networkDefaults);
   const accountScope = new AccountScope(settings, browser.location, networkOptions, (external) => {
+    settings.clearRecentChanges();
     if (external) accountAuth.serverChanged();
     browser.onAccountScopeChanged?.();
   });
@@ -204,10 +205,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       () => session.hasPermission('audio') && session.getOption('disable-audio') !== 'Y',
       (message) => event('toast', { text: message }),
     ) : undefined;
-    const clipboard: BrowserClipboard | undefined = mode === ConnType.DEFAULT_CONN && browser.navigator.clipboard ? new BrowserClipboard(browser,
-      () => session.hasPermission('clipboard') && session.getOption('disable-clipboard') !== 'Y',
+    const clipboard: BrowserClipboard | undefined = mode === ConnType.DEFAULT_CONN ? new BrowserClipboard(browser,
+      () => active?.session === session && session.hasPermission('clipboard') && session.getOption('disable-clipboard') !== 'Y',
       () => input.hasFocus(), () => input.pasteClipboard(session.platform === 'Mac OS'), () => session.bufferedAmount,
-      (packet) => session.send(packet), (message) => event('toast', { text: message }),
+      (packet) => session.send(packet), (message) => event('toast', { type: 'error', text: message }),
       (target) => input.ownsTextInput(target),
     ) : undefined;
     const files = mode === ConnType.FILE_TRANSFER ? new BrowserFiles(browser,
@@ -218,12 +219,14 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     ) : undefined;
     const auditRevision = accountScope.revision;
     const auditAuthority = accountScope.authority();
+    const addressBookOwner = accountScope.recentPeerOwner();
     const session: BrowserSession = new BrowserSession({
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
       sharedPassword: payload.is_shared_password === true, loginMethod,
     }, networkOptions(), settings, {
       event: (name, content = {}) => {
         if (active?.session !== session) return;
+        if (name === 'permission' && content.clipboard === false) clipboard?.clear();
         if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN) {
           let additions: unknown;
           const rawAdditions = text(content.platform_additions);
@@ -249,6 +252,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         terminalClipboard.cancel();
       },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
+      addressBookOwner: () => accountScope.revision === auditRevision ? addressBookOwner : '',
       inputAllowed: (allowed) => {
         input.allow(allowed && mode === ConnType.DEFAULT_CONN && session.getOption('view-only') !== 'Y');
         warnLegacyInputSource(input);
@@ -305,6 +309,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     switch (name) {
       case 'app-name': return appName;
       case 'version': return version;
+      case 'license_notices_url': return new URL('js/dist/LICENSES.txt', browser.document.baseURI).href;
       case 'build_date': return buildDate;
       case 'get_version_number': return versionNumber(arg);
       case 'my_id': return 'web';
@@ -346,6 +351,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       case 'langs': return languages;
       case 'get_conn_status': return { status_num: active?.session.status ?? 0 };
       case 'api_server': return settings.apiServer(browser.location, arg);
+      case 'preview_api_server': return previewApiServer(browser.location, arg);
       case 'test_if_valid_server':
         try {
           serverAddress(arg);
@@ -361,6 +367,18 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         peerEvent(name, settings.recentPeers());
         return '';
       case 'load_recent_peers_sync': return { peers: JSON.stringify(settings.recentPeers()) };
+      case 'new_stored_peers': {
+        if (arg !== String(accountScope.revision)) return [];
+        const owner = accountScope.recentPeerOwner();
+        return owner ? settings.drainRecentChanges(owner) : [];
+      }
+      case 'load_recent_peers_for_ab': {
+        const { revision, filter } = parseObject(arg);
+        if (revision !== String(accountScope.revision) || !Array.isArray(filter) ||
+          !filter.every((id) => typeof id === 'string')) return [];
+        const owner = accountScope.recentPeerOwner();
+        return owner ? settings.recentPeersForAddressBook(owner, filter) : [];
+      }
       case 'load_fav_peers': {
         const favorites = settings.favorites();
         peerEvent(name, settings.recentPeers().filter((peer) => favorites.includes(peer.id)));
@@ -458,6 +476,14 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const key = text(payload.name);
         const peer = { ...settings.getPeer(id), [key]: text(payload.value) };
         if (payload.value == null) delete peer[key];
+        if (key === 'alias') {
+          const revision = text(payload.revision);
+          if (revision && revision !== String(accountScope.revision)) return;
+          const owner = revision ? accountScope.recentPeerOwner() : '';
+          if (owner) peer.addressBookAliasOwner = owner;
+          else delete peer.addressBookAliasOwner;
+        }
+        if (key === 'password' || key === 'password_salt') delete peer.addressBookPasswordOwner;
         settings.setPeer(id, peer);
         return;
       }
@@ -611,6 +637,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'block-input': controls?.blockLocalInput(true); return;
           case 'unblock-input': controls?.blockLocalInput(false); return;
           case 'privacy-mode': controls?.togglePrivacy('', enabled); return;
+          case 'collapse_toolbar': break;
           case 'view-only':
             if (active) {
               active.input.allow(!enabled && session.hasPermission('keyboard') && session.request.mode === ConnType.DEFAULT_CONN);
@@ -621,7 +648,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'show-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_remote_cursor: option }) }); break;
           case 'lock-after-session-end': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ lock_after_session_end: option }) }); break;
           case 'disable-audio': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_audio: option }) }); break;
-          case 'disable-clipboard': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_clipboard: option }) }); break;
+          case 'disable-clipboard':
+            if (enabled) active?.clipboard?.clear();
+            sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_clipboard: option }) });
+            break;
           case 'follow-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ follow_remote_cursor: option }) }); break;
           case 'follow-remote-window': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ follow_remote_window: option }) }); break;
           case 'show-my-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_my_cursor: option }) }); break;

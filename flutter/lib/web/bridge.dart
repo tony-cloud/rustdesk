@@ -1173,7 +1173,12 @@ class RustdeskImpl {
       dynamic hint}) {
     js.context.callMethod('setByName', [
       'option:peer',
-      jsonEncode({'id': id, 'name': key, 'value': value})
+      jsonEncode({
+        'id': id,
+        'name': key,
+        'value': value,
+        if (key == 'alias' && hint is String) 'revision': hint,
+      })
     ]);
     return true;
   }
@@ -1185,7 +1190,8 @@ class RustdeskImpl {
   }
 
   Future<String> mainGetNewStoredPeers({dynamic hint}) {
-    throw UnimplementedError("mainGetNewStoredPeers");
+    return Future(() => js.context.callMethod(
+        'getByName', ['new_stored_peers', hint is String ? hint : '']));
   }
 
   Future<void> mainForgetPassword({required String id, dynamic hint}) {
@@ -1199,8 +1205,8 @@ class RustdeskImpl {
   }
 
   Future<bool> mainPeerExists({required String id, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('getByName', ['peer_exists', id]));
+    return Future(() =>
+        js.context.callMethod('getByName', ['peer_exists', id]) == 'true');
   }
 
   Future<void> mainLoadRecentPeers({dynamic hint}) {
@@ -1218,7 +1224,10 @@ class RustdeskImpl {
 
   Future<String> mainLoadRecentPeersForAb(
       {required String filter, dynamic hint}) {
-    throw UnimplementedError("mainLoadRecentPeersForAb");
+    return Future(() => js.context.callMethod('getByName', [
+          'load_recent_peers_for_ab',
+          jsonEncode({'revision': hint, 'filter': jsonDecode(filter)})
+        ]));
   }
 
   Future<void> mainLoadFavPeers({dynamic hint}) {
@@ -2035,8 +2044,8 @@ class RustdeskImpl {
     }
     const prefix = 'resolve-api-server:';
     if (key.startsWith(prefix)) {
-      return js.context
-          .callMethod('getByName', ['api_server', key.substring(prefix.length)]);
+      return js.context.callMethod(
+          'getByName', ['preview_api_server', key.substring(prefix.length)]);
     }
     throw UnimplementedError("mainGetCommonSync");
   }

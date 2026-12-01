@@ -2719,7 +2719,7 @@ class _AboutState extends State<_About> {
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
-      final license = await bind.mainGetLicense();
+      final license = isWeb ? '' : await bind.mainGetLicense();
       final version = await bind.mainGetVersion();
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
@@ -2777,6 +2777,12 @@ class _AboutState extends State<_About> {
                     translate('Website'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              if (isWeb)
+                InkWell(
+                    onTap: () => launchUrlString(
+                        ffiGetByName('license_notices_url')),
+                    child: const Text('LICENSES.txt', style: linkStyle)
+                        .marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:
