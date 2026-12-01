@@ -2810,6 +2810,9 @@ impl Connection {
             .is_some_and(|password| self.validate_password_plain(password))
         {
             self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+            // The trusted-device proof is tied to the configured permanent password.
+            self.lr.trusted_device_v2_supported = false;
+            self.lr.hwid.clear();
             return true;
         }
         false

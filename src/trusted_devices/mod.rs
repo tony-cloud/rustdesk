@@ -133,7 +133,8 @@ impl Grants {
         info: DeviceInfo,
     ) -> ResultType<()> {
         self.check_ticket(ticket)?;
-        if !info.id.is_empty() {
+        // Browser controllers all report the same ID.
+        if !info.id.is_empty() && info.id != "web" {
             self.records.retain(|record| record.info.id != info.id);
         }
         let now = info.time;

@@ -156,8 +156,12 @@ async fn unavailable_grants_keep_password_totp_available() {
 }
 
 async fn service_operations_share_and_revoke_persisted_grants() {
+    let browser = || DeviceInfo {
+        id: "web".into(),
+        ..Default::default()
+    };
     let enrollment = begin_enrollment().await;
-    let token = enrollment.finish(DeviceInfo::default()).await.unwrap();
+    let token = enrollment.finish(browser()).await.unwrap();
     let synced = serde_json::to_value(Config2::get()).unwrap();
     assert!(
         synced["trusted_devices_v2"].as_str()
@@ -173,7 +177,9 @@ async fn service_operations_share_and_revoke_persisted_grants() {
         serde_json::from_value(devices[0]["record_id"].clone()).unwrap();
     assert!(!is_trusted(&record_id).await);
     let enrollment = begin_enrollment().await;
-    let other_token = enrollment.finish(DeviceInfo::default()).await.unwrap();
+    let other_token = enrollment.finish(browser()).await.unwrap();
+    assert!(is_trusted(&token).await);
+    assert_eq!(configuration::devices().await.len(), 2);
     assert!(matches!(
         authority::request(Request::Remove(vec![record_id]))
             .await
