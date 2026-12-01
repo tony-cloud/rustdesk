@@ -2,7 +2,7 @@ import sodium from 'libsodium-wrappers';
 import { BrowserSession } from './connection';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
-import { ImageQuality, LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
+import { DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
@@ -14,13 +14,15 @@ const rootSocket = globalThis.WebSocket;
 
 afterEach(() => { globalThis.WebSocket = rootSocket; });
 
-function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false) {
+function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false, cameraStatus?: KvmStatus | null) {
   const server = sodium.crypto_sign_keypair();
   const host = sodium.crypto_sign_keypair();
   const ephemeral = sodium.crypto_box_keypair();
   let relayConnections = 0;
   let clientKeyVersion: number | undefined;
   let clientCode = '';
+  const hardwareInputs: HardwareKvmInput[] = [];
+  let ordinaryInputs = 0;
   const signedHost = sodium.crypto_sign(IdPk.encode(IdPk.fromPartial({ id: signedId, pk: host.publicKey })).finish(), server.privateKey);
 
   class Socket extends EventTarget {
@@ -68,6 +70,13 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
         const request = Message.decode(this.cipher.open(data)).union;
         if (request?.$case === 'login_request') {
           onLogin(request.value);
+          if (cameraStatus !== undefined) {
+            const display = DisplayInfo.fromPartial({ name: 'KVM camera', width: 1280, height: 720 });
+            this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+              union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [display], hardware_kvm: cameraStatus ?? undefined } },
+            }) });
+            return;
+          }
           if (approval) {
             this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
               union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [] } },
@@ -81,6 +90,10 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
             enable_trusted_devices: true,
             union: { $case: 'error', value: valid ? '2FA Required' : 'Wrong Password' },
           }) });
+        } else if (request?.$case === 'hardware_kvm_input') {
+          hardwareInputs.push(request.value);
+        } else if (request?.$case === 'key_event') {
+          ordinaryInputs++;
         } else if (request?.$case === 'auth_2fa') {
           clientCode = request.value.code;
           expect(request.value.trust_this_device).toBe(false);
@@ -112,17 +125,19 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
   return {
     key: sodium.to_base64(server.publicKey, sodium.base64_variants.ORIGINAL),
     stats: () => ({ relayConnections, clientKeyVersion, clientCode }),
+    hardwareInputs: () => hardwareInputs,
+    ordinaryInputs: () => ordinaryInputs,
   };
 }
 
 function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
-  loginMethod = '', map = new Map<string, string>()) {
+  loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN) {
   const storage = {
     getItem: (key: string) => map.get(key) ?? null,
     setItem: (key: string, value: string) => map.set(key, value),
   } as unknown as Storage;
   return new BrowserSession({
-    id: peerId, sessionId: 'ui-session', password: 'wrong', sharedPassword: false, mode: ConnType.DEFAULT_CONN, loginMethod,
+    id: peerId, sessionId: 'ui-session', password: 'wrong', sharedPassword: false, mode, loginMethod,
   }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
   new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn() },
   'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }));
@@ -245,5 +260,64 @@ test('saved custom image quality and FPS are sent on login and reconnect', async
     }
   } finally {
     controller?.close();
+  }
+});
+
+test('hardware KVM login requires a versioned peer acknowledgment and rejects legacy camera-only acknowledgment', async () => {
+  await cryptoReady;
+  const active = KvmStatus.fromPartial({
+    version: 1, target: 'console', capture: KvmStatus_Capture.Streaming, input: KvmStatus_Input.Controlling,
+  });
+  const acceptedLogin = jest.fn<void, [LoginRequest]>();
+  const acceptedPeer = pair(peerId, 1, acceptedLogin, false, active);
+  let accepted: BrowserSession | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      accepted = session(acceptedPeer.key, (event, content) => {
+        if (event === 'msgbox') reject(new Error(String(content?.text)));
+        else if (event === 'hardware_kvm_status' && content?.capture === KvmStatus_Capture.Streaming) {
+          expect(content).toMatchObject({ round: '1', width: 1280, height: 720, target: 'console' });
+          resolve();
+        }
+      }, 'hardware-kvm-control', new Map(), ConnType.VIEW_CAMERA);
+      accepted.start();
+    });
+    const login = acceptedLogin.mock.calls[0][0];
+    expect(login.union).toMatchObject({ $case: 'view_camera', value: { hardware_kvm: { version: 1, request_input: true } } });
+    const key = { hardware_kvm: 'key', usage: '458756', down: '1', round: '1' };
+    accepted?.hardwareKvmInput(key, true);
+    accepted?.hardwareKvmFrameDecoded();
+    accepted?.hardwareKvmInput(key, true);
+    expect(acceptedPeer.hardwareInputs()).toEqual([]);
+    accepted?.hardwareKvmInput({ hardware_kvm: 'frame_ready', round: '1', receipt: '1' }, false);
+    accepted?.hardwareKvmInput(key, true);
+    expect(acceptedPeer.hardwareInputs()).toEqual([{ union: { $case: 'key', value: { usage: 0x70004, down: true } } }]);
+    accepted?.releaseHardwareKvm();
+    accepted?.hardwareKvmInput(key, false);
+    expect(acceptedPeer.hardwareInputs().slice(1)).toEqual([{ union: { $case: 'release_all', value: true } }]);
+    accepted?.send({ $case: 'key_event', value: KeyEvent.fromPartial({ down: true }) });
+    expect(acceptedPeer.ordinaryInputs()).toBe(0);
+  } finally {
+    accepted?.close();
+  }
+  expect(acceptedPeer.hardwareInputs().at(-1)).toEqual({ union: { $case: 'release_all', value: true } });
+
+  const legacyLogin = jest.fn<void, [LoginRequest]>();
+  const legacyPeer = pair(peerId, 1, legacyLogin, false, null);
+  let legacy: BrowserSession | undefined;
+  try {
+    const error = await new Promise<Record<string, unknown> | undefined>((resolve) => {
+      legacy = session(legacyPeer.key, (event, content) => {
+        if (event === 'msgbox') resolve(content);
+      }, 'hardware-kvm-control', new Map(), ConnType.VIEW_CAMERA);
+      legacy.start();
+    });
+    expect(legacyLogin.mock.calls[0][0].union).toMatchObject({
+      $case: 'view_camera', value: { hardware_kvm: { version: 1, request_input: true } },
+    });
+    expect(error).toMatchObject({ title: 'Connection closed', hasRetry: false });
+    expect(legacyPeer.hardwareInputs()).toEqual([]);
+  } finally {
+    legacy?.close();
   }
 });

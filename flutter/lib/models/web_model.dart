@@ -221,11 +221,16 @@ class PlatformFFI {
         _videoFrameQueue.submit(display.toDartInt, frame);
       }).toJS,
     );
+    globalContext.setProperty(
+      'onVideoFramesRetired'.toJS,
+      _videoFrameQueue.retirePendingFrames.toJS,
+    );
   }
 
   void clearVideoFrameCallback() {
     _videoFrameQueue.endSession();
     globalContext.setProperty('onVideoFrame'.toJS, null);
+    globalContext.setProperty('onVideoFramesRetired'.toJS, null);
   }
 
   Future<ui.Image> _importVideoFrame(JSObject frame) async {

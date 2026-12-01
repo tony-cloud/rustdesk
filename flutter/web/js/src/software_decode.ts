@@ -67,6 +67,7 @@ export class SoftwareVideo {
     private output: (pixels: Uint8Array) => void,
     private refresh: () => void,
     private failure: (text: string) => void,
+    private acceptDimensions?: (width: number, height: number) => boolean,
   ) {}
 
   push(frames: EncodedVideoFrame[]): void {
@@ -120,7 +121,7 @@ export class SoftwareVideo {
       try {
         for (const item of decoded) {
           const pixels = await this.rgba(decoder, item);
-          if (!this.closed) this.output(pixels);
+          if (!this.closed && pixels) this.output(pixels);
         }
       } finally {
         if (!this.closed) await Promise.all(decoded.map((item) => library.av_frame_free_js(item)));
@@ -128,11 +129,12 @@ export class SoftwareVideo {
     }
   }
 
-  private async rgba(decoder: DecoderState, input: number): Promise<Uint8Array> {
+  private async rgba(decoder: DecoderState, input: number): Promise<Uint8Array | undefined> {
     const { library } = decoder;
     const [width, height, format] = await Promise.all([
       library.AVFrame_width(input), library.AVFrame_height(input), library.AVFrame_format(input),
     ]);
+    if (this.acceptDimensions?.(width, height) === false) return;
     if (width <= 0 || height <= 0 || width * height > 8192 * 8192) throw new Error('Invalid software-decoded video frame');
     let scaler = decoder.scaler;
     if (!scaler || scaler.width !== width || scaler.height !== height || scaler.format !== format) {

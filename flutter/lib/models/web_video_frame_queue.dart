@@ -47,6 +47,8 @@ class WebVideoFrameQueue<Frame, Image> {
     _callback = null;
   }
 
+  void retirePendingFrames() => _invalidateSession();
+
   void _invalidateSession() {
     _generation++;
     for (final queued in _pending.values) {

@@ -61,6 +61,8 @@ Clipboard access depends on browser permissions and a secure origin. When the re
 
 File transfer uses the browser's picker for uploads and Downloads for incoming files. Directory downloads are ZIP archives, including empty remote directories. Downloads are limited to 128 MiB across active jobs. Browser directory pickers that expose files only cannot upload an empty directory. Web opens one terminal per session. Terminal and camera require support and authorization from the peer.
 
+Hardware KVM uses the gateway’s configured capture and input devices. Choose View only or Control target. The browser waits for the gateway to confirm the target before showing its image. Control requires a displayed frame, keyboard focus and an active input lease. Capture loss clears the image. Physical keys use the target computer’s keyboard layout.
+
 ## Codec sources
 
 The build packages `@libav.js/variant-webm-vp9@6.11.9` under `js/dist/codecs/`. The package corresponds to libav.js 6.11.9.0.2 at commit `2baa971a01bdea4545c1c7e4d42855a33d5b8cc2`. It includes FFmpeg 9.0.2, libvpx, and Opus. The codec paths are relative to the bundled JavaScript and use the same deployment origin. [Upstream build instructions](https://github.com/Yahweasel/libav.js/blob/2baa971a01bdea4545c1c7e4d42855a33d5b8cc2/README.md#variants-and-building-libavjs)

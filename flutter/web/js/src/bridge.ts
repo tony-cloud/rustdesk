@@ -14,6 +14,7 @@ import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, SwitchD
 import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvous';
 import { languages } from './generated/translations';
 import { BrowserInput } from './input';
+import { hardwareKvmRequest } from './kvm';
 import { browserPlatform, BrowserSettings, parseObject, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
 import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
@@ -39,6 +40,7 @@ export interface RuntimeWindow extends Window {
   onLoadGroupFinished?: (data: string) => void;
   onFullscreenChanged?: (enabled: boolean) => void;
   onVideoFrame?: ((display: number, frame: VideoFrame) => void) | null;
+  onVideoFramesRetired?: (() => void) | null;
   onRgba?: (display: number, pixels: Uint8Array) => void;
   onCursorData?: (id: string, ...shape: Parameters<CursorCallback>) => void;
   onShortcutTriggered?: (action: string) => void;
@@ -165,10 +167,17 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     if (payload.isViewCamera === true) mode = ConnType.VIEW_CAMERA;
     else if (payload.isFileTransfer === true) mode = ConnType.FILE_TRANSFER;
     else if (payload.isTerminal === true) mode = ConnType.TERMINAL;
+    const loginMethod = text(payload.login_method);
+    const kvm = hardwareKvmRequest(loginMethod);
+    if (kvm && mode !== ConnType.VIEW_CAMERA) return 'Select a hardware KVM session';
     if (!availableDecoders.size && (mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA)) return 'This browser cannot decode remote video';
     const video = new BrowserVideo(browser, new Set(nativeDecoders), softwareDecoders,
       (display) => session.send({ $case: 'misc', value: { union: { $case: 'refresh_video_display', value: display } } }),
       (message) => event('msgbox', { type: 'error', title: 'Remote video', text: message, link: '' }),
+      kvm ? {
+        frameDecoded: () => session.hardwareKvmFrameDecoded(),
+        geometryMismatch: () => session.hardwareKvmGeometryMismatch(),
+      } : undefined,
     );
     const input: BrowserInput = new BrowserInput(browser, (message) => session.send(message),
       (key) => shortcuts.consume(key), () => clipboard?.allowsLocalPaste() === true);
@@ -194,10 +203,11 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     const auditAuthority = accountScope.authority();
     const session: BrowserSession = new BrowserSession({
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
-      sharedPassword: payload.is_shared_password === true, loginMethod: text(payload.login_method),
+      sharedPassword: payload.is_shared_password === true, loginMethod,
     }, networkOptions(), settings, {
       event,
       clear: () => {
+        if (kvm && active?.session === session) browser.onVideoFramesRetired?.();
         input.allow(false);
         video.close();
         cursors.close();
@@ -590,7 +600,12 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
       case 'send_chat': sendMisc({ $case: 'chat_message', value: { text: value } }); return;
       case 'enter_or_leave': active?.input.enter(raw === true || raw === 'true'); return;
-      case 'send_mouse': active?.input.mouse(parseObject(value)); return;
+      case 'send_mouse': {
+        const payload = parseObject(value);
+        if (active?.session.isHardwareKvm) active.session.hardwareKvmInput(payload, browser.document.hasFocus());
+        else if (!payload.hardware_kvm) active?.input.mouse(payload);
+        return;
+      }
       case 'input_key': active?.input.inputKey(parseObject(value)); return;
       case 'flutter_key_event': active?.input.flutterKey(parseObject(value)); return;
       case 'input_string': active?.input.inputText(value); return;
@@ -658,6 +673,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       browser.onFullscreenChanged?.(browser.document.fullscreenElement !== null);
     });
     browser.addEventListener('storage', () => { void accountScope.revision; });
+    browser.addEventListener('blur', () => active?.session.releaseHardwareKvm());
     browser.addEventListener('pagehide', () => {
       presenceQuery?.abort();
       accountAuth.cancel();

@@ -103,6 +103,7 @@ export class BrowserVideo {
     private softwareCodecs: Set<SoftwareVideoCodec>,
     private refresh: (display: number) => void,
     private reportError: (error: string) => void,
+    private kvm?: { frameDecoded: () => void; geometryMismatch: () => void },
   ) {}
 
   setDisplayLayout(layout: readonly DisplayInfo[], initial?: number): void {
@@ -244,8 +245,13 @@ export class BrowserVideo {
       if (atKeyFrame === -1) return;
       packets = packets.slice(atKeyFrame);
       this.closeSoftware(display);
-      const decoder = new SoftwareVideo(codec, (pixels) => this.bridge.onRgba?.(display, pixels),
-        () => this.refresh(display), (message) => this.fail(codec, message));
+      const decoder = new SoftwareVideo(codec, (pixels) => {
+        if (!this.bridge.onRgba) return;
+        this.bridge.onRgba(display, pixels);
+        this.kvm?.frameDecoded();
+      },
+        () => this.refresh(display), (message) => this.fail(codec, message),
+        this.kvm ? (width, height) => this.acceptsFrameSize(display, width, height) : undefined);
       state = { codec, decoder };
       this.software.set(display, state);
     }
@@ -263,11 +269,26 @@ export class BrowserVideo {
     this.reportError(message);
   }
 
+  private acceptsFrameSize(display: number, width: number, height: number): boolean {
+    if (!this.kvm) return true;
+    const expected = this.layout[display];
+    if (expected?.width === width && expected.height === height) return true;
+    this.kvm.geometryMismatch();
+    return false;
+  }
+
   private render(display: number, frame: VideoFrame): void {
+    const width = frame.displayWidth;
+    const height = frame.displayHeight;
+    if (!this.acceptsFrameSize(display, width, height)) {
+      frame.close();
+      return;
+    }
     const transfer = this.bridge.onVideoFrame;
     if (typeof transfer === 'function') {
       try {
         transfer(display, frame);
+        this.kvm?.frameDecoded();
         return;
       } catch (error) {
         console.debug('Could not render the video frame using the GPU callback', error);
@@ -277,8 +298,6 @@ export class BrowserVideo {
       if (!this.bridge.onRgba) return;
       if (!this.scratch) this.scratch = this.bridge.document.createElement('canvas');
       const canvas = this.scratch;
-      const width = frame.displayWidth;
-      const height = frame.displayHeight;
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
@@ -288,6 +307,7 @@ export class BrowserVideo {
       context.drawImage(frame, 0, 0, width, height);
       const { data } = context.getImageData(0, 0, width, height);
       this.bridge.onRgba(display, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      this.kvm?.frameDecoded();
     } catch (error) {
       this.reportError(error instanceof Error ? error.message : 'Could not draw the remote screen');
     } finally {

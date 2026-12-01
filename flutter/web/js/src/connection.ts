@@ -3,12 +3,13 @@ import { cryptoReady } from './crypto';
 import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './endpoints';
 import { publicServerKey, version } from './generated/metadata';
 import {
-  DisplayInfo, Hash, ImageQuality, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
+  DisplayInfo, Hash, ImageQuality, KvmStatus, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
   PermissionInfo_Permission, SupportedDecoding, ViewCamera,
 } from './generated/message';
 import {
   ConnType, NatType, PunchHoleRequest, PunchHoleResponse_Failure, RendezvousMessage, RequestRelay,
 } from './generated/rendezvous';
+import { HardwareKvmGate, hardwareKvmInput, hardwareKvmRequest, kvmCommand } from './kvm';
 import { challengePassword, createSessionKey, passwordHashSize, rendezvousPublicKey, saltedPassword, verifyPeerId } from './peer_auth';
 import { BrowserSettings, text, webDeviceName } from './settings';
 import { BinarySocket, SocketFailure } from './transport';
@@ -69,6 +70,7 @@ export class BrowserSession {
   private authenticated = false;
   private connected = false;
   private rememberPassword = false;
+  private readonly kvm?: HardwareKvmGate;
 
   constructor(
     readonly request: SessionRequest,
@@ -80,11 +82,17 @@ export class BrowserSession {
     private browserMedia: { audio: boolean; clipboard: boolean } = { audio: false, clipboard: false },
     private accountToken: (server: URL) => string = () => '',
   ) {
+    const kvm = hardwareKvmRequest(request.loginMethod);
+    if (kvm) {
+      if (request.mode !== ConnType.VIEW_CAMERA) throw new Error('Invalid hardware KVM session type');
+      this.kvm = new HardwareKvmGate(kvm.request_input);
+    }
     this.preset = request.password;
     request.password = '';
     this.rememberPassword = Boolean(this.settings.getPeer(request.id)?.password);
   }
 
+  get isHardwareKvm(): boolean { return this.kvm !== undefined; }
   get platform(): string { return this.peer?.platform ?? ''; }
   get persistentPassword(): boolean { return this.rememberPassword; }
   get sessionId(): string { return this.wireSessionId.toString(); }
@@ -100,6 +108,7 @@ export class BrowserSession {
     this.settings.set('option:local:last_remote_id', this.request.id);
     const attempt = new AbortController();
     this.attempt = attempt;
+    this.kvm?.begin();
     void this.run(attempt).catch((error: unknown) => {
       if (attempt.signal.aborted || this.attempt !== attempt) return;
       const retry = this.authenticated && error instanceof SocketFailure;
@@ -122,6 +131,10 @@ export class BrowserSession {
   }
 
   private reset(): void {
+    this.releaseHardwareKvm();
+    const offline = this.kvm?.retire();
+    if (offline) this.emitHardwareKvmStatus(offline);
+    this.kvm?.clear();
     this.callbacks.clear();
     this.attempt?.abort();
     this.attempt = undefined;
@@ -214,6 +227,7 @@ export class BrowserSession {
   }
 
   setOption(name: string, value: string): void {
+    if (this.kvm) return;
     this.settings.setPeer(this.request.id, { ...this.settings.getPeer(this.request.id), [name]: value });
   }
 
@@ -226,11 +240,39 @@ export class BrowserSession {
     return text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
   }
 
+  hardwareKvmFrameDecoded(): void {
+    this.kvm?.frameDecoded();
+  }
+
+  hardwareKvmGeometryMismatch(): void {
+    if (!this.kvm?.mayRender()) return;
+    this.releaseHardwareKvm();
+    this.socket?.close(new PeerClosed('Hardware KVM capture changed size. Reconnect to the target.'));
+  }
+
+  hardwareKvmInput(payload: Record<string, unknown>, windowFocused: boolean): void {
+    const kvm = this.kvm;
+    if (!kvm || !this.authenticated || payload.round !== kvm.round) return;
+    if (payload.hardware_kvm === 'frame_ready') {
+      kvm.firstFramePresented(payload.round, payload.receipt);
+      return;
+    }
+    if (!windowFocused && payload.hardware_kvm !== 'release_all') return;
+    const input = hardwareKvmInput(payload);
+    if (input) this.send({ $case: 'hardware_kvm_input', value: input });
+  }
+
+  releaseHardwareKvm(): void {
+    if (this.kvm?.allowsInput()) this.send({ $case: 'hardware_kvm_input', value: { union: { $case: 'release_all', value: true } } });
+  }
+
   send(command: NonNullable<Message['union']>, beforeLogin = false): void {
     const socket = this.socket;
     if (!socket || (!beforeLogin && !this.authenticated)) return;
+    const authorized = !beforeLogin && this.kvm ? kvmCommand(command, this.kvm) : command;
+    if (!authorized) return;
     try {
-      socket.send(Message.encode({ union: command }).finish());
+      socket.send(Message.encode({ union: authorized }).finish());
     } catch (error) {
       if (beforeLogin) throw error;
       socket.close(error instanceof Error ? error : new Error('The connection could not send a packet'));
@@ -258,8 +300,14 @@ export class BrowserSession {
       case 'login_response':
         this.receiveLoginResponse(command.value);
         break;
+      case 'hardware_kvm_status':
+        if (this.authenticated && this.kvm) this.receiveHardwareKvmStatus(command.value);
+        break;
+      case 'video_frame':
+        if (this.authenticated && (!this.kvm || (command.value.display === 0 && this.kvm.mayRender()))) this.callbacks.media(message);
+        break;
       case 'peer_info':
-        if (this.authenticated) {
+        if (this.authenticated && !this.kvm) {
           this.callbacks.displayLayout(command.value.displays);
           this.callbacks.event('sync_peer_info', { displays: command.value.displays.map(displayEvent) });
           if (command.value.platform_additions) {
@@ -269,8 +317,29 @@ export class BrowserSession {
         break;
       case 'misc': this.receiveMisc(command.value); break;
       default:
-        if (this.authenticated) this.callbacks.media(message);
+        if (this.authenticated && !this.kvm) this.callbacks.media(message);
     }
+  }
+
+  private receiveHardwareKvmStatus(status: KvmStatus, initial = false): void {
+    const kvm = this.kvm;
+    const display = this.peer?.displays[0];
+    if (!kvm || !display || (!initial && !kvm.mayRender())) return;
+    kvm.update(status);
+    if (initial) {
+      if (!kvm.mayRender()) throw new PeerClosed('Hardware KVM capture is unavailable');
+      this.callbacks.displayLayout([display], 0);
+    } else if (!kvm.mayRender()) {
+      this.callbacks.displayLayout([]);
+    }
+    this.emitHardwareKvmStatus(status, initial ? display : undefined);
+  }
+
+  private emitHardwareKvmStatus(status: KvmStatus, display?: DisplayInfo): void {
+    this.callbacks.event('hardware_kvm_status', {
+      version: status.version, target: status.target, capture: status.capture, input: status.input, round: this.kvm?.round,
+      ...(display ? { width: display.width, height: display.height } : {}),
+    });
   }
 
   private receiveChallenge(challenge: Hash): void {
@@ -333,16 +402,21 @@ export class BrowserSession {
       option: OptionMessage.fromPartial({
         ...(this.request.mode === ConnType.DEFAULT_CONN || this.request.mode === ConnType.VIEW_CAMERA ? this.imageQuality() : {}),
         supported_decoding: this.decoding,
-        disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
-        disable_clipboard: this.browserMedia.clipboard && this.getOption('disable-clipboard') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
-        terminal_persistent: this.getOption('terminal-persistent') === 'Y' ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,
+        ...(this.kvm ? {} : {
+          disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+          disable_clipboard: this.browserMedia.clipboard && this.getOption('disable-clipboard') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+          terminal_persistent: this.getOption('terminal-persistent') === 'Y' ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,
+        }),
       }),
     });
     switch (this.request.mode) {
       case ConnType.FILE_TRANSFER:
         login.union = { $case: 'file_transfer', value: { dir: '', show_hidden: false } };
         break;
-      case ConnType.VIEW_CAMERA: login.union = { $case: 'view_camera', value: ViewCamera.fromPartial({}) }; break;
+      case ConnType.VIEW_CAMERA: {
+        login.union = { $case: 'view_camera', value: ViewCamera.fromPartial({ hardware_kvm: hardwareKvmRequest(this.request.loginMethod) }) };
+        break;
+      }
       case ConnType.TERMINAL:
         login.union = { $case: 'terminal', value: { service_id: this.getOption('terminal-service-id') } };
         login.os_login = { username: osUsername, password: osPassword };
@@ -356,6 +430,7 @@ export class BrowserSession {
   }
 
   private receiveLoginResponse(response: LoginResponse): void {
+    if (this.kvm && this.authenticated) return;
     const result = response.union;
     if (result?.$case === 'error') {
       switch (result.value) {
@@ -378,8 +453,18 @@ export class BrowserSession {
     }
     if (result?.$case !== 'peer_info') return;
     const info = result.value;
+    if (this.kvm) {
+      if (!info.hardware_kvm || info.displays.length !== 1 || info.current_display !== 0 ||
+        info.displays[0].width <= 0 || info.displays[0].height <= 0) {
+        throw new PeerClosed('The remote computer did not confirm the requested hardware KVM session');
+      }
+    }
     this.peer = info;
     this.authenticated = true;
+    if (this.kvm && info.hardware_kvm) {
+      this.receiveHardwareKvmStatus(info.hardware_kvm, true);
+      return;
+    }
     this.callbacks.displayLayout(info.displays, info.current_display);
     const stored = { ...this.settings.getPeer(this.request.id), info, tm: Date.now() } as Record<string, unknown>;
     if (this.request.loginMethod !== 'request-approval' && this.password && this.challenge && !this.request.sharedPassword) {
@@ -401,6 +486,7 @@ export class BrowserSession {
 
   private receiveMisc(misc: Misc): void {
     const update = misc.union;
+    if (this.kvm && update?.$case !== 'close_reason') return;
     switch (update?.$case) {
       case 'permission_info': {
         const key = permissionNames.get(update.value.permission);

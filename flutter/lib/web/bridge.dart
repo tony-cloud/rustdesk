@@ -1448,6 +1448,15 @@ class RustdeskImpl {
 
   Future<void> sessionSendMouse(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
+    if (msg.contains('"hardware_kvm"')) {
+      final payload = jsonDecode(msg);
+      if (payload is Map<String, dynamic> && payload['hardware_kvm'] is String) {
+        // A browser blur must release input after any preceding KVM events.
+        return Future<void>.sync(() {
+          _setSession(sessionId, ['send_mouse', msg]);
+        });
+      }
+    }
     return Future(
         () => _setSession(sessionId, ['send_mouse', msg]));
   }

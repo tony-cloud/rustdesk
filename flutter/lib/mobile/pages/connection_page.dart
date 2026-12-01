@@ -14,6 +14,7 @@ import '../../common.dart';
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
+import '../../models/hardware_kvm_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'home_page.dart';
@@ -334,6 +335,23 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         },
                         icon: Icon(Icons.clear, color: MyTheme.darkGray)),
                   )),
+              if (isWebDesktop)
+                Obx(() => PopupMenuButton<String>(
+                      enabled: !_idEmpty.value,
+                      tooltip: translate('Hardware KVM'),
+                      onSelected: (method) => connect(context, _idController.id,
+                          isViewCamera: true, loginMethod: method),
+                      itemBuilder: (context) => [
+                        PopupMenuItem(
+                          value: kHardwareKvmControl,
+                          child: Text(translate('Control target')),
+                        ),
+                        PopupMenuItem(
+                          value: kHardwareKvmView,
+                          child: Text(translate('View only')),
+                        ),
+                      ],
+                    )),
               SizedBox(
                 width: 60,
                 height: 60,
