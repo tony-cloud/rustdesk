@@ -209,7 +209,7 @@ impl Rules {
     pub(crate) fn cursor_can_follow(&self, peer: &str) -> bool {
         fixed_value(ShowRemoteCursor)
             .or_else(|| self.resolve(ShowRemoteCursor, Some(peer)))
-            .is_none_or(|value| value == "Y")
+            .map_or(true, |value| value == "Y")
     }
 
     pub(crate) fn resolve(&self, option: PeerDisplayOption, peer: Option<&str>) -> Option<String> {
