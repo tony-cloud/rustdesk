@@ -27,9 +27,10 @@ function fixture(platform = 'Linux', version = '1.5.3', additions: unknown = {},
   Object.defineProperty(document, 'activeElement', { get: document.getActiveElement });
   const browser = Object.assign(new EventTarget(), { document });
   const sent: Message['union'][] = [];
+  const options = new Set<string>();
   const input = new BrowserInput(browser as unknown as Window, (packet) => {
     sent.push(Message.decode(Message.encode({ union: packet }).finish()).union);
-  }, () => false, (metaPressed) => ownsClipboard && metaPressed === localPasteUsesMeta);
+  }, () => false, (metaPressed) => ownsClipboard && metaPressed === localPasteUsesMeta, (name) => options.has(name));
   input.setPeer(platform, version, additions, '');
   input.allow(true);
   input.enter(true);
@@ -43,7 +44,7 @@ function fixture(platform = 'Linux', version = '1.5.3', additions: unknown = {},
     return event;
   };
   return {
-    input, sent, key, browser, document,
+    input, sent, key, browser, document, options,
     enableClipboard: () => { ownsClipboard = true; },
     textInput: () => activeElement,
     focusLocalText: () => {
@@ -59,16 +60,43 @@ function physical(mode: KeyboardMode, code: number, down: boolean, modifiers: Co
   } };
 }
 
-test('Flutter’s default mouse event moves the pointer to absolute coordinates', () => {
-  const { input, sent } = fixture();
+function mouse(mask: number, x = 0, y = 0, modifiers: ControlKey[] = []) {
+  return { $case: 'mouse_event', value: { mask, x, y, modifiers } };
+}
+
+test('Reverse scroll applies to wheel and trackpad deltas and preserves absolute pointer movement', () => {
+  const { input, options, sent } = fixture();
   try {
+    const send = (type: string) => input.mouse({ type, x: '76', y: '-45' });
+    send('wheel');
+    send('trackpad');
+    options.add('reverse_mouse_wheel');
+    send('wheel');
+    send('trackpad');
     input.mouse({ type: '', x: '76', y: '45' });
-    expect(sent).toEqual([{
-      $case: 'mouse_event', value: { mask: 0, x: 76, y: 45, modifiers: [] },
-    }]);
+    expect(sent).toEqual([mouse(3, 76, -45), mouse(4, 76, -45), mouse(3, -76, 45), mouse(4, -76, 45), mouse(0, 76, 45)]);
   } finally {
     input.close();
   }
+});
+
+test('Mouse button swap keeps the original remote button through a preference change and blur', () => {
+  const { input, options, sent, browser } = fixture();
+  const edge = (type: string, buttons: string) => input.mouse({ type, buttons });
+  edge('down', 'left');
+  options.add('swap-left-right-mouse');
+  edge('up', 'left');
+  edge('down', 'left');
+  edge('down', 'right');
+  edge('up', 'right');
+  edge('down', 'wheel');
+  options.delete('swap-left-right-mouse');
+  input.mouse({ type: 'move', buttons: 'left', x: 17, y: 23 });
+  browser.dispatchEvent(new Event('blur'));
+  edge('up', 'left');
+  edge('up', 'wheel');
+  expect(sent).toEqual([mouse(9), mouse(10), mouse(17), mouse(9), mouse(10), mouse(33), mouse(16, 17, 23), mouse(18), mouse(34)]);
+  input.close();
 });
 
 test('Map uses target positions and releases held DOM keys before accepting Flutter keys', () => {
@@ -207,14 +235,15 @@ test('Keyboard availability follows the selected source, peer capability, and in
 });
 
 test('Touch sends only the supported receiver gesture and ends an active gesture on input loss', () => {
-  const { input, sent } = fixture();
-  const send = (t: string, v: unknown, reverse = false) => input.pointer({ k: 'touch', v: { t, v } }, reverse);
+  const { input, sent, options } = fixture();
+  const send = (t: string, v: unknown) => input.pointer({ k: 'touch', v: { t, v } });
   const touch = ($case: string, value: unknown) => ({
     $case: 'pointer_device_event', value: { modifiers: [], union: { $case: 'touch_event', value: { union: { $case, value } } } },
   });
   send('scale', 16);
   send('pan_start', { x: 5, y: 6 });
   expect(sent).toHaveLength(0);
+  options.add('reverse_mouse_wheel');
   input.setPeer('Windows', '1.5.3', {}, '');
   send('scale', 16);
   send('pan_start', { x: 4, y: 5 });
@@ -224,7 +253,7 @@ test('Touch sends only the supported receiver gesture and ends an active gesture
   input.allow(true);
   send('pan_update', { x: 1, y: 2 });
   send('pan_start', { x: 4, y: 5 });
-  send('pan_update', { x: 1, y: -7 }, true);
+  send('pan_update', { x: 1, y: -7 });
   send('pan_end', { x: 8, y: 9 });
   send('scale', 16);
   expect(sent).toEqual([
@@ -233,8 +262,45 @@ test('Touch sends only the supported receiver gesture and ends an active gesture
   input.close();
 });
 
-test('A Mac browser forwards Ctrl+V as a physical chord and reserves Cmd+V for local paste', () => {
-  const { input, key, sent, enableClipboard } = fixture('Linux', '1.5.3', {}, true);
+test('Control and Command swap in both keyboard sources and retain the sent modifier through release', () => {
+  const { input, key, sent, options, browser } = fixture('Windows');
+  options.add('allow_swap_key');
+  key('keydown', 'ControlRight', 'Control', { ctrlKey: true });
+  options.delete('allow_swap_key');
+  input.mouse({ type: 'down', buttons: 'left' });
+  input.mouse({ type: 'up', buttons: 'left' });
+  key('keyup', 'ControlRight', 'Control');
+  input.setPeer('Mac OS', '1.5.3', {}, 'map');
+  input.setKeyboardSource(flutterKeyboardSource);
+  options.add('allow_swap_key');
+  input.flutterKey({ name: 'Meta', usb_hid: 0xe7, down: 'true' });
+  input.flutterKey({ name: 'q', usb_hid: 0x04, down: 'true' });
+  options.delete('allow_swap_key');
+  browser.dispatchEvent(new Event('blur'));
+  input.flutterKey({ name: '', usb_hid: 0xe7 });
+  input.setKeyboardMode('legacy');
+  options.add('allow_swap_key');
+  input.flutterKey({ name: 'Control', usb_hid: 0xe4, down: 'true' });
+  input.flutterKey({ name: 'q', usb_hid: 0x04, down: 'true' });
+  input.flutterKey({ name: '', usb_hid: 0x04 });
+  input.flutterKey({ name: '', usb_hid: 0xe4 });
+  const legacyMeta = (down: boolean) => ({ $case: 'key_event', value: {
+    mode: KeyboardMode.Legacy, down, press: false, modifiers: down ? [ControlKey.Meta] : [], union: { $case: 'control_key', value: ControlKey.Meta },
+  } });
+  expect(sent).toEqual([
+    physical(KeyboardMode.Translate, 0xe05b, true), mouse(9, 0, 0, [ControlKey.Meta]), mouse(10, 0, 0, [ControlKey.Meta]),
+    physical(KeyboardMode.Translate, 0xe05b, false),
+    physical(KeyboardMode.Map, 59, true), physical(KeyboardMode.Map, 0, true),
+    physical(KeyboardMode.Map, 0, false), physical(KeyboardMode.Map, 59, false),
+    legacyMeta(true), physical(KeyboardMode.Legacy, 97, true, [ControlKey.Meta]),
+    physical(KeyboardMode.Legacy, 97, false, [ControlKey.Meta]), legacyMeta(false),
+  ]);
+  input.close();
+});
+
+test('A Mac browser reserves Cmd+V for local paste even when it sends Control to the peer', () => {
+  const { input, key, sent, enableClipboard, options, browser } = fixture('Linux', '1.5.3', {}, true);
+  options.add('allow_swap_key');
   enableClipboard();
   key('keydown', 'ControlLeft', 'Control', { ctrlKey: true });
   key('keydown', 'KeyV', 'v', { ctrlKey: true });
@@ -242,14 +308,30 @@ test('A Mac browser forwards Ctrl+V as a physical chord and reserves Cmd+V for l
   const repeat = key('keydown', 'KeyV', 'v', { metaKey: true, repeat: true });
   expect(repeat.defaultPrevented).toBe(true);
   key('keyup', 'KeyV', 'v', { metaKey: true });
-  key('keydown', 'KeyV', 'v', { metaKey: true });
+  const clipboard = new BrowserClipboard(browser as unknown as Window, () => true, () => input.hasFocus(),
+    () => input.pasteClipboard(false), () => 0, (packet) => sent.push(packet), jest.fn(), () => true);
+  key('keydown', 'MetaLeft', 'Meta', { metaKey: true });
+  expect(key('keydown', 'KeyV', 'v', { metaKey: true }).defaultPrevented).toBe(false);
+  browser.dispatchEvent(Object.assign(new Event('paste', { cancelable: true }), {
+    clipboardData: { getData: () => 'sample', files: [] },
+  }));
   key('keyup', 'KeyV', 'v', { metaKey: true });
+  key('keyup', 'MetaLeft', 'Meta');
   expect(sent).toEqual([
-    physical(KeyboardMode.Translate, 37, true),
+    physical(KeyboardMode.Translate, 133, true),
     physical(KeyboardMode.Translate, 55, true),
-    physical(KeyboardMode.Translate, 37, false),
+    physical(KeyboardMode.Translate, 133, false),
     physical(KeyboardMode.Translate, 55, true),
     physical(KeyboardMode.Translate, 55, false),
+    physical(KeyboardMode.Translate, 37, true),
+    { $case: 'clipboard', value: {
+      format: 0, width: 0, height: 0, special_name: '', compress: false, content: new TextEncoder().encode('sample'),
+    } },
+    { $case: 'key_event', value: {
+      mode: KeyboardMode.Legacy, down: true, press: true, modifiers: [ControlKey.Control], union: { $case: 'chr', value: 118 },
+    } },
+    physical(KeyboardMode.Translate, 37, false),
   ]);
+  clipboard.close();
   input.close();
 });

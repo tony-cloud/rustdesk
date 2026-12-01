@@ -226,6 +226,43 @@ test('the toolbar can be hidden and restored per peer across reloads', async () 
   }
 });
 
+test('Cursor and input preferences survive a reload for the selected peer', async () => {
+  const decoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = { isConfigSupported: async () => ({ supported: true }) } as unknown as typeof VideoDecoder;
+  const browser = makeBrowser();
+  const toggles = ['zoom-cursor', 'allow_swap_key', 'swap-left-right-mouse'];
+  const open = (id: string) => {
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id, sessionId: 'remote' }))).toBe('');
+  };
+  const saveReverse = (value: string) => {
+    browser.setByName?.('option:session', JSON.stringify({ name: 'reverse_mouse_wheel', value }), null, 'remote');
+  };
+  const read = () => [
+    ...toggles.map((name) => browser.getByName?.('option:toggle', name, 'remote')),
+    browser.getByName?.('option:session', 'reverse_mouse_wheel', 'remote'),
+  ];
+  try {
+    await installBridge(browser);
+    open('first-host');
+    for (const name of toggles) browser.setByName?.('option:toggle', name, null, 'remote');
+    saveReverse('Y');
+    expect(read()).toEqual(['true', 'true', 'true', 'Y']);
+    browser.setByName?.('session_close', 'remote');
+    await installBridge(browser);
+    open('next-host');
+    expect(read()).toEqual(['false', 'false', 'false', '']);
+    saveReverse('N');
+    open('first-host');
+    expect(read()).toEqual(['true', 'true', 'true', 'Y']);
+    open('next-host');
+    expect(read()).toEqual(['false', 'false', 'false', 'N']);
+    expect(browser.dialog).not.toHaveBeenCalled();
+  } finally {
+    browser.setByName?.('session_close', 'remote');
+    globalThis.VideoDecoder = decoder;
+  }
+});
+
 test.each(['', 'Y'])('View Mode restores the saved clipboard preference %j on exit', async (saved) => {
   const decoder = globalThis.VideoDecoder;
   globalThis.VideoDecoder = { isConfigSupported: async () => ({ supported: true }) } as unknown as typeof VideoDecoder;

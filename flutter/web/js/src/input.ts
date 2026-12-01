@@ -5,9 +5,10 @@ import { text } from './settings';
 
 type SendInput = (message: NonNullable<Message['union']>) => void;
 type KeyValue = NonNullable<KeyEvent['union']>;
-type KeyStroke = { value: KeyValue; mode: KeyboardMode; flags: ControlKey[] };
+type KeyStroke = { value: KeyValue; mode: KeyboardMode; flags: ControlKey[]; modifier?: ControlKey };
 type Touch = NonNullable<TouchEvent['union']>;
 type Position = { x: number; y: number };
+type InputOption = 'allow_swap_key' | 'swap-left-right-mouse' | 'reverse_mouse_wheel';
 
 const keyboardModes = new Map([
   ['map', KeyboardMode.Map], ['translate', KeyboardMode.Translate], ['legacy', KeyboardMode.Legacy],
@@ -19,6 +20,14 @@ const mouseTypes = new Map([['move', 0], ['down', 1], ['up', 2], ['wheel', 3], [
 const mouseButtons = new Map([['left', 1], ['right', 2], ['wheel', 4], ['back', 8], ['forward', 16]]);
 const toolbarKeys = new Map([[0x7f, 'AudioVolumeMute'], [0x80, 'AudioVolumeUp'], [0x81, 'AudioVolumeDown'], [0x66, 'Power']]);
 const modifierNames = new Set(['AltLeft', 'AltRight', 'ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight']);
+const swappedModifierCodes = new Map([
+  [ControlKey.Control, 'MetaLeft'], [ControlKey.RControl, 'MetaLeft'],
+  [ControlKey.Meta, 'ControlLeft'], [ControlKey.RWin, 'ControlLeft'],
+]);
+const pointerModifierCodes = [
+  [ControlKey.Control, ['ControlLeft', 'ControlRight']],
+  [ControlKey.Meta, ['MetaLeft', 'MetaRight']],
+] as const;
 const controls = new Map<string, ControlKey>([
   ['Alt', ControlKey.Alt], ['AltLeft', ControlKey.Alt], ['AltRight', ControlKey.RAlt], ['AltGraph', ControlKey.RAlt],
   ['Control', ControlKey.Control], ['ControlLeft', ControlKey.Control], ['ControlRight', ControlKey.RControl],
@@ -50,6 +59,13 @@ const modifiers = (alt: boolean, ctrl: boolean, shift: boolean, meta: boolean): 
   ...(alt ? [ControlKey.Alt] : []), ...(ctrl ? [ControlKey.Control] : []),
   ...(shift ? [ControlKey.Shift] : []), ...(meta ? [ControlKey.Meta] : []),
 ];
+const payloadModifiers = (payload: Record<string, unknown>): ControlKey[] => modifiers(
+  payload.alt === 'true', payload.ctrl === 'true', payload.shift === 'true', payload.command === 'true',
+);
+
+function swapControlCommand(key: ControlKey): ControlKey {
+  return controls.get(swappedModifierCodes.get(key) ?? '') ?? key;
+}
 
 function physicalCharacter(code: string, character: string): string {
   const ascii = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code);
@@ -90,7 +106,7 @@ function lockFlags(code: string, caps: boolean, num: boolean): ControlKey[] {
 export class BrowserInput {
   private pressed = new Map<string, KeyStroke>();
   private semanticKeys = new Map<string, KeyValue>();
-  private buttons = new Set<number>();
+  private buttons = new Map<number, number>();
   private permission = false;
   private inside = false;
   private source = defaultKeyboardSource;
@@ -107,7 +123,7 @@ export class BrowserInput {
 
   constructor(
     private browser: Window, private send: SendInput, private consumeShortcut: (event: KeyboardEvent) => boolean,
-    private localPasteEnabled: (metaPressed: boolean) => boolean,
+    private localPasteEnabled: (metaPressed: boolean) => boolean, private optionEnabled: (name: InputOption) => boolean,
   ) {
     const options = { capture: true, signal: this.events.signal };
     browser.addEventListener('keydown', this.keydown, options);
@@ -289,15 +305,28 @@ export class BrowserInput {
     if (this.platform === 'windows' && code === 'Pause') {
       return { value: { $case: 'control_key', value: ControlKey.Pause }, mode: KeyboardMode.Legacy, flags };
     }
-    const remote = remoteKeyCode(this.platform, code);
-    if (remote !== undefined) return { value: { $case: 'chr', value: remote }, mode, flags };
+    const mapped = this.mappedModifierCode(code);
+    const remote = remoteKeyCode(this.platform, mapped);
+    if (remote !== undefined) return {
+      value: { $case: 'chr', value: remote }, mode, flags,
+      modifier: modifierNames.has(mapped) ? controls.get(mapped) : undefined,
+    };
+  }
+
+  private mappedModifierCode(code: string): string {
+    const modifier = controls.get(code);
+    const swapped = modifier === undefined ? undefined : swappedModifierCodes.get(modifier);
+    return swapped && this.optionEnabled('allow_swap_key') ? swapped : code;
   }
 
   private sendEdge(id: string, down?: KeyStroke): void {
     const stroke = this.pressed.get(id) ?? down;
     if (!stroke) return;
     if (down) this.pressed.set(id, stroke);
-    else this.pressed.delete(id);
+    else {
+      this.pressed.delete(id);
+      if (stroke.modifier !== undefined && [...this.pressed.values()].some((other) => other.modifier === stroke.modifier)) return;
+    }
     const flags = stroke.mode === KeyboardMode.Legacy
       ? [...new Set([...stroke.flags, ...this.legacyModifiers()])]
       : stroke.flags;
@@ -305,10 +334,7 @@ export class BrowserInput {
   }
 
   private legacyModifiers(): ControlKey[] {
-    return [...this.pressed.keys()].flatMap((code) => {
-      const value = modifierNames.has(code) ? controls.get(code) : undefined;
-      return value === undefined ? [] : [value];
-    });
+    return [...this.pressed.values()].flatMap(({ modifier }) => modifier === undefined ? [] : [modifier]);
   }
 
   private key(value: KeyValue, down: boolean, press = false, flags: ControlKey[] = [], mode = KeyboardMode.Legacy): void {
@@ -328,7 +354,7 @@ export class BrowserInput {
     this.releaseKeys();
     for (const value of [...this.semanticKeys.values()].reverse()) this.key(value, false);
     this.semanticKeys.clear();
-    const buttons = [...this.buttons];
+    const buttons = new Set(this.buttons.values());
     this.buttons.clear();
     this.pasteDown = false;
     if (this.maySendInput()) {
@@ -355,14 +381,18 @@ export class BrowserInput {
 
   inputKey(payload: Record<string, unknown>): void {
     const name = text(payload.name);
-    const value = keyValue(name);
+    const swap = this.optionEnabled('allow_swap_key');
+    let value = keyValue(name);
     if (!value) return;
+    if (swap && value.$case === 'control_key') value = { ...value, value: swapControlCommand(value.value) };
+    value = this.semanticKeys.get(name) ?? value;
     const down = payload.down === 'true';
     const press = payload.press === 'true';
     if (!this.maySendInput()) return;
     if (down && !press) this.semanticKeys.set(name, value);
     else this.semanticKeys.delete(name);
-    this.key(value, down, press, modifiers(payload.alt === 'true', payload.ctrl === 'true', payload.shift === 'true', payload.command === 'true'));
+    const flags = payloadModifiers(payload);
+    this.key(value, down, press, swap ? flags.map(swapControlCommand) : flags);
   }
 
   flutterKey(payload: Record<string, unknown>): void {
@@ -387,15 +417,16 @@ export class BrowserInput {
     const flags = lockFlags(code, (locks & 2) !== 0, (locks & 4) !== 0);
     if (mode === KeyboardMode.Legacy) {
       const shortcut = this.legacyModifiers().some((key) => key !== ControlKey.Shift && key !== ControlKey.RShift);
-      const value = controls.has(code) || shortcut ? keyValue(name, code) : keyValue(name) ?? keyValue(name, code);
-      if (value) this.sendEdge(id, { value, flags, mode });
+      const mapped = this.mappedModifierCode(code);
+      const value = controls.has(mapped) || shortcut ? keyValue(name, mapped) : keyValue(name) ?? keyValue(name, mapped);
+      if (value) this.sendEdge(id, { value, flags, mode, modifier: modifierNames.has(mapped) ? controls.get(mapped) : undefined });
     } else {
       const stroke = this.physicalKey(mode, code, flags);
       if (stroke) this.sendEdge(id, stroke);
     }
   }
 
-  pointer(payload: Record<string, unknown>, reverse: boolean): void {
+  pointer(payload: Record<string, unknown>): void {
     if (!this.maySendInput() || payload.k !== 'touch') return;
     const event = payload.v;
     if (event === null || typeof event !== 'object' || !('t' in event) || !('v' in event)) return;
@@ -416,7 +447,9 @@ export class BrowserInput {
         if (event.t === 'pan_start' ? this.pan : !this.pan) return;
         if (event.t === 'pan_start') this.pan = position;
         if (event.t === 'pan_end') this.pan = undefined;
-        if (event.t === 'pan_update' && reverse) position = { x: int32(-position.x), y: int32(-position.y) };
+        if (event.t === 'pan_update' && this.optionEnabled('reverse_mouse_wheel')) {
+          position = { x: int32(-position.x), y: int32(-position.y) };
+        }
         this.sendTouch({ $case: event.t, value: position }, payload);
       }
     }
@@ -425,7 +458,7 @@ export class BrowserInput {
   private sendTouch(touch: Touch, payload: Record<string, unknown> = {}): void {
     this.send({ $case: 'pointer_device_event', value: {
       union: { $case: 'touch_event', value: { union: touch } },
-      modifiers: modifiers(payload.alt === 'true', payload.ctrl === 'true', payload.shift === 'true', payload.command === 'true'),
+      modifiers: payloadModifiers(payload),
     } });
   }
 
@@ -434,11 +467,53 @@ export class BrowserInput {
     const type = mouseTypes.get(text(payload.type) || 'move');
     if (type === undefined) return;
     const button = mouseButtons.get(text(payload.buttons)) ?? 0;
-    if (type === 1 && button) this.buttons.add(button);
-    if (type === 2) this.buttons.delete(button);
+    const held = this.buttons.get(button);
+    let mapped = held ?? button;
+    if (held === undefined && type !== 2 && (button === 1 || button === 2) && this.optionEnabled('swap-left-right-mouse')) {
+      mapped = button === 1 ? 2 : 1;
+    }
+    if (type === 1 && button) {
+      const alreadyHeld = held === undefined && [...this.buttons.values()].includes(mapped);
+      this.buttons.set(button, mapped);
+      if (alreadyHeld) return;
+    } else if (type === 2 && button) {
+      if (held === undefined) return;
+      this.buttons.delete(button);
+      if ([...this.buttons.values()].includes(held)) return;
+    }
+    let x = int32(payload.x);
+    let y = int32(payload.y);
+    if ((type === 3 || type === 4) && this.optionEnabled('reverse_mouse_wheel')) {
+      x = int32(-x);
+      y = int32(-y);
+    }
     this.send({ $case: 'mouse_event', value: {
-      mask: type | (button << 3), x: int32(payload.x), y: int32(payload.y),
-      modifiers: modifiers(payload.alt === 'true', payload.ctrl === 'true', payload.shift === 'true', payload.command === 'true'),
+      mask: type | (mapped << 3), x, y, modifiers: this.mouseModifiers(payload),
     } });
+  }
+
+  private mouseModifiers(payload: Record<string, unknown>): ControlKey[] {
+    const flags = payloadModifiers(payload);
+    const { Control, Meta } = ControlKey;
+    const hasControlCommand = flags.includes(Control) || flags.includes(Meta);
+    if (!hasControlCommand && !this.pressed.size) return flags;
+    const heldModifiers = pointerModifierCodes.map(([key, codes]) => ({
+      key, held: codes.flatMap<ControlKey>((code) => {
+        const modifier = this.pressed.get(code)?.modifier;
+        if (modifier === undefined) return [];
+        return [modifier === ControlKey.RControl ? Control : modifier === ControlKey.RWin ? Meta : modifier];
+      }),
+    }));
+    if (!hasControlCommand && heldModifiers.every(({ held }) => !held.length)) return flags;
+    const swap = this.optionEnabled('allow_swap_key');
+    if (!swap && heldModifiers.every(({ key, held }) => held.every((modifier) => modifier === key))) return flags;
+    const mapped = new Set<ControlKey>(flags.filter((key) => key !== Control && key !== Meta));
+    for (const { key, held } of heldModifiers) {
+      const opposite = swapControlCommand(key);
+      // Source 1 can have held keys even when Flutter supplies no mouse modifier flags.
+      if (held.length && (swap || held.includes(opposite))) held.forEach((modifier) => mapped.add(modifier));
+      else if (flags.includes(key)) mapped.add(swap ? opposite : key);
+    }
+    return [...mapped];
   }
 }

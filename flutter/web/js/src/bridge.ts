@@ -196,7 +196,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       } : undefined,
     );
     const input: BrowserInput = new BrowserInput(browser, (message) => session.send(message),
-      (key) => shortcuts.consume(key), (meta) => ownsLocalPaste(clipboard, meta));
+      (key) => shortcuts.consume(key), (meta) => ownsLocalPaste(clipboard, meta), (name) => {
+        const saved = session.getOption(name);
+        return (name === 'reverse_mouse_wheel' && !saved ? settings.userDefault(name) : saved) === 'Y';
+      });
     input.setKeyboardSource(settings.get('option:local:input-source'));
     const cursors = new CursorShapes(browser, (id) => session.send({
       $case: 'misc', value: { union: { $case: 'request_cursor_data', value: id } },
@@ -639,6 +642,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'unblock-input': controls?.blockLocalInput(false); return;
           case 'privacy-mode': controls?.togglePrivacy('', enabled); return;
           case 'hide-toolbar':
+          case 'zoom-cursor':
+          case 'allow_swap_key':
+          case 'swap-left-right-mouse':
           case 'collapse_toolbar': break;
           case 'view-only':
             if (enabled) active?.clipboard?.clear();
@@ -734,9 +740,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         else if (!payload.hardware_kvm) active?.input.mouse(payload);
         return;
       }
-      case 'send_pointer':
-        if (active) active.input.pointer(parseObject(value), active.session.getOption('reverse_mouse_wheel') === 'Y');
-        return;
+      case 'send_pointer': active?.input.pointer(parseObject(value)); return;
       case 'input_key': active?.input.inputKey(parseObject(value)); return;
       case 'flutter_key_event': active?.input.flutterKey(parseObject(value)); return;
       case 'input_string': active?.input.inputText(value); return;

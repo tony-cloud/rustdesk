@@ -1119,24 +1119,21 @@ class InputModel {
   bool _needsShortcutMenuGuard(
       Set<LogicalKeyboardKey> pressed, bool swapCtrlCmd) {
     if (peerPlatform != kPeerPlatformWindows) return false;
-    // Web's legacy key-name API does not swap the key itself.
-    final swapped =
-        swapCtrlCmd && (!isWebDesktop || keyboardMode == kKeyMapMode);
     return pressed.any({
           LogicalKeyboardKey.altLeft,
           LogicalKeyboardKey.altRight,
-          swapped
+          swapCtrlCmd
               ? LogicalKeyboardKey.controlLeft
               : LogicalKeyboardKey.metaLeft,
-          swapped
+          swapCtrlCmd
               ? LogicalKeyboardKey.controlRight
               : LogicalKeyboardKey.metaRight,
         }.contains) &&
         !pressed.any({
-          swapped
+          swapCtrlCmd
               ? LogicalKeyboardKey.metaLeft
               : LogicalKeyboardKey.controlLeft,
-          swapped
+          swapCtrlCmd
               ? LogicalKeyboardKey.metaRight
               : LogicalKeyboardKey.controlRight,
           LogicalKeyboardKey.shiftLeft,

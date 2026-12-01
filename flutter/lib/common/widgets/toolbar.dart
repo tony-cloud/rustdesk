@@ -1432,9 +1432,9 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
   List<TToggleMenu> v = [];
 
   // swap key
+  final localMacOS = isMacOS || isWebOnMacOs;
   if (ffiModel.keyboard &&
-      ((isMacOS && pi.platform != kPeerPlatformMacOS) ||
-          (!isMacOS && pi.platform == kPeerPlatformMacOS))) {
+      localMacOS != (pi.platform == kPeerPlatformMacOS)) {
     final option = 'allow_swap_key';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
