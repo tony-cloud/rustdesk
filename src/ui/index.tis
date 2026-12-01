@@ -323,7 +323,8 @@ class Enhancements: Reactor.Component {
             var user_dir = handler.video_save_directory(false);
             var root_dir = show_root_dir ? handler.video_save_directory(true) : "";
             var ts0 = handler.get_option("enable-record-session") != 'N' ? { checked: true } : {};
-            var ts1 = handler.get_option("allow-auto-record-incoming") == 'Y' ? { checked: true } : {};
+            var initial_auto_record_incoming = handler.get_option("allow-auto-record-incoming") == 'Y';
+            var ts1 = initial_auto_record_incoming ? { checked: true } : {};
             var ts2 = handler.get_local_option("allow-auto-record-outgoing") == 'Y' ? { checked: true } : {};
             var is_opt_fixed_enable_record = handler.is_option_fixed("enable-record-session");
             var is_opt_fixed_auto_incoming = handler.is_option_fixed("allow-auto-record-incoming");
@@ -346,7 +347,10 @@ class Enhancements: Reactor.Component {
                 , "", function(res=null) {
                 if (!res) return;
                 if (!is_opt_fixed_enable_record) handler.set_option("enable-record-session", res.enable_record_session ? default_option_yes : 'N');
-                if (!is_opt_fixed_auto_incoming) handler.set_option("allow-auto-record-incoming", res.auto_record_incoming ? 'Y' : default_option_no);
+                var auto_record_incoming = !!res.auto_record_incoming;
+                if (!is_opt_fixed_auto_incoming && auto_record_incoming != initial_auto_record_incoming) {
+                    handler.set_option("allow-auto-record-incoming", auto_record_incoming ? 'Y' : default_option_no);
+                }
                 if (!is_opt_fixed_auto_outgoing) handler.set_local_option("allow-auto-record-outgoing", res.auto_record_outgoing ? 'Y' : default_option_no);
                 if (!is_opt_fixed_video_dir) handler.set_local_option("video-save-directory", $(#folderPath).text);
             }, msgbox_default_height, get_msgbox_width());

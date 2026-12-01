@@ -698,10 +698,8 @@ fn run(
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
-    let record_incoming = !vs.source.is_hardware_kvm() && config::option2bool(
-        "allow-auto-record-incoming",
-        &Config::get_option("allow-auto-record-incoming"),
-    );
+    let record_incoming = !vs.source.is_hardware_kvm()
+        && Config::get_bool_option(base::config::keys::OPTION_ALLOW_AUTO_RECORD_INCOMING);
     let client_record = !vs.source.is_hardware_kvm() && video_qos.record();
     drop(video_qos);
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
@@ -711,7 +709,7 @@ fn run(
     };
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
-        sp.name(),
+        &sp,
         quality,
         client_record,
         record_incoming,
@@ -747,7 +745,7 @@ fn run(
             }
             setup_encoder(
                 &c,
-                sp.name(),
+                &sp,
                 quality,
                 client_record,
                 record_incoming,
@@ -1156,7 +1154,7 @@ impl Drop for Raii {
 
 fn setup_encoder(
     c: &CapturerInfo,
-    name: String,
+    sp: &GenericService,
     quality: f32,
     client_record: bool,
     record_incoming: bool,
@@ -1174,7 +1172,7 @@ fn setup_encoder(
 )> {
     let encoder_cfg = get_encoder_config(
         &c,
-        name.to_string(),
+        sp.name(),
         quality,
         client_record || record_incoming,
         last_portable_service_running,
@@ -1195,7 +1193,12 @@ fn setup_encoder(
         Encoder::set_fallback(&encoder_cfg);
         Encoder::negotiated_codec()
     });
-    let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
+    let recorder = get_recorder(
+        sp,
+        record_incoming,
+        display_idx,
+        source == VideoSource::Camera,
+    );
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
@@ -1287,10 +1290,15 @@ fn get_encoder_config(
 }
 
 fn get_recorder(
+    _sp: &GenericService,
     record_incoming: bool,
     display_idx: usize,
     camera: bool,
 ) -> Arc<Mutex<Option<Recorder>>> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if record_incoming && _sp.incoming_recording_vetoed(true) {
+        return Default::default();
+    }
     #[cfg(windows)]
     let root = crate::platform::is_root();
     #[cfg(not(windows))]
@@ -1319,6 +1327,35 @@ fn get_recorder(
     };
 
     recorder
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn close_vetoed_recorder(sp: &GenericService, recorder: &Mutex<Option<Recorder>>) {
+    if sp.incoming_recording_vetoed(false) {
+        let previous = recorder.lock().unwrap().take();
+        drop(previous);
+    }
+}
+
+fn write_incoming_recording_frame(
+    _sp: &GenericService,
+    recorder: &Mutex<Option<Recorder>>,
+    msg: &Message,
+    width: usize,
+    height: usize,
+) {
+    let mut recorder = recorder.lock().unwrap();
+    let Some(sink) = recorder.as_mut() else {
+        return;
+    };
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if _sp.incoming_recording_vetoed(false) {
+        let previous = recorder.take();
+        drop(recorder);
+        drop(previous);
+        return;
+    }
+    sink.write_message(msg, width, height);
 }
 
 #[cfg(target_os = "android")]
@@ -1401,8 +1438,14 @@ fn handle_one_frame(
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
+        let had_subscribers = sps.has_subscribes();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            drop(sps);
+            close_vetoed_recorder(sp, &recorder);
+        }
         // so that new sub and old sub share the same encoder after switch
-        if sps.has_subscribes() {
+        if had_subscribers {
             log::info!("switch due to new subscriber");
             bail!("SWITCH");
         }
@@ -1420,11 +1463,7 @@ fn handle_one_frame(
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
-            recorder
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|r| r.write_message(&msg, width, height));
+            write_incoming_recording_frame(sp, &recorder, &msg, width, height);
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {

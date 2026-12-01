@@ -188,10 +188,19 @@ impl ChangeDisplayRecord {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl SessionPermissionConfig {
     pub fn is_text_clipboard_required(&self) -> bool {
+        self.text_clipboard_allowed(&self.lc.read().unwrap())
+    }
+
+    fn text_clipboard_allowed(&self, lc: &LoginConfigHandler) -> bool {
         *self.server_clipboard_enabled.read().unwrap()
             && *self.server_keyboard_enabled.read().unwrap()
-            && !self.lc.read().unwrap().disable_clipboard.v
-            && !self.lc.read().unwrap().view_only.v
+            && !lc.get_toggle_option("disable-clipboard")
+            && !lc.is_view_only()
+    }
+
+    pub(crate) fn permits_initial_clipboard(&self) -> bool {
+        let lc = self.lc.read().unwrap();
+        lc.initial_clipboard_enabled() && self.text_clipboard_allowed(&lc)
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -199,8 +208,8 @@ impl SessionPermissionConfig {
         let lc = self.lc.read().unwrap();
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
-            && lc.enable_file_copy_paste.v
-            && !lc.view_only.v
+            && lc.get_toggle_option(base::config::keys::OPTION_ENABLE_FILE_COPY_PASTE)
+            && !lc.is_view_only()
     }
 }
 
@@ -443,6 +452,9 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
+        if on && self.lc.read().unwrap().privacy_entry_denied() {
+            return;
+        }
         let mut misc = Misc::new();
         misc.set_toggle_privacy_mode(TogglePrivacyMode {
             impl_key,
@@ -455,7 +467,14 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_toggle_option(&self, name: String) -> bool {
-        self.lc.read().unwrap().get_toggle_option(&name)
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if name == "privacy-mode" {
+            if let Some(implementation) = lc.protected_privacy_implementation() {
+                return !implementation.is_empty();
+            }
+        }
+        lc.get_toggle_option(&name)
     }
 
     #[cfg(all(
@@ -485,10 +504,11 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[cfg(not(target_os = "ios"))]
     pub fn is_text_clipboard_required(&self) -> bool {
+        let lc = self.lc.read().unwrap();
         *self.server_clipboard_enabled.read().unwrap()
             && *self.server_keyboard_enabled.read().unwrap()
-            && !self.lc.read().unwrap().disable_clipboard.v
-            && !self.lc.read().unwrap().view_only.v
+            && !lc.get_toggle_option("disable-clipboard")
+            && !lc.is_view_only()
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -496,8 +516,8 @@ impl<T: InvokeUiSession> Session<T> {
         let lc = self.lc.read().unwrap();
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
-            && lc.enable_file_copy_paste.v
-            && !lc.view_only.v
+            && lc.get_toggle_option(base::config::keys::OPTION_ENABLE_FILE_COPY_PASTE)
+            && !lc.is_view_only()
     }
 
     #[cfg(feature = "flutter")]
@@ -705,10 +725,17 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_option(&self, k: String) -> String {
+        let lc = self.lc.read().unwrap();
         if k.eq("remote_dir") {
-            return self.lc.read().unwrap().get_remote_dir();
+            return lc.get_remote_dir();
         }
-        self.lc.read().unwrap().get_option(&k)
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if k == "privacy-mode-impl-key" {
+            if let Some(implementation) = lc.protected_privacy_implementation() {
+                return implementation.to_owned();
+            }
+        }
+        lc.get_option(&k)
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
@@ -764,7 +791,34 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn input_os_password(&self, pass: String, activate: bool) {
-        input_os_password(pass, activate, self.clone());
+        #[cfg(all(
+            feature = "flutter",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        let input_session = {
+            let _round = self.connection_round_state.lock().unwrap();
+            let lc = self.lc.read().unwrap();
+            if lc.conn_type == ConnType::DEFAULT_CONN && lc.is_view_only() {
+                return;
+            }
+            self.with_os_input_sender(self.sender.read().unwrap().clone())
+        };
+        #[cfg(not(all(
+            feature = "flutter",
+            any(windows, target_os = "linux", target_os = "macos")
+        )))]
+        let input_session = self.clone();
+        input_os_password(pass, activate, input_session);
+    }
+
+    #[cfg(all(
+        feature = "flutter",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn with_os_input_sender(&self, sender: Option<mpsc::UnboundedSender<Data>>) -> Self {
+        let mut session = self.clone();
+        session.sender = Arc::new(RwLock::new(sender));
+        session
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -852,7 +906,16 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn send_key_event(&self, evt: &KeyEvent) {
         // mode: legacy(0), map(1), translate(2), auto(3)
-
+        #[cfg(all(
+            feature = "flutter",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        {
+            let lc = self.lc.read().unwrap();
+            if lc.conn_type == ConnType::DEFAULT_CONN && lc.is_view_only() {
+                return;
+            }
+        }
         let mut msg = evt.clone();
         self.swap_modifier_key(&mut msg);
         let mut msg_out = Message::new();
@@ -1426,11 +1489,25 @@ impl<T: InvokeUiSession> Session<T> {
             lc.policy_relay = true;
             lc.peer_relay = true;
         }
-        {
+        let _refresh_controller_ui = {
             let mut lc = self.lc.write().unwrap();
             lc.peer_info = None;
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            lc.capture_peer_display();
+            {
+                lc.recapture_peer_display().then(|| lc.is_view_only())
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            None::<bool>
+        };
+        #[cfg(all(
+            feature = "flutter",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if let Some(view_only) = _refresh_controller_ui {
+            self.ui_handler.refresh_managed_controller_ui(view_only);
+            crate::flutter::update_text_clipboard_required();
+            #[cfg(feature = "unix-file-copy-paste")]
+            crate::flutter::update_file_clipboard_required();
         }
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
@@ -1824,6 +1901,14 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_platform_additions(&self, data: &str);
     fn on_connected(&self, conn_type: ConnType);
     fn update_privacy_mode(&self);
+    fn update_privacy_mode_with_impl(&self, _implementation: &str) {
+        self.update_privacy_mode();
+    }
+    #[cfg(all(
+        feature = "flutter",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    fn refresh_managed_controller_ui(&self, _view_only: bool) {}
     fn set_permission(&self, name: &str, value: bool);
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
@@ -1953,8 +2038,11 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             }
             if !self.is_view_camera() {
                 self.try_change_init_resolution(pi.current_display);
-                let p = self.lc.read().unwrap().should_auto_login();
-                if !p.is_empty() {
+                let (p, view_only) = {
+                    let lc = self.lc.read().unwrap();
+                    (lc.should_auto_login(), lc.is_view_only())
+                };
+                if !view_only && !p.is_empty() {
                     crate::client::auto_login(p, &pi, self.clone());
                 }
             }
@@ -2088,7 +2176,13 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
-    *handler.sender.write().unwrap() = Some(sender.clone());
+    {
+        let state = handler.connection_round_state.lock().unwrap();
+        if state.is_round_gt(round) {
+            return;
+        }
+        *handler.sender.write().unwrap() = Some(sender.clone());
+    }
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -379,11 +379,19 @@ pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
 pub fn session_toggle_option(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         log::warn!("toggle option {}", &value);
+        let was_view_only = value == "view-only" && session.lc.read().unwrap().is_view_only();
         session.toggle_option(value.clone());
-        if value == "view-only" && session.get_toggle_option(value.clone()) {
-            crate::keyboard::shortcuts::enter_view_only(&session_id);
+        if value == "view-only" {
+            let view_only = session.lc.read().unwrap().is_view_only();
+            if was_view_only != view_only {
+                if view_only {
+                    crate::keyboard::shortcuts::enter_view_only(&session_id);
+                }
+                try_sync_peer_option(&session, &session_id, &value, None);
+            }
+        } else {
+            try_sync_peer_option(&session, &session_id, &value, None);
         }
-        try_sync_peer_option(&session, &session_id, &value, None);
     }
     #[cfg(not(target_os = "ios"))]
     if sessions::get_session_by_session_id(&session_id).is_some()
@@ -1036,6 +1044,10 @@ pub fn main_get_error() -> String {
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = ui_interface::set_incoming_recording_option(&key, &value) {
+        return result;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if let Some(result) = ui_interface::set_backend_option(&key, &value) {
         return result;
     }
@@ -1585,6 +1597,10 @@ pub fn main_load_recent_peers() {
 }
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    if crate::managed_policy::local_ui::automatic_ab_sync_denied() {
+        return String::new();
+    }
     let id_filters = serde_json::from_str::<Vec<String>>(&filter).unwrap_or_default();
     let id_filters = if id_filters.is_empty() {
         None
@@ -2810,6 +2826,12 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    if key == "managed-recent-ab-sync-denied" {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        return crate::managed_policy::local_ui::automatic_ab_sync_denied().to_string();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        return false.to_string();
+    }
     if key == "managed-policy-status" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         return crate::managed_policy::ui_status().to_string();

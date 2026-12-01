@@ -73,6 +73,7 @@ use std::{
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
+    round: u32,
     kvm: super::hardware_kvm::Round,
     kvm_native: Option<Arc<super::hardware_kvm::native::NativeRound>>,
     audio_sender: MediaSender,
@@ -134,6 +135,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let kvm = super::hardware_kvm::Round::new(handler.lc.read().unwrap().request_kvm_input());
         Self {
             handler,
+            round: 0,
             kvm,
             kvm_native: None,
             audio_sender: crate::client::start_audio_thread(),
@@ -167,6 +169,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        self.round = round;
+        if !self.is_current_round() {
+            return;
+        }
         if let Some(session) = &self.handler.hardware_kvm {
             let state = self.handler.connection_round_state.lock().unwrap();
             if state.is_round_gt(round) {
@@ -220,11 +226,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 if self.kvm_native.is_some() {
                     peer.set_send_timeout(750);
                 }
-                self.handler
-                    .connection_round_state
-                    .lock()
-                    .unwrap()
-                    .set_connected();
+                {
+                    let mut state = self.handler.connection_round_state.lock().unwrap();
+                    if state.is_round_gt(round) {
+                        return;
+                    }
+                    state.set_connected();
+                }
                 let is_secured = peer.is_secured();
                 let trust = crate::trusted_devices::client::Session::new(
                     &self.handler.lc.read().unwrap(),
@@ -578,6 +586,9 @@ impl<T: InvokeUiSession> Remote<T> {
         peer: &mut Stream,
         msg: Option<clipboard::ClipboardFile>,
     ) {
+        if !self.is_current_round() {
+            return;
+        }
         match msg {
             Some(clip) => match clip {
                 clipboard::ClipboardFile::NotifyCallback {
@@ -595,9 +606,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     let is_stopping_allowed = clip.is_stopping_allowed();
                     let server_file_transfer_enabled =
                         *self.handler.server_file_transfer_enabled.read().unwrap();
-                    let file_transfer_enabled =
-                        self.handler.lc.read().unwrap().enable_file_copy_paste.v;
-                    let view_only = self.handler.lc.read().unwrap().view_only.v;
+                    let file_transfer_enabled = self
+                        .handler
+                        .get_toggle_option(keys::OPTION_ENABLE_FILE_COPY_PASTE.to_owned());
+                    let view_only = self.handler.lc.read().unwrap().is_view_only();
                     let stop = is_stopping_allowed
                         && (view_only || !(server_file_transfer_enabled && file_transfer_enabled));
                     log::debug!(
@@ -621,6 +633,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                         }
                         let msg = crate::clipboard_file::clip_2_msg(clip);
+                        #[cfg(feature = "flutter")]
+                        if !self.controller_allows_outgoing(&msg) {
+                            return;
+                        }
                         allow_err!(peer.send(&msg).await);
                     }
                 }
@@ -762,6 +778,9 @@ impl<T: InvokeUiSession> Remote<T> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn start_initial_clipboard_sync(&mut self) {
+        if !self.permits_initial_clipboard() {
+            return;
+        }
         let peer_info = {
             let lc = self.handler.lc.read().unwrap();
             lc.peer_info
@@ -776,11 +795,17 @@ impl<T: InvokeUiSession> Remote<T> {
         self.initial_clipboard_pending = true;
         let sender = self.sender.clone();
         let permission_config = self.handler.get_permission_config();
+        let round = self.round;
+        let round_state = self.handler.connection_round_state.clone();
         // Clipboard access and encoding must not block the connection loop.
         let read_clipboard = move || {
+            let permitted = || {
+                let state = round_state.lock().unwrap();
+                !state.is_round_gt(round) && permission_config.permits_initial_clipboard()
+            };
             // Capture after readiness, before reading; later changes invalidate this snapshot.
             let generation = clipboard_listener::current_generation();
-            let msg_out = if permission_config.is_text_clipboard_required() {
+            let msg_out = if permitted() {
                 crate::clipboard::get_current_clipboard_msg(
                     &peer_version,
                     &peer_platform,
@@ -789,7 +814,7 @@ impl<T: InvokeUiSession> Remote<T> {
             } else {
                 None
             };
-            let msg_out = msg_out.filter(|_| permission_config.is_text_clipboard_required());
+            let msg_out = msg_out.filter(|_| permitted());
             // Empty or failed reads must also finish the pending initial-sync attempt.
             if let Err(err) = sender.send(Data::InitialClipboard(generation, msg_out)) {
                 log::debug!("Failed to send initial clipboard result: {}", err);
@@ -799,6 +824,104 @@ impl<T: InvokeUiSession> Remote<T> {
         self.spawn_initial_clipboard_read_after_ready(read_clipboard);
         #[cfg(not(target_os = "linux"))]
         tokio::task::spawn_blocking(read_clipboard);
+    }
+
+    fn is_current_round(&self) -> bool {
+        self.current_round_allows(|| true)
+    }
+
+    fn current_round_allows(&self, allowed: impl FnOnce() -> bool) -> bool {
+        let state = self.handler.connection_round_state.lock().unwrap();
+        !state.is_round_gt(self.round) && allowed()
+    }
+
+    fn permits_incoming_text_clipboard(&self) -> bool {
+        self.current_round_allows(|| {
+            let lc = self.handler.lc.read().unwrap();
+            !lc.get_toggle_option("disable-clipboard") && !lc.is_view_only()
+        })
+    }
+
+    #[cfg(all(
+        feature = "flutter",
+        any(windows, target_os = "macos", target_os = "linux")
+    ))]
+    fn controller_allows_outgoing(&self, msg: &Message) -> bool {
+        use message::Union::*;
+        use option_message::BoolOption;
+        let state = self.handler.connection_round_state.lock().unwrap();
+        if state.is_round_gt(self.round) {
+            return false;
+        }
+        match &msg.union {
+            Some(Clipboard(_) | MultiClipboards(_)) => self.handler.is_text_clipboard_required(),
+            #[cfg(any(windows, feature = "unix-file-copy-paste"))]
+            Some(Cliprdr(clip)) => self.controller_allows_file_clipboard(clip),
+            Some(KeyEvent(_) | PointerDeviceEvent(_) | OsLogin(_)) if self.handler.is_default() => {
+                !self.handler.lc.read().unwrap().is_view_only()
+            }
+            Some(MouseEvent(event)) if self.handler.is_default() => {
+                use crate::input::{MOUSE_BUTTON_LEFT, MOUSE_TYPE_MOVE, MOUSE_TYPE_UP};
+                const CURSOR_CLICK: i32 = (MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP;
+                let lc = self.handler.lc.read().unwrap();
+                !lc.is_view_only()
+                    || (lc.get_toggle_option("show-my-cursor")
+                        && lc.version >= hbb_common::get_version_number("1.2.0")
+                        && matches!(event.mask, MOUSE_TYPE_MOVE | CURSOR_CLICK)
+                        && event.modifiers.is_empty())
+            }
+            Some(Misc(misc)) => match &misc.union {
+                Some(misc::Union::TogglePrivacyMode(toggle)) if toggle.on => {
+                    !self.handler.lc.read().unwrap().privacy_entry_denied()
+                }
+                Some(misc::Union::Option(option)) => {
+                    let lc = self.handler.lc.read().unwrap();
+                    let yes = Ok(BoolOption::Yes);
+                    let no = Ok(BoolOption::No);
+                    if lc.conn_type == ConnType::DEFAULT_CONN
+                        && lc.is_view_only()
+                        && (option.disable_keyboard.enum_value() == no
+                            || option.disable_clipboard.enum_value() == no
+                            || option.enable_file_transfer.enum_value() == yes
+                            || option.lock_after_session_end.enum_value() == yes
+                            || option.show_remote_cursor.enum_value() == no
+                            || option.block_input.enum_value() == yes)
+                    {
+                        return false;
+                    }
+                    if option.privacy_mode.enum_value() == yes && lc.privacy_entry_denied() {
+                        return false;
+                    }
+                    option.terminal_persistent.enum_value() != yes
+                        || lc
+                            .peer_display
+                            .get(hbb_common::config::PeerDisplayOption::TerminalPersistent)
+                            != Some("N")
+                }
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, feature = "unix-file-copy-paste")))]
+    fn controller_allows_file_clipboard(&self, clip: &base::message_proto::Cliprdr) -> bool {
+        use base::message_proto::cliprdr::Union;
+        self.handler.is_file_clipboard_required()
+            || matches!(
+                clip.union,
+                Some(Union::FormatListResponse(_) | Union::TryEmpty(_))
+            )
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn permits_initial_clipboard(&self) -> bool {
+        let state = self.handler.connection_round_state.lock().unwrap();
+        !state.is_round_gt(self.round)
+            && self
+                .handler
+                .get_permission_config()
+                .permits_initial_clipboard()
     }
 
     // Linux listener creation returns before X11/Wayland has subscribed to changes.
@@ -837,6 +960,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        if !matches!(data, Data::Close) && !self.is_current_round() {
+            return true;
+        }
         if self.kvm.requested()
             && !matches!(&data, Data::Close | Data::Login(_) | Data::Message(_) | Data::ResetDecoder(_))
         {
@@ -870,7 +996,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return true;
                 }
                 self.initial_clipboard_pending = false;
-                if !self.handler.is_text_clipboard_required() {
+                if !self.permits_initial_clipboard() {
                     return true;
                 }
                 if generation != clipboard_listener::current_generation() {
@@ -885,6 +1011,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(mut msg) => {
+                #[cfg(all(
+                    feature = "flutter",
+                    any(windows, target_os = "macos", target_os = "linux")
+                ))]
+                if !self.kvm.requested() && !self.controller_allows_outgoing(&msg) {
+                    return true;
+                }
                 if self.kvm.requested()
                     && (matches!(msg.union, Some(message::Union::HardwareKvmInput(_)))
                         || !self.kvm.allow_outgoing(&mut msg, self.first_frame))
@@ -1408,7 +1541,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::RecordScreen(start) => {
-                self.handler.lc.write().unwrap().record_state = start;
+                {
+                    let state = self.handler.connection_round_state.lock().unwrap();
+                    if state.is_round_gt(self.round) {
+                        return true;
+                    }
+                    self.handler.lc.write().unwrap().record_state = start;
+                }
                 self.update_record_state();
             }
             Data::ElevateDirect => {
@@ -1597,10 +1736,16 @@ impl<T: InvokeUiSession> Remote<T> {
         if self.handler.is_view_camera() {
             return;
         }
-        let lc = self.handler.lc.read().unwrap();
-        if lc.version >= hbb_common::get_version_number("1.2.4")
-            && lc.get_toggle_option("privacy-mode")
-        {
+        let msg_out = {
+            let state = self.handler.connection_round_state.lock().unwrap();
+            let lc = self.handler.lc.read().unwrap();
+            if state.is_round_gt(self.round)
+                || lc.version < hbb_common::get_version_number("1.2.4")
+                || !lc.privacy_requested()
+                || lc.privacy_entry_denied()
+            {
+                return;
+            }
             let impl_key = lc.get_option("privacy-mode-impl-key");
             if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
                 && !self.peer_info.is_support_virtual_display()
@@ -1615,8 +1760,9 @@ impl<T: InvokeUiSession> Remote<T> {
             });
             let mut msg_out = Message::new();
             msg_out.set_misc(misc);
-            allow_err!(peer.send(&msg_out).await);
-        }
+            msg_out
+        };
+        allow_err!(peer.send(&msg_out).await);
     }
 
     fn contains_key_frame(vf: &VideoFrame) -> bool {
@@ -1787,6 +1933,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+        if !self.is_current_round() {
+            return true;
+        }
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             if self.kvm.requested() && !super::hardware_kvm::Round::allow_incoming(&msg_in) {
                 return true;
@@ -1893,7 +2042,22 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
-                        self.handler.handle_peer_info(pi);
+                        #[cfg(all(
+                            feature = "flutter",
+                            any(windows, target_os = "linux", target_os = "macos")
+                        ))]
+                        let handler = self.handler.is_default().then(|| {
+                            self.handler.with_os_input_sender(Some(self.sender.clone()))
+                        });
+                        #[cfg(not(all(
+                            feature = "flutter",
+                            any(windows, target_os = "linux", target_os = "macos")
+                        )))]
+                        let handler: Option<Session<T>> = None;
+                        handler
+                            .as_ref()
+                            .unwrap_or(&self.handler)
+                            .handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -1926,14 +2090,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
                             }
 
-                            // `is_connected`` becomes true after the first PeerInfo.
-                            // Reconnects create a new Remote. Refreshes after a generation change
-                            // use a separate entry point and are not blocked by this guard.
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if !self.is_connected
-                                && self.handler.is_text_clipboard_required()
-                                && self.handler.lc.read().unwrap().sync_init_clipboard.v
-                            {
+                            if !self.is_connected {
                                 self.start_initial_clipboard_sync();
                             }
                             // to-do: Android, is `sync_init_clipboard` really needed?
@@ -1995,11 +2153,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.set_cursor_position(cp);
                 }
                 Some(message::Union::Clipboard(cb)) => {
-                    let clipboard_allowed = {
-                        let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
-                    };
-                    if clipboard_allowed {
+                    if self.permits_incoming_text_clipboard() {
                         #[cfg(all(
                             feature = "flutter",
                             not(any(target_os = "android", target_os = "ios"))
@@ -2033,11 +2187,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::MultiClipboards(_mcb)) => {
-                    let clipboard_allowed = {
-                        let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
-                    };
-                    if clipboard_allowed {
+                    if self.permits_incoming_text_clipboard() {
                         #[cfg(all(
                             feature = "flutter",
                             not(any(target_os = "android", target_os = "ios"))
@@ -2619,7 +2769,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
-                    if !self.handler.lc.read().unwrap().disable_audio.v {
+                    if self.current_round_allows(|| {
+                        !self
+                            .handler
+                            .lc
+                            .read()
+                            .unwrap()
+                            .get_toggle_option("disable-audio")
+                    }) {
                         self.audio_sender
                             .send(MediaData::AudioFrame(Box::new(frame)))
                             .ok();
@@ -2771,14 +2928,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 .await;
             }
             Some(back_notification::Union::PrivacyModeState(state)) => {
-                if !self
-                    .handle_back_msg_privacy_mode(
-                        state.enum_value_or(back_notification::PrivacyModeState::PrvStateUnknown),
-                        notification.details,
-                        notification.impl_key,
-                    )
-                    .await
-                {
+                if !self.handle_back_msg_privacy_mode(
+                    state.enum_value_or(back_notification::PrivacyModeState::PrvStateUnknown),
+                    notification.details,
+                    notification.impl_key,
+                ) {
                     return false;
                 }
             }
@@ -2835,30 +2989,61 @@ impl<T: InvokeUiSession> Remote<T> {
 
     #[inline(always)]
     fn update_privacy_mode(&mut self, impl_key: String, on: bool) {
-        let mut config = self.handler.load_config();
-        config.privacy_mode.v = on;
-        if on {
+        let implementation = on.then(|| {
             // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
-            let impl_key = if impl_key.is_empty() {
+            if impl_key.is_empty() {
                 "privacy_mode_impl_mag".to_string()
             } else {
                 impl_key
-            };
+            }
+        });
+        let mut lc = self.handler.lc.write().unwrap();
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        let rules = super::DisplayRules::current();
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        {
+            lc.peer_display.privacy_implementation = implementation.clone();
+            if lc.privacy_protected(&rules) {
+                drop(lc);
+                self.handler
+                    .update_privacy_mode_with_impl(implementation.as_deref().unwrap_or_default());
+                return;
+            }
+        }
+
+        let mut config = lc.load_config();
+        config.privacy_mode.v = on;
+        if let Some(implementation) = &implementation {
             config
                 .options
-                .insert("privacy-mode-impl-key".to_string(), impl_key);
+                .insert("privacy-mode-impl-key".to_string(), implementation.clone());
         }
-        self.handler.save_config(config);
-
-        self.handler.update_privacy_mode();
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        if !lc.save_display_config(
+            config,
+            &rules,
+            Some(hbb_common::config::PeerDisplayOption::PrivacyMode),
+        ) {
+            return;
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        lc.save_config(config);
+        drop(lc);
+        self.handler
+            .update_privacy_mode_with_impl(implementation.as_deref().unwrap_or_default());
     }
 
-    async fn handle_back_msg_privacy_mode(
+    fn handle_back_msg_privacy_mode(
         &mut self,
         state: back_notification::PrivacyModeState,
         details: String,
         impl_key: String,
     ) -> bool {
+        let round_state = self.handler.connection_round_state.clone();
+        let round = round_state.lock().unwrap();
+        if round.is_round_gt(self.round) {
+            return true;
+        }
         match state {
             back_notification::PrivacyModeState::PrvOnByOther => {
                 self.handler.msgbox(
@@ -2946,6 +3131,10 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         log::debug!("handling cliprdr msg from server peer");
         #[cfg(feature = "flutter")]
+        if !self.current_round_allows(|| self.controller_allows_file_clipboard(&clip)) {
+            return;
+        }
+        #[cfg(feature = "flutter")]
         if let Some(base::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {
             if self.client_conn_id
                 != clipboard::get_client_conn_id(&crate::flutter::get_cur_peer_id()).unwrap_or(0)
@@ -3019,6 +3208,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
 
                 for msg in out_msgs.into_iter() {
+                    #[cfg(feature = "flutter")]
+                    if !self.controller_allows_outgoing(&msg) {
+                        continue;
+                    }
                     allow_err!(_peer.send(&msg).await);
                 }
             }
@@ -3043,6 +3236,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let kvm_native = self.kvm_native.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
+            self.round,
             display,
             video_receiver,
             video_queue,
@@ -3068,13 +3262,31 @@ impl<T: InvokeUiSession> Remote<T> {
         );
         self.video_threads.insert(display, video_thread);
         if self.video_threads.len() == 1 && !self.kvm.requested() {
-            let auto_record = LocalConfig::get_bool_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
-            self.handler.lc.write().unwrap().record_state = auto_record;
+            {
+                let state = self.handler.connection_round_state.lock().unwrap();
+                if state.is_round_gt(self.round) {
+                    return;
+                }
+                let mut lc = self.handler.lc.write().unwrap();
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                let managed = lc.auto_record_outgoing;
+                #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+                let managed: Option<bool> = None;
+                if managed != Some(false) {
+                    lc.record_state = managed.unwrap_or_else(|| {
+                        LocalConfig::get_bool_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING)
+                    });
+                }
+            }
             self.update_record_state();
         }
     }
 
     fn update_record_state(&mut self) {
+        let round = self.handler.connection_round_state.lock().unwrap();
+        if round.is_round_gt(self.round) {
+            return;
+        }
         // state
         let permission = self.handler.lc.read().unwrap().record_permission;
         if !permission {
@@ -3308,6 +3520,13 @@ mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
 
+    struct TestPeer(String);
+    impl Drop for TestPeer {
+        fn drop(&mut self) {
+            PeerConfig::remove(&self.0);
+        }
+    }
+
     /// A round's `Remote` over a loopback pair, before any login: what it sends to `peer`
     /// arrives at `far`.
     async fn remote_and_peer() -> (Remote<FlutterHandler>, Stream, Stream) {
@@ -3363,11 +3582,273 @@ mod tests {
         assert!(arrives(&mut far).await, "the 2FA code was held back");
 
         remote.is_connected = true;
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
         assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
         assert!(
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn allowed_initial_clipboard_starts_on_peer_info() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, occupied) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).ok();
+                blocked.recv().ok();
+            });
+            occupied.await.unwrap();
+
+            let id = TestPeer(format!(
+                "policy-clipboard-test-{}",
+                hbb_common::uuid::Uuid::new_v4()
+            ));
+            let (mut remote, mut peer, _) = remote_and_peer().await;
+            {
+                let mut lc = remote.handler.lc.write().unwrap();
+                lc.id.clone_from(&id.0);
+                lc.config.view_only.v = false;
+                lc.config.disable_clipboard.v = false;
+                lc.config.sync_init_clipboard.v = true;
+                lc.config.store(&id.0);
+            }
+            *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+            *remote.handler.server_clipboard_enabled.write().unwrap() = true;
+            let mut login = LoginResponse::new();
+            login.set_peer_info(PeerInfo {
+                version: "1.4.5".to_owned(),
+                displays: vec![DisplayInfo {
+                    width: 640,
+                    height: 480,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let mut incoming = Message::new();
+            incoming.set_login_response(login);
+            assert!(remote
+                .handle_msg_from_peer(&incoming.write_to_bytes().unwrap(), &mut peer)
+                .await);
+
+            // Let the queued read finish after revocation, without reading the OS clipboard.
+            *remote.handler.server_clipboard_enabled.write().unwrap() = false;
+            drop(release);
+            let result = timeout(6500, remote.receiver.recv()).await;
+            clipboard_listener::unsubscribe(Client::CLIENT_CLIPBOARD_NAME);
+            assert!(matches!(result, Ok(Some(Data::InitialClipboard(_, None)))));
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn managed_round_blocks_wire_updates_and_stale_clipboard_and_privacy() {
+        use back_notification::{PrivacyModeState, Union as Notification};
+        use hbb_common::config::PeerDisplayOption;
+        use option_message::BoolOption;
+
+        fn privacy_result(state: PrivacyModeState) -> Vec<u8> {
+            let mut misc = Misc::new();
+            misc.set_back_notification(BackNotification {
+                impl_key: "acknowledged-implementation".to_owned(),
+                union: Some(Notification::PrivacyModeState(state.into())),
+                ..Default::default()
+            });
+            let mut message = Message::new();
+            message.set_misc(misc);
+            message.write_to_bytes().unwrap()
+        }
+
+        let mut snapshot: base::managed_policy::Snapshot = serde_json::from_value(
+            serde_json::json!({
+                "schema_version": 1,
+                "authority": "https://policy.example",
+                "device_guid": "test-device",
+                "enrollment_id": "test-enrollment",
+                "revision": "1",
+                "disposition": "active",
+                "catalog_sha256": "test-catalog",
+                "defaults": {},
+                "enforced": {
+                    "view-only": {"value": true, "scope": {"kind": "global", "id": "all"}},
+                    "disable-audio": {"value": true, "scope": {"kind": "global", "id": "all"}},
+                    "lock-after-session-end": {"value": true, "scope": {"kind": "global", "id": "all"}},
+                    "sync-init-clipboard": {"value": false, "scope": {"kind": "global", "id": "all"}},
+                    "privacy-mode": {"value": false, "scope": {"kind": "global", "id": "all"}},
+                    "terminal-persistent": {"value": false, "scope": {"kind": "global", "id": "all"}}
+                }
+            }),
+        ).unwrap();
+        let rules = super::super::DisplayRules::from_snapshot(Some(snapshot.clone()));
+        snapshot.enforced.remove("view-only");
+        snapshot.enforced.remove("privacy-mode");
+        let partial_release = super::super::DisplayRules::from_snapshot(Some(snapshot));
+        let released = super::super::DisplayRules::default();
+        let id = TestPeer(format!(
+            "policy-round-test-{}",
+            hbb_common::uuid::Uuid::new_v4()
+        ));
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        {
+            let mut lc = remote.handler.lc.write().unwrap();
+            lc.id.clone_from(&id.0);
+            lc.config.view_only.v = false;
+            lc.config.show_my_cursor.v = true;
+            lc.config.disable_audio.v = false;
+            lc.config.disable_clipboard.v = false;
+            lc.config.privacy_mode.v = true;
+            lc.config.sync_init_clipboard.v = true;
+            lc.config.lock_after_session_end.v = false;
+            lc.config.terminal_persistent.v = true;
+            lc.version = hbb_common::get_version_number("1.2.4");
+            lc.config.options.insert(
+                "privacy-mode-impl-key".into(),
+                "saved-implementation".into(),
+            );
+            lc.config
+                .options
+                .insert("os-password".into(), "synthetic-os-password".into());
+            lc.config.options.insert("auto-login".into(), "Y".into());
+            lc.config.store(&id.0);
+            lc.capture_peer_display_with_rules(&rules);
+            let login = lc.create_login_msg(String::new(), String::new(), Vec::new());
+            let options = &login.login_request().option;
+            assert_eq!(options.disable_keyboard.enum_value(), Ok(BoolOption::Yes));
+            assert_eq!(options.disable_clipboard.enum_value(), Ok(BoolOption::Yes));
+            assert_eq!(options.disable_audio.enum_value(), Ok(BoolOption::Yes));
+            assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+            assert_eq!(
+                options.lock_after_session_end.enum_value(),
+                Ok(BoolOption::NotSet)
+            );
+            assert!(lc.should_auto_login().is_empty());
+            assert!(lc
+                .toggle_option_with_rules("view-only".to_owned(), &released)
+                .is_none());
+            assert_eq!(
+                PeerConfig::explicit_display_option(&id.0, PeerDisplayOption::ViewOnly)
+                    .unwrap()
+                    .as_deref(),
+                Some("N")
+            );
+        }
+
+        remote.is_connected = true;
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
+        let mut key = Message::new();
+        key.set_key_event(KeyEvent::new());
+        remote
+            .handle_msg_from_ui(Data::Message(key.clone()), &mut peer)
+            .await;
+        remote.handle_msg_from_ui(clipboard(), &mut peer).await;
+        assert!(!arrives(&mut far).await);
+        let mut cursor = Message::new();
+        cursor.set_mouse_event(MouseEvent::new());
+        remote
+            .handle_msg_from_ui(Data::Message(cursor), &mut peer)
+            .await;
+        assert!(arrives(&mut far).await);
+
+        assert!(!remote.handler.get_toggle_option("privacy-mode".into()));
+        remote
+            .handle_msg_from_peer(&privacy_result(PrivacyModeState::PrvOnSucceeded), &mut peer)
+            .await;
+        remote
+            .handle_msg_from_peer(&privacy_result(PrivacyModeState::PrvOffFailed), &mut peer)
+            .await;
+        assert!(remote.handler.get_toggle_option("privacy-mode".into()));
+        assert_eq!(
+            remote.handler.get_option("privacy-mode-impl-key".into()),
+            "acknowledged-implementation"
+        );
+        let saved = PeerConfig::load(&id.0);
+        assert!(saved.privacy_mode.v);
+        assert_eq!(
+            saved.options["privacy-mode-impl-key"],
+            "saved-implementation"
+        );
+
+        let delayed_input = remote.handler.with_os_input_sender(Some(remote.sender.clone()));
+        let next_round = remote
+            .handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .new_round();
+        let (replacement_sender, mut replacement_receiver) = mpsc::unbounded_channel();
+        *remote.handler.sender.write().unwrap() = Some(replacement_sender);
+        delayed_input.send(Data::Message(key));
+        let queued_input = remote.receiver.try_recv().unwrap();
+        assert!(replacement_receiver.try_recv().is_err());
+        remote.handle_msg_from_ui(queued_input, &mut peer).await;
+        {
+            let mut lc = remote.handler.lc.write().unwrap();
+            lc.capture_peer_display_with_rules(&partial_release);
+            assert!(!lc.is_view_only());
+            let login = lc.create_login_msg(String::new(), String::new(), Vec::new());
+            assert_eq!(
+                login
+                    .login_request()
+                    .option
+                    .lock_after_session_end
+                    .enum_value(),
+                Ok(BoolOption::Yes)
+            );
+            assert!(lc.should_auto_login().is_empty());
+        }
+        remote.initial_clipboard_pending = true;
+        let Data::Message(queued) = clipboard() else {
+            unreachable!()
+        };
+        remote
+            .handle_msg_from_ui(
+                Data::InitialClipboard(
+                    clipboard_listener::current_generation(),
+                    Some(queued.clone()),
+                ),
+                &mut peer,
+            )
+            .await;
+        remote
+            .handle_msg_from_peer(
+                &privacy_result(PrivacyModeState::PrvOffSucceeded),
+                &mut peer,
+            )
+            .await;
+        assert!(!arrives(&mut far).await);
+        assert!(PeerConfig::load(&id.0).privacy_mode.v);
+
+        remote.round = next_round;
+        remote
+            .handle_msg_from_ui(
+                Data::InitialClipboard(clipboard_listener::current_generation(), Some(queued)),
+                &mut peer,
+            )
+            .await;
+        assert!(!arrives(&mut far).await);
+        remote.handle_msg_from_ui(clipboard(), &mut peer).await;
+        assert!(arrives(&mut far).await);
+        *remote.handler.server_clipboard_enabled.write().unwrap() = false;
+        remote.handle_msg_from_ui(clipboard(), &mut peer).await;
+        assert!(!arrives(&mut far).await);
+
+        let mut lc = remote.handler.lc.write().unwrap();
+        lc.conn_type = ConnType::TERMINAL;
+        lc.capture_peer_display_with_rules(&rules);
+        let login = lc.create_login_msg(String::new(), String::new(), Vec::new());
+        assert!(login.login_request().option.is_none());
+        assert!(lc
+            .toggle_option_with_rules(keys::OPTION_TERMINAL_PERSISTENT.to_owned(), &released)
+            .is_none());
     }
 
     #[tokio::test]
@@ -3406,6 +3887,35 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn managed_auto_record_veto_preserves_manual_start_before_first_video() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        {
+            let mut lc = remote.handler.lc.write().unwrap();
+            lc.auto_record_outgoing = Some(false);
+            lc.record_permission = true;
+        }
+        remote.new_video_thread(0);
+        assert!(!remote.handler.is_recording());
+        assert!(
+            remote.receiver.try_recv().is_err(),
+            "automatic status was sent"
+        );
+        remote.video_threads.clear();
+
+        remote
+            .handle_msg_from_ui(Data::RecordScreen(true), &mut peer)
+            .await;
+        remote.new_video_thread(0);
+        assert!(remote.handler.is_recording());
+        let queued = remote.receiver.try_recv().unwrap();
+        remote.handle_msg_from_ui(queued, &mut peer).await;
+        let sent = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let message = Message::parse_from_bytes(&sent).unwrap();
+        assert!(message.misc().client_record_status());
     }
 }
 

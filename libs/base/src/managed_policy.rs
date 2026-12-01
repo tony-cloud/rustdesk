@@ -23,6 +23,8 @@ const CATALOG_50: &[u8] = include_bytes!("../policy/catalog-v1-50.json");
 const CATALOG_50_SHA256: &str = "e33204b23a8184b5f572b1a1b95cddc12ac5e67613dd90340afd9122bb3a3d59";
 const CATALOG_54: &[u8] = include_bytes!("../policy/catalog-v1-54.json");
 const CATALOG_54_SHA256: &str = "038a88189f4293b1cb58f1e8df470044a1ea7d95552062dd50a8760df28dbaef";
+const CATALOG_59: &[u8] = include_bytes!("../policy/catalog-v1-59.json");
+const CATALOG_59_SHA256: &str = "ea70e1e952d4740f2342a49417650b8d2f833996643fbd1ba50e0634c0707b9f";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -126,6 +128,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_38: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_50: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_54: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_59: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
@@ -133,6 +136,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
         CATALOG_38_SHA256 => parse_catalog(CATALOG_38, &PARSED_38),
         CATALOG_50_SHA256 => parse_catalog(CATALOG_50, &PARSED_50),
         CATALOG_54_SHA256 => parse_catalog(CATALOG_54, &PARSED_54),
+        CATALOG_59_SHA256 => parse_catalog(CATALOG_59, &PARSED_59),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -451,6 +455,18 @@ mod tests {
         );
         assert_eq!(claim["effective_sources"]["trackpad-speed"], "enforced");
         assert_eq!(claim["effective_sources"]["enable-hwcodec"], "enforced");
+        assert_eq!(
+            claim["effective_sources"]["one-way-clipboard-redirection"],
+            "permission_ceiling",
+        );
+        assert_eq!(
+            claim["effective_sources"]["lock-after-session-end"],
+            "session_dependent",
+        );
+        assert_eq!(
+            claim["effective_sources"]["sync-ab-with-recent-sessions"],
+            "enforced",
+        );
         assert!(verify_bytes(&proof, field("device_public_key"), SNAPSHOT_CONTEXT).is_err());
     }
 
@@ -462,6 +478,7 @@ mod tests {
         assert_eq!(digest(CATALOG_38), CATALOG_38_SHA256);
         assert_eq!(digest(CATALOG_50), CATALOG_50_SHA256);
         assert_eq!(digest(CATALOG_54), CATALOG_54_SHA256);
+        assert_eq!(digest(CATALOG_59), CATALOG_59_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
@@ -470,6 +487,7 @@ mod tests {
             ("predecessor_38_snapshot", CATALOG_38_SHA256),
             ("predecessor_50_snapshot", CATALOG_50_SHA256),
             ("predecessor_54_snapshot", CATALOG_54_SHA256),
+            ("predecessor_59_snapshot", CATALOG_59_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -525,8 +543,13 @@ mod tests {
         payload["defaults"] = serde_json::json!({});
         payload["enforced"] = serde_json::json!({});
         payload.as_object_mut().unwrap().remove("unsupported");
-        let tombstone = sign_snapshot(&payload);
+        let tombstone = if digest == CATALOG_59_SHA256 {
+            serde_json::from_value(fixture["predecessor_59_revocation"].clone()).unwrap()
+        } else {
+            sign_snapshot(&payload)
+        };
         let revoked = from_sync(&tombstone).unwrap();
+        assert_eq!(revoked.revision, "9007199254740994");
         assert!(tombstone
             .accept_after(&revoked, &predecessor, &previous)
             .is_ok());
@@ -536,6 +559,70 @@ mod tests {
             .is_err());
         payload["catalog_sha256"] = "a".repeat(64).into();
         assert!(offline(&sign_snapshot(&payload)).is_err());
+    }
+
+    #[test]
+    fn signed_session_restrictions_require_enforced_booleans_with_the_restrictive_value() {
+        let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let snapshot: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let verify = |signed: &Signed| {
+            signed.verify_snapshot(
+                field("policy_public_key"),
+                field("authority"),
+                field("device_guid"),
+                field("enrollment_id"),
+                "linux",
+            )
+        };
+        let valid = verify(&snapshot).unwrap();
+        let original: Value =
+            serde_json::from_slice(&STANDARD.decode(&snapshot.payload).unwrap()).unwrap();
+        let seed = sign::Seed(std::array::from_fn(|index| index as u8));
+        let (_, secret) = sign::keypair_from_seed(&seed);
+        for (key, allowed) in [
+            ("allow-auto-record-incoming", false),
+            ("allow-auto-record-outgoing", false),
+            ("disable-audio", true),
+            ("disable-clipboard", true),
+            ("enable-file-copy-paste", false),
+            ("lock-after-session-end", true),
+            ("one-way-clipboard-redirection", true),
+            ("one-way-file-transfer", true),
+            ("privacy-mode", false),
+            ("sync-ab-with-recent-sessions", false),
+            ("sync-init-clipboard", false),
+            ("terminal-persistent", false),
+            ("view-only", true),
+        ] {
+            assert_eq!(valid.enforced[key].value, allowed);
+            for (mode, value) in [
+                ("defaults", Value::from(allowed)),
+                ("enforced", Value::from(!allowed)),
+                ("enforced", Value::from(allowed.to_string())),
+            ] {
+                let mut payload = original.clone();
+                let mut setting = payload["enforced"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key)
+                    .unwrap();
+                setting["value"] = value;
+                payload[mode][key] = setting;
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let signature = sign::sign_detached(&[SNAPSHOT_CONTEXT, &bytes].concat(), &secret);
+                let invalid = Signed {
+                    payload: STANDARD.encode(bytes),
+                    signature: STANDARD.encode(signature.to_bytes()),
+                };
+                assert!(
+                    verify(&invalid).is_err(),
+                    "{} accepted invalid {} rule",
+                    key,
+                    mode,
+                );
+            }
+        }
     }
 
     #[test]

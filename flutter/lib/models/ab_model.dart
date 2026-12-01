@@ -19,6 +19,9 @@ bool shouldSyncAb() {
   return bind.mainGetLocalOption(key: syncAbOption) == 'Y';
 }
 
+bool automaticAbSyncDenied() =>
+    isDesktop && bind.mainGetCommonSync(key: 'managed-recent-ab-sync-denied') == 'true';
+
 final sortAbTagsOption = 'sync-ab-tags';
 bool shouldSortTags() {
   return bind.mainGetLocalOption(key: sortAbTagsOption) == 'Y';
@@ -502,19 +505,24 @@ class AbModel {
         return http.isCurrentWebAccount() && res;
       });
 
-  Future<bool> changePersonalHashPassword(String id, String hash) =>
+  Future<bool> changePersonalHashPassword(String id, String hash,
+          {bool automatic = false}) =>
       http.runWebAccountOperation(() async {
-        if (!http.isCurrentWebAccount()) return false;
+        if (!http.isCurrentWebAccount() ||
+            (automatic && automaticAbSyncDenied())) return false;
         var ret = false;
         final personalAb = addressbooks[_personalAddressBookName];
         if (personalAb != null) {
-          ret = await personalAb.changePersonalHashPassword(id, hash);
+          ret = await personalAb.changePersonalHashPassword(id, hash,
+              automatic: automatic);
+          if (automatic && !ret && automaticAbSyncDenied()) return false;
           if (!http.isCurrentWebAccount()) return false;
           await personalAb.pullAb(quiet: true);
         } else {
           final legacyAb = addressbooks[_legacyAddressBookName];
           if (legacyAb != null) {
-            ret = await legacyAb.changePersonalHashPassword(id, hash);
+            ret = await legacyAb.changePersonalHashPassword(id, hash,
+                automatic: automatic);
           }
         }
         if (!http.isCurrentWebAccount()) return false;
@@ -655,6 +663,7 @@ class AbModel {
 
     Future<List<Peer>> getRecentPeers() async {
       try {
+        if (!shouldSyncAb()) return [];
         List<String> filteredPeerIDs;
         if (_syncAllFromRecent) {
           _syncAllFromRecent = false;
@@ -663,6 +672,10 @@ class AbModel {
           final new_stored_str =
               await bind.mainGetNewStoredPeers(hint: revision);
           if (!http.isCurrentWebAccount()) return [];
+          if (!shouldSyncAb()) {
+            _syncAllFromRecent = true;
+            return [];
+          }
           if (new_stored_str.isEmpty) return [];
           filteredPeerIDs = (jsonDecode(new_stored_str) as List<dynamic>)
               .map((e) => e.toString())
@@ -671,6 +684,10 @@ class AbModel {
         }
         final loadStr = await bind.mainLoadRecentPeersForAb(
             filter: jsonEncode(filteredPeerIDs), hint: revision);
+        if (!shouldSyncAb()) {
+          _syncAllFromRecent = true;
+          return [];
+        }
         if (!http.isCurrentWebAccount() || loadStr.isEmpty) {
           return [];
         }
@@ -699,13 +716,14 @@ class AbModel {
               !webTarget.initialized ||
               !webTarget.canWrite())) return;
       final recents = await getRecentPeers();
-      if (!http.isCurrentWebAccount() || recents.isEmpty) return;
+      if (!http.isCurrentWebAccount() || !shouldSyncAb() || recents.isEmpty) return;
       if (webTarget != null &&
           (!identical(webTarget, current) || !shouldSyncAb())) return;
       debugPrint("sync from recent, len: ${recents.length}");
       final ab = webTarget ?? current;
       if (ab.canWrite() && ab.initialized) {
         await ab.syncFromRecent(recents);
+        if (!shouldSyncAb()) _syncAllFromRecent = true;
       }
     } catch (e) {
       debugPrint(isWeb
@@ -1093,7 +1111,8 @@ abstract class BaseAb {
 
   Future<bool> changeNote({required String id, required String note});
 
-  Future<bool> changePersonalHashPassword(String id, String hash);
+  Future<bool> changePersonalHashPassword(String id, String hash,
+      {bool automatic = false});
 
   Future<bool> changeSharedPassword(String id, String password);
 
@@ -1210,21 +1229,32 @@ class LegacyAb extends BaseAb {
   }
 
   Future<bool> pushAb(
-      {bool toastIfFail = true, bool toastIfSucc = true}) async {
+      {bool toastIfFail = true,
+      bool toastIfSucc = true,
+      bool Function()? prepareAutomaticMutation}) async {
     debugPrint("pushAb: toastIfFail:$toastIfFail, toastIfSucc:$toastIfSucc");
     if (!http.isCurrentWebAccount() || !gFFI.userModel.isLogin) return false;
-    pushError.value = '';
+    if (prepareAutomaticMutation == null) pushError.value = '';
     bool ret = false;
     try {
       //https: //stackoverflow.com/questions/68249333/flutter-getx-updating-item-in-children-list-is-not-reactive
-      peers.refresh();
+      if (prepareAutomaticMutation == null) peers.refresh();
       final api = "${await bind.mainGetApiServer()}/api/ab";
       if (!http.isCurrentWebAccount()) return false;
       var authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
-      final body = jsonEncode({"data": jsonEncode(_serialize())});
-      http.Response resp =
-          await http.post(Uri.parse(api), headers: authHeaders, body: body);
+      String body() => jsonEncode({"data": jsonEncode(_serialize())});
+      final resp = await http.post(Uri.parse(api),
+          headers: authHeaders,
+          body: prepareAutomaticMutation == null ? body() : null,
+          buildBodyBeforeDispatch: prepareAutomaticMutation == null ? null : () {
+            if (!http.isCurrentWebAccount() || !prepareAutomaticMutation()) {
+              return null;
+            }
+            pushError.value = '';
+            peers.refresh();
+            return body();
+          });
       if (!http.isCurrentWebAccount()) return false;
       if (resp.statusCode == 200 &&
           (resp.body.isEmpty || resp.body.toLowerCase() == 'null')) {
@@ -1240,6 +1270,8 @@ class LegacyAb extends BaseAb {
           throw 'HTTP ${resp.statusCode}';
         }
       }
+    } on http.HttpDispatchCancelled {
+      return false;
     } catch (e) {
       if (!http.isCurrentWebAccount()) return false;
       pushError.value =
@@ -1340,26 +1372,28 @@ class LegacyAb extends BaseAb {
     }
 
     bool needSync = false;
-    for (var i = 0; i < recents.length; i++) {
-      var r = recents[i];
-      var index = peers.indexWhere((e) => e.id == r.id);
-      if (index < 0) {
-        if (!isFull()) {
-          peers.add(r);
-          needSync = true;
+    await pushAb(
+      toastIfSucc: false,
+      toastIfFail: false,
+      prepareAutomaticMutation: () {
+        if (!shouldSyncAb() || automaticAbSyncDenied()) return false;
+        for (final r in recents) {
+          final index = peers.indexWhere((e) => e.id == r.id);
+          if (index < 0) {
+            if (!isFull()) {
+              peers.add(r);
+              needSync = true;
+            }
+          } else {
+            final old = Peer.copy(peers[index]);
+            _merge(r, peers[index]);
+            needSync = needSync || !peerSyncEqual(peers[index], old);
+          }
         }
-      } else {
-        Peer old = Peer.copy(peers[index]);
-        _merge(r, peers[index]);
-        if (!peerSyncEqual(peers[index], old)) {
-          needSync = true;
-        }
-      }
-    }
-    if (needSync) {
-      await pushAb(toastIfSucc: false, toastIfFail: false);
-      gFFI.abModel._refreshTab();
-    }
+        return needSync;
+      },
+    );
+    if (needSync) gFFI.abModel._refreshTab();
     // Pull cannot be used for sync to avoid cyclic sync.
   }
 
@@ -1372,16 +1406,23 @@ class LegacyAb extends BaseAb {
   }
 
   @override
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
-    bool changed = false;
-    final it = peers.where((element) => element.id == id);
-    if (it.isNotEmpty) {
-      if (it.first.hash != hash) {
-        it.first.hash = hash;
-        changed = true;
-      }
+  Future<bool> changePersonalHashPassword(String id, String hash,
+      {bool automatic = false}) async {
+    bool update() {
+      final peer = peers.firstWhereOrNull((element) => element.id == id);
+      if (peer == null || peer.hash == hash) return false;
+      peer.hash = hash;
+      return true;
     }
-    if (changed) {
+
+    if (automatic) {
+      return await pushAb(
+        toastIfSucc: false,
+        toastIfFail: false,
+        prepareAutomaticMutation: () => !automaticAbSyncDenied() && update(),
+      );
+    }
+    if (update()) {
       return await pushAb(toastIfSucc: false, toastIfFail: false);
     }
     return true;
@@ -1827,7 +1868,7 @@ class Ab extends BaseAb {
     }
   }
 
-  Future<bool> _setPassword(Object bodyContent) async {
+  Future<bool> _setPassword(Object bodyContent, {bool automatic = false}) async {
     try {
       final webGuid = isWeb ? profile.guid : null;
       final api =
@@ -1835,8 +1876,13 @@ class Ab extends BaseAb {
       if (!http.isCurrentWebAccount()) return false;
       var headers = getHttpHeaders();
       headers['Content-Type'] = "application/json";
-      final body = jsonEncode(bodyContent);
-      final resp = await http.put(Uri.parse(api), headers: headers, body: body);
+      final resp = await http.put(Uri.parse(api),
+          headers: headers,
+          body: automatic ? null : jsonEncode(bodyContent),
+          buildBodyBeforeDispatch: automatic ? () {
+            if (!http.isCurrentWebAccount() || automaticAbSyncDenied()) return null;
+            return jsonEncode(bodyContent);
+          } : null);
       if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
@@ -1844,6 +1890,8 @@ class Ab extends BaseAb {
         return false;
       }
       return true;
+    } on http.HttpDispatchCancelled {
+      return false;
     } catch (err) {
       debugPrint('changeSharedPassword err: ${err.toString()}');
       return false;
@@ -1851,10 +1899,11 @@ class Ab extends BaseAb {
   }
 
   @override
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
+  Future<bool> changePersonalHashPassword(String id, String hash,
+      {bool automatic = false}) async {
     if (!personal) return false;
     if (!peers.any((e) => e.id == id)) return true;
-    return await _setPassword({"id": id, "hash": hash});
+    return await _setPassword({"id": id, "hash": hash}, automatic: automatic);
   }
 
   @override
@@ -1875,37 +1924,44 @@ class Ab extends BaseAb {
     headers['Content-Type'] = "application/json";
 
     Future<bool> trySyncOnePeer(Peer p, Peer r) async {
-      var map = Map<String, String>.fromEntries([]);
-      if (p.sameServer != true &&
-          r.username.isNotEmpty &&
-          p.username != r.username) {
-        p.username = r.username;
-        map['username'] = r.username;
+      String? prepareBody() {
+        if (!http.isCurrentWebAccount() || !shouldSyncAb() ||
+            automaticAbSyncDenied()) return null;
+        final map = <String, String>{};
+        if (p.sameServer != true &&
+            r.username.isNotEmpty &&
+            p.username != r.username) {
+          p.username = r.username;
+          map['username'] = r.username;
+        }
+        if (p.sameServer != true &&
+            r.hostname.isNotEmpty &&
+            p.hostname != r.hostname) {
+          p.hostname = r.hostname;
+          map['hostname'] = r.hostname;
+        }
+        if (p.sameServer != true &&
+            r.platform.isNotEmpty &&
+            p.platform != r.platform) {
+          p.platform = r.platform;
+          map['platform'] = r.platform;
+        }
+        if (personal && r.hash.isNotEmpty && p.hash != r.hash) {
+          p.hash = r.hash;
+          map['hash'] = r.hash;
+          saveCache = true;
+        }
+        if (map.isEmpty) return null;
+        map['id'] = p.id;
+        return jsonEncode(map);
       }
-      if (p.sameServer != true &&
-          r.hostname.isNotEmpty &&
-          p.hostname != r.hostname) {
-        p.hostname = r.hostname;
-        map['hostname'] = r.hostname;
-      }
-      if (p.sameServer != true &&
-          r.platform.isNotEmpty &&
-          p.platform != r.platform) {
-        p.platform = r.platform;
-        map['platform'] = r.platform;
-      }
-      if (personal && r.hash.isNotEmpty && p.hash != r.hash) {
-        p.hash = r.hash;
-        map['hash'] = r.hash;
-        saveCache = true;
-      }
-      if (map.isEmpty) {
-        // no need to sync
+      final http.Response resp;
+      try {
+        resp = await http.put(Uri.parse(api), headers: headers,
+            buildBodyBeforeDispatch: prepareBody);
+      } on http.HttpDispatchCancelled {
         return false;
       }
-      map['id'] = p.id;
-      final body = jsonEncode(map);
-      final resp = await http.put(Uri.parse(api), headers: headers, body: body);
       if (!http.isCurrentWebAccount()) return false;
       final errMsg = _jsonDecodeActionResp(resp);
       if (errMsg.isNotEmpty) {
@@ -1923,6 +1979,7 @@ class Ab extends BaseAb {
         if (r != null) {
           await trySyncOnePeer(p, r);
           if (!http.isCurrentWebAccount()) return;
+          if (!shouldSyncAb() || automaticAbSyncDenied()) break;
         }
       }
       // Pull cannot be used for sync to avoid cyclic sync.
@@ -2122,7 +2179,8 @@ class DummyAb extends BaseAb {
   }
 
   @override
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
+  Future<bool> changePersonalHashPassword(String id, String hash,
+      {bool automatic = false}) async {
     return false;
   }
 

@@ -1,4 +1,6 @@
-use super::{GenericService, VideoFrameController, VideoSource};
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use super::close_vetoed_recorder;
+use super::{write_incoming_recording_frame, GenericService, VideoFrameController, VideoSource};
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -230,7 +232,13 @@ impl<'a> StaticRefresh<'a> {
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
             self.sp.snapshot(|sps| {
-                if sps.has_subscribes() {
+                let had_subscribers = sps.has_subscribes();
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                {
+                    drop(sps);
+                    close_vetoed_recorder(self.sp, self.recorder);
+                }
+                if had_subscribers {
                     bail!("SWITCH");
                 }
                 Ok(())
@@ -278,11 +286,7 @@ impl<'a> StaticRefresh<'a> {
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
-            self.recorder
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|r| r.write_message(&msg, self.width, self.height));
+            write_incoming_recording_frame(self.sp, self.recorder, &msg, self.width, self.height);
             let send_conn_ids = self.sp.send_video_frame(msg);
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
@@ -564,6 +568,154 @@ mod tests {
             attempt(&mut refresh, &calls, yuv, Duration::from_millis(100));
         }
         assert_eq!(calls.get(), 0);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn incoming_recording_veto_closes_shared_sink_and_survives_encoder_restart() {
+        use super::super::{get_recorder, handle_one_frame};
+        use scrap::record::{RecordState, RecorderContext};
+
+        const SIZE: usize = 64;
+        let root =
+            std::env::temp_dir().join(format!("rustdesk-recording-{}", uuid::Uuid::new_v4()));
+        let sp = GenericService::new("vetoed-display".into(), true);
+        let independent = GenericService::new("independent-display".into(), true);
+        let (allowed, mut allowed_frames) = mpsc::unbounded_channel();
+        let (denied, denied_frames) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(allowed)));
+        let sink = |display_idx| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let recorder = Recorder::new(RecorderContext {
+                server: true,
+                id: "test".into(),
+                dir: root.to_string_lossy().into_owned(),
+                display_idx,
+                camera: false,
+                tx: Some(tx),
+            })
+            .unwrap();
+            (Arc::new(Mutex::new(Some(recorder))), rx)
+        };
+        let config = EncoderCfg::VPX(VpxEncoderConfig {
+            width: SIZE as _,
+            height: SIZE as _,
+            quality: BR_BALANCED,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        });
+        let mut encoder = Encoder::new(config.clone(), false).unwrap();
+        let yuvfmt = encoder.yuvfmt();
+        let yuv = vec![128; yuvfmt.v + yuvfmt.stride[2] * SIZE / 2];
+        let normal = |sp, encoder: &mut Encoder, recorder: &Arc<Mutex<Option<Recorder>>>| {
+            handle_one_frame(
+                0,
+                sp,
+                EncodeInput::YUV(&yuv),
+                0,
+                encoder,
+                recorder.clone(),
+                &mut 0,
+                &mut true,
+                &mut false,
+                SIZE,
+                SIZE,
+            )
+        };
+
+        let (existing, upload) = sink(0);
+        normal(&sp, &mut encoder, &existing).unwrap();
+        let RecordState::NewFile(path) = upload.try_recv().unwrap() else {
+            panic!("missing segment")
+        };
+        assert!(std::path::Path::new(&path).is_file());
+        assert!(matches!(upload.try_recv(), Ok(RecordState::NewFrame)));
+        assert!(allowed_frames.try_recv().is_ok());
+
+        sp.on_subscribe(ConnInner::new(2, None, Some(denied)).with_incoming_recording_veto(true));
+        assert!(get_recorder(&sp, true, 0, false).lock().unwrap().is_none());
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::VP9,
+            &sp,
+            &existing,
+            0,
+            SIZE,
+            SIZE,
+        );
+        let repeat = |refresh: &mut StaticRefresh<'_>, encoder: &mut Encoder| {
+            refresh.on_encoded(true);
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            refresh.try_encode(
+                &yuv,
+                Duration::from_millis(33),
+                BR_BALANCED,
+                Instant::now(),
+                33,
+                encoder,
+                &mut VideoFrameController::new(0),
+            )
+        };
+        assert_eq!(
+            repeat(&mut refresh, &mut encoder).unwrap_err().to_string(),
+            "SWITCH"
+        );
+        assert!(matches!(
+            upload.try_recv(),
+            Ok(RecordState::WriteTail | RecordState::RemoveFile)
+        ));
+        assert_eq!(
+            upload.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Disconnected
+        );
+        assert!(get_recorder(&sp, true, 0, false).lock().unwrap().is_none());
+
+        let mut encoder = Encoder::new(config.clone(), false).unwrap();
+        let (normal_sink, normal_upload) = sink(0);
+        let frames = normal(&sp, &mut encoder, &normal_sink).unwrap();
+        assert_eq!(frames.send_conn_ids, HashSet::from([1, 2]));
+        assert_eq!(
+            normal_upload.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Disconnected
+        );
+        let (repeat_sink, repeat_upload) = sink(0);
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::VP9,
+            &sp,
+            &repeat_sink,
+            0,
+            SIZE,
+            SIZE,
+        );
+        let mut encoder = Encoder::new(config.clone(), false).unwrap();
+        repeat(&mut refresh, &mut encoder).unwrap();
+        assert_eq!(
+            repeat_upload.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Disconnected
+        );
+        assert_eq!(denied_frames.len(), 2);
+
+        let (other_sink, other_upload) = sink(1);
+        independent.on_subscribe(ConnInner::new(1, None, None));
+        let mut encoder = Encoder::new(config.clone(), false).unwrap();
+        normal(&independent, &mut encoder, &other_sink).unwrap();
+        assert!(matches!(
+            other_upload.try_recv(),
+            Ok(RecordState::NewFile(_))
+        ));
+        drop(other_sink);
+
+        sp.on_unsubscribe(2);
+        let (resumed_sink, resumed_upload) = sink(0);
+        let mut encoder = Encoder::new(config, false).unwrap();
+        normal(&sp, &mut encoder, &resumed_sink).unwrap();
+        assert!(matches!(
+            resumed_upload.try_recv(),
+            Ok(RecordState::NewFile(_))
+        ));
+        drop(resumed_sink);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_output_budget(

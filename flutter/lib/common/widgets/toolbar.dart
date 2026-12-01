@@ -728,12 +728,14 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           actionId: on ? kShortcutActionToggleBlockInput : null,
         ));
       }
-    } else if (!isWeb) {
+    } else if (!isWeb &&
+        (!ffiModel.viewOnly || BlockInputState.find(id).value)) {
       v.add(TTextMenu(
           child: Obx(() => Text(translate(
               '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
           onPressed: () {
             RxBool blockInput = BlockInputState.find(id);
+            if (ffiModel.viewOnly && !blockInput.value) return;
             bind.sessionToggleOption(
                 sessionId: sessionId,
                 value: '${blockInput.value ? 'un' : ''}block-input');
@@ -1162,17 +1164,20 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
             },
       child: Text(translate('Show quality monitor'))));
   // mute
-  if (isDefaultConn && perms['audio'] != false) {
+  if ((isDefaultConn || (isDesktop && ffi.connType == ConnType.viewCamera)) &&
+      perms['audio'] != false) {
     final option = 'disable-audio';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     v.add(TToggleMenu(
         value: value,
         actionId: kShortcutActionToggleMute,
-        onChanged: (value) {
-          if (value == null) return;
-          bind.sessionToggleOption(sessionId: sessionId, value: option);
-        },
+        onChanged: isPeerDisplayLocked(sessionId, option)
+            ? null
+            : (value) {
+                if (value == null) return;
+                bind.sessionToggleOption(sessionId: sessionId, value: option);
+              },
         child: Text(translate('Mute'))));
   }
   // file copy and paste
@@ -1188,8 +1193,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
       ffiModel.keyboard &&
       perms['file'] != false &&
       (isSupportIfPeer_1_2_3 || isSupportIfPeer_1_2_4)) {
-    final enabled = !ffiModel.viewOnly;
-    final value = bind.sessionGetToggleOptionSync(
+    final enabled = !ffiModel.viewOnly &&
+        !isPeerDisplayLocked(sessionId, kOptionEnableFileCopyPaste);
+    final value = !ffiModel.viewOnly && bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: kOptionEnableFileCopyPaste);
     v.add(TToggleMenu(
         value: value,
@@ -1205,8 +1211,8 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   }
   // disable clipboard
   if (isDefaultConn && ffiModel.keyboard && perms['clipboard'] != false) {
-    final enabled = !ffiModel.viewOnly;
     final option = 'disable-clipboard';
+    final enabled = !ffiModel.viewOnly && !isPeerDisplayLocked(sessionId, option);
     var value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     if (ffiModel.viewOnly) value = true;
@@ -1223,9 +1229,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   }
   // lock after session end
   if (isDefaultConn && ffiModel.keyboard && !ffiModel.isPeerAndroid) {
-    final enabled = !ffiModel.viewOnly;
     final option = 'lock-after-session-end';
-    final value =
+    final enabled = !ffiModel.viewOnly && !isPeerDisplayLocked(sessionId, option);
+    final value = !ffiModel.viewOnly &&
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     v.add(TToggleMenu(
         value: value,
@@ -1339,6 +1345,7 @@ List<TToggleMenu> toolbarPrivacyMode(
   }
 
   bool checkDisplayAllowedForPrivacyMode(String targetImplKey, bool turnOn) {
+    if (turnOn && isPeerDisplayLocked(sessionId, 'privacy-mode')) return false;
     if (!turnOn ||
         allowDisplaySwitchInPrivacyMode(pi, targetImplKey) ||
         (ffiModel.pi.currentDisplay == 0 &&
@@ -1352,8 +1359,9 @@ List<TToggleMenu> toolbarPrivacyMode(
 
   getDefaultMenu(Future<void> Function(SessionID sid, String opt) toggleFunc,
       String targetImplKey) {
-    final enabled = !ffiModel.viewOnly &&
-        (hasPrivacyModePermission || privacyModeState.isNotEmpty);
+    final enabled = privacyModeState.isNotEmpty ||
+        (!ffiModel.viewOnly && hasPrivacyModePermission &&
+            !isPeerDisplayLocked(sessionId, 'privacy-mode'));
     return TToggleMenu(
         value: privacyModeState.isNotEmpty,
         onChanged: enabled
@@ -1403,8 +1411,9 @@ List<TToggleMenu> toolbarPrivacyMode(
     return visibleImpls.map((e) {
       final implKey = (e as List<dynamic>)[0] as String;
       final implName = (e)[1] as String;
-      final enabled = !ffiModel.viewOnly &&
-          (hasPrivacyModePermission || privacyModeState.value == implKey);
+      final enabled = privacyModeState.value == implKey ||
+          (!ffiModel.viewOnly && hasPrivacyModePermission &&
+              !isPeerDisplayLocked(sessionId, 'privacy-mode'));
       return TToggleMenu(
           child: Text(translate(implName)),
           value: privacyModeState.value == implKey,

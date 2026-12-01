@@ -18,6 +18,7 @@ pub(crate) mod delivery;
 pub(crate) mod desktop;
 pub(crate) mod display;
 pub(crate) mod host;
+pub(crate) mod local_ui;
 mod store;
 
 #[derive(Serialize, Deserialize)]
@@ -144,6 +145,7 @@ fn unsupported_on_build(key: &str) -> bool {
         || display::unsupported(key)
         || desktop::unsupported(key)
         || host::unsupported(key)
+        || local_ui::unsupported(key)
         || (!cfg!(feature = "flutter") && is_address_book_key(key))
 }
 
@@ -245,6 +247,9 @@ pub(crate) fn active_snapshot() -> Option<Snapshot> {
 }
 
 pub(crate) fn local_value(key: &str) -> Option<String> {
+    if let Some(value) = local_ui::local_option(key) {
+        return Some(value);
+    }
     if backend::is_local_key(key) {
         return backend::local_value(key);
     }
@@ -265,6 +270,9 @@ fn resolve_local(
 }
 
 pub(crate) fn write_local(key: &str, value: &str) -> bool {
+    if local_ui::locked(key) {
+        return true;
+    }
     if desktop::write_local(key, value) {
         return true;
     }
@@ -287,6 +295,7 @@ pub(crate) fn write_local(key: &str, value: &str) -> bool {
 
 pub(crate) fn locked(key: &str) -> bool {
     host_denied(key) || ui_snapshot(key).is_some_and(|s| s.enforced.contains_key(key))
+        || local_ui::locked(key)
         || backend::local_locked(key)
         || display::locked(key)
         || desktop::locked(key)
@@ -371,6 +380,8 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             EffectiveSource::Unsupported
         } else if HOST.iter().any(|&(host, _, _)| key == host) {
             EffectiveSource::PermissionCeiling
+        } else if let Some((_, source)) = host::direction_report(s, key) {
+            source
         } else if backend::is_key(key) {
             let Some(source) = backend::delivery_source(s, key) else {
                 continue;
@@ -381,7 +392,9 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                 continue;
             };
             source
-        } else if let Some((source, _)) = display::report(s, key) {
+        } else if let Some((source, _)) =
+            display::report(s, key).or_else(|| local_ui::report(s, key))
+        {
             source
         } else if desktop::is_key(key) {
             let Some(source) = desktop::delivery_source(s, key, std::env::consts::OS) else {
@@ -527,6 +540,11 @@ fn status_with_host_profile(from_ui: bool) -> Value {
                 }
                 continue;
             }
+            if let Some((effective, source)) = host::direction_report(&s, key) {
+                settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                    "effect":base::managed_policy::effect(key),"effective":effective,"source":source}));
+                continue;
+            }
             if backend::is_key(key) {
                 let profile = if backend::is_local_key(key) || backend::controller_config2_key(key) {
                     (!crate::platform::is_root()).then(|| backend::profile_option(key))
@@ -548,7 +566,7 @@ fn status_with_host_profile(from_ui: bool) -> Value {
             let display_report = if key == display::MONITOR_TOOLBAR {
                 display::monitor_toolbar(&s).map(|(source, value)| (source, Some(value.into())))
             } else {
-                display::report(&s, key)
+                display::report(&s, key).or_else(|| local_ui::report(&s, key))
             };
             if let Some((source, effective)) = display_report {
                 settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,

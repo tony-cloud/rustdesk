@@ -158,6 +158,22 @@ impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl ServiceTmpl<ConnInner> {
+    pub(super) fn incoming_recording_vetoed(&self, include_pending: bool) -> bool {
+        let service = self.0.read().unwrap();
+        service
+            .subscribes
+            .values()
+            .any(ConnInner::vetoes_incoming_recording)
+            || (include_pending
+                && service
+                    .new_subscribes
+                    .values()
+                    .any(ConnInner::vetoes_incoming_recording))
+    }
+}
+
 impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     pub fn new(name: String, need_snapshot: bool) -> Self {
         Self(Arc::new(RwLock::new(ServiceInner::<T> {

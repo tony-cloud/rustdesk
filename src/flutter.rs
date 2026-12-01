@@ -747,6 +747,36 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event::<&str>("update_privacy_mode", &[], &[]);
     }
 
+    fn update_privacy_mode_with_impl(&self, implementation: &str) {
+        self.push_event("update_privacy_mode", &[("impl_key", implementation)], &[]);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn refresh_managed_controller_ui(&self, view_only: bool) {
+        if view_only {
+            let session_ids: Vec<_> = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            for session_id in session_ids {
+                crate::keyboard::shortcuts::enter_view_only(&session_id);
+            }
+        }
+        self.push_event(
+            "sync_peer_option",
+            &[
+                ("k", json!("view-only")),
+                ("v", json!(view_only)),
+                ("managed_round", json!(true)),
+            ],
+            &[],
+        );
+        self.update_privacy_mode_with_impl("");
+    }
+
     fn set_permission(&self, name: &str, value: bool) {
         self.push_event("permission", &[(name, &value.to_string())], &[]);
     }
@@ -2138,7 +2168,7 @@ pub fn try_sync_peer_option(
     if key == "view-only" {
         event = vec![
             ("k", json!(key.to_string())),
-            ("v", json!(session.lc.read().unwrap().view_only.v)),
+            ("v", json!(session.lc.read().unwrap().is_view_only())),
         ];
     }
     if ["keyboard_mode", "input_source"].contains(&key) {

@@ -245,6 +245,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    incoming_recording_veto: bool,
 }
 
 struct InputMouse {
@@ -399,6 +401,10 @@ pub struct Connection {
     )>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     managed_denials: crate::managed_policy::Denials,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    one_way_clipboard: bool,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    one_way_file_transfer: bool,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -483,7 +489,24 @@ pub struct Connection {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            incoming_recording_veto: false,
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn with_incoming_recording_veto(mut self, veto: bool) -> Self {
+        self.incoming_recording_veto = veto;
+        self
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn vetoes_incoming_recording(&self) -> bool {
+        self.incoming_recording_veto
     }
 }
 
@@ -554,11 +577,11 @@ impl Connection {
         #[cfg(target_os = "android")]
         let control_permissions = None;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        let (control_permissions, managed_denials) = {
-            let denials = crate::managed_policy::Denials::current();
+        let (control_permissions, managed_denials, host_restrictions) = {
+            let (denials, restrictions) = crate::managed_policy::host::SessionRestrictions::admit();
             let mut capped = control_permissions;
             denials.cap(&mut capped);
-            (capped, denials)
+            (capped, denials, restrictions)
         };
         let _raii_id = raii::ConnectionID::new(id);
         let _raii_control_permissions_id =
@@ -585,12 +608,11 @@ impl Connection {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
+        let inner = ConnInner::new(id, Some(tx), Some(tx_video));
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let inner = inner.with_incoming_recording_veto(host_restrictions.incoming_recording_veto);
         let mut conn = Self {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner,
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -626,6 +648,10 @@ impl Connection {
             privacy_preparation: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             managed_denials,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            one_way_clipboard: host_restrictions.one_way_clipboard,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            one_way_file_transfer: host_restrictions.one_way_file_transfer,
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
@@ -980,7 +1006,9 @@ impl Connection {
                         }
                         #[cfg(target_os = "windows")]
                         ipc::Data::ClipboardFile(clip) => {
-                            if conn.managed_denials.blocks_file_clipboard() {
+                            if conn.managed_denials.blocks_file_clipboard()
+                                || (conn.one_way_file_transfer() && file_clipboard_export(&clip))
+                            {
                                 continue;
                             }
                             if !conn.is_remote() {
@@ -2488,11 +2516,23 @@ impl Connection {
         self.clipboard && !self.disable_clipboard
     }
 
+    fn one_way_clipboard(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return self.one_way_clipboard;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return crate::get_builtin_option(keys::OPTION_ONE_WAY_CLIPBOARD_REDIRECTION) == "Y";
+    }
+
+    fn one_way_file_transfer(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return self.one_way_file_transfer;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        return crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y";
+    }
+
     #[inline]
     fn can_sub_clipboard_service(&self) -> bool {
-        self.clipboard_enabled()
-            && self.peer_keyboard_enabled()
-            && crate::get_builtin_option(keys::OPTION_ONE_WAY_CLIPBOARD_REDIRECTION) != "Y"
+        self.clipboard_enabled() && self.peer_keyboard_enabled() && !self.one_way_clipboard()
     }
 
     fn audio_enabled(&self) -> bool {
@@ -2506,9 +2546,7 @@ impl Connection {
 
     #[cfg(feature = "unix-file-copy-paste")]
     fn can_sub_file_clipboard_service(&self) -> bool {
-        self.clipboard_enabled()
-            && self.file_transfer_enabled()
-            && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
+        self.clipboard_enabled() && self.file_transfer_enabled() && !self.one_way_file_transfer()
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
@@ -3647,9 +3685,7 @@ impl Connection {
                                 .collect::<Vec<(String, i64)>>(),
                             json!({}),
                         );
-                    } else if is_file_data_request(&clip)
-                        && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
-                    {
+                    } else if is_file_data_request(&clip) && self.one_way_file_transfer() {
                         // One-way file transfer: never serve this side's clipboard files to the peer.
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
@@ -3693,6 +3729,18 @@ impl Connection {
 
                             for msg in out_msgs.into_iter() {
                                 if let Some(message::Union::Cliprdr(cliprdr)) = msg.union.as_ref() {
+                                    if self.one_way_file_transfer()
+                                        && matches!(
+                                            cliprdr.union,
+                                            Some(cliprdr::Union::FormatDataResponse(_))
+                                                | Some(cliprdr::Union::FileContentsResponse(_))
+                                                | Some(cliprdr::Union::FormatList(_))
+                                                | Some(cliprdr::Union::Ready(_))
+                                                | Some(cliprdr::Union::Files(_))
+                                        )
+                                    {
+                                        continue;
+                                    }
                                     if let Some(cliprdr::Union::Files(files)) =
                                         cliprdr.union.as_ref()
                                     {
@@ -3730,29 +3778,9 @@ impl Connection {
                             }
                             return true;
                         }
-                        if crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
-                            let mut job_id = None;
-                            match &fa.union {
-                                Some(file_action::Union::Send(s)) => {
-                                    job_id = Some(s.id);
-                                }
-                                Some(file_action::Union::RemoveFile(rf)) => {
-                                    job_id = Some(rf.id);
-                                }
-                                Some(file_action::Union::Rename(r)) => {
-                                    job_id = Some(r.id);
-                                }
-                                Some(file_action::Union::Create(c)) => {
-                                    job_id = Some(c.id);
-                                }
-                                Some(file_action::Union::RemoveDir(rd)) => {
-                                    job_id = Some(rd.id);
-                                }
-                                _ => {}
-                            }
-                            if let Some(job_id) = job_id {
-                                self.send(fs::new_error(job_id, "one-way-file-transfer-tip", 0))
-                                    .await;
+                        if self.one_way_file_transfer() {
+                            if let Some(error) = one_way_file_error(&fa) {
+                                self.send(error).await;
                                 return true;
                             }
                         }
@@ -6546,23 +6574,13 @@ impl Connection {
         log::debug!(
             "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
             stop, is_stopping_allowed, file_transfer_enabled);
-        if !stop {
-            use base::config::keys::OPTION_ONE_WAY_FILE_TRANSFER;
-            // Note: Code will not reach here if `crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"` is true.
-            // Because `file-clipboard` service will not be subscribed.
-            // But we still check it here to keep the same logic to windows version in `ui_cm_interface.rs`.
-            if clip.is_beginning_message()
-                && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
-            {
-                // If one way file transfer is enabled, don't send clipboard file to client
-            } else {
-                // Maybe we should end the connection, because copy&paste files causes everything to wait.
-                allow_err!(
-                    self.stream
-                        .send(&crate::clipboard_file::clip_2_msg(clip))
-                        .await
-                );
-            }
+        if !(stop || (self.one_way_file_transfer() && file_clipboard_export(&clip))) {
+            // Maybe we should end the connection, because copy&paste files causes everything to wait.
+            allow_err!(
+                self.stream
+                    .send(&crate::clipboard_file::clip_2_msg(clip))
+                    .await
+            );
         }
     }
 
@@ -7478,6 +7496,29 @@ fn id_whitelist_allows(id_whitelist: &[String], my_id: &str) -> bool {
         .any(|x| wildcard_match(x, my_id) || wildcard_match(x, bare_id))
 }
 
+fn one_way_file_error(action: &FileAction) -> Option<Message> {
+    let job_id = match action.union.as_ref()? {
+        file_action::Union::Send(job) => job.id,
+        file_action::Union::RemoveFile(job) => job.id,
+        file_action::Union::RemoveDir(job) => job.id,
+        file_action::Union::Rename(job) => job.id,
+        file_action::Union::Create(job) => job.id,
+        _ => return None,
+    };
+    Some(fs::new_error(job_id, "one-way-file-transfer-tip", 0))
+}
+
+#[cfg(any(windows, feature = "unix-file-copy-paste"))]
+fn file_clipboard_export(clip: &clipboard::ClipboardFile) -> bool {
+    clip.is_beginning_message()
+        || matches!(
+            clip,
+            clipboard::ClipboardFile::FormatDataResponse { .. }
+                | clipboard::ClipboardFile::FileContentsResponse { .. }
+                | clipboard::ClipboardFile::Files { .. }
+        )
+}
+
 // Drop `keys` whose last failure (`.0`, in minutes) is at least `window` old. A backwards
 // clock gives a negative age and keeps the entry, so it never widens access.
 fn decay_stale_failures(
@@ -7570,6 +7611,77 @@ mod test {
         assert!(!Connection::permission(keys::OPTION_ENABLE_CLIPBOARD, &local));
         assert!(denied.blocks_switch("clipboard"));
         assert!(!denied.blocks_switch("keyboard"));
+    }
+
+    #[test]
+    fn one_way_file_actions_keep_the_job_error_and_allow_uploads_and_listings() {
+        let mut action = FileAction::new();
+        for file_type in [JobType::Generic, JobType::Printer] {
+            let request = fs::new_send(17, file_type, "synthetic".into(), 1, false);
+            let error = one_way_file_error(request.file_action()).unwrap();
+            assert_eq!(error.file_response().error().id, 17);
+            assert_eq!(error.file_response().error().file_num, 0);
+            assert_eq!(
+                error.file_response().error().error,
+                "one-way-file-transfer-tip"
+            );
+        }
+        for mutation in [
+            file_action::Union::RemoveFile(FileRemoveFile {
+                id: 18,
+                ..Default::default()
+            }),
+            file_action::Union::RemoveDir(FileRemoveDir {
+                id: 18,
+                ..Default::default()
+            }),
+            file_action::Union::Rename(FileRename {
+                id: 18,
+                ..Default::default()
+            }),
+            file_action::Union::Create(FileDirCreate {
+                id: 18,
+                ..Default::default()
+            }),
+        ] {
+            action.union = Some(mutation);
+            let error = one_way_file_error(&action).unwrap();
+            assert_eq!(error.file_response().error().id, 18);
+            assert_eq!(
+                error.file_response().error().error,
+                "one-way-file-transfer-tip"
+            );
+        }
+        let upload = fs::new_receive(19, "synthetic".into(), 1, vec![], 0);
+        assert!(one_way_file_error(upload.file_action()).is_none());
+        action.set_read_dir(ReadDir::new());
+        assert!(one_way_file_error(&action).is_none());
+    }
+
+    #[cfg(any(windows, feature = "unix-file-copy-paste"))]
+    #[test]
+    fn one_way_file_clipboard_keeps_host_import_requests_and_peer_responses() {
+        use clipboard::ClipboardFile;
+
+        let request = ClipboardFile::FormatDataRequest {
+            requested_format_id: 1,
+        };
+        let response = ClipboardFile::FileContentsResponse {
+            msg_flags: 1,
+            stream_id: 1,
+            requested_data: vec![0],
+        };
+        assert!(!file_clipboard_export(&request));
+        assert!(is_file_data_request(clip_2_msg(request).cliprdr()));
+        assert!(file_clipboard_export(&response));
+        assert!(!is_file_data_request(clip_2_msg(response).cliprdr()));
+        assert!(file_clipboard_export(&ClipboardFile::FormatList {
+            format_list: vec![]
+        }));
+        assert!(!file_clipboard_export(&ClipboardFile::FormatListResponse {
+            msg_flags: 1
+        }));
+        assert!(!file_clipboard_export(&ClipboardFile::TryEmpty));
     }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every

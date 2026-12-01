@@ -2131,6 +2131,13 @@ pub async fn get_option_async(key: &str) -> String {
 
 pub fn set_option(key: &str, value: &str) {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING
+        && crate::managed_policy::host::manages_edits(key)
+    {
+        allow_err!(set_incoming_recording_option(value.to_owned()));
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if let Some(result) = crate::ui_interface::set_backend_option(key, value) {
         allow_err!(result);
         return;
@@ -2180,6 +2187,130 @@ pub(crate) async fn set_backend_host_option(
         Some(Data::SecurityConfigError(error)) => bail!(error),
         _ => bail!("The host did not confirm the setting update"),
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn set_incoming_recording_option(value: String) -> ResultType<()> {
+    let key = keys::OPTION_ALLOW_AUTO_RECORD_INCOMING;
+    finish_incoming_recording_write(
+        set_backend_host_option(key, value.clone()),
+        owns_incoming_recording_profile,
+        || {
+            let raw = crate::managed_policy::host::write_local(key, value)?;
+            crate::ui_interface::cache_incoming_recording_option(raw);
+            Ok(())
+        },
+        |raw| {
+            // A remote acknowledgement describes the host profile, which can differ from ours.
+            let refreshed = Config::reload_explicit_option(key);
+            crate::ui_interface::cache_incoming_recording_option(raw);
+            refreshed.map_err(|error| {
+                hbb_common::anyhow::anyhow!(
+                    "The host saved incoming recording, but the local setting could not be refreshed: {error}"
+                )
+            })
+        },
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn finish_incoming_recording_write(
+    reply: ResultType<crate::managed_policy::backend::HostWrite>,
+    owns_profile: impl FnOnce() -> bool,
+    write_local: impl FnOnce() -> ResultType<()>,
+    acknowledge: impl FnOnce(Option<String>) -> ResultType<()>,
+) -> ResultType<()> {
+    use crate::managed_policy::backend::HostWrite;
+
+    match reply? {
+        HostWrite::Saved(raw) => acknowledge(raw),
+        HostWrite::Unavailable if owns_profile() => write_local(),
+        HostWrite::Unavailable => bail!("The host is unavailable. Start the host and try again."),
+    }
+}
+
+#[cfg(windows)]
+fn owns_incoming_recording_profile() -> bool {
+    crate::trusted_devices::config::uses_windows_host_profile()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn owns_incoming_recording_profile() -> bool {
+    let uid = unsafe { hbb_common::libc::geteuid() };
+    if uid == 0
+        && USE_USER_MAIN_IPC.with(Cell::get)
+        && !user_main_ipc_server_uid().is_ok_and(|target| target == uid)
+    {
+        return false;
+    }
+    // The local running bit can be set before main IPC binds.
+    if !running_server_uids_for_current_exe().is_ok_and(|uids| uids.is_empty()) {
+        return false;
+    }
+    if crate::common::is_server_running() {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    let active = crate::platform::linux::get_active_userid_fresh()
+        .trim()
+        .parse()
+        .ok();
+    #[cfg(target_os = "macos")]
+    let active = active_uid();
+    active == Some(uid)
+        && default_incoming_recording_profile(uid)
+            .is_some_and(|path| path.is_absolute() && Config2::file() == path)
+}
+
+#[cfg(target_os = "linux")]
+fn default_incoming_recording_profile(uid: u32) -> Option<std::path::PathBuf> {
+    use hbb_common::users::{get_user_by_uid, os::unix::UserExt};
+
+    Some(
+        get_user_by_uid(uid)?
+            .home_dir()
+            .join(".config/tcdesk/TcDesk2.toml"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn default_incoming_recording_profile(uid: u32) -> Option<std::path::PathBuf> {
+    use hbb_common::libc;
+    use std::{
+        ffi::{CStr, OsStr},
+        mem::MaybeUninit,
+        os::unix::ffi::OsStrExt,
+        path::Path,
+        ptr,
+    };
+
+    let mut passwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = [0; 16 * 1024];
+    let mut entry = ptr::null_mut();
+    let result = unsafe {
+        libc::getpwuid_r(
+            uid,
+            passwd.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut entry,
+        )
+    };
+    if result != 0 || entry.is_null() {
+        return None;
+    }
+    let home = unsafe { (*entry).pw_dir };
+    if home.is_null() {
+        return None;
+    }
+    let home = unsafe { CStr::from_ptr(home) };
+    Some(
+        Path::new(OsStr::from_bytes(home.to_bytes()))
+            .join("Library/Preferences")
+            .join(crate::get_full_name())
+            .join("TcDesk2.toml"),
+    )
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2571,6 +2702,74 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn incoming_recording_write_falls_back_only_before_send_for_the_host_profile() {
+        use crate::managed_policy::backend::HostWrite;
+        use std::{fs, path::PathBuf};
+
+        struct LocalProfile(PathBuf);
+        impl Drop for LocalProfile {
+            fn drop(&mut self) {
+                fs::remove_file(&self.0).unwrap();
+            }
+        }
+
+        let profile = LocalProfile(std::env::temp_dir().join(format!(
+            "tcdesk-recording-ipc-{}.toml",
+            uuid::Uuid::new_v4()
+        )));
+        let present = "[options]\nallow-auto-record-incoming = 'Y'\n";
+        let off = "[options]\nallow-auto-record-incoming = 'N'\n";
+        let absent = "[options]\n";
+        let persist = |raw: &str| -> hbb_common::ResultType<()> {
+            fs::write(&profile.0, raw)?;
+            Ok(())
+        };
+        persist(present).unwrap();
+
+        for expected in [off, absent] {
+            super::finish_incoming_recording_write(
+                Ok(HostWrite::Unavailable),
+                || true,
+                || persist(expected),
+                |_| panic!("no host acknowledgement"),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&profile.0).unwrap(), expected);
+        }
+
+        let another_profile = super::finish_incoming_recording_write(
+            Ok(HostWrite::Unavailable),
+            || false,
+            || persist(off),
+            |_| panic!("no host acknowledgement"),
+        )
+        .unwrap_err();
+        assert!(another_profile.to_string().contains("Start the host"));
+        let lost_ack = super::finish_incoming_recording_write(
+            Err(hbb_common::anyhow::anyhow!("lost host acknowledgement")),
+            || true,
+            || persist(off),
+            |_| panic!("no host acknowledgement"),
+        )
+        .unwrap_err();
+        assert_eq!(lost_ack.to_string(), "lost host acknowledgement");
+        assert_eq!(fs::read_to_string(&profile.0).unwrap(), absent);
+
+        super::finish_incoming_recording_write(
+            Ok(HostWrite::Saved(Some("N".into()))),
+            || panic!("acknowledged writes do not need fallback authority"),
+            || persist(off),
+            |raw| {
+                assert_eq!(raw.as_deref(), Some("N"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&profile.0).unwrap(), absent);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

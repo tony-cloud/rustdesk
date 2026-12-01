@@ -1,4 +1,4 @@
-use super::{active_snapshot, backend, store};
+use super::{active_snapshot, backend, read_record, store, Denials, State};
 use base::{
     config::keys::{self, OPTION_ALLOW_AUTO_DISCONNECT, OPTION_AUTO_DISCONNECT_TIMEOUT},
     managed_policy::{Disposition, EffectiveSource, Snapshot},
@@ -18,6 +18,7 @@ const KEYS: &[&str] = &[
     keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
     OPTION_ALLOW_AUTO_DISCONNECT,
     OPTION_AUTO_DISCONNECT_TIMEOUT,
+    keys::OPTION_ALLOW_AUTO_RECORD_INCOMING,
     #[cfg(windows)]
     keys::OPTION_ENABLE_DIRECTX_CAPTURE,
     #[cfg(all(target_os = "linux", feature = "flutter"))]
@@ -41,20 +42,86 @@ fn current() -> Option<Snapshot> {
         .filter(|s| s.disposition == Disposition::Active)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SessionRestrictions {
+    pub(crate) one_way_clipboard: bool,
+    pub(crate) one_way_file_transfer: bool,
+    pub(crate) incoming_recording_veto: bool,
+}
+
+impl SessionRestrictions {
+    pub(crate) fn admit() -> (Denials, Self) {
+        let (denials, snapshot, unreadable) = if store::installed() {
+            match read_record() {
+                Ok(State::Applied(_, _, s)) => (Denials::from_snapshot(Some(&s)), Some(s), false),
+                Ok(State::None | State::Pending(_)) => (Denials::default(), None, false),
+                Err(_) => (Denials::from_snapshot(None), None, true),
+            }
+        } else {
+            (Denials::default(), None, false)
+        };
+        let restrictions = Self::resolve(snapshot.as_ref(), unreadable, builtin_direction, fixed);
+        (denials, restrictions)
+    }
+
+    fn resolve(
+        snapshot: Option<&Snapshot>,
+        unreadable: bool,
+        builtin: impl Fn(&str) -> Option<bool>,
+        fixed_option: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let snapshot = snapshot.filter(|s| s.disposition == Disposition::Active);
+        let enforced = |key| snapshot.and_then(|s| s.enforced.get(key)?.value.as_bool());
+        let one_way = |key| builtin(key).unwrap_or_else(|| enforced(key) == Some(true));
+        let record = keys::OPTION_ALLOW_AUTO_RECORD_INCOMING;
+        Self {
+            one_way_clipboard: one_way(keys::OPTION_ONE_WAY_CLIPBOARD_REDIRECTION),
+            one_way_file_transfer: one_way(keys::OPTION_ONE_WAY_FILE_TRANSFER),
+            incoming_recording_veto: unreadable
+                || (fixed_option(record).is_none() && enforced(record) == Some(false)),
+        }
+    }
+}
+
+fn builtin_direction(key: &str) -> Option<bool> {
+    config::BUILTIN_SETTINGS
+        .read()
+        .unwrap()
+        .get(key)
+        .map(|value| value == "Y")
+}
+
+pub(super) fn direction_report(s: &Snapshot, key: &str) -> Option<(bool, EffectiveSource)> {
+    if !matches!(
+        key,
+        keys::OPTION_ONE_WAY_CLIPBOARD_REDIRECTION | keys::OPTION_ONE_WAY_FILE_TRANSFER
+    ) {
+        return None;
+    }
+    if let Some(value) = builtin_direction(key) {
+        return Some((value, EffectiveSource::Fixed));
+    }
+    s.enforced
+        .get(key)?
+        .value
+        .as_bool()
+        .map(|value| (value, EffectiveSource::PermissionCeiling))
+}
+
 pub(crate) fn manages_edits(key: &str) -> bool {
     if !is_key(key) || unsupported(key) {
         return false;
     }
-    if backend::is_key(key) {
+    if backend::is_key(key) || key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING {
         return store::installed();
     }
     current().is_some()
 }
 
-fn backend_stored_keys() -> &'static [&'static str] {
+fn installed_stored_keys() -> &'static [&'static str] {
     let index = KEYS
         .iter()
-        .position(|key| backend::is_key(key))
+        .position(|key| *key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING)
         .unwrap_or(KEYS.len());
     &KEYS[index..]
 }
@@ -78,7 +145,7 @@ fn stored_keys_for_scope(
         // An enrolled host still needs raw choices after a rule is removed.
         KEYS
     } else {
-        backend_stored_keys()
+        installed_stored_keys()
     }
 }
 
@@ -216,6 +283,15 @@ pub(crate) fn ui_value(key: &str, read: impl Fn(&str) -> Option<String>) -> Opti
     if !is_key(key) || unsupported(key) {
         return None;
     }
+    if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING && store::installed() {
+        return Some(match read_record() {
+            Ok(State::Applied(_, _, s)) => ordinary(&s, key, fixed(key), read(key)).0,
+            Ok(State::None | State::Pending(_)) => fixed(key)
+                .or_else(|| read(key))
+                .unwrap_or_else(|| shipped(key)),
+            Err(_) => "N".into(),
+        });
+    }
     if backend::is_key(key) {
         if !store::installed() {
             return None;
@@ -250,6 +326,14 @@ pub(crate) fn ui_value(key: &str, read: impl Fn(&str) -> Option<String>) -> Opti
 }
 
 pub(super) fn locked(key: &str) -> bool {
+    if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING && store::installed() {
+        return fixed(key).is_some()
+            || match read_record() {
+                Ok(State::Applied(_, _, s)) => s.enforced.contains_key(key),
+                Ok(State::None | State::Pending(_)) => false,
+                Err(_) => true,
+            };
+    }
     is_key(key)
         && !unsupported(key)
         && (backend::startup_locked(key) || current().is_some_and(|s| s.enforced.contains_key(key)))
@@ -266,6 +350,15 @@ pub(crate) fn ui_write_value(key: &str, value: String) -> String {
 pub(crate) fn write_local(key: &str, value: String) -> ResultType<Option<String>> {
     if !is_key(key) || unsupported(key) {
         bail!("Managed host setting is unavailable");
+    }
+    if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING && store::installed() {
+        if fixed(key).is_some()
+            || matches!(read_record()?, State::Applied(_, _, s) if s.enforced.contains_key(key))
+        {
+            bail!("Managed host setting is locked");
+        }
+        Config::write_explicit_option_leaf(key, (!value.is_empty()).then_some(value.as_str()))?;
+        return Ok(Config::get_explicit_option(key));
     }
     let snapshot = current();
     if snapshot.is_none() && !(backend::is_key(key) && store::installed()) {
@@ -290,8 +383,12 @@ pub(super) fn delivery_source(s: &Snapshot, key: &str) -> Option<EffectiveSource
         if fixed(OPTION_ALLOW_AUTO_DISCONNECT).is_some_and(|v| v != "Y") {
             return Some(EffectiveSource::Fixed);
         }
-    } else if fixed(key).is_some() {
-        return Some(EffectiveSource::Fixed);
+    } else if let Some(value) = fixed(key) {
+        return Some(if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING && value == "Y" {
+            EffectiveSource::SessionDependent
+        } else {
+            EffectiveSource::Fixed
+        });
     } else if s.enforced.contains_key(key) {
         return Some(EffectiveSource::Enforced);
     }
@@ -320,6 +417,9 @@ pub(super) fn report(
         );
     }
     let (v, source) = ordinary(s, key, fixed(key), raw.get(key).cloned());
+    if key == keys::OPTION_ALLOW_AUTO_RECORD_INCOMING && v == "Y" {
+        return (Value::Null, EffectiveSource::SessionDependent);
+    }
     (
         json!(config::option2bool(key, &v)),
         source.unwrap_or(EffectiveSource::SessionDependent),
@@ -349,9 +449,14 @@ mod tests {
     use base::managed_policy::Signed;
 
     #[test]
-    fn installed_backend_choices_survive_revocation_and_offline_unenrollment() {
+    fn installed_recording_and_backend_choices_survive_revocation_and_offline_unenrollment() {
         for disposition in [Some(Disposition::Revoked), None] {
-            assert_eq!(stored_keys_for_scope(true, disposition), backend_stored_keys());
+            assert_eq!(
+                stored_keys_for_scope(true, disposition),
+                installed_stored_keys()
+            );
+            assert!(stored_keys_for_scope(true, disposition)
+                .contains(&keys::OPTION_ALLOW_AUTO_RECORD_INCOMING));
             assert!(!stored_keys_for_scope(true, disposition).contains(&keys::OPTION_ENABLE_ABR));
         }
         assert_eq!(stored_keys_for_scope(true, Some(Disposition::Active)), KEYS);
@@ -372,6 +477,43 @@ mod tests {
                 "linux",
             )
             .unwrap()
+    }
+
+    #[test]
+    fn directional_restrictions_and_recording_veto_follow_the_admitted_snapshot() {
+        let mut s = signed_snapshot();
+        let mut restriction = s.enforced[keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS].clone();
+        let clipboard = keys::OPTION_ONE_WAY_CLIPBOARD_REDIRECTION;
+        let files = keys::OPTION_ONE_WAY_FILE_TRANSFER;
+        let recording = keys::OPTION_ALLOW_AUTO_RECORD_INCOMING;
+        s.enforced.clear();
+        restriction.value = json!(true);
+        s.enforced.insert(clipboard.into(), restriction.clone());
+        s.enforced.insert(files.into(), restriction.clone());
+        restriction.value = json!(false);
+        s.enforced.insert(recording.into(), restriction);
+
+        let admitted = SessionRestrictions::resolve(Some(&s), false, |_| None, |_| None);
+        assert!(admitted.one_way_clipboard);
+        assert!(admitted.one_way_file_transfer);
+        assert!(admitted.incoming_recording_veto);
+        let denials = Denials::from_snapshot(Some(&s));
+        assert!(!denials.blocks_switch("clipboard"));
+        assert!(!denials.blocks_switch("file"));
+
+        let fixed = |_: &str| Some("Y".to_owned());
+        let fixed_off = |_: &str| Some(false);
+        let with_fixed = SessionRestrictions::resolve(Some(&s), false, fixed_off, fixed);
+        assert!(!with_fixed.one_way_clipboard);
+        assert!(!with_fixed.one_way_file_transfer);
+        assert!(!with_fixed.incoming_recording_veto);
+        assert!(SessionRestrictions::resolve(None, true, fixed_off, fixed).incoming_recording_veto);
+
+        s.enforced.clear();
+        let next = SessionRestrictions::resolve(Some(&s), false, |_| None, |_| None);
+        assert!(!next.one_way_clipboard);
+        assert!(!next.one_way_file_transfer);
+        assert!(!next.incoming_recording_veto);
     }
 
     #[test]

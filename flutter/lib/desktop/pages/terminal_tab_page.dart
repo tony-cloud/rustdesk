@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/setting_widgets.dart'
+    show isPeerDisplayLocked;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -465,6 +467,10 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     menu.add(MenuEntrySwitch<String>(
       switchType: SwitchType.scheckbox,
       text: translate('Keep terminal sessions on disconnect'),
+      enabled: (!isPeerDisplayLocked(
+        Get.find<FFI>(tag: 'terminal_$peerId').sessionId,
+        kOptionTerminalPersistent,
+      )).obs,
       getter: () async {
         final ffi = Get.find<FFI>(tag: 'terminal_$peerId');
         return bind.sessionGetToggleOptionSync(

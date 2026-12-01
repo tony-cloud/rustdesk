@@ -2895,6 +2895,8 @@ pub struct LoginConfigHandler {
     config: PeerConfig,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     peer_display: SessionPreferences,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    auto_record_outgoing: Option<bool>,
     pub port_forward: (String, i32),
     /// This login's `multiplex`, filled with `port_forward` under the turn
     /// lock. `port_forward_mux` says whether a mapping probes for the tunnel;
@@ -3183,6 +3185,10 @@ impl LoginConfigHandler {
     /// * `v` - value of option
     pub fn set_option(&mut self, k: String, v: String) {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if display::option_for_key(&k).is_some_and(PeerDisplayOption::is_session_restriction) {
+            return;
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(option) = display::option_for_key(&k).filter(|option| option.is_nested()) {
             let rules = DisplayRules::current();
             if self.save_nested_video_option(option, &v, &rules).is_some()
@@ -3352,17 +3358,63 @@ impl LoginConfigHandler {
     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let rules = DisplayRules::current();
+        self.toggle_option_with_rules(
+            name,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            &rules,
+        )
+    }
+
+    fn toggle_option_with_rules(
+        &mut self,
+        name: String,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))] rules: &DisplayRules,
+    ) -> Option<Message> {
+        #[cfg(all(
+            feature = "flutter",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if self.conn_type == ConnType::DEFAULT_CONN
+            && self.is_view_only()
+            && matches!(
+                name.as_str(),
+                "disable-clipboard"
+                    | "enable-file-copy-paste"
+                    | "lock-after-session-end"
+                    | "show-remote-cursor"
+                    | "block-input"
+            )
+        {
+            return None;
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let changed = match name.as_str() {
             "show-remote-cursor" => Some(PeerDisplayOption::ShowRemoteCursor),
             "follow-remote-cursor" => Some(PeerDisplayOption::FollowRemoteCursor),
             "follow-remote-window" => Some(PeerDisplayOption::FollowRemoteWindow),
             "show-quality-monitor" => Some(PeerDisplayOption::ShowQualityMonitor),
-            name => display::option_for_key(name).filter(|option| option.is_nested_toggle()),
+            name => display::option_for_key(name)
+                .filter(|option| option.is_nested_toggle() || option.is_session_restriction()),
         };
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(changed) = changed {
-            if self.peer_display_edit_locked(changed, &rules) {
+            if changed.is_session_restriction() && name != display::policy_key(changed) {
+                return None;
+            }
+            if changed == PeerDisplayOption::PrivacyMode && self.privacy_protected(rules) {
+                let on = self.peer_display.privacy_implementation.is_none();
+                if on && self.privacy_entry_denied() {
+                    return None;
+                }
+                let mut misc = Misc::new();
+                let mut options = OptionMessage::new();
+                options.privacy_mode = if on { BoolOption::Yes } else { BoolOption::No }.into();
+                misc.set_option(options);
+                let mut message = Message::new();
+                message.set_misc(misc);
+                return Some(message);
+            }
+            if self.peer_display_edit_locked(changed, rules) {
                 return None;
             }
             if changed.is_nested_toggle() {
@@ -3372,11 +3424,11 @@ impl LoginConfigHandler {
                     "Y"
                 };
                 if changed == PeerDisplayOption::I444 {
-                    if let Some(saved) = self.save_nested_video_option(changed, value, &rules) {
+                    if let Some(saved) = self.save_nested_video_option(changed, value, rules) {
                         return saved.then(|| self.update_supported_decodings());
                     }
                 }
-                if self.save_nested_display_option(changed, value, &rules) {
+                if self.save_nested_display_option(changed, value, rules) {
                     return None;
                 }
             }
@@ -3446,6 +3498,13 @@ impl LoginConfigHandler {
                 BoolOption::No
             })
             .into();
+        } else if name == keys::OPTION_SYNC_INIT_CLIPBOARD {
+            config.sync_init_clipboard.v = !config.sync_init_clipboard.v;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            self.save_display_config(config, rules, changed);
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            self.save_config(config);
+            return None;
         } else if name == keys::OPTION_TERMINAL_PERSISTENT {
             config.terminal_persistent.v = !config.terminal_persistent.v;
             option.terminal_persistent = (if config.terminal_persistent.v {
@@ -3500,8 +3559,9 @@ impl LoginConfigHandler {
                 option.disable_keyboard = f(false);
                 option.disable_clipboard = f(self.get_toggle_option("disable-clipboard"));
                 option.show_remote_cursor = f(self.get_toggle_option("show-remote-cursor"));
-                option.enable_file_transfer = f(self.config.enable_file_copy_paste.v);
-                option.lock_after_session_end = f(self.config.lock_after_session_end.v);
+                option.enable_file_transfer =
+                    f(self.get_toggle_option(keys::OPTION_ENABLE_FILE_COPY_PASTE));
+                option.lock_after_session_end = f(self.get_toggle_option("lock-after-session-end"));
                 if config.show_my_cursor.v {
                     config.show_my_cursor.v = false;
                     option.show_my_cursor = BoolOption::No.into();
@@ -3561,20 +3621,23 @@ impl LoginConfigHandler {
             return None;
         }
 
-        #[cfg(feature = "unix-file-copy-paste")]
-        if option.enable_file_transfer.enum_value() == Ok(BoolOption::No) {
-            crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Client, 0);
-        }
-
         if !name.contains("block-input") {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            if !self.save_display_config(config, &rules, changed) {
+            if !self.save_display_config(
+                config,
+                rules,
+                changed.filter(|changed| *changed != PeerDisplayOption::PrivacyMode),
+            ) {
                 return None;
             }
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            self.update_peer_display_toggle(changed, &name, &rules, &mut option);
+            self.update_peer_display_toggle(changed, &name, rules, &mut option);
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             self.save_config(config);
+        }
+        #[cfg(feature = "unix-file-copy-paste")]
+        if option.enable_file_transfer.enum_value() == Ok(BoolOption::No) {
+            crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Client, 0);
         }
         let mut misc = Misc::new();
         misc.set_option(option);
@@ -3756,6 +3819,10 @@ impl LoginConfigHandler {
     // Custom client advanced settings will not effect this function.
     pub fn get_toggle_option(&self, name: &str) -> bool {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if name == "privacy-mode" && self.peer_display.locked(PeerDisplayOption::PrivacyMode) {
+            return self.peer_display.privacy_implementation.is_some();
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(enabled) = match name {
             "follow-remote-cursor" | "follow_remote_cursor" => {
                 self.managed_follow_state(PeerDisplayOption::FollowRemoteCursor)
@@ -3795,6 +3862,8 @@ impl LoginConfigHandler {
             self.config.privacy_mode.v
         } else if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
             self.config.enable_file_copy_paste.v
+        } else if name == keys::OPTION_SYNC_INIT_CLIPBOARD {
+            self.config.sync_init_clipboard.v
         } else if name == "disable-audio" {
             self.config.disable_audio.v
         } else if name == "disable-clipboard" {
@@ -4078,6 +4147,16 @@ impl LoginConfigHandler {
         {
             // sync connected password to personal ab automatically if it is not shared password
             if !self.skips_saved_password()
+                && !{
+                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                    {
+                        crate::managed_policy::local_ui::automatic_ab_sync_denied()
+                    }
+                    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+                    {
+                        false
+                    }
+                }
                 && !config.password.is_empty()
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
@@ -4353,6 +4432,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
 pub fn start_video_thread<F, T>(
     session: Session<T>,
+    round: u32,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
@@ -4405,10 +4485,15 @@ pub fn start_video_thread<F, T>(
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
                             let mut handler = VideoHandler::new(format, display);
-                            let record_state = session.lc.read().unwrap().record_state;
-                            let record_permission = session.lc.read().unwrap().record_permission;
-                            let id = session.lc.read().unwrap().id.clone();
-                            if record_state && record_permission {
+                            let record_id = {
+                                let state = session.connection_round_state.lock().unwrap();
+                                let lc = session.lc.read().unwrap();
+                                (!state.is_round_gt(round)
+                                    && lc.record_state
+                                    && lc.record_permission)
+                                    .then(|| lc.id.clone())
+                            };
+                            if let Some(id) = record_id {
                                 handler.record_screen(true, id, display, is_view_camera);
                             }
                             video_handler = Some(handler);
@@ -4488,7 +4573,14 @@ pub fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::RecordScreen(start) => {
-                        let id = session.lc.read().unwrap().id.clone();
+                        let (id, start) = {
+                            let state = session.connection_round_state.lock().unwrap();
+                            if state.is_round_gt(round) {
+                                continue;
+                            }
+                            let lc = session.lc.read().unwrap();
+                            (lc.id.clone(), start && lc.record_permission)
+                        };
                         if let Some(handler) = video_handler.as_mut() {
                             handler.record_screen(start, id, display, is_view_camera);
                         }
@@ -6245,7 +6337,7 @@ fn managed_peer_preferences_apply_to_the_round_and_follow_only_after_eligibility
     handler.config.follow_remote_window.v = true;
     handler.config.view_only.v = false;
     handler.config.options.remove("swap-left-right-mouse");
-    handler.peer_display.capture(&rules, &handler.id);
+    handler.capture_peer_display_with_rules(&rules);
     assert!(handler.get_toggle_option("swap-left-right-mouse"));
     assert!(handler
         .toggle_option("follow-remote-window".to_owned())
@@ -6291,7 +6383,7 @@ fn managed_peer_preferences_apply_to_the_round_and_follow_only_after_eligibility
     force_hidden.value = false.into();
     snapshot.enforced.insert("show-remote-cursor".to_owned(), force_hidden);
     let hidden = DisplayRules::from_snapshot(Some(snapshot));
-    handler.peer_display.capture(&hidden, &handler.id);
+    handler.capture_peer_display_with_rules(&hidden);
     let options = handler.managed_follow_options(true, &hidden).unwrap();
     assert_eq!(options.follow_remote_cursor.enum_value(), Ok(BoolOption::NotSet));
     assert_eq!(options.follow_remote_window.enum_value(), Ok(BoolOption::Yes));
@@ -6300,9 +6392,7 @@ fn managed_peer_preferences_apply_to_the_round_and_follow_only_after_eligibility
     let options = handler.managed_follow_options(true, &hidden).unwrap();
     assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
 
-    handler
-        .peer_display
-        .capture(&DisplayRules::default(), &handler.id);
+    handler.capture_peer_display_with_rules(&DisplayRules::default());
     assert!(handler.get_toggle_option("follow-remote-window"));
     assert!(!handler.get_toggle_option("swap-left-right-mouse"));
     let legacy = handler

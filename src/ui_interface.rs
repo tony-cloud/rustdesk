@@ -398,6 +398,9 @@ pub fn set_peer_option(id: String, name: String, value: String) {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         use crate::managed_policy::display::{option_for_key, valid_peer_value, Rules};
+        if option_for_key(&name).is_some_and(|option| option.is_session_restriction()) {
+            return;
+        }
         if let Some(option) = option_for_key(&name).filter(|option| option.is_nested()) {
             let rules = Rules::current();
             if rules.applies_to(option) {
@@ -580,6 +583,11 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 #[inline]
 pub fn set_option(key: String, value: String) {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = set_incoming_recording_option(&key, &value) {
+        hbb_common::allow_err!(result);
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if crate::managed_policy::host_denied(&key) {
         return;
     }
@@ -657,6 +665,31 @@ pub fn set_option(key: String, value: String) {
     {
         let _nat = crate::CheckTestNatType::new();
         Config::set_option(key, value);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn set_incoming_recording_option(
+    key: &str,
+    value: &str,
+) -> Option<hbb_common::ResultType<()>> {
+    if key != keys::OPTION_ALLOW_AUTO_RECORD_INCOMING
+        || !crate::managed_policy::host::manages_edits(key)
+    {
+        return None;
+    }
+    let value = crate::managed_policy::host::ui_write_value(key, value.to_owned());
+    Some(ipc::set_incoming_recording_option(value))
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn cache_incoming_recording_option(raw: Option<String>) {
+    let key = keys::OPTION_ALLOW_AUTO_RECORD_INCOMING;
+    let mut options = OPTIONS.lock().unwrap();
+    if let Some(raw) = raw {
+        options.insert(key.to_owned(), raw);
+    } else {
+        options.remove(key);
     }
 }
 

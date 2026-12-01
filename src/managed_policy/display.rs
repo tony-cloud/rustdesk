@@ -61,7 +61,7 @@ pub(super) fn monitor_toolbar(snapshot: &Snapshot) -> Option<(EffectiveSource, b
     })
 }
 
-fn policy_key(option: PeerDisplayOption) -> &'static str {
+pub(crate) fn policy_key(option: PeerDisplayOption) -> &'static str {
     match option {
         ViewStyle => "view-style",
         ImageQuality => "image-quality",
@@ -82,6 +82,14 @@ fn policy_key(option: PeerDisplayOption) -> &'static str {
         CustomFps => "custom-fps",
         CodecPreference => "codec-preference",
         I444 => "i444",
+        ViewOnly => "view-only",
+        DisableAudio => "disable-audio",
+        DisableClipboard => "disable-clipboard",
+        EnableFileCopyPaste => keys::OPTION_ENABLE_FILE_COPY_PASTE,
+        SyncInitClipboard => keys::OPTION_SYNC_INIT_CLIPBOARD,
+        LockAfterSessionEnd => "lock-after-session-end",
+        PrivacyMode => "privacy-mode",
+        TerminalPersistent => keys::OPTION_TERMINAL_PERSISTENT,
     }
 }
 
@@ -96,20 +104,21 @@ fn integer_range(option: PeerDisplayOption) -> Option<std::ops::RangeInclusive<i
 }
 
 fn is_boolean(option: PeerDisplayOption) -> bool {
-    matches!(
-        option,
-        ShowRemoteCursor
-            | CollapseToolbar
-            | FollowRemoteCursor
-            | FollowRemoteWindow
-            | ZoomCursor
-            | ShowQualityMonitor
-            | ReverseMouseWheel
-            | SwapLeftRightMouse
-            | DisplaysAsIndividualWindows
-            | UseAllMyDisplaysForTheRemoteSession
-            | I444
-    )
+    option.is_session_restriction()
+        || matches!(
+            option,
+            ShowRemoteCursor
+                | CollapseToolbar
+                | FollowRemoteCursor
+                | FollowRemoteWindow
+                | ZoomCursor
+                | ShowQualityMonitor
+                | ReverseMouseWheel
+                | SwapLeftRightMouse
+                | DisplaysAsIndividualWindows
+                | UseAllMyDisplaysForTheRemoteSession
+                | I444
+        )
 }
 
 pub(crate) fn option_for_key(key: &str) -> Option<PeerDisplayOption> {
@@ -217,7 +226,8 @@ impl Rules {
     }
 
     pub(crate) fn applies_to(&self, option: PeerDisplayOption) -> bool {
-        self.0.as_ref().is_some_and(|snapshot| {
+        (option != EnableFileCopyPaste || cfg!(any(windows, feature = "unix-file-copy-paste")))
+            && self.0.as_ref().is_some_and(|snapshot| {
             let key = policy_key(option);
             snapshot.enforced.contains_key(key) || snapshot.defaults.contains_key(key)
         })
@@ -225,6 +235,12 @@ impl Rules {
 
     pub(crate) fn locked(&self, option: PeerDisplayOption) -> bool {
         self.applies_to(option) && (fixed_value(option).is_some() || self.enforced(option))
+    }
+
+    pub(crate) fn has_session_restrictions(&self) -> bool {
+        PeerDisplayOption::ALL
+            .into_iter()
+            .any(|option| option.is_session_restriction() && self.applies_to(option))
     }
 
     fn enforced(&self, option: PeerDisplayOption) -> bool {
@@ -348,7 +364,9 @@ impl Rules {
         PeerDisplayOption::ALL
             .into_iter()
             .filter(|&option| {
-                is_session_preference(option) && snapshot.defaults.contains_key(policy_key(option))
+                is_session_preference(option)
+                    && (snapshot.defaults.contains_key(policy_key(option))
+                        || (option.is_session_restriction() && self.applies_to(option)))
             })
             .collect()
     }
@@ -365,6 +383,7 @@ pub(crate) struct SessionPreferences {
     pub(crate) follow_eligible: bool,
     pub(crate) follow_cursor_applied: bool,
     pub(crate) follow_window_applied: bool,
+    pub(crate) privacy_implementation: Option<String>,
 }
 
 struct SessionPreference {
@@ -374,13 +393,19 @@ struct SessionPreference {
 }
 
 impl SessionPreferences {
-    pub(crate) fn capture(&mut self, rules: &Rules, peer: &str) {
+    pub(crate) fn capture(
+        &mut self,
+        rules: &Rules,
+        peer: &str,
+        eligible: impl Fn(PeerDisplayOption) -> bool,
+    ) {
         self.follow_eligible = false;
         self.follow_cursor_applied = false;
         self.follow_window_applied = false;
+        self.privacy_implementation = None;
         self.values = PeerDisplayOption::ALL
             .into_iter()
-            .filter(|&option| is_session_preference(option))
+            .filter(|&option| is_session_preference(option) && eligible(option))
             .filter_map(|option| {
                 let value = rules.resolve(option, Some(peer))?;
                 Some(SessionPreference {
@@ -402,7 +427,11 @@ impl SessionPreferences {
             I444,
         ]
         .into_iter()
-        .any(|option| self.get(option).is_some());
+        .any(|option| self.get(option).is_some())
+            || self
+                .values
+                .iter()
+                .any(|entry| entry.option.is_session_restriction());
     }
 
     pub(crate) fn get(&self, option: PeerDisplayOption) -> Option<&str> {
@@ -410,6 +439,12 @@ impl SessionPreferences {
             .iter()
             .find(|entry| entry.option == option)
             .map(|entry| entry.value.as_str())
+    }
+
+    pub(crate) fn has_session_restrictions(&self) -> bool {
+        self.values
+            .iter()
+            .any(|entry| entry.option.is_session_restriction())
     }
 
     pub(crate) fn get_toggle(&self, key: &str) -> Option<bool> {
@@ -471,11 +506,13 @@ pub(crate) fn locked(key: &str) -> bool {
 }
 
 pub(super) fn unsupported(key: &str) -> bool {
-    !cfg!(feature = "flutter")
-        && (key == MONITOR_TOOLBAR
-            || PeerDisplayOption::ALL
-                .into_iter()
-                .any(|option| policy_key(option) == key))
+    (key == keys::OPTION_ENABLE_FILE_COPY_PASTE
+        && !cfg!(any(windows, feature = "unix-file-copy-paste")))
+        || (!cfg!(feature = "flutter")
+            && (key == MONITOR_TOOLBAR
+                || PeerDisplayOption::ALL
+                    .into_iter()
+                    .any(|option| policy_key(option) == key)))
 }
 
 pub(super) fn report(
@@ -516,6 +553,9 @@ pub(super) fn report(
             ScrollStyle | EdgeScrollEdgeThickness | CustomImageQuality | CustomFps
             | CodecPreference => true,
             I444 => value.as_bool() == Some(true),
+            ViewOnly | DisableAudio | DisableClipboard => value.as_bool() == Some(false),
+            EnableFileCopyPaste | SyncInitClipboard | LockAfterSessionEnd | PrivacyMode
+            | TerminalPersistent => value.as_bool() == Some(true),
             _ => false,
         };
         if !session_dependent {

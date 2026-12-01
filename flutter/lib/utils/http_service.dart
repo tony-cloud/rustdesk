@@ -10,6 +10,10 @@ export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
 
+class HttpDispatchCancelled implements Exception {
+  const HttpDispatchCancelled();
+}
+
 final _webAccountRevisionKey = Object();
 
 String? captureWebAccountRevision() =>
@@ -40,8 +44,13 @@ class HttpService {
     dynamic body,
     bool accountLogin = false,
     String? accountRevision,
+    String? Function()? buildBodyBeforeDispatch,
   }) async {
     headers ??= {'Content-Type': 'application/json'};
+
+    dynamic requestBody() => buildBodyBeforeDispatch == null
+        ? body
+        : buildBodyBeforeDispatch() ?? (throw const HttpDispatchCancelled());
 
     if ((isWeb || kIsWeb) &&
         (accountLogin ||
@@ -54,7 +63,7 @@ class HttpService {
       await bind.mainHttpRequest(
           url: url.toString(),
           method: method.name,
-          body: body,
+          body: requestBody(),
           header: jsonEncode(headers),
           hint: requestId);
       final result =
@@ -77,7 +86,8 @@ class HttpService {
     }
 
     if (useFlutterHttp) {
-      return await _pollFlutterHttp(url, method, headers: headers, body: body);
+      return await _pollFlutterHttp(url, method,
+          headers: headers, body: requestBody());
     }
 
     String headersJson = jsonEncode(headers);
@@ -85,7 +95,7 @@ class HttpService {
     await bind.mainHttpRequest(
         url: url.toString(),
         method: methodName.toLowerCase(),
-        body: body,
+        body: requestBody(),
         header: headersJson);
 
     var resJson = await _pollForResponse(url.toString());
@@ -182,16 +192,22 @@ Future<http.Response> post(Uri url,
     Object? body,
     Encoding? encoding,
     bool accountLogin = false,
-    String? accountRevision}) async {
+    String? accountRevision,
+    String? Function()? buildBodyBeforeDispatch}) async {
   return await HttpService().sendRequest(url, HttpMethod.post,
       body: body, headers: headers, accountLogin: accountLogin,
-      accountRevision: accountRevision);
+      accountRevision: accountRevision,
+      buildBodyBeforeDispatch: buildBodyBeforeDispatch);
 }
 
 Future<http.Response> put(Uri url,
-    {Map<String, String>? headers, Object? body, Encoding? encoding}) async {
-  return await HttpService()
-      .sendRequest(url, HttpMethod.put, body: body, headers: headers);
+    {Map<String, String>? headers,
+    Object? body,
+    Encoding? encoding,
+    String? Function()? buildBodyBeforeDispatch}) async {
+  return await HttpService().sendRequest(url, HttpMethod.put,
+      body: body, headers: headers,
+      buildBodyBeforeDispatch: buildBodyBeforeDispatch);
 }
 
 Future<http.Response> delete(Uri url,

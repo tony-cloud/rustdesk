@@ -581,12 +581,14 @@ void registerSessionShortcutActions(
     final pi = ffiModel.pi;
     final privacyMode = PrivacyModeState.find(ffi.id).value;
     if (ffi.connType != ConnType.defaultConn ||
-        ffiModel.viewOnly ||
         (privacyMode.isEmpty &&
             (!pi.features.privacyMode || !ffiModel.keyboard))) {
       return false;
     }
     if (privacyMode == implKey) return true;
+    if (ffiModel.viewOnly || isPeerDisplayLocked(sessionId, 'privacy-mode')) {
+      return false;
+    }
     if (ffiModel.permissions['privacy_mode'] == false) return false;
     if (allowDisplaySwitchInPrivacyMode(pi, implKey) ||
         (pi.currentDisplay == 0 &&
@@ -637,6 +639,7 @@ void registerSessionShortcutActions(
   // Mirrors the desktop callback: toggle + sync FfiModel.viewOnly +
   // FfiModel.showMyCursor (the toolbar keeps these in step).
   ffi.shortcutModel.register(kShortcutActionToggleViewOnly, () async {
+    if (isPeerDisplayLocked(sessionId, kOptionToggleViewOnly)) return;
     await bind.sessionToggleOption(
         sessionId: sessionId, value: kOptionToggleViewOnly);
     final viewOnly = await bind.sessionGetToggleOption(

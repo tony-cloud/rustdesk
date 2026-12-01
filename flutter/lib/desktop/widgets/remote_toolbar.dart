@@ -2785,7 +2785,8 @@ class _KeyboardMenu extends StatelessWidget {
 
   viewMode() {
     final ffiModel = ffi.ffiModel;
-    final enabled = versionCmp(pi.version, '1.2.0') >= 0 && ffiModel.keyboard;
+    final enabled = versionCmp(pi.version, '1.2.0') >= 0 && ffiModel.keyboard &&
+        !isPeerDisplayLocked(ffi.sessionId, kOptionToggleViewOnly);
     return CkbMenuButton(
         value: ffiModel.viewOnly,
         onChanged: enabled
@@ -2795,7 +2796,7 @@ class _KeyboardMenu extends StatelessWidget {
                     sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
                 final viewOnly = await bind.sessionGetToggleOption(
                     sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
-                ffiModel.setViewOnly(id, viewOnly ?? value);
+                if (viewOnly != null) ffiModel.setViewOnly(id, viewOnly);
                 final showMyCursor = await bind.sessionGetToggleOption(
                     sessionId: ffi.sessionId, arg: kOptionToggleShowMyCursor);
                 ffiModel.setShowMyCursor(showMyCursor ?? value);

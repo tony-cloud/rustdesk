@@ -42,6 +42,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../common/widgets/setting_widgets.dart' show hasSessionPeerDisplayRule;
 import 'input_model.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -575,12 +576,14 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
       } else if (name == "sync_peer_hash_password_to_personal_ab") {
-        if (desktopType == DesktopType.main || isWeb || isMobile) {
+        if ((desktopType == DesktopType.main || isWeb || isMobile) &&
+            !automaticAbSyncDenied()) {
           final id = evt['id'];
           final hash = evt['hash'];
           if (id != null && hash != null) {
             gFFI.abModel
-                .changePersonalHashPassword(id.toString(), hash.toString());
+                .changePersonalHashPassword(id.toString(), hash.toString(),
+                    automatic: true);
           }
         }
       } else if (name == "cm_file_transfer_log") {
@@ -878,7 +881,7 @@ class FfiModel with ChangeNotifier {
     final k = evt['k'];
     final v = evt['v'];
     if (k == kOptionToggleViewOnly) {
-      setViewOnly(peer, v as bool);
+      setViewOnly(peer, v as bool, managedRound: evt['managed_round'] == true);
     } else if (k == 'keyboard_mode') {
       parent.target?.inputModel.updateKeyboardMode();
     } else if (k == 'input_source') {
@@ -1991,7 +1994,7 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     notifyListeners();
     try {
-      if (isWeb && evt['impl_key'] is String) {
+      if (evt['impl_key'] is String) {
         PrivacyModeState.find(peerId).value = evt['impl_key'] as String;
         return;
       }
@@ -2012,8 +2015,9 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  void setViewOnly(String id, bool value) {
-    if (versionCmp(_pi.version, '1.2.0') < 0) return;
+  void setViewOnly(String id, bool value, {bool managedRound = false}) {
+    if (!managedRound && versionCmp(_pi.version, '1.2.0') < 0 &&
+        !hasSessionPeerDisplayRule(sessionId, kOptionToggleViewOnly)) return;
     // tmp fix for https://github.com/rustdesk/rustdesk/pull/3706#issuecomment-1481242389
     // because below rx not used in mobile version, so not initialized, below code will cause crash
     // current our flutter code quality is fucking shit now. !!!!!!!!!!!!!!!!
