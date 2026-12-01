@@ -14,7 +14,9 @@ The released native host sends blocks of up to 128 KiB without waiting for per-b
 
 The browser picks `WebSocketStream` before sending the relay request for a file-transfer session when the top-level secure page exposes the picker, writable handles and `WebSocketStream`. It makes each read on demand and preserves one binary WebSocket message per protocol packet. The relay is used for the whole file session, including listings and uploads. Rendezvous and the other session modes use the classic WebSocket. [Pull relay](../flutter/web/js/src/file_relay_socket.ts) · [Chrome's WebSocketStream explanation](https://developer.chrome.com/docs/capabilities/web-apis/websocketstream)
 
-Only an authenticated file session using the pull relay can open the save picker. Peer platform must be `Linux`, `Mac OS` or `Android`, where the connection's native file reader awaits each network send. A Windows service can hand reading to its connection manager, which can queue more blocks before the network sees them. Windows, unknown platforms and iOS use buffered downloads until their paths can bound the sender as well. [Host path selection](../src/common.rs) · [Connection file reader](../src/server/connection.rs) · [Connection-manager reader](../src/ui_cm_interface.rs)
+The Stage A save picker requires an authenticated file session on the pull relay. Peer platform must be `Linux`, `Mac OS` or `Android`, where the connection's native file reader awaits each network send. A Windows service can hand reading to its connection manager, which can queue more blocks before the network sees them. Windows, unknown platforms and iOS use buffered downloads in Stage A. [Host path selection](../src/common.rs) · [Connection file reader](../src/server/connection.rs) · [Connection-manager reader](../src/ui_cm_interface.rs)
+
+Stage B defines negotiated read windows for newer fork hosts. A compatible Windows service and connection manager can use bounded producer credit before reading or sending file blocks over IPC. [Stage B read-window contract and acceptance](design-windowed-file-transfer.md)
 
 ### Capability evidence
 
@@ -90,6 +92,10 @@ For unattended runs, a test page may redirect the picker to a real origin-privat
 
 ## Validation status
 
-The Stage A candidate passed all 91 TypeScript tests across 13 suites. The tests cover encryption across the relay handshake, ordered bounded writes, read deadlines, download capacity and retirement, buffered fallback after an account change, and the existing media and ZIP paths.
+Stage A is pushed in `b685a5dea`. The frozen patch passed all 91 Jest tests across 13 suites. The tests cover encryption across the relay handshake, ordered bounded writes, read deadlines, download capacity and retirement, buffered fallback after an account change, and the existing media and ZIP paths.
 
-Flutter 3.44.9 built the candidate at `/webui/`. The final deployment reuses the exact compiled Dart output and packages the controller from the source with the buffered fallback fix. All 45 files listed by the owned video codec's build manifest match their hashes. The packaged controller SHA-256 is `71d6e12ec4e49e8c56685c03beb397a2076aee7b7bfc6e4c3300708095857171`.
+Flutter 3.44.9 built Stage A at `/webui/`. The final artifact reuses the exact compiled Dart output and packages the controller from the source with the buffered fallback fix. All 45 files listed by the owned video codec's build manifest match their hashes. The packaged controller SHA-256 is `71d6e12ec4e49e8c56685c03beb397a2076aee7b7bfc6e4c3300708095857171`.
+
+Chrome 158 used the real Flutter Download action against released ARM64 Linux TcDesk `1.5.3` through server `1.1.16-tony.1` over TLS-protected WSS with signed peer authentication. An injected picker returned a real OPFS handle. The unpaced 268,435,473-byte file matched the source SHA-256 after 2,049 writes with a single outstanding write and no aborts. Flutter reported Done after the writable closed. Holding the first write allowed 31 more reads before pulls stopped, with 32 × 128 KiB blocks including the write in flight. Releasing the write gave the same size and hash. Empty download, authenticated listing and upload passed. [Released-native results and artifact provenance](checkpoint-20261202.md#streaming-download-candidate)
+
+The QEMU NAT fixture used a 10,000 Mb/s relay setting. Physical LAN, the headed system picker, destination overwrite, cancellation at a full queue, account revocation, connection reset and oversized classic fallback remain open in the live fixture.
