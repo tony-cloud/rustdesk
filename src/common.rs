@@ -1282,6 +1282,14 @@ pub fn get_tcp_punch_enabled() -> bool {
     )
 }
 
+pub(crate) fn tcp_punch_backstop_enabled() -> bool {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::desktop::tcp_backstop_blocked() {
+        return false;
+    }
+    true
+}
+
 pub fn get_udp_punch_enabled() -> bool {
     config::option2bool(
         keys::OPTION_ENABLE_UDP_PUNCH,
@@ -1309,6 +1317,8 @@ pub fn get_local_option(key: &str) -> String {
         return value;
     }
     let v = LocalConfig::get_option(key);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let v = crate::managed_policy::desktop::local_value(key).unwrap_or(v);
     if key == keys::OPTION_ENABLE_UDP_PUNCH
         || key == keys::OPTION_ENABLE_IPV6_PUNCH
         || key == keys::OPTION_ENABLE_WEBRTC

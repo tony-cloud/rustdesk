@@ -940,16 +940,22 @@ class _PeerSortDropdownState extends State<PeerSortDropdown> {
                 child: SizedBox(
                   height: 36,
                   child: getRadio(
-                      Text(translate(e), style: style), e, peerSort.value,
-                      dense: true, (String? v) async {
-                    if (v != null) {
-                      peerSort.value = v;
-                      await bind.setLocalFlutterOption(
-                        k: kOptionPeerSorting,
-                        v: peerSort.value,
-                      );
-                    }
-                  }),
+                    Text(translate(e), style: style),
+                    e,
+                    peerSort.value,
+                    isDesktop && isOptionFixed(kOptionPeerSorting)
+                        ? null
+                        : (String? v) async {
+                            if (v != null) {
+                              peerSort.value = v;
+                              await bind.setLocalFlutterOption(
+                                k: kOptionPeerSorting,
+                                v: peerSort.value,
+                              );
+                            }
+                          },
+                    dense: true,
+                  ),
                 ),
               ))));
     }

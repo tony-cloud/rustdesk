@@ -13,6 +13,8 @@ use std::{collections::BTreeMap, sync::OnceLock};
 const CATALOG: &[u8] = include_bytes!("../policy/catalog-v1.json");
 const PREDECESSOR_CATALOG: &[u8] = include_bytes!("../policy/catalog-v1-predecessor.json");
 const PREDECESSOR_SHA256: &str = "712b950634b3f917956a40e606255de739e0d81f1de60dbe3c04d556986db2ee";
+const CATALOG_23: &[u8] = include_bytes!("../policy/catalog-v1-23.json");
+const CATALOG_23_SHA256: &str = "f4cc510af5471715b9767c1bd7ab9fcd4e8d9a6f8e56824643c947d64c04e9ca";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -37,7 +39,42 @@ struct CatalogEntry {
     effect: String,
     modes: Vec<String>,
     platforms: Vec<String>,
+    value_type: String,
     allowed_values: Vec<serde_json::Value>,
+    numeric_range: Option<DecimalRange>,
+}
+
+#[derive(Deserialize)]
+struct DecimalRange {
+    min: i32,
+    max: i32,
+    scale: u32,
+}
+
+impl CatalogEntry {
+    fn allows_value(&self, value: &serde_json::Value) -> bool {
+        if self.value_type != "decimal" {
+            return self.allowed_values.contains(value);
+        }
+        let Some((range, value)) = self.numeric_range.as_ref().zip(value.as_f64()) else {
+            return false;
+        };
+        let scale = f64::from(range.scale);
+        let units = (value * scale).round();
+        value.is_finite()
+            && units.is_finite()
+            && units >= f64::from(range.min)
+            && units <= f64::from(range.max)
+            && units / scale == value
+    }
+}
+
+pub fn allowed_values(key: &str) -> Option<&'static [serde_json::Value]> {
+    catalog()
+        .ok()?
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.allowed_values.as_slice())
 }
 
 pub fn effect(key: &str) -> Option<&'static str> {
@@ -69,9 +106,14 @@ fn catalog() -> ResultType<&'static [CatalogEntry]> {
     parse_catalog(CATALOG, &PARSED)
 }
 
-fn predecessor_catalog() -> ResultType<&'static [CatalogEntry]> {
-    static PARSED: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
-    parse_catalog(PREDECESSOR_CATALOG, &PARSED)
+fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
+    static PARSED_20: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_23: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    match digest {
+        PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
+        CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
+        _ => Err(anyhow!("unsupported policy catalog")),
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -240,8 +282,8 @@ impl Signed {
         ensure!(s.schema_version == 1, "unsupported policy snapshot schema");
         let catalog = if s.catalog_sha256 == catalog_sha256() {
             catalog()?
-        } else if s.catalog_sha256 == PREDECESSOR_SHA256 && allow_predecessor(&s) {
-            predecessor_catalog()?
+        } else if allow_predecessor(&s) {
+            predecessor_catalog(&s.catalog_sha256)?
         } else {
             return Err(anyhow!("unsupported policy catalog"));
         };
@@ -274,7 +316,7 @@ impl Signed {
                         && matches!(entry.classification.as_str(), "runtime" | "restrict-only")
                         && entry.platforms.iter().any(|p| p == platform)
                         && entry.modes.iter().any(|m| m == mode)
-                        && entry.allowed_values.contains(&setting.value)
+                        && entry.allows_value(&setting.value)
                 });
                 ensure!(
                     valid,
@@ -344,6 +386,12 @@ mod tests {
         assert_eq!(s.defaults["show-monitors-toolbar"].value, true);
         assert_eq!(s.defaults["sync-ab-tags"].value, true);
         assert_eq!(s.enforced["filter-ab-by-intersection"].value, false);
+        assert_eq!(s.defaults["theme"].value, "system");
+        assert_eq!(s.defaults["lang"].value, "default");
+        assert_eq!(s.defaults["peer-sorting"].value, "Status");
+        assert_eq!(s.defaults["relay-fallback-delay"].value, 0.3);
+        assert_eq!(s.enforced["enable-tcp-punch"].value, false);
+        assert_eq!(s.unsupported, ["main-window-always-on-top"]);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
         let challenge: Signed = serde_json::from_value(f["challenge"].clone()).unwrap();
@@ -370,11 +418,20 @@ mod tests {
     #[test]
     fn stored_predecessor_policy_remains_usable_until_upgrade_or_signed_revocation() {
         assert_eq!(digest(PREDECESSOR_CATALOG), PREDECESSOR_SHA256);
+        assert_eq!(digest(CATALOG_23), CATALOG_23_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        for (name, digest) in [
+            ("predecessor_snapshot", PREDECESSOR_SHA256),
+            ("predecessor_23_snapshot", CATALOG_23_SHA256),
+        ] {
+            assert_stored_policy_upgrade(&fixture, name, digest);
+        }
+    }
+
+    fn assert_stored_policy_upgrade(fixture: &Value, name: &str, digest: &str) {
         let field = |name: &str| fixture[name].as_str().unwrap();
         let public_key = field("policy_public_key");
-        let predecessor: Signed =
-            serde_json::from_value(fixture["predecessor_snapshot"].clone()).unwrap();
+        let predecessor: Signed = serde_json::from_value(fixture[name].clone()).unwrap();
         let offline = |signed: &Signed| {
             signed.verify_stored_snapshot(
                 public_key,
@@ -385,6 +442,7 @@ mod tests {
             )
         };
         let previous = offline(&predecessor).unwrap();
+        assert_eq!(previous.catalog_sha256, digest);
         assert_eq!(previous.enforced["enable-clipboard"].value, false);
         let from_sync =
             |signed: &Signed| signed.verify_sync_snapshot(public_key, &previous, "linux");
@@ -414,11 +472,12 @@ mod tests {
             .accept_after(&latest, &predecessor, &previous)
             .is_ok());
 
-        payload["catalog_sha256"] = PREDECESSOR_SHA256.into();
+        payload["catalog_sha256"] = digest.into();
         assert!(offline(&sign_snapshot(&payload)).is_err());
         payload["disposition"] = "revoked".into();
         payload["defaults"] = serde_json::json!({});
         payload["enforced"] = serde_json::json!({});
+        payload.as_object_mut().unwrap().remove("unsupported");
         let tombstone = sign_snapshot(&payload);
         let revoked = from_sync(&tombstone).unwrap();
         assert!(tombstone
@@ -430,6 +489,27 @@ mod tests {
             .is_err());
         payload["catalog_sha256"] = "a".repeat(64).into();
         assert!(offline(&sign_snapshot(&payload)).is_err());
+    }
+
+    #[test]
+    fn relay_delay_catalog_accepts_only_tenths_between_point_one_and_ninety_nine_point_nine() {
+        let entry = catalog()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.key == "relay-fallback-delay")
+            .unwrap();
+        for tenth in 1..=999 {
+            let value: Value =
+                serde_json::from_str(&format!("{}.{}", tenth / 10, tenth % 10)).unwrap();
+            assert!(entry.allows_value(&value), "rejected {}", value);
+        }
+        for value in ["0", "100", "0.01", "99.91", "\"0.3\"", "null", "true"] {
+            assert!(
+                !entry.allows_value(&serde_json::from_str(value).unwrap()),
+                "accepted {}",
+                value
+            );
+        }
     }
 
     #[test]

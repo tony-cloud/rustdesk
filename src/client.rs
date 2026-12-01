@@ -362,15 +362,16 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 }
 
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
-/// with every direct transport switched off there would be nothing left to punch with, so it
-/// runs regardless. Only the switches decide that — a transport that is enabled but fails to
+/// with every direct transport switched off it can backstop an unmanaged TCP setting.
+/// Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
 fn tcp_punch_allowed() -> bool {
     crate::get_tcp_punch_enabled()
-        || !(crate::get_udp_punch_enabled()
-            || crate::get_ipv6_punch_enabled()
-            || crate::get_webrtc_enabled())
+        || (crate::tcp_punch_backstop_enabled()
+            && !(crate::get_udp_punch_enabled()
+                || crate::get_ipv6_punch_enabled()
+                || crate::get_webrtc_enabled()))
 }
 
 impl Client {
@@ -651,10 +652,13 @@ impl Client {
     /// restores the default instead of collapsing the delay and handing every race to the
     /// relay.
     fn relay_fallback_delay_ms() -> u64 {
-        match LocalConfig::get_option(keys::OPTION_RELAY_FALLBACK_DELAY)
-            .trim()
-            .parse::<f64>()
-        {
+        Self::parse_relay_fallback_delay_ms(&crate::get_local_option(
+            keys::OPTION_RELAY_FALLBACK_DELAY,
+        ))
+    }
+
+    fn parse_relay_fallback_delay_ms(value: &str) -> u64 {
+        match value.trim().parse::<f64>() {
             Ok(secs) if secs.is_finite() && secs > 0.0 => (secs * 1000.0).round() as u64,
             _ => Self::RELAY_FALLBACK_DELAY_MS,
         }
@@ -970,7 +974,8 @@ impl Client {
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
             udp_port: udp_nat_port as _,
-            force_relay: interface.is_force_relay(),
+            force_relay: interface.is_force_relay()
+                || (transports.is_empty() && !crate::tcp_punch_backstop_enabled()),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
@@ -5788,7 +5793,7 @@ async fn udp_nat_connect(
 
 #[cfg(test)]
 mod webrtc_race_tests {
-    use super::race_transports_prefer_webrtc;
+    use super::{race_transports_prefer_webrtc, Client};
     use hbb_common::{
         anyhow::anyhow,
         futures::future::{BoxFuture, FutureExt},
@@ -5814,6 +5819,14 @@ mod webrtc_race_tests {
     }
 
     const NOT_P2P: fn(&&'static str) -> bool = |_| false;
+
+    #[test]
+    fn managed_policy_relay_delay_uses_seconds_and_restores_the_unset_fallback() {
+        assert_eq!(Client::parse_relay_fallback_delay_ms("0.3"), 300);
+        assert_eq!(Client::parse_relay_fallback_delay_ms(" \t1.3 "), 1300);
+        assert_eq!(Client::parse_relay_fallback_delay_ms("99.9"), 99_900);
+        assert_eq!(Client::parse_relay_fallback_delay_ms(""), 2500);
+    }
 
     // A direct result must win even when it lands first — the LAN ordering, where ICE beats the
     // relay's TCP connect. Parking it as if it were a relay commits the relay on arrival.

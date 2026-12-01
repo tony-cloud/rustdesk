@@ -286,12 +286,20 @@ pub fn resolve_avatar_url(avatar: String) -> String {
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn get_local_flutter_option(key: String) -> String {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(value) = crate::managed_policy::desktop::flutter_value(&key) {
+        return value;
+    }
     LocalConfig::get_flutter_option(&key)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
 pub fn set_local_flutter_option(key: String, value: String) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::desktop::flutter_write_locked(&key) {
+        return;
+    }
     LocalConfig::set_flutter_option(key, value);
 }
 

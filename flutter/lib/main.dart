@@ -144,9 +144,12 @@ void runMainApp(bool startService) async {
   runApp(App());
 
   bool? alwaysOnTop;
-  if (isDesktop) {
+  if (isWindows) {
     alwaysOnTop =
-        bind.mainGetBuildinOption(key: "main-window-always-on-top") == 'Y';
+        bind.mainGetLocalOption(key: kOptionMainWindowAlwaysOnTop) == 'Y';
+  } else if (isDesktop) {
+    alwaysOnTop =
+        bind.mainGetBuildinOption(key: kOptionMainWindowAlwaysOnTop) == 'Y';
   }
 
   // Set window option.

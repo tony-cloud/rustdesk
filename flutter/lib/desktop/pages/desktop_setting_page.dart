@@ -516,6 +516,7 @@ class _GeneralState extends State<_General> {
       'local': 'Local',
       'default': 'Default',
       'permission_ceiling': 'Limited by policy',
+      'session_dependent': 'Depends on the session',
     };
     const effects = {
       'next-connection': 'Next connection',
@@ -688,6 +689,18 @@ class _GeneralState extends State<_General> {
           'Check for software update on startup',
           kOptionEnableCheckUpdate,
           isServer: false,
+        ),
+      if (isWindows && _managedPolicy()['scope'] == 'machine')
+        Tooltip(
+          message: translate('Next app start'),
+          child: _OptionCheckBox(
+            context,
+            'Keep the main window on top',
+            kOptionMainWindowAlwaysOnTop,
+            isServer: false,
+            optGetter: () =>
+                bind.mainGetLocalOption(key: kOptionMainWindowAlwaysOnTop) == 'Y',
+          ),
         ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(

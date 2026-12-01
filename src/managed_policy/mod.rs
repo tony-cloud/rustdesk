@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(crate) mod delivery;
+pub(crate) mod desktop;
 pub(crate) mod display;
 mod store;
 
@@ -116,11 +117,15 @@ fn is_address_book_key(key: &str) -> bool {
 }
 
 fn is_profile_key(key: &str) -> bool {
-    is_ui_key(key) || (cfg!(feature = "flutter") && key == display::MONITOR_TOOLBAR)
+    is_ui_key(key)
+        || (cfg!(feature = "flutter") && key == display::MONITOR_TOOLBAR)
+        || (desktop::is_key(key) && !desktop::unsupported(key))
 }
 
 fn unsupported_on_build(key: &str) -> bool {
-    display::unsupported(key) || (!cfg!(feature = "flutter") && is_address_book_key(key))
+    display::unsupported(key)
+        || desktop::unsupported(key)
+        || (!cfg!(feature = "flutter") && is_address_book_key(key))
 }
 
 fn local_bool(key: &str, value: &str) -> bool {
@@ -238,6 +243,9 @@ fn resolve_local(
 }
 
 pub(crate) fn write_local(key: &str, value: &str) -> bool {
+    if desktop::write_local(key, value) {
+        return true;
+    }
     let Some(s) = ui_snapshot(key) else {
         return false;
     };
@@ -258,6 +266,7 @@ pub(crate) fn write_local(key: &str, value: &str) -> bool {
 pub(crate) fn locked(key: &str) -> bool {
     host_denied(key) || ui_snapshot(key).is_some_and(|s| s.enforced.contains_key(key))
         || display::locked(key)
+        || desktop::locked(key)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,7 +295,12 @@ pub(crate) fn profile_sources() -> Option<String> {
         .keys()
         .filter(|key| is_profile_key(key) && !s.enforced.contains_key(*key))
     {
-        let source = if key == display::MONITOR_TOOLBAR {
+        let source = if desktop::is_key(key) {
+            let Some((_, source)) = desktop::report(&s, key) else {
+                continue;
+            };
+            source
+        } else if key == display::MONITOR_TOOLBAR {
             let Some((source, _)) = display::monitor_toolbar(&s) else {
                 continue;
             };
@@ -324,6 +338,11 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             EffectiveSource::PermissionCeiling
         } else if let Some((source, _)) = display::report(s, key) {
             source
+        } else if desktop::is_key(key) {
+            let Some(source) = desktop::delivery_source(s, key, std::env::consts::OS) else {
+                continue;
+            };
+            source
         } else if is_ui_key(key)
             && config::OVERWRITE_LOCAL_SETTINGS
                 .read()
@@ -352,10 +371,14 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                         for (key, source) in report.sources {
                             if is_profile_key(&key)
                                 && s.defaults.contains_key(&key)
-                                && matches!(
+                                && (matches!(
                                     source,
                                     EffectiveSource::Default | EffectiveSource::Local
-                                )
+                                ) || (desktop::is_key(&key)
+                                    && source == EffectiveSource::SessionDependent)
+                                    || (key == keys::OPTION_LANGUAGE
+                                        && crate::lang::cjk_ui_unavailable()
+                                        && source == EffectiveSource::Fixed))
                             {
                                 sources.entry(key).or_insert(source);
                             }
@@ -407,6 +430,14 @@ pub(crate) fn status() -> Value {
                 settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
                     "effect":base::managed_policy::effect(key),
                     "effective":effective,"source":source}));
+                continue;
+            }
+            if desktop::is_key(key) {
+                if let Some((effective, source)) = desktop::report(&s, key) {
+                    settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                        "effect":base::managed_policy::effect(key),
+                        "effective":effective,"source":source}));
+                }
                 continue;
             }
             let (raw, effective, source) = if is_ui_key(key) {

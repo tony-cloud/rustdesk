@@ -685,7 +685,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.change_theme(dark);
                                 }
                                 Data::Language(lang) => {
-                                    LocalConfig::set_option("lang".to_owned(), lang);
+                                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                                    let refreshed = crate::managed_policy::desktop::refresh_language();
+                                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                                    let refreshed = false;
+                                    if !refreshed {
+                                        LocalConfig::set_option("lang".to_owned(), lang);
+                                    }
                                     self.cm.change_language();
                                 }
                                 Data::DataPortableService(ipc::DataPortableService::CmShowElevation(show)) => {

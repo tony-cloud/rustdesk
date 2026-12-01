@@ -877,5 +877,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Next use", "下次使用"),
         ("Next app start", "下次启动应用时"),
         ("Sign in before connecting to add session notes", ""),
+        ("Keep the main window on top", ""),
     ].iter().cloned().collect();
 }
