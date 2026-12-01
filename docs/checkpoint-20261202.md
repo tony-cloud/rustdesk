@@ -1,14 +1,14 @@
 # TcDesk checkpoint, 2026-12-02
 
-The 72-key policy is pushed. Combined native tests, a full macOS arm64 app build and Linux arm64 type checks passed. The owned-source Web media runtime, Web input preferences, View Mode clipboard controls and browser trust are also pushed. The published tags remain client `v1.5.3` and server `v1.1.16-tony.1`. [Client implementation status](implementation-status.md) · [Server implementation status](https://github.com/tony-cloud/rustdesk-server/blob/tonycloud/runtime-policy-20261201/docs/implementation-status.md)
+The 72-key policy is pushed. Combined native tests, a full macOS arm64 app build and Linux arm64 type checks passed for that milestone. The owned-source Web media runtime, Web input preferences, View Mode clipboard controls, browser trust and native single-file read windows are also pushed. Browser support for negotiated read windows is in progress. The published tags remain client `v1.5.3` and server `v1.1.16-tony.1`. [Client implementation status](implementation-status.md) · [Server implementation status](https://github.com/tony-cloud/rustdesk-server/blob/tonycloud/runtime-policy-20261201/docs/implementation-status.md)
 
-| Checkout | Branch | Pushed source at this checkpoint |
+| Checkout | Branch | Pushed revision at this checkpoint |
 | --- | --- | --- |
-| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `89944bbd8c93f0391333dd761007e977447e72f9` |
-| `rustdesk-server` | `tonycloud/runtime-policy-20261201` | `5fada0c2703e7054c0b8a7624070da45c68151ad` |
+| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `51179ea91e6660aba6947f61c9209b79794b351b` |
+| `rustdesk-server` | `tonycloud/runtime-policy-20261201` | `99772c2e755cb3c769c69416aef927a0b838a880` |
 | `rustdesk/libs/hbb_common` | `tonycloud/policy-explicit-options-20261201` | `204766a354154a4045ced6241a7bc8154734afca` |
 
-Check the worktree and current owners before restarting a build or fixture. The paths below refer to local artifacts. Retain the revisions and observations if temporary storage is reclaimed.
+Client `51179ea91` follows checkpoint commit `b3fd1c52d`. Server `99772c2` updates status over policy source `5fada0c`. Check the worktree and current owners before restarting a build or fixture. The paths below refer to local artifacts. Retain the revisions and observations if temporary storage is reclaimed.
 
 ## 59-key startup backend policy
 
@@ -69,9 +69,15 @@ Chrome drove the real Flutter Download action against a signed synthetic peer. A
 
 Revision 3 failed the unpaced transfer from released Linux TcDesk `1.5.3` through guest `hbbs` and `hbbr` from published server `v1.1.16-tony.1`. The 268,435,473-byte mixed file had source SHA-256 `94fa4190b192c4736b14fc260a8fb4a6079eeb2f7aee8bc0a1cd9cb86115c57e`. After fifteen successful 128 KiB writes, Flutter reported “The destination could not keep up with the download.” The writable aborted without closing and the result was empty. The empty-file case passed, with close resolving before Flutter reported Done. The run used QEMU user NAT and an injected picker returning a real OPFS writable. Physical LAN, the system save picker and overwrite at a user-selected destination remain open. Revision 3 remains unmerged. Evidence is in `/private/tmp/rustdesk-native-stream-check-20261202/stream-check-results.md`.
 
-Stage A uses `WebSocketStream` pull reads on the file-mode relay and pauses before the next read when the existing 4 MiB/64-block FIFO has no room for another 128 KiB block. Older Windows or unknown peers and classic WebSocket connections use the Blob path with a 128 MiB cap. The corrected source passed 91 tests across 13 suites. Source review approved the corrected account fallback at tree `4143e661c16276e852d1218e43b93e4152ce8aa1` in `/private/tmp/rustdesk-web-streaming-stage-a-20261202`. The corrected Web artifact is `/private/tmp/rustdesk-web-streaming-stage-a-webui-final`. Its released-native retry is in progress.
+Stage A remains unmerged. It uses `WebSocketStream` pull reads on the file-mode relay and pauses before the next read when the existing 4 MiB/64-block FIFO has no room for another 128 KiB block. Older Windows or unknown peers and classic WebSocket connections use the Blob path with a 128 MiB cap. Source review approved the corrected account fallback at tree `4143e661c16276e852d1218e43b93e4152ce8aa1` in `/private/tmp/rustdesk-web-streaming-stage-a-20261202`. The corrected source passed 91 tests across 13 suites, and the Flutter build produced `/private/tmp/rustdesk-web-streaming-stage-a-webui-final`. The frozen patch over `89944bbd8` is `/private/tmp/rustdesk-web-streaming-stage-a-freeze.wiiyQoGx/web-streaming-downloads-stage-a.patch`, SHA-256 `971751068550e8cd8505d8a331559df6c7abccdb01879cf846a79dcd3b34ddd7`.
 
-Stage B is in implementation in `/private/tmp/rustdesk-windowed-native-20261202`. It negotiates a single-file window of 32 blocks, requires a capability reply from the connection manager (CM) on delegated Windows transfers, gates the producer before file reads and IPC, and uses an ordered stop fence on cancel. Bounding the Windows service and CM path requires this native work and runtime verification of both processes. The 6 Pro consultation reached the same conclusion as the primary-source review. [6 Pro consultation](https://chatgpt.com/c/6b0f4c61-8468-83ee-b066-e385cfb468b3)
+The released-native Stage A retry passed authentication, directory listing and an empty transfer. Held-write counters are under investigation. Runtime backpressure and an exact hash for the large unpaced download remain unverified.
+
+Native Stage B is pushed in `51179ea91`. The reviewed patch has SHA-256 `c4501fc055085600807ca1ccd3a7dd01ae10d115085d84ff75548cf21091a293` and tree `feacf97e9166273078303e3f3d78b8ac6aa3351c`. It negotiates single-file windows of 32 blocks, requires a connection manager (CM) capability reply on delegated Windows transfers, gates the producer before file reads and IPC, and uses an ordered stop fence on cancel. [Read-window contract and acceptance](design-windowed-file-transfer.md) · [6 Pro consultation](https://chatgpt.com/c/6b0f4c61-8468-83ee-b066-e385cfb468b3)
+
+- On macOS arm64, all 32 `base` tests passed for the revised native patch. The log is `/private/tmp/rustdesk-windowed-native-base-test-20261202.log`.
+- The root release-profile cancellation-fence test passed on macOS arm64 with Rust 1.90 and pinned vcpkg `9e593bb`. One test passed and 308 were filtered out. The log is `/private/tmp/rustdesk-windowed-native-host-check/cargo-test-windowed-read-retry.log`.
+- Web Stage B is in progress in `/private/tmp/rustdesk-web-windowed-transfer-20261202` on native `51179ea91` plus the reviewed Stage A patch. Windows compilation, Windows service and CM runtime, and a negotiated native-to-Web transfer remain unverified.
 
 ## 72-key restrictive policy
 
@@ -91,9 +97,16 @@ Host revision 4 passed source review. After the host acknowledges an incoming re
 
 The earlier host fixture passed five focused runtime tests with both software-only and native `hwcodec,flutter,unix-file-copy-paste` release profiles on macOS arm64. It used the 59-key catalog with injected restrictions and exercised directional restrictions, raw preference preservation and actual VP9 recorder closure across ordinary frames, static refresh and encoder restart. The native run used Rust 1.90.0, Flutter 3.47.7 and the pinned vcpkg tree. Nine extracted Sciter callback cases also passed. The host logs are in `/tmp/rustdesk-host3-release-e3240bd21-source/logs/`. The combined check successfully compiled and tested the new write route with the required controller match arms.
 
+## Hosted CI
+
+The repository Actions API reported `enabled=true` and `allowed_actions=all`, while the fork's Actions page showed that runs were blocked pending opt-in. Opt-in requires a signed-in maintainer. Edge was signed out and showed no enable button. The tab was marked for the maintainer. The browser tool exposed no takeover action, so no takeover is pending. Repository and workflow settings stayed as captured, and no run was dispatched.
+
+The baseline at `/tmp/rustdesk-full-ci-baseline.json` recorded remote client `89944bbd8`, Full Flutter CI workflow `114064907` and release workflow `114064909` as `disabled_manually`, and the other nine workflows as active. Capture the current remote SHA and workflow states before retrying. Full Flutter CI calls the multiplatform build and test workflow with `upload-artifact: false` and has no release uploads. [.github/workflows/flutter-ci.yml](../.github/workflows/flutter-ci.yml)
+
 ## Next checks
 
 1. Pair two isolated browser profiles with a native host that includes `73ad36a5e`. Use fresh wire session IDs to verify TOTP, recognition and selective revocation, and preserve the prompt and wire observations.
-2. Finish the Stage A unpaced native retry and verify the system save picker and overwrite at a user-selected destination. Finish Stage B and verify bounded transfer and cancellation through the Windows service and CM. Continue live Web media and tools checks against native hosts. Native WebCodecs VP8, HEVC and I444 still need coverage. [Web media design](design-web-media.md) · [Web parity work](web-parity-followups.md)
+2. Finish the Stage A held-write and unpaced native checks. Verify the system save picker and overwrite at a user-selected destination. Finish Web Stage B and verify negotiated bounded transfer and cancellation with a direct native host and with the Windows service and CM. Continue live Web media and tools checks against native hosts. Native WebCodecs VP8, HEVC and I444 still need coverage. [Read-window acceptance](design-windowed-file-transfer.md#acceptance) · [Web media design](design-web-media.md) · [Web parity work](web-parity-followups.md)
 3. Retry the current Windows compile with the SDK dependency available. Publish from the current 72-key catalog in the live console and verify signed delivery, applied-source display, startup backend changes and raw preference restoration on installed Flutter peers. Finish console import/export, rule removal, rollback, group deletion and the administrator authorization matrix. [Policy expansion plan](policy-expansion-plan.md)
 4. Resume physical RK3588 NanoPi-M6 MPP H.264 and HEVC encode/decode and UVC/CH9329 KVM checks when reliable access to the board and target PC is available. The prior desktop entry gave intermittent control, and usable access credentials are unavailable. [Board evidence](implementation-status.md#rkmpp-on-ubuntu-arm64) · [Hardware KVM acceptance](design-hardware-kvm.md)
+5. After the fork's Actions opt-in, refresh the remote and workflow baseline and run Full Flutter CI on the current feature branch. Check the Windows jobs for compilation. [Hosted CI](#hosted-ci)
