@@ -98,6 +98,8 @@ pub use super::lang::*;
 
 mod login_method;
 mod peer_preferences;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod video_preferences;
 pub(crate) mod hardware_kvm;
 
 #[cfg(not(target_os = "linux"))]
@@ -3139,6 +3141,20 @@ impl LoginConfigHandler {
         true
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn save_display_config_changes(
+        &mut self,
+        config: PeerConfig,
+        rules: &DisplayRules,
+        changed: &[PeerDisplayOption],
+    ) -> bool {
+        if !rules.store_changed(&config, &self.id, changed) {
+            return false;
+        }
+        self.config = config;
+        true
+    }
+
     pub fn get_view_style(&self) -> String {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(value) =
@@ -3169,7 +3185,10 @@ impl LoginConfigHandler {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(option) = display::option_for_key(&k).filter(|option| option.is_nested()) {
             let rules = DisplayRules::current();
-            if self.save_nested_display_option(option, &v, &rules) {
+            if self.save_nested_video_option(option, &v, &rules).is_some()
+                || (option.is_nested_toggle()
+                    && self.save_nested_display_option(option, &v, &rules))
+            {
                 return;
             }
             if option.key() == k && rules.preserves_peer_preferences() {
@@ -3339,19 +3358,24 @@ impl LoginConfigHandler {
             "follow-remote-cursor" => Some(PeerDisplayOption::FollowRemoteCursor),
             "follow-remote-window" => Some(PeerDisplayOption::FollowRemoteWindow),
             "show-quality-monitor" => Some(PeerDisplayOption::ShowQualityMonitor),
-            name => display::option_for_key(name).filter(|option| option.is_nested()),
+            name => display::option_for_key(name).filter(|option| option.is_nested_toggle()),
         };
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(changed) = changed {
             if self.peer_display_edit_locked(changed, &rules) {
                 return None;
             }
-            if changed.is_nested() {
+            if changed.is_nested_toggle() {
                 let value = if self.get_toggle_option(&name) {
                     "N"
                 } else {
                     "Y"
                 };
+                if changed == PeerDisplayOption::I444 {
+                    if let Some(saved) = self.save_nested_video_option(changed, value, &rules) {
+                        return saved.then(|| self.update_supported_decodings());
+                    }
+                }
                 if self.save_nested_display_option(changed, value, &rules) {
                     return None;
                 }
@@ -3497,6 +3521,14 @@ impl LoginConfigHandler {
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+            let changes_chroma = name == keys::OPTION_I444;
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+            let is_set = if changes_chroma {
+                self.get_toggle_option(&name)
+            } else {
+                is_set
+            };
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let previous = if is_set {
@@ -3510,6 +3542,7 @@ impl LoginConfigHandler {
                     } else {
                         self.config.options.remove(&name);
                     }
+                    return None;
                 }
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -3520,6 +3553,10 @@ impl LoginConfigHandler {
                     self.config.options.insert(name, "Y".to_owned());
                 }
                 self.config.store(&self.id);
+            }
+            #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+            if changes_chroma {
+                return Some(self.update_supported_decodings());
             }
             return None;
         }
@@ -3592,8 +3629,15 @@ impl LoginConfigHandler {
         let (q, ignore_default) = rules
             .resolve(PeerDisplayOption::ImageQuality, Some(&self.id))
             .map_or((q, ignore_default), |quality| (quality, false));
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let managed_custom_video = self.has_managed_custom_video();
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let managed_custom_video = false;
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
+        } else if q == "custom" && managed_custom_video {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            self.apply_managed_custom_video(&mut msg);
         } else if q == "custom" {
             let config = self.load_config();
             let allow_more = !crate::using_public_server() || self.direct == Some(true);
@@ -3663,12 +3707,19 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        Decoder::supported_decodings(
+        let decoding = Decoder::supported_decodings(
             Some(&self.id),
             use_texture_render(),
             self.adapter_luid,
             &self.mark_unsupported,
-        )
+        );
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let decoding = {
+            let mut decoding = decoding;
+            self.apply_managed_decode_preferences(&mut decoding);
+            decoding
+        };
+        decoding
     }
 
     /// Parse the image quality option.
@@ -3719,6 +3770,10 @@ impl LoginConfigHandler {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(enabled) = self.peer_display.get_toggle(name) {
             return enabled;
+        }
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+        if name == keys::OPTION_I444 {
+            return self.get_option(name) == "Y";
         }
         if name == "show-remote-cursor" {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -3797,8 +3852,13 @@ impl LoginConfigHandler {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let rules = DisplayRules::current();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if rules.locked(PeerDisplayOption::ImageQuality) {
-            return None;
+        {
+            if self.peer_display_edit_locked(PeerDisplayOption::ImageQuality, &rules) {
+                return None;
+            }
+            if self.uses_managed_custom_video(&rules) {
+                return self.edit_custom_quality(&rules, image_quality);
+            }
         }
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
@@ -3811,7 +3871,11 @@ impl LoginConfigHandler {
         config.image_quality = "custom".to_owned();
         config.custom_image_quality = vec![image_quality as _];
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if !self.save_display_config(config, &rules, Some(PeerDisplayOption::ImageQuality)) {
+        if !self.save_display_config_changes(
+            config,
+            &rules,
+            &[PeerDisplayOption::ImageQuality, PeerDisplayOption::CustomImageQuality],
+        ) {
             return None;
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -3825,10 +3889,21 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The image quality.
     pub fn save_image_quality(&mut self, value: String) -> (bool, Option<Message>) {
+        self.save_image_quality_with_display(
+            value,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            &DisplayRules::current(),
+        )
+    }
+
+    fn save_image_quality_with_display(
+        &mut self,
+        value: String,
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        let rules = DisplayRules::current();
+        rules: &DisplayRules,
+    ) -> (bool, Option<Message>) {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if rules.locked(PeerDisplayOption::ImageQuality) {
+        if self.peer_display_edit_locked(PeerDisplayOption::ImageQuality, rules) {
             return (false, None);
         }
         let mut res = None;
@@ -3843,13 +3918,19 @@ impl LoginConfigHandler {
             res = Some(msg_out);
         }
         let mut config = self.load_config();
-        config.image_quality = value;
+        config.image_quality = value.clone();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if !self.save_display_config(config, &rules, Some(PeerDisplayOption::ImageQuality)) {
+        if !self.save_display_config(config, rules, Some(PeerDisplayOption::ImageQuality)) {
             return (false, None);
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         self.save_config(config);
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if value == "custom" && self.uses_managed_custom_video(rules) {
+            let mut option = OptionMessage::default();
+            self.apply_managed_custom_video(&mut option);
+            res = Some(video_preferences::video_option_message(option));
+        }
         (true, res)
     }
 
@@ -3886,8 +3967,8 @@ impl LoginConfigHandler {
 
     pub fn get_option(&self, k: &str) -> String {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if let Some(enabled) = self.peer_display.get_nested(k) {
-            return if enabled { "Y" } else { "" }.to_owned();
+        if let Some(value) = self.peer_display.get_nested(k) {
+            return value.to_owned();
         }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
@@ -4185,12 +4266,7 @@ impl LoginConfigHandler {
     }
 
     pub fn update_supported_decodings(&self) -> Message {
-        let decoding = scrap::codec::Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture_render(),
-            self.adapter_luid,
-            &self.mark_unsupported,
-        );
+        let decoding = self.get_supported_decoding();
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),

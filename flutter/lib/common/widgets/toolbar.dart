@@ -920,8 +920,8 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       groupValue: groupValue,
       onChanged: locked
           ? null
-          : (value) {
-              onChanged(value);
+          : (value) async {
+              await onChanged(value);
               customImageQualityDialog(ffi.sessionId, id, ffi);
             },
     ),
@@ -936,6 +936,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
   final groupValue = await bind.sessionGetOption(
           sessionId: sessionId, arg: kOptionCodecPreference) ??
       '';
+  final locked = isPeerDisplayLocked(sessionId, kOptionCodecPreference);
   final List<bool> codecs = [];
   try {
     final Map codecsJson = jsonDecode(alternativeCodecs);
@@ -960,7 +961,9 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     if (value == null) return;
     await bind.sessionPeerOption(
         sessionId: sessionId, name: kOptionCodecPreference, value: value);
-    bind.sessionChangePreferCodec(sessionId: sessionId);
+    if (isWeb || !isDesktop) {
+      bind.sessionChangePreferCodec(sessionId: sessionId);
+    }
   }
 
   TRadioMenu<String> radio(
@@ -969,7 +972,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         child: Text(label),
         value: value,
         groupValue: groupValue,
-        onChanged: enabled ? onChanged : null,
+        onChanged: enabled && !locked ? onChanged : null,
         actionId: actionId);
   }
 
@@ -1278,17 +1281,22 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
   if (versionCmp(pi.version, "1.2.4") >= 0 &&
       (codec_format == "AV1" || codec_format == "VP9")) {
-    final option = 'i444';
+    const option = kOptionI444;
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     v.add(TToggleMenu(
         value: value,
         actionId: kShortcutActionToggleTrueColor,
-        onChanged: (value) async {
-          if (value == null) return;
-          await bind.sessionToggleOption(sessionId: sessionId, value: option);
-          bind.sessionChangePreferCodec(sessionId: sessionId);
-        },
+        onChanged: isPeerDisplayLocked(sessionId, option)
+            ? null
+            : (value) async {
+                if (value == null) return;
+                await bind.sessionToggleOption(
+                    sessionId: sessionId, value: option);
+                if (isWeb || !isDesktop) {
+                  bind.sessionChangePreferCodec(sessionId: sessionId);
+                }
+              },
         child: Text(translate('True color (4:4:4)'))));
   }
 

@@ -19,6 +19,8 @@ const CATALOG_33: &[u8] = include_bytes!("../policy/catalog-v1-33.json");
 const CATALOG_33_SHA256: &str = "95051e0567fe1b654caeb0cdc62c9e8303ccc66772e43b56c42a1de37ac4cba1";
 const CATALOG_38: &[u8] = include_bytes!("../policy/catalog-v1-38.json");
 const CATALOG_38_SHA256: &str = "9a1007764213857e4b6852d4c05305c21892318630af1b42a246eaef75de4040";
+const CATALOG_50: &[u8] = include_bytes!("../policy/catalog-v1-50.json");
+const CATALOG_50_SHA256: &str = "e33204b23a8184b5f572b1a1b95cddc12ac5e67613dd90340afd9122bb3a3d59";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -120,11 +122,13 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_23: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_33: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_38: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_50: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
         CATALOG_33_SHA256 => parse_catalog(CATALOG_33, &PARSED_33),
         CATALOG_38_SHA256 => parse_catalog(CATALOG_38, &PARSED_38),
+        CATALOG_50_SHA256 => parse_catalog(CATALOG_50, &PARSED_50),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -448,12 +452,14 @@ mod tests {
         assert_eq!(digest(CATALOG_23), CATALOG_23_SHA256);
         assert_eq!(digest(CATALOG_33), CATALOG_33_SHA256);
         assert_eq!(digest(CATALOG_38), CATALOG_38_SHA256);
+        assert_eq!(digest(CATALOG_50), CATALOG_50_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
             ("predecessor_23_snapshot", CATALOG_23_SHA256),
             ("predecessor_33_snapshot", CATALOG_33_SHA256),
             ("predecessor_38_snapshot", CATALOG_38_SHA256),
+            ("predecessor_50_snapshot", CATALOG_50_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -584,6 +590,32 @@ mod tests {
             assert!(!entry.allows_value(&Value::from(min as f64)));
         }
         assert!(lookup("touch-mode").modes.is_empty());
+    }
+
+    #[test]
+    fn video_catalog_accepts_only_bounded_integers_and_supported_preferences() {
+        let catalog = catalog().unwrap();
+        let lookup = |key: &str| catalog.iter().find(|entry| entry.key == key).unwrap();
+        for (key, min, max) in [("custom-image-quality", 10, 2000), ("custom-fps", 5, 120)] {
+            let entry = lookup(key);
+            assert_eq!(entry.modes, ["default", "enforced"]);
+            for value in [min, max] {
+                assert!(entry.allows_value(&Value::from(value)));
+            }
+            for value in [Value::from(min - 1), Value::from(max + 1), Value::from(min as f64)] {
+                assert!(!entry.allows_value(&value));
+            }
+        }
+        let codec = lookup("codec-preference");
+        for value in ["auto", "vp8", "vp9", "av1", "h264", "h265"] {
+            assert!(codec.allows_value(&Value::from(value)));
+        }
+        assert!(!codec.allows_value(&Value::from("VP9")));
+        let i444 = lookup("i444");
+        assert!(i444.allows_value(&Value::from(true)));
+        assert!(i444.allows_value(&Value::from(false)));
+        assert!(!i444.allows_value(&Value::from("Y")));
+        assert!(!lookup("image-quality").allows_value(&Value::from("custom")));
     }
 
     #[test]

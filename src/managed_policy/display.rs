@@ -78,6 +78,10 @@ fn policy_key(option: PeerDisplayOption) -> &'static str {
         ScrollStyle => "scroll-style",
         EdgeScrollEdgeThickness => "edge-scroll-edge-thickness",
         TrackpadSpeed => "trackpad-speed",
+        CustomImageQuality => "custom-image-quality",
+        CustomFps => "custom-fps",
+        CodecPreference => "codec-preference",
+        I444 => "i444",
     }
 }
 
@@ -85,6 +89,8 @@ fn integer_range(option: PeerDisplayOption) -> Option<std::ops::RangeInclusive<i
     match option {
         EdgeScrollEdgeThickness => Some(20..=150),
         TrackpadSpeed => Some(10..=1000),
+        CustomImageQuality => Some(10..=2000),
+        CustomFps => Some(5..=120),
         _ => None,
     }
 }
@@ -102,6 +108,7 @@ fn is_boolean(option: PeerDisplayOption) -> bool {
             | SwapLeftRightMouse
             | DisplaysAsIndividualWindows
             | UseAllMyDisplaysForTheRemoteSession
+            | I444
     )
 }
 
@@ -123,6 +130,13 @@ fn fixed_value(option: PeerDisplayOption) -> Option<String> {
         }
         EdgeScrollEdgeThickness | TrackpadSpeed => {
             local_value(option, Some(stored), false).unwrap_or_else(|| "100".to_owned())
+        }
+        CustomImageQuality | CustomFps => {
+            local_value(option, Some(stored), false)
+                .unwrap_or_else(|| if option == CustomImageQuality { "50" } else { "30" }.to_owned())
+        }
+        CodecPreference => {
+            local_value(option, Some(stored), false).unwrap_or_else(|| "auto".to_owned())
         }
         _ if is_boolean(option) && option != ShowRemoteCursor => {
             if stored == "Y" { "Y" } else { "N" }.to_owned()
@@ -158,12 +172,25 @@ fn log_read(result: ResultType<Option<String>>) -> Option<String> {
 }
 
 fn local_value(option: PeerDisplayOption, value: Option<String>, peer: bool) -> Option<String> {
+    if matches!(option, CustomImageQuality | CustomFps) {
+        return option
+            .video_number(&value?)
+            .map(|number| number.to_string());
+    }
+    if option == I444 {
+        return match value.as_deref() {
+            Some("Y") => Some("Y".to_owned()),
+            Some("N" | "") => Some("N".to_owned()),
+            _ => None,
+        };
+    }
     value.filter(|value| match option {
         ViewStyle => {
             matches!(value.as_str(), "original" | "adaptive") || (peer && value == "custom")
         }
         ImageQuality => matches!(value.as_str(), "best" | "balanced" | "low" | "custom"),
         ScrollStyle => matches!(value.as_str(), "scrollauto" | "scrollbar" | "scrolledge"),
+        CodecPreference => matches!(value.as_str(), "auto" | "vp8" | "vp9" | "av1" | "h264" | "h265"),
         EdgeScrollEdgeThickness | TrackpadSpeed => integer_range(option).is_some_and(|range| {
             value
                 .parse::<i32>()
@@ -218,7 +245,7 @@ impl Rules {
             || fixed_value(option),
             || peer.and_then(|id| log_read(PeerConfig::explicit_display_option(id, option))),
             || {
-                if option.is_nested() {
+                if option.is_nested_toggle() {
                     return log_read(UserDefaultConfig::explicit_user_default_option(option.key()))
                         .map(|value| if value.is_empty() { "N".to_owned() } else { value });
                 }
@@ -262,6 +289,15 @@ impl Rules {
         id: &str,
         changed: Option<PeerDisplayOption>,
     ) -> bool {
+        self.store_changed(config, id, changed.as_slice())
+    }
+
+    pub(crate) fn store_changed(
+        &self,
+        config: &PeerConfig,
+        id: &str,
+        changed: &[PeerDisplayOption],
+    ) -> bool {
         let preserve_peer = self.preserves_peer_preferences();
         if !preserve_peer
             && ![ViewStyle, ImageQuality, ShowRemoteCursor]
@@ -274,8 +310,13 @@ impl Rules {
         let preserve: Vec<_> = PeerDisplayOption::ALL
             .into_iter()
             .filter(|&option| {
-                Some(option) != changed
-                    && ((preserve_peer && is_session_preference(option)) || self.applies_to(option))
+                !changed.contains(&option)
+                    && ((preserve_peer && is_session_preference(option))
+                        || self.applies_to(option)
+                        || (option == ImageQuality
+                            && [CustomImageQuality, CustomFps].into_iter().any(|numeric| {
+                                changed.contains(&numeric) || self.applies_to(numeric)
+                            })))
             })
             .collect();
         let explicit_seeds = self.explicit_seed_options();
@@ -355,6 +396,10 @@ impl SessionPreferences {
             ZoomCursor,
             ShowQualityMonitor,
             TrackpadSpeed,
+            CustomImageQuality,
+            CustomFps,
+            CodecPreference,
+            I444,
         ]
         .into_iter()
         .any(|option| self.get(option).is_some());
@@ -377,14 +422,20 @@ impl SessionPreferences {
             .map(|entry| entry.value == "Y")
     }
 
-    pub(crate) fn get_nested(&self, key: &str) -> Option<bool> {
+    pub(crate) fn get_nested(&self, key: &str) -> Option<&str> {
         self.values
             .iter()
             .find(|entry| {
                 entry.option.is_nested()
                     && (entry.option.key() == key || policy_key(entry.option) == key)
             })
-            .map(|entry| entry.value == "Y")
+            .map(|entry| {
+                if entry.option.is_nested_toggle() && entry.value == "N" {
+                    ""
+                } else {
+                    entry.value.as_str()
+                }
+            })
     }
 
     pub(crate) fn locked(&self, option: PeerDisplayOption) -> bool {
@@ -462,7 +513,9 @@ pub(super) fn report(
             | ZoomCursor
             | DisplaysAsIndividualWindows
             | UseAllMyDisplaysForTheRemoteSession => value.as_bool() == Some(true),
-            ScrollStyle | EdgeScrollEdgeThickness => true,
+            ScrollStyle | EdgeScrollEdgeThickness | CustomImageQuality | CustomFps
+            | CodecPreference => true,
+            I444 => value.as_bool() == Some(true),
             _ => false,
         };
         if !session_dependent {
@@ -502,12 +555,6 @@ pub(crate) fn write_user_default(key: &str, value: &str) -> bool {
         }
         return true;
     }
-    if matches!(
-        key,
-        keys::OPTION_CUSTOM_IMAGE_QUALITY | keys::OPTION_CUSTOM_FPS
-    ) {
-        return Rules::current().enforced(ImageQuality);
-    }
     let Some(option) = PeerDisplayOption::ALL
         .into_iter()
         .find(|option| option.key() == key)
@@ -515,6 +562,9 @@ pub(crate) fn write_user_default(key: &str, value: &str) -> bool {
         return false;
     };
     let rules = Rules::current();
+    if matches!(option, CustomImageQuality | CustomFps) && rules.enforced(ImageQuality) {
+        return true;
+    }
     if !rules.applies_to(option) {
         return false;
     }

@@ -88,7 +88,9 @@ customImageQualityWidget(
                       children: [
                         Checkbox(
                           value: moreQualityChecked.value,
-                          onChanged: lockQualityControls ? null : onMoreChanged,
+                          onChanged: lockQualityControls || setQuality == null
+                              ? null
+                              : onMoreChanged,
                         ),
                         Expanded(
                           child: Text(translate('More')),
@@ -105,7 +107,9 @@ customImageQualityWidget(
                     alignment: Alignment.centerRight,
                     child: Checkbox(
                       value: moreQualityChecked.value,
-                      onChanged: lockQualityControls ? null : onMoreChanged,
+                      onChanged: lockQualityControls || setQuality == null
+                          ? null
+                          : onMoreChanged,
                     ),
                   ),
                 ),

@@ -284,7 +284,15 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_custom_image_quality(&self) -> Vec<i32> {
-        self.lc.read().unwrap().custom_image_quality.clone()
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc
+            .peer_display_value(PeerDisplayOption::CustomImageQuality)
+            .and_then(|value| value.parse().ok())
+        {
+            return vec![value];
+        }
+        lc.custom_image_quality.clone()
     }
 
     pub fn get_peer_version(&self) -> i64 {
@@ -571,11 +579,12 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if crate::managed_policy::display::locked("image-quality") {
-            return;
+        let msg = self.lc.write().unwrap().save_custom_fps(custom_fps);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let msg = Some(self.lc.write().unwrap().set_custom_fps(custom_fps, true));
+        if let Some(msg) = msg {
+            self.send(Data::Message(msg));
         }
-        let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
-        self.send(Data::Message(msg));
     }
 
     pub fn get_remember(&self) -> bool {
@@ -703,6 +712,14 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+        if k == base::config::keys::OPTION_CODEC_PREFERENCE {
+            let msg = self.lc.write().unwrap().set_session_codec_preference(v);
+            if let Some(msg) = msg {
+                self.send(Data::Message(msg));
+            }
+            return;
+        }
         let mut lc = self.lc.write().unwrap();
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);

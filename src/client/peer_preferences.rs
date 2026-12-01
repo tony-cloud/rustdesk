@@ -10,8 +10,16 @@ use {
 impl LoginConfigHandler {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn capture_peer_display(&mut self) {
-        self.peer_display
-            .capture(&DisplayRules::current(), &self.id);
+        self.capture_peer_display_with_rules(&DisplayRules::current());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn capture_peer_display_with_rules(&mut self, rules: &DisplayRules) {
+        let had_managed_video = self.has_managed_custom_video();
+        self.peer_display.capture(rules, &self.id);
+        if had_managed_video || self.has_managed_custom_video() {
+            *self.custom_fps.lock().unwrap() = None;
+        }
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

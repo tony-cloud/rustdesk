@@ -1936,6 +1936,21 @@ void showConfirmSwitchSidesDialog(
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   bool locked() => isManagedDisplayFixed('image-quality');
   if (locked()) return;
+  const qualityKey = 'custom-image-quality';
+  const fpsKey = 'custom-fps';
+  bool qualityLocked() => isPeerDisplayLocked(sessionId, qualityKey);
+  bool fpsLocked() => isPeerDisplayLocked(sessionId, fpsKey);
+  bool managedNumeric() =>
+      hasSessionPeerDisplayRule(sessionId, qualityKey) ||
+      hasSessionPeerDisplayRule(sessionId, fpsKey) ||
+      hasManagedDisplayRule(qualityKey) ||
+      hasManagedDisplayRule(fpsKey);
+  final managedAtOpen = managedNumeric();
+  if (managedAtOpen &&
+      await bind.sessionGetImageQuality(sessionId: sessionId) !=
+          kRemoteImageQualityCustom) {
+    return;
+  }
   double initQuality = kDefaultQuality;
   double initFps = kDefaultFps;
   bool qualitySet = false;
@@ -1954,6 +1969,16 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
 
   setCustomValues({double? quality, double? fps}) async {
     if (locked()) return;
+    if (managedAtOpen || managedNumeric()) {
+      if (quality != null && !qualityLocked()) {
+        await bind.sessionSetCustomImageQuality(
+            sessionId: sessionId, value: quality.toInt());
+      }
+      if (fps != null && !fpsLocked()) {
+        await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps.toInt());
+      }
+      return;
+    }
     debugPrint("setCustomValues quality:$quality, fps:$fps");
     if (quality != null) {
       qualitySet = true;
@@ -1992,7 +2017,7 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   }
   // fps
   final fpsOption =
-      await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+      await bind.sessionGetOption(sessionId: sessionId, arg: fpsKey);
   initFps = fpsOption == null
       ? kDefaultFps
       : double.tryParse(fpsOption) ?? kDefaultFps;
@@ -2003,8 +2028,8 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   final content = customImageQualityWidget(
       initQuality: initQuality,
       initFps: initFps,
-      setQuality: (v) => setCustomValues(quality: v),
-      setFps: (v) => setCustomValues(fps: v),
+      setQuality: qualityLocked() ? null : (v) => setCustomValues(quality: v),
+      setFps: fpsLocked() ? null : (v) => setCustomValues(fps: v),
       showFps: !hideFps,
       showMoreQuality: !hideMoreQuality);
   msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [btnClose]);
