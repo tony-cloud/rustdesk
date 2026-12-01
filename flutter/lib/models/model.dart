@@ -114,6 +114,7 @@ class FfiModel with ChangeNotifier {
   Rect? _rect;
 
   var _inputBlocked = false;
+  final webBlockInputState = ''.obs;
   final _permissions = <String, bool>{};
   bool? _secure;
   bool? _direct;
@@ -525,6 +526,23 @@ class FfiModel with ChangeNotifier {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
         updatePrivacyMode(evt, sessionId, peerId);
+      } else if (name == 'web_peer_controls_reset' && isWeb) {
+        webBlockInputState.value = '';
+        _inputBlocked = false;
+        _cancelPendingMonitorRestore();
+        updatePrivacyMode({'impl_key': ''}, sessionId, peerId);
+        for (final tag in [
+          'web-os-password',
+          'web-terminal-login',
+          'web-windows-sessions',
+          'request-elevation',
+          'wait-uac',
+          'on-uac',
+          'on-foreground-elevated',
+          'elevation-error',
+        ]) {
+          cancelMsgBox({'tag': tag}, sessionId);
+        }
       } else if (name == 'show_elevation') {
         final show = evt['show'].toString() == 'true';
         parent.target?.serverModel.setShowElevation(show);
@@ -896,6 +914,7 @@ class FfiModel with ChangeNotifier {
   _handlePortableServiceRunning(String peerId, Map<String, dynamic> evt) {
     final running = evt['running'] == 'true';
     parent.target?.elevationModel.onPortableServiceRunning(running);
+    if (isWeb) notifyListeners();
   }
 
   handleAliasChanged(Map<String, dynamic> evt) {
@@ -1018,6 +1037,7 @@ class FfiModel with ChangeNotifier {
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
+    final allowLinks = !isWeb || evt['allowLinks'] != 'false';
 
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
@@ -1078,13 +1098,15 @@ class FfiModel with ChangeNotifier {
       _restartReconnectDelayTimer = null;
       reconnect(dialogManager, sessionId, false);
     } else if (type == 'wait-remote-accept-nook') {
-      showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
+      showWaitAcceptDialog(sessionId, type, title, text, dialogManager,
+          tag: isWeb ? '$sessionId-web-terminal-login' : null);
     } else if (type == 'on-uac' || type == 'on-foreground-elevated') {
       showOnBlockDialog(sessionId, type, title, text, dialogManager);
     } else if (type == 'wait-uac') {
       showWaitUacDialog(sessionId, dialogManager, type);
     } else if (type == 'elevation-error') {
-      showElevationError(sessionId, type, title, text, dialogManager);
+      showElevationError(sessionId, type, title, text, dialogManager,
+          allowLinks: allowLinks);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
@@ -1092,13 +1114,15 @@ class FfiModel with ChangeNotifier {
     } else if (title == 'Privacy mode') {
       final hasRetry = evt['hasRetry'] == 'true';
       showPrivacyFailedDialog(
-          sessionId, type, title, text, link, hasRetry, dialogManager);
+          sessionId, type, title, text, link, hasRetry, dialogManager,
+          allowLinks: allowLinks);
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager,
+          allowLinks: allowLinks);
     }
   }
 
@@ -1190,7 +1214,7 @@ class FfiModel with ChangeNotifier {
   /// Show a message box with [type], [title] and [text].
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
-      {bool? hasCancel}) async {
+      {bool? hasCancel, bool allowLinks = true}) async {
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
@@ -1215,7 +1239,8 @@ class FfiModel with ChangeNotifier {
           hasCancel: hasCancel,
           reconnect: hasRetry ? reconnect : null,
           reconnectTimeout: hasRetry ? _reconnects : null,
-          onSubmit: onSubmit);
+          onSubmit: onSubmit,
+          allowLinks: allowLinks);
     }
     _timer?.cancel();
     if (hasRetry) {
@@ -1325,11 +1350,13 @@ class FfiModel with ChangeNotifier {
       tag: '$sessionId-waiting-for-image',
     );
     waitForImageDialogShow.value = true;
-    waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
-      if (waitForFirstImage.isTrue && !isRefreshing) {
-        bind.sessionInputOsPassword(sessionId: sessionId, value: '');
-      }
-    });
+    if (!isWeb) {
+      waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
+        if (waitForFirstImage.isTrue && !isRefreshing) {
+          bind.sessionInputOsPassword(sessionId: sessionId, value: '');
+        }
+      });
+    }
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
   }
 
@@ -1340,12 +1367,17 @@ class FfiModel with ChangeNotifier {
       String text,
       String link,
       bool hasRetry,
-      OverlayDialogManager dialogManager) {
+      OverlayDialogManager dialogManager,
+      {bool allowLinks = true}) {
+    final current = capturePeerControlAttempt(sessionId);
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
     Future.delayed(Duration(milliseconds: 3000), () {
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      if (current()) {
+        showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager,
+            allowLinks: allowLinks);
+      }
     });
   }
 
@@ -1473,6 +1505,11 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    final connType = parent.target?.connType;
+    final current = !isCache &&
+            (connType == ConnType.defaultConn || connType == ConnType.terminal)
+        ? capturePeerControlAttempt(sessionId)
+        : () => true;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1522,7 +1559,6 @@ class FfiModel with ChangeNotifier {
       //
     }
 
-    final connType = parent.target?.connType;
     if (isPeerAndroid) {
       _touchMode = true;
     } else {
@@ -1538,6 +1574,7 @@ class FfiModel with ChangeNotifier {
       } else {
         final optSession = await bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
+        if (!current()) return;
         _touchMode = optSession != '';
       }
     }
@@ -1581,8 +1618,9 @@ class FfiModel with ChangeNotifier {
       // Fallback if the first image event never reaches this tab (multi-UI).
       _pendingRestoreTimer?.cancel();
       if (pendingMonitorRestore != null) {
-        _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500),
-            () => parent.target?._applyPendingMonitorRestore());
+        _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500), () {
+          if (current()) parent.target?._applyPendingMonitorRestore();
+        });
       }
       if (displays.isNotEmpty) {
         _reconnects = 1;
@@ -1614,6 +1652,8 @@ class FfiModel with ChangeNotifier {
         } catch (e) {
           debugPrint('Failed to decode platformAdditions $e');
         }
+      } else if (isWeb) {
+        _pi.platformAdditions = {};
       }
     }
 
@@ -1625,7 +1665,9 @@ class FfiModel with ChangeNotifier {
       // mode is not supported. Re-sync InputModel.keyboardMode afterwards.
       // Note: updateKeyboardMode() is a no-op on mobile (early-returns).
       await checkDesktopKeyboardMode();
+      if (!current()) return;
       await parent.target?.inputModel.updateKeyboardMode();
+      if (!current()) return;
     }
 
     notifyListeners();
@@ -1894,6 +1936,7 @@ class FfiModel with ChangeNotifier {
 
     cachedPeerData.peerInfo['platform_additions'] =
         json.encode(_pi.platformAdditions);
+    if (isWeb) notifyListeners();
   }
 
   handleFollowCurrentDisplay(
@@ -1931,6 +1974,10 @@ class FfiModel with ChangeNotifier {
   }
 
   updateBlockInputState(Map<String, dynamic> evt, String peerId) {
+    if (isWeb) {
+      webBlockInputState.value = evt['input_state'] as String? ?? '';
+      if (webBlockInputState.value == 'unknown') return;
+    }
     _inputBlocked = evt['input_state'] == 'on';
     notifyListeners();
     try {
@@ -1944,6 +1991,10 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> evt, SessionID sessionId, String peerId) async {
     notifyListeners();
     try {
+      if (isWeb && evt['impl_key'] is String) {
+        PrivacyModeState.find(peerId).value = evt['impl_key'] as String;
+        return;
+      }
       final isOn = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'privacy-mode');
       if (isOn) {
@@ -4160,7 +4211,15 @@ class ElevationModel with ChangeNotifier {
   ElevationModel(this.parent);
   bool _running = false;
   bool _canElevate = false;
-  bool get showRequestMenu => _canElevate && !_running;
+  bool get showRequestMenu {
+    final ffi = parent.target;
+    if (isWeb && ffi != null) {
+      return bind.sessionGetCommonSync(
+              sessionId: ffi.sessionId, key: 'can_elevate', param: '') ==
+          'true';
+    }
+    return _canElevate && !_running;
+  }
   onPeerInfo(PeerInfo pi) {
     _canElevate = pi.platform == kPeerPlatformWindows && pi.sasEnabled == false;
     _running = false;

@@ -961,6 +961,20 @@ void enterUserLoginAndPasswordDialog(SessionID sessionId,
   );
 }
 
+String? getWebPeerControl(SessionID sessionId, String key) =>
+    bind.sessionGetCommonSync(sessionId: sessionId, key: key, param: '');
+
+bool Function() capturePeerControlAttempt(SessionID sessionId,
+    {String? capability}) {
+  if (!isWeb) return () => true;
+  final attempt = getWebPeerControl(sessionId, 'peer_control_attempt');
+  return () =>
+      attempt != null &&
+      attempt.isNotEmpty &&
+      attempt == getWebPeerControl(sessionId, 'peer_control_attempt') &&
+      (capability == null || getWebPeerControl(sessionId, capability) == 'true');
+}
+
 _connectDialog(
   SessionID sessionId,
   OverlayDialogManager dialogManager, {
@@ -970,11 +984,19 @@ _connectDialog(
   String? osAccountDescTip,
   bool waitForAccept = false,
 }) async {
+  final current = capturePeerControlAttempt(sessionId);
+  final tag = isWeb ? '$sessionId-web-terminal-login' : null;
   final errUsername = ''.obs;
   var rememberPassword = false;
   if (passwordController != null) {
     rememberPassword =
         await bind.sessionGetRemember(sessionId: sessionId) ?? false;
+  }
+  if (!current()) {
+    osUsernameController?.dispose();
+    osPasswordController?.dispose();
+    passwordController?.dispose();
+    return;
   }
   if (osUsernameController != null) {
     osUsernameController.addListener(() {
@@ -985,13 +1007,17 @@ _connectDialog(
   }
 
   dialogManager.dismissAll();
-  dialogManager.show((setState, close, context) {
+  await dialogManager.show(tag: tag, (setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      if (current()) closeConnection();
     }
 
     submit() {
+      if (!current()) {
+        close();
+        return;
+      }
       if (osUsernameController != null) {
         if (osUsernameController.text.trim().isEmpty) {
           errUsername.value = translate('Empty Username');
@@ -1017,10 +1043,13 @@ _connectDialog(
             'wait-remote-accept-nook',
             'Prompt',
             'Please wait for the remote side to accept your session request...',
-            dialogManager);
+            dialogManager,
+            tag: tag);
       } else {
         dialogManager.showLoading(translate('Logging in...'),
-            onCancel: closeConnection);
+            onCancel: () {
+              if (current()) closeConnection();
+            }, tag: tag);
       }
     }
 
@@ -1148,6 +1177,11 @@ _connectDialog(
       onCancel: cancel,
     );
   });
+  if (isWeb) {
+    osUsernameController?.clear();
+    osPasswordController?.clear();
+    passwordController?.clear();
+  }
 }
 
 void showWaitUacDialog(
@@ -1171,6 +1205,9 @@ void showWaitUacDialog(
 // Another username && password dialog?
 void showRequestElevationDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) {
+  final current =
+      capturePeerControlAttempt(sessionId, capability: 'can_elevate');
+  if (!current()) return;
   RxString groupValue = ''.obs;
   RxString errUser = ''.obs;
   RxString errPwd = ''.obs;
@@ -1297,6 +1334,10 @@ void showRequestElevationDialog(
   dialogManager.show(tag: '$sessionId-request-elevation',
       (setState, close, context) {
     void submit() {
+      if (!current()) {
+        close();
+        return;
+      }
       if (groupValue.value == 'logon') {
         if (userController.text.isEmpty) {
           errUser.value = translate('Empty Username');
@@ -1314,7 +1355,7 @@ void showRequestElevationDialog(
         bind.sessionElevateDirect(sessionId: sessionId);
       }
       close();
-      showWaitUacDialog(sessionId, dialogManager, "wait-uac");
+      if (!isWeb) showWaitUacDialog(sessionId, dialogManager, "wait-uac");
     }
 
     return CustomAlertDialog(
@@ -1336,6 +1377,11 @@ void showRequestElevationDialog(
       onSubmit: submit,
       onCancel: close,
     );
+  }).whenComplete(() {
+    if (isWeb) {
+      userController.clear();
+      pwdController.clear();
+    }
   });
 }
 
@@ -1346,6 +1392,7 @@ void showOnBlockDialog(
   String text,
   OverlayDialogManager dialogManager,
 ) {
+  final current = capturePeerControlAttempt(sessionId);
   if (dialogManager.existing('$sessionId-wait-uac') ||
       dialogManager.existing('$sessionId-request-elevation')) {
     return;
@@ -1353,7 +1400,7 @@ void showOnBlockDialog(
   dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
     void submit() {
       close();
-      showRequestElevationDialog(sessionId, dialogManager);
+      if (current()) showRequestElevationDialog(sessionId, dialogManager);
     }
 
     return CustomAlertDialog(
@@ -1371,16 +1418,17 @@ void showOnBlockDialog(
 }
 
 void showElevationError(SessionID sessionId, String type, String title,
-    String text, OverlayDialogManager dialogManager) {
+    String text, OverlayDialogManager dialogManager, {bool allowLinks = true}) {
+  final current = capturePeerControlAttempt(sessionId);
   dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
     void submit() {
       close();
-      showRequestElevationDialog(sessionId, dialogManager);
+      if (current()) showRequestElevationDialog(sessionId, dialogManager);
     }
 
     return CustomAlertDialog(
       title: null,
-      content: msgboxContent(type, title, text),
+      content: msgboxContent(type, title, text, allowLinks: allowLinks),
       actions: [
         dialogButton('Cancel', onPressed: () {
           close();
@@ -1394,11 +1442,12 @@ void showElevationError(SessionID sessionId, String type, String title,
 }
 
 void showWaitAcceptDialog(SessionID sessionId, String type, String title,
-    String text, OverlayDialogManager dialogManager) {
+    String text, OverlayDialogManager dialogManager, {String? tag}) {
+  final current = capturePeerControlAttempt(sessionId);
   dialogManager.dismissAll();
-  dialogManager.show((setState, close, context) {
+  dialogManager.show(tag: tag, (setState, close, context) {
     onCancel() {
-      closeConnection();
+      if (current()) closeConnection();
     }
 
     return CustomAlertDialog(
@@ -1522,6 +1571,45 @@ showSetOSPassword(
       onCancel: closeWithCallback,
     );
   });
+}
+
+void showWebOsPassword(SessionID sessionId, OverlayDialogManager dialogManager) {
+  final current = capturePeerControlAttempt(sessionId,
+      capability: 'can_enter_os_password');
+  if (!current()) return;
+  final controller = TextEditingController();
+  var autoLogin = false;
+  dialogManager.show(tag: '$sessionId-web-os-password', (setState, close, context) {
+    void submit() {
+      if (current()) {
+        bind.sessionInputOsPassword(
+            sessionId: sessionId, value: controller.text, hint: autoLogin);
+      }
+      close();
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('OS Password')),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        PasswordWidget(controller: controller),
+        if (getWebPeerControl(sessionId, 'can_auto_login') == 'true')
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            title: Text(translate('Auto Login')),
+            value: autoLogin,
+            onChanged: (value) => setState(() => autoLogin = value ?? false),
+          ),
+      ]),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  }).whenComplete(controller.clear);
 }
 
 Widget buildNoteTextField({
@@ -2383,22 +2471,30 @@ void change2fa({Function()? callback}) async {
 
 void enter2FaDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) async {
+  final current = capturePeerControlAttempt(sessionId);
+  final tag = isWeb ? '$sessionId-web-terminal-login' : null;
   final controller = TextEditingController();
   final RxBool submitReady = false.obs;
   final RxBool trustThisDevice = false.obs;
 
   dialogManager.dismissAll();
-  dialogManager.show((setState, close, context) {
+  await dialogManager.show(tag: tag, (setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      if (current()) closeConnection();
     }
 
     submit() {
+      if (!current()) {
+        close();
+        return;
+      }
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: () {
+            if (current()) closeConnection();
+          }, tag: tag);
     }
 
     late Dialog2FaField codeField;
@@ -2444,6 +2540,7 @@ void enter2FaDialog(
         onSubmit: submit,
         onCancel: cancel);
   });
+  if (isWeb) controller.clear();
 }
 
 // This dialog should not be dismissed, otherwise it will be black screen, have not reproduced this.
@@ -2455,6 +2552,8 @@ void showWindowsSessionsDialog(
     SessionID sessionId,
     String peerId,
     String sessions) {
+  final current = capturePeerControlAttempt(sessionId);
+  if (!current()) return;
   List<dynamic> sessionsList = [];
   try {
     sessionsList = json.decode(sessions);
@@ -2467,12 +2566,16 @@ void showWindowsSessionsDialog(
     sids.add(session['sid']);
     names.add(session['name']);
   }
+  if (sids.isEmpty) return;
   String selectedUserValue = sids.first;
   dialogManager.dismissAll();
-  dialogManager.show((setState, close, context) {
+  dialogManager.show(tag: isWeb ? '$sessionId-web-windows-sessions' : null,
+      (setState, close, context) {
     submit() {
-      bind.sessionSendSelectedSessionId(
-          sessionId: sessionId, sid: selectedUserValue);
+      if (current()) {
+        bind.sessionSendSelectedSessionId(
+            sessionId: sessionId, sid: selectedUserValue);
+      }
       close();
     }
 

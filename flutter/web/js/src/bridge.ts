@@ -15,6 +15,7 @@ import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvo
 import { languages } from './generated/translations';
 import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
 import { hardwareKvmRequest } from './kvm';
+import { isAdministratorTerminal } from './peer_controls';
 import { browserPlatform, BrowserSettings, parseObject, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
 import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
@@ -179,6 +180,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     else if (payload.isFileTransfer === true) mode = ConnType.FILE_TRANSFER;
     else if (payload.isTerminal === true) mode = ConnType.TERMINAL;
     const loginMethod = text(payload.login_method);
+    if (isAdministratorTerminal(loginMethod) && mode !== ConnType.TERMINAL) {
+      return 'Select a terminal session';
+    }
     const kvm = hardwareKvmRequest(loginMethod);
     if (kvm && mode !== ConnType.VIEW_CAMERA) return 'Select a hardware KVM session';
     if (!availableDecoders.size && (mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA)) return 'This browser cannot decode remote video';
@@ -210,7 +214,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       (packet) => session.send(packet), () => session.bufferedAmount, event,
     ) : undefined;
     const terminal = mode === ConnType.TERMINAL ? new BrowserTerminal(
-      (packet) => session.send(packet), rawEvent, (id) => session.setOption('terminal-service-id', id),
+      (packet) => session.send(packet), rawEvent, (id) => session.setOption(session.terminalServiceOption, id),
     ) : undefined;
     const auditRevision = accountScope.revision;
     const auditAuthority = accountScope.authority();
@@ -219,7 +223,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       sharedPassword: payload.is_shared_password === true, loginMethod,
     }, networkOptions(), settings, {
       event: (name, content = {}) => {
-        if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN && active?.session === session) {
+        if (active?.session !== session) return;
+        if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN) {
           let additions: unknown;
           const rawAdditions = text(content.platform_additions);
           try {
@@ -249,6 +254,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         warnLegacyInputSource(input);
       },
       media: (message) => {
+        if (active?.session !== session) return;
         const packet = message.union;
         switch (packet?.$case) {
           case 'video_frame': video.push(packet.value); break;
@@ -329,6 +335,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
       case 'option:toggle': return active?.session.getOption(arg) === 'Y';
       case 'remember': return active?.session.persistentPassword ?? false;
+      case 'peer_control_attempt': return active?.session.peerControlAttempt ?? '';
+      case 'can_elevate': return active?.session.peerControls?.canElevate ?? false;
+      case 'can_auto_login': return active?.session.peerControls?.canAutoLogin ?? false;
+      case 'can_enter_os_password': return active?.session.peerControls?.canEnterOsPassword ?? false;
       case 'translate': {
         const payload = parseObject(arg);
         return translate(text(payload.locale), text(payload.text), settings.get('option:local:lang'));
@@ -406,6 +416,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const payload = parseObject(value);
         const key = text(payload.name);
         if (!key) throw new Error('Missing option name');
+        if (name === 'envvar' && key === 'IS_TERMINAL_ADMIN') return;
         if (name === 'option:local') {
           if (key === 'input-source') {
             const source = text(payload.value);
@@ -557,6 +568,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
 
   function writeSession(name: string, raw: unknown, extra: unknown): unknown {
     const value = text(raw);
+    const controls = active?.session.peerControls;
     switch (name) {
       case 'option:flutter:peer': {
         const payload = parseObject(value);
@@ -596,6 +608,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const enabled = session.getOption(value) !== 'Y';
         const option = enabled ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No;
         switch (value) {
+          case 'block-input': controls?.blockLocalInput(true); return;
+          case 'unblock-input': controls?.blockLocalInput(false); return;
+          case 'privacy-mode': controls?.togglePrivacy('', enabled); return;
           case 'view-only':
             if (active) {
               active.input.allow(!enabled && session.hasPermission('keyboard') && session.request.mode === ConnType.DEFAULT_CONN);
@@ -644,11 +659,33 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           return;
         }
         const displays = active?.video.selectDisplays(requested) ?? [];
+        if (displays.length) controls?.selectDisplays(displays);
         if (displays.length === 1) sendMisc({ $case: 'switch_display', value: SwitchDisplay.fromPartial({ display: displays[0] }) });
         else if (displays.length) sendMisc({ $case: 'capture_displays', value: CaptureDisplays.fromPartial({ set: displays }) });
         for (const display of displays) sendMisc({ $case: 'refresh_video_display', value: display });
         return;
       }
+      case 'change_resolution': {
+        const payload = parseObject(value);
+        controls?.changeResolution(payload.display, payload.width, payload.height);
+        return;
+      }
+      case 'toggle_privacy_mode':
+      case 'toggle_virtual_display': {
+        const payload = parseObject(value);
+        if (typeof payload.on !== 'boolean') return;
+        if (name === 'toggle_privacy_mode') controls?.togglePrivacy(text(payload.impl_key), payload.on);
+        else controls?.toggleVirtualDisplay(payload.index, payload.on);
+        return;
+      }
+      case 'selected_sid': controls?.selectWindowsSession(value); return;
+      case 'elevate_direct': controls?.elevate(); return;
+      case 'elevate_with_logon': {
+        const payload = parseObject(value);
+        controls?.elevate({ username: text(payload.username), password: text(payload.password) });
+        return;
+      }
+      case 'input_os_password': controls?.osPassword(value, extra === true); return;
       case 'send_chat': sendMisc({ $case: 'chat_message', value: { text: value } }); return;
       case 'enter_or_leave': active?.input.enter(raw === true || raw === 'true'); return;
       case 'send_mouse': {

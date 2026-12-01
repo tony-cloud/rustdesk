@@ -1,6 +1,7 @@
 import { webcrypto } from 'node:crypto';
 import { installBridge, RuntimeWindow } from './bridge';
 import { DisplayInfo, VideoFrame as WireVideoFrame } from './generated/message';
+import { BrowserTerminal } from './terminal';
 import { BrowserVideo } from './video';
 
 function makeBrowser() {
@@ -78,6 +79,28 @@ test('a retired Dart session cannot send commands to its replacement', async () 
     expect(browser.getByName?.('image_quality')).toBe('best');
   } finally {
     globalThis.VideoDecoder = decoder;
+  }
+});
+
+test('a retired normal terminal cannot send input, resize, or close a same-peer administrator terminal', async () => {
+  const browser = makeBrowser();
+  await installBridge(browser);
+  const dispatch = jest.spyOn(BrowserTerminal.prototype, 'command');
+  try {
+    const peer = { id: 'test-host', isTerminal: true };
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ ...peer, sessionId: 'normal' }))).toBe('');
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ ...peer, sessionId: 'admin', login_method: 'terminal-admin' }))).toBe('');
+    const command = { terminal_id: 0, rows: 24, cols: 80, data: 'ignored' };
+    for (const name of ['send_terminal_input', 'resize_terminal', 'close_terminal']) {
+      browser.setByName?.(name, JSON.stringify(command), null, 'normal');
+    }
+    browser.setByName?.('session_close', 'normal');
+    expect(dispatch).not.toHaveBeenCalled();
+    browser.setByName?.('open_terminal', JSON.stringify(command), null, 'admin');
+    expect(dispatch).toHaveBeenCalledWith('open_terminal', command);
+  } finally {
+    browser.setByName?.('session_close', 'admin');
+    dispatch.mockRestore();
   }
 });
 

@@ -450,6 +450,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   final pi = ffiModel.pi;
   final perms = ffiModel.permissions;
   final sessionId = ffi.sessionId;
+  final current = capturePeerControlAttempt(sessionId);
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
   final isWaylandPeer = pi.platform == kPeerPlatformLinux && pi.isWayland;
 
@@ -472,12 +473,23 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     v.add(
       TTextMenu(
           child: Text(translate('Request Elevation')),
-          onPressed: () =>
-              showRequestElevationDialog(sessionId, ffi.dialogManager)),
+          onPressed: () {
+            if (current()) {
+              showRequestElevationDialog(sessionId, ffi.dialogManager);
+            }
+          }),
     );
   }
   // osPassword
-  if (isDefaultConn && perms['keyboard'] != false) {
+  if (isWeb &&
+      isDefaultConn &&
+      getWebPeerControl(sessionId, 'can_enter_os_password') == 'true') {
+    v.add(TTextMenu(
+        child: Text(translate('OS Password')),
+        onPressed: () {
+          if (current()) showWebOsPassword(sessionId, ffi.dialogManager);
+        }));
+  } else if (!isWeb && isDefaultConn && perms['keyboard'] != false) {
     v.add(
       TTextMenu(
         child: Row(children: [
@@ -695,17 +707,40 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       ffi.ffiModel.permissions['block_input'] != false &&
       pi.platform == kPeerPlatformWindows) // privacy-mode != true ??
   {
-    v.add(TTextMenu(
-        child: Obx(() => Text(translate(
-            '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
-        onPressed: () {
-          RxBool blockInput = BlockInputState.find(id);
-          bind.sessionToggleOption(
-              sessionId: sessionId,
-              value: '${blockInput.value ? 'un' : ''}block-input');
-          blockInput.value = !blockInput.value;
-        },
-        actionId: kShortcutActionToggleBlockInput));
+    if (isWeb && !ffiModel.viewOnly) {
+      for (final on in [true, false]) {
+        final title = on ? 'Block user input' : 'Unblock user input';
+        v.add(TTextMenu(
+          child: Obx(() => Row(children: [
+                Text(translate(title)),
+                if (ffiModel.webBlockInputState.value == (on ? 'on' : 'off'))
+                  const Padding(
+                      padding: EdgeInsets.only(left: 8),
+                      child: Icon(Icons.check)),
+              ])),
+          onPressed: () {
+            if (current()) {
+              bind.sessionToggleOption(
+                  sessionId: sessionId,
+                  value: on ? 'block-input' : 'unblock-input');
+            }
+          },
+          actionId: on ? kShortcutActionToggleBlockInput : null,
+        ));
+      }
+    } else if (!isWeb) {
+      v.add(TTextMenu(
+          child: Obx(() => Text(translate(
+              '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
+          onPressed: () {
+            RxBool blockInput = BlockInputState.find(id);
+            bind.sessionToggleOption(
+                sessionId: sessionId,
+                value: '${blockInput.value ? 'un' : ''}block-input');
+            blockInput.value = !blockInput.value;
+          },
+          actionId: kShortcutActionToggleBlockInput));
+    }
   }
   // switchSides
   if (isDefaultConn &&
@@ -1254,6 +1289,7 @@ List<TToggleMenu> toolbarPrivacyMode(
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final sessionId = ffi.sessionId;
+  final current = capturePeerControlAttempt(sessionId);
   final hasPrivacyModePermission =
       ffiModel.permissions['privacy_mode'] != false;
 
@@ -1284,7 +1320,7 @@ List<TToggleMenu> toolbarPrivacyMode(
         value: privacyModeState.isNotEmpty,
         onChanged: enabled
             ? (value) {
-                if (value == null) return;
+                if (value == null || !current()) return;
                 if (!checkDisplayAllowedForPrivacyMode(targetImplKey, value)) {
                   return;
                 }
@@ -1336,7 +1372,7 @@ List<TToggleMenu> toolbarPrivacyMode(
           value: privacyModeState.value == implKey,
           onChanged: enabled
               ? (value) {
-                  if (value == null) return;
+                  if (value == null || !current()) return;
                   if (value && !hasPrivacyModePermission) return;
                   if (!checkDisplayAllowedForPrivacyMode(implKey, value)) {
                     return;
@@ -1506,6 +1542,7 @@ List<Widget> getVirtualDisplayMenuChildren(
   }
   final pi = ffi.ffiModel.pi;
   final privacyModeState = PrivacyModeState.find(id);
+  final current = capturePeerControlAttempt(ffi.sessionId);
   if (pi.isRustDeskIdd) {
     final virtualDisplays = ffi.ffiModel.pi.RustDeskVirtualDisplays;
     final children = <Widget>[];
@@ -1515,7 +1552,7 @@ List<Widget> getVirtualDisplayMenuChildren(
             onChanged: privacyModeState.isNotEmpty
                 ? null
                 : (bool? value) async {
-                    if (value != null) {
+                    if (value != null && current()) {
                       bind.sessionToggleVirtualDisplay(
                           sessionId: ffi.sessionId, index: i + 1, on: value);
                       clickCallBack?.call();
@@ -1530,6 +1567,7 @@ List<Widget> getVirtualDisplayMenuChildren(
           onPressed: privacyModeState.isNotEmpty
               ? null
               : () {
+                  if (!current()) return;
                   bind.sessionToggleVirtualDisplay(
                       sessionId: ffi.sessionId,
                       index: kAllVirtualDisplay,
@@ -1550,6 +1588,7 @@ List<Widget> getVirtualDisplayMenuChildren(
                 onPressed: privacyModeState.isNotEmpty || count == 0
                     ? null
                     : () {
+                        if (!current()) return;
                         bind.sessionToggleVirtualDisplay(
                             sessionId: ffi.sessionId, index: 0, on: false);
                         clickCallBack?.call();
@@ -1561,6 +1600,7 @@ List<Widget> getVirtualDisplayMenuChildren(
                 onPressed: privacyModeState.isNotEmpty || count == 4
                     ? null
                     : () {
+                        if (!current()) return;
                         bind.sessionToggleVirtualDisplay(
                             sessionId: ffi.sessionId, index: 0, on: true);
                         clickCallBack?.call();
@@ -1574,6 +1614,7 @@ List<Widget> getVirtualDisplayMenuChildren(
             onPressed: privacyModeState.isNotEmpty || count == 0
                 ? null
                 : () {
+                    if (!current()) return;
                     bind.sessionToggleVirtualDisplay(
                         sessionId: ffi.sessionId,
                         index: kAllVirtualDisplay,

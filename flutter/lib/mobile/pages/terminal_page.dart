@@ -343,7 +343,8 @@ class _TerminalPageState extends State<TerminalPage>
     _terminalClipboardNoticeController?.close();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-    TerminalConnectionManager.releaseConnection(widget.id);
+    TerminalConnectionManager.releaseConnection(widget.id,
+        loginMethod: widget.loginMethod);
   }
 
   @override

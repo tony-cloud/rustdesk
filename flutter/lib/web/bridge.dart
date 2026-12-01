@@ -135,6 +135,11 @@ class RustdeskImpl {
     );
   }
 
+  Future<void> _setPeerControl(UuidValue sessionId, List<Object?> args) {
+    _setSession(sessionId, args);
+    return Future.value();
+  }
+
   // The core answers through the callback, before callMethod returns.
   Future<CursorShape?> sessionGetCursorShape(
       {required UuidValue sessionId, required String id, dynamic hint}) {
@@ -227,8 +232,10 @@ class RustdeskImpl {
 
   Future<bool?> sessionGetRemember(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('getByName', ['remember']) == 'true');
+    return Future(() =>
+        js.context.callMethod(
+            'getByName', ['remember', '', sessionId.toString()]) ==
+        'true');
   }
 
   Future<bool?> sessionGetToggleOption(
@@ -239,13 +246,14 @@ class RustdeskImpl {
 
   bool sessionGetToggleOptionSync(
       {required UuidValue sessionId, required String arg, dynamic hint}) {
-    return 'true' == js.context.callMethod('getByName', ['option:toggle', arg]);
+    return 'true' == js.context.callMethod(
+        'getByName', ['option:toggle', arg, sessionId.toString()]);
   }
 
   Future<String?> sessionGetOption(
       {required UuidValue sessionId, required String arg, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('getByName', ['option:session', arg]));
+    return Future(() => js.context.callMethod(
+        'getByName', ['option:session', arg, sessionId.toString()]));
   }
 
   Future<void> sessionLogin(
@@ -255,15 +263,15 @@ class RustdeskImpl {
       required String password,
       required bool remember,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'login',
-          jsonEncode({
-            'os_username': osUsername,
-            'os_password': osPassword,
-            'password': password,
-            'remember': remember
-          })
-        ]));
+    return _setPeerControl(sessionId, [
+      'login',
+      jsonEncode({
+        'os_username': osUsername,
+        'os_password': osPassword,
+        'password': password,
+        'remember': remember
+      })
+    ]);
   }
 
   Future<void> sessionSend2Fa(
@@ -271,10 +279,10 @@ class RustdeskImpl {
       required String code,
       required bool trustThisDevice,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'send_2fa',
-          jsonEncode({'code': code, 'trust_this_device': trustThisDevice})
-        ]));
+    return _setPeerControl(sessionId, [
+      'send_2fa',
+      jsonEncode({'code': code, 'trust_this_device': trustThisDevice})
+    ]);
   }
 
   Future<void> sessionClose({required UuidValue sessionId, dynamic hint}) {
@@ -303,6 +311,9 @@ class RustdeskImpl {
 
   Future<void> sessionToggleOption(
       {required UuidValue sessionId, required String value, dynamic hint}) {
+    if (const {'block-input', 'unblock-input', 'privacy-mode'}.contains(value)) {
+      return _setPeerControl(sessionId, ['option:toggle', value]);
+    }
     return Future(
         () => _setSession(sessionId, ['option:toggle', value]));
   }
@@ -312,10 +323,10 @@ class RustdeskImpl {
       required String implKey,
       required bool on,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'toggle_privacy_mode',
-          jsonEncode({'impl_key': implKey, 'on': on})
-        ]));
+    return _setPeerControl(sessionId, [
+      'toggle_privacy_mode',
+      jsonEncode({'impl_key': implKey, 'on': on})
+    ]);
   }
 
   Future<String?> sessionGetFlutterOption(
@@ -614,8 +625,8 @@ class RustdeskImpl {
 
   Future<void> sessionInputOsPassword(
       {required UuidValue sessionId, required String value, dynamic hint}) {
-    return Future(
-        () => _setSession(sessionId, ['input_os_password', value]));
+    return _setPeerControl(
+        sessionId, ['input_os_password', value, hint == true]);
   }
 
   Future<void> sessionReadRemoteDir(
@@ -783,7 +794,7 @@ class RustdeskImpl {
 
   Future<void> sessionElevateDirect(
       {required UuidValue sessionId, dynamic hint}) {
-    return Future(() => _setSession(sessionId, ['elevate_direct']));
+    return _setPeerControl(sessionId, ['elevate_direct']);
   }
 
   Future<void> sessionElevateWithLogon(
@@ -791,10 +802,10 @@ class RustdeskImpl {
       required String username,
       required String password,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'elevate_with_logon',
-          jsonEncode({'username': username, 'password': password})
-        ]));
+    return _setPeerControl(sessionId, [
+      'elevate_with_logon',
+      jsonEncode({'username': username, 'password': password})
+    ]);
   }
 
   Future<void> sessionSwitchSides(
@@ -808,11 +819,10 @@ class RustdeskImpl {
       required int width,
       required int height,
       dynamic hint}) {
-    // note: restore on disconnected
-    return Future(() => _setSession(sessionId, [
-          'change_resolution',
-          jsonEncode({'display': display, 'width': width, 'height': height})
-        ]));
+    return _setPeerControl(sessionId, [
+      'change_resolution',
+      jsonEncode({'display': display, 'width': width, 'height': height})
+    ]);
   }
 
   Future<void> sessionSetSize(
@@ -826,8 +836,7 @@ class RustdeskImpl {
 
   Future<void> sessionSendSelectedSessionId(
       {required UuidValue sessionId, required String sid, dynamic hint}) {
-    return Future(
-        () => _setSession(sessionId, ['selected_sid', sid]));
+    return _setPeerControl(sessionId, ['selected_sid', sid]);
   }
 
   Future<List<String>> mainGetSoundInputs({dynamic hint}) {
@@ -1501,10 +1510,10 @@ class RustdeskImpl {
       required int index,
       required bool on,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'toggle_virtual_display',
-          jsonEncode({'index': index, 'on': on})
-        ]));
+    return _setPeerControl(sessionId, [
+      'toggle_virtual_display',
+      jsonEncode({'index': index, 'on': on})
+    ]);
   }
 
   Future<void> mainSetHomeDir({required String home, dynamic hint}) {
@@ -1834,7 +1843,7 @@ class RustdeskImpl {
   }
 
   bool isSupportMultiUiSession({required String version, dynamic hint}) {
-    return versionToNumber(v: version) > versionToNumber(v: '1.2.4');
+    return versionToNumber(v: version) >= versionToNumber(v: '1.2.4');
   }
 
   String mainDefaultPrivacyModeImpl({dynamic hint}) {
@@ -2056,8 +2065,14 @@ class RustdeskImpl {
       required String key,
       required String param,
       dynamic hint}) {
-    if (key == 'login_method') {
-      return js.context.callMethod('getByName', ['login_method']);
+    if (const {
+      'login_method',
+      'peer_control_attempt',
+      'can_elevate',
+      'can_auto_login',
+      'can_enter_os_password',
+    }.contains(key)) {
+      return js.context.callMethod('getByName', [key, '', sessionId.toString()]);
     }
     throw UnimplementedError("sessionGetCommonSync");
   }

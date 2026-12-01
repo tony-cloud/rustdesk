@@ -1,14 +1,18 @@
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
+import 'package:uuid/uuid.dart';
 import '../../models/model.dart';
 
-/// Manages terminal connections to ensure one FFI instance per peer
+/// Reuses terminal connections for each peer and, on Web, each login intent.
 class TerminalConnectionManager {
   static final Map<String, FFI> _connections = {};
   static final Map<String, int> _connectionRefCount = {};
   
   // Track service IDs per peer
   static final Map<String, String> _serviceIds = {};
+
+  static String _key(String peerId, String loginMethod) =>
+      kIsWeb && loginMethod.isNotEmpty ? '$loginMethod\u0000$peerId' : peerId;
 
   /// Get or create an FFI instance for a peer
   static FFI getConnection({
@@ -19,17 +23,18 @@ class TerminalConnectionManager {
     required bool? forceRelay,
     required String? connToken,
   }) {
-    final existingFfi = _connections[peerId];
+    final key = _key(peerId, loginMethod);
+    final existingFfi = _connections[key];
     if (existingFfi != null && !existingFfi.closed) {
       // Increment reference count
-      _connectionRefCount[peerId] = (_connectionRefCount[peerId] ?? 0) + 1;
-      debugPrint('[TerminalConnectionManager] Reusing existing connection for peer $peerId. Reference count: ${_connectionRefCount[peerId]}');
+      _connectionRefCount[key] = (_connectionRefCount[key] ?? 0) + 1;
+      debugPrint('[TerminalConnectionManager] Reusing existing connection for peer $peerId. Reference count: ${_connectionRefCount[key]}');
       return existingFfi;
     }
 
     // Create new FFI instance for first terminal
     debugPrint('[TerminalConnectionManager] Creating new terminal connection for peer $peerId');
-    final ffi = FFI(null);
+    final ffi = FFI(kIsWeb ? Uuid().v4obj() : null);
     ffi.start(
       peerId,
       password: password,
@@ -40,35 +45,36 @@ class TerminalConnectionManager {
       isTerminal: true,
     );
     
-    _connections[peerId] = ffi;
-    _connectionRefCount[peerId] = 1;
+    _connections[key] = ffi;
+    _connectionRefCount[key] = 1;
     
     // Register the FFI instance with Get for dependency injection
-    Get.put<FFI>(ffi, tag: 'terminal_$peerId');
+    Get.put<FFI>(ffi, tag: 'terminal_$key');
     
     debugPrint('[TerminalConnectionManager] New connection created. Total connections: ${_connections.length}');
     return ffi;
   }
 
   /// Release a connection reference
-  static void releaseConnection(String peerId) {
-    final refCount = _connectionRefCount[peerId] ?? 0;
+  static void releaseConnection(String peerId, {String loginMethod = ''}) {
+    final key = _key(peerId, loginMethod);
+    final refCount = _connectionRefCount[key] ?? 0;
     debugPrint('[TerminalConnectionManager] Releasing connection for peer $peerId. Current ref count: $refCount');
     
     if (refCount <= 1) {
       // Last reference, close the connection
-      final ffi = _connections[peerId];
+      final ffi = _connections[key];
       if (ffi != null) {
         debugPrint('[TerminalConnectionManager] Closing connection for peer $peerId (last reference)');
         ffi.close();
-        _connections.remove(peerId);
-        _connectionRefCount.remove(peerId);
-        Get.delete<FFI>(tag: 'terminal_$peerId');
+        _connections.remove(key);
+        _connectionRefCount.remove(key);
+        Get.delete<FFI>(tag: 'terminal_$key');
       }
     } else {
       // Decrement reference count
-      _connectionRefCount[peerId] = refCount - 1;
-      debugPrint('[TerminalConnectionManager] Connection still in use. New ref count: ${_connectionRefCount[peerId]}');
+      _connectionRefCount[key] = refCount - 1;
+      debugPrint('[TerminalConnectionManager] Connection still in use. New ref count: ${_connectionRefCount[key]}');
     }
   }
 

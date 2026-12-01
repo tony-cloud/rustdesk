@@ -1767,6 +1767,10 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         codec(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
+            key: isWeb
+                ? ValueKey(
+                    getWebPeerControl(ffi.sessionId, 'peer_control_attempt'))
+                : null,
             id: widget.id,
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
@@ -2240,6 +2244,7 @@ const _kCustomResolutionValue = 'custom';
 class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   String _groupValue = '';
   Resolution? _localResolution;
+  late final bool Function() _currentAttempt;
 
   late final TextEditingController _customWidth =
       TextEditingController(text: rect?.width.toInt().toString() ?? '');
@@ -2256,6 +2261,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   @override
   void initState() {
     super.initState();
+    _currentAttempt = capturePeerControlAttempt(ffi.sessionId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _getLocalResolutionWayland();
     });
@@ -2277,8 +2283,9 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
 
   @override
   Widget build(BuildContext context) {
-    final isVirtualDisplay = ffiModel.isVirtualDisplayResolution;
+    final isVirtualDisplay = !isWeb && ffiModel.isVirtualDisplayResolution;
     final visible = ffiModel.keyboard &&
+        (!isWeb || !ffiModel.viewOnly) &&
         (isVirtualDisplay || resolutions.length > 1) &&
         pi.currentDisplay != kAllDisplayValue;
     if (!visible) return Offstage();
@@ -2367,8 +2374,9 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     if (pi.currentDisplay == kAllDisplayValue) {
       return;
     }
-    stateGlobal.setLastResolutionGroupValue(
-        widget.id, pi.currentDisplay, value);
+    if (!isWeb) {
+      stateGlobal.setLastResolutionGroupValue(widget.id, pi.currentDisplay, value);
+    }
     if (value == null) return;
 
     int? w;
@@ -2392,7 +2400,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   _changeResolution(int w, int h) async {
-    if (pi.currentDisplay == kAllDisplayValue) {
+    if (!_currentAttempt() || pi.currentDisplay == kAllDisplayValue) {
       return;
     }
     await bind.sessionChangeResolution(
@@ -2401,6 +2409,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       width: w,
       height: h,
     );
+    if (isWeb) return;
     Future.delayed(Duration(seconds: 3), () async {
       final rect = ffiModel.rect;
       if (rect == null) {
@@ -2520,7 +2529,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       return null;
     }
 
-    if (ffiModel.isVirtualDisplayResolution) {
+    if (!isWeb && ffiModel.isVirtualDisplayResolution) {
       return _localResolution!;
     }
 

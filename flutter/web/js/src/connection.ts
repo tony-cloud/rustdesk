@@ -11,12 +11,15 @@ import {
 } from './generated/rendezvous';
 import { HardwareKvmGate, hardwareKvmInput, hardwareKvmRequest, kvmCommand } from './kvm';
 import { challengePassword, createSessionKey, passwordHashSize, rendezvousPublicKey, saltedPassword, verifyPeerId } from './peer_auth';
+import { BrowserPeerControls, isAdministratorTerminal, isApprovalLogin } from './peer_controls';
 import { BrowserSettings, text, webDeviceName } from './settings';
 import { BinarySocket, SocketFailure } from './transport';
 
 const receiveTimeout = 35_000;
+let nextAttempt = 0;
 
 class PeerClosed extends Error {}
+class AdministratorLoginError extends Error {}
 
 export interface SessionRequest {
   id: string;
@@ -60,6 +63,8 @@ function displayEvent(display: DisplayInfo) {
 
 export class BrowserSession {
   private attempt?: AbortController;
+  private round = 0;
+  peerControls?: BrowserPeerControls;
   private socket?: BinarySocket;
   private challenge?: Hash;
   private peer?: PeerInfo;
@@ -68,6 +73,7 @@ export class BrowserSession {
   private readonly wireSessionId = BigInt(new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)) + 1n;
   private readonly permissions = new Map<string, boolean>();
   private authenticated = false;
+  private administratorSubmitted = false;
   private connected = false;
   private rememberPassword = false;
   private readonly kvm?: HardwareKvmGate;
@@ -93,6 +99,13 @@ export class BrowserSession {
   }
 
   get isHardwareKvm(): boolean { return this.kvm !== undefined; }
+  get isAdministratorTerminal(): boolean {
+    return this.request.mode === ConnType.TERMINAL && isAdministratorTerminal(this.request.loginMethod);
+  }
+  get terminalServiceOption(): string {
+    return this.isAdministratorTerminal ? 'terminal-admin-service-id' : 'terminal-service-id';
+  }
+  get peerControlAttempt(): string { return this.attempt ? String(this.round) : ''; }
   get platform(): string { return this.peer?.platform ?? ''; }
   get persistentPassword(): boolean { return this.rememberPassword; }
   get sessionId(): string { return this.wireSessionId.toString(); }
@@ -108,13 +121,26 @@ export class BrowserSession {
     this.settings.set('option:local:last_remote_id', this.request.id);
     const attempt = new AbortController();
     this.attempt = attempt;
+    this.round = ++nextAttempt;
+    if (this.request.mode === ConnType.DEFAULT_CONN || this.isAdministratorTerminal) {
+      this.peerControls = new BrowserPeerControls(this.request.mode, {
+        active: () => this.attempt === attempt && !attempt.signal.aborted && this.authenticated,
+        permission: (name) => this.hasPermission(name),
+        option: (name) => this.getOption(name),
+        send: (command) => this.send(command),
+        event: (name, content) => this.callbacks.event(name, content),
+        closeForPrivacy: () => { throw new PeerClosed('Someone turns on privacy mode, exit'); },
+      });
+    }
     this.kvm?.begin();
     void this.run(attempt).catch((error: unknown) => {
       if (attempt.signal.aborted || this.attempt !== attempt) return;
       const retry = this.authenticated && error instanceof SocketFailure;
       this.reset();
-      this.msgbox('error', error instanceof PeerClosed ? 'Connection closed' : 'Connection Error',
-        error instanceof Error ? error.message : String(error), retry);
+      const title = error instanceof AdministratorLoginError ? 'Login Error' :
+        error instanceof PeerClosed ? 'Connection closed' : 'Connection Error';
+      this.msgbox('error', title, error instanceof Error ? error.message : String(error), retry,
+        !this.isAdministratorTerminal);
     });
   }
 
@@ -131,6 +157,8 @@ export class BrowserSession {
   }
 
   private reset(): void {
+    const peerControls = this.peerControls;
+    this.peerControls = undefined;
     this.releaseHardwareKvm();
     const offline = this.kvm?.retire();
     if (offline) this.emitHardwareKvmStatus(offline);
@@ -143,7 +171,9 @@ export class BrowserSession {
     this.peer = undefined;
     this.connected = false;
     this.authenticated = false;
+    this.administratorSubmitted = false;
     this.permissions.clear();
+    peerControls?.retire();
   }
 
   private async run(attempt: AbortController): Promise<void> {
@@ -215,10 +245,19 @@ export class BrowserSession {
 
   login(payload: { password: string; osUsername: string; osPassword: string; remember: boolean }): void {
     if (!this.challenge || this.authenticated) return;
-    this.password?.fill(0);
-    this.password = payload.password ? saltedPassword(payload.password, this.challenge.salt) : undefined;
-    this.rememberPassword = payload.remember;
+    if (this.isAdministratorTerminal && (!payload.osUsername.trim() ||
+      (!isApprovalLogin(this.request.loginMethod) && !payload.password && !this.password))) return;
+    if (payload.password && !isApprovalLogin(this.request.loginMethod)) {
+      this.password?.fill(0);
+      this.password = saltedPassword(payload.password, this.challenge.salt);
+      this.rememberPassword = payload.remember;
+    } else if (!this.isAdministratorTerminal) {
+      this.password?.fill(0);
+      this.password = undefined;
+      this.rememberPassword = payload.remember;
+    }
     this.sendLogin(payload.osUsername, payload.osPassword);
+    if (this.isAdministratorTerminal) this.administratorSubmitted = true;
   }
 
   send2FA(code: string): void {
@@ -227,8 +266,9 @@ export class BrowserSession {
   }
 
   setOption(name: string, value: string): void {
-    if (this.kvm) return;
+    if (this.kvm || ['os-password', 'auto-login', 'privacy-mode', 'privacy-mode-impl-key'].includes(name)) return;
     this.settings.setPeer(this.request.id, { ...this.settings.getPeer(this.request.id), [name]: value });
+    if (name === 'view-only' && value === 'Y') this.peerControls?.permissionChanged();
   }
 
   setDecoding(decoding: SupportedDecoding): void {
@@ -237,6 +277,9 @@ export class BrowserSession {
   }
 
   getOption(name: string): string {
+    if (name === 'os-password' || name === 'auto-login') return '';
+    if (name === 'privacy-mode') return this.peerControls?.privacyImplementation ? 'Y' : '';
+    if (name === 'privacy-mode-impl-key') return this.peerControls?.privacyImplementation ?? '';
     return text(this.settings.getPeer(this.request.id)?.[name], this.settings.userDefault(name));
   }
 
@@ -279,8 +322,8 @@ export class BrowserSession {
     }
   }
 
-  private msgbox(type: string, title: string, text = '', hasRetry = false): void {
-    this.callbacks.event('msgbox', { type, title, text, link: '', hasRetry });
+  private msgbox(type: string, title: string, text = '', hasRetry = false, allowLinks = true): void {
+    this.callbacks.event('msgbox', { type, title, text, link: '', hasRetry, ...(allowLinks ? {} : { allowLinks: false }) });
   }
 
   private receive(message: Message): void {
@@ -308,13 +351,15 @@ export class BrowserSession {
         break;
       case 'peer_info':
         if (this.authenticated && !this.kvm) {
+          this.peerControls?.syncPeer(command.value);
           this.callbacks.displayLayout(command.value.displays);
           this.callbacks.event('sync_peer_info', { displays: command.value.displays.map(displayEvent) });
-          if (command.value.platform_additions) {
+          if (command.value.platform_additions || this.peerControls) {
             this.callbacks.event('sync_platform_additions', { platform_additions: command.value.platform_additions });
           }
         }
         break;
+      case 'message_box': this.peerControls?.receiveMessageBox(command.value); break;
       case 'misc': this.receiveMisc(command.value); break;
       default:
         if (this.authenticated && !this.kvm) this.callbacks.media(message);
@@ -344,8 +389,9 @@ export class BrowserSession {
 
   private receiveChallenge(challenge: Hash): void {
     if (this.authenticated) return;
+    if (this.challenge && this.isAdministratorTerminal) return;
     this.challenge = challenge;
-    const approval = this.request.loginMethod === 'request-approval';
+    const approval = isApprovalLogin(this.request.loginMethod);
     if (!approval && this.preset) {
       this.password = saltedPassword(this.preset, challenge.salt);
       this.preset = '';
@@ -360,6 +406,10 @@ export class BrowserSession {
           this.rememberPassword = false;
         }
       }
+    }
+    if (this.isAdministratorTerminal) {
+      this.promptAdministratorLogin();
+      return;
     }
     if (approval) this.msgbox('wait-remote-accept-nook', 'Prompt', 'Please wait for the remote side to accept your session request...');
     else if (!this.password) this.msgbox('input-password', 'Password Required');
@@ -394,7 +444,7 @@ export class BrowserSession {
 
   private sendLogin(osUsername = '', osPassword = ''): void {
     if (!this.challenge) return;
-    const usePassword = this.request.loginMethod !== 'request-approval' && this.password;
+    const usePassword = !isApprovalLogin(this.request.loginMethod) && this.password;
     const password = usePassword ? challengePassword(usePassword, this.challenge.challenge) : new Uint8Array();
     const login = LoginRequest.fromPartial({
       username: this.request.id, my_id: 'web', my_name: webDeviceName(), my_platform: this.localPlatform,
@@ -405,6 +455,9 @@ export class BrowserSession {
         ...(this.kvm ? {} : {
           disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
           disable_clipboard: this.browserMedia.clipboard && this.getOption('disable-clipboard') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+          lock_after_session_end: this.request.mode === ConnType.DEFAULT_CONN &&
+            this.getOption('view-only') !== 'Y' && this.getOption('lock-after-session-end') === 'Y'
+            ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,
           terminal_persistent: this.getOption('terminal-persistent') === 'Y' ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,
         }),
       }),
@@ -418,8 +471,9 @@ export class BrowserSession {
         break;
       }
       case ConnType.TERMINAL:
-        login.union = { $case: 'terminal', value: { service_id: this.getOption('terminal-service-id') } };
-        login.os_login = { username: osUsername, password: osPassword };
+        login.union = { $case: 'terminal', value: { service_id: this.getOption(this.terminalServiceOption) } };
+        login.os_login = this.isAdministratorTerminal ? { username: osUsername.trim(), password: osPassword }
+          : { username: '', password: '' };
         break;
     }
     try {
@@ -429,8 +483,15 @@ export class BrowserSession {
     }
   }
 
+  private promptAdministratorLogin(): void {
+    const type = isApprovalLogin(this.request.loginMethod) ? 'terminal-admin-login-request-approval'
+      : this.password ? 'terminal-admin-login' : 'terminal-admin-login-password';
+    this.msgbox(type, '');
+  }
+
   private receiveLoginResponse(response: LoginResponse): void {
-    if (this.kvm && this.authenticated) return;
+    if (this.authenticated && (this.kvm || this.peerControls)) return;
+    if (this.isAdministratorTerminal && !this.administratorSubmitted) return;
     const result = response.union;
     if (result?.$case === 'error') {
       switch (result.value) {
@@ -438,6 +499,11 @@ export class BrowserSession {
         case 'Wrong Password':
           this.password?.fill(0);
           this.password = undefined;
+          if (this.isAdministratorTerminal) {
+            this.administratorSubmitted = false;
+            this.promptAdministratorLogin();
+            return;
+          }
           this.msgbox(result.value === 'Empty Password' ? 'input-password' : 're-input-password', result.value,
             result.value === 'Wrong Password' ? 'Do you want to enter again?' : '');
           return;
@@ -448,11 +514,18 @@ export class BrowserSession {
         case 'No Password Access':
           this.msgbox('wait-remote-accept-nook', 'Prompt', 'Please wait for the remote side to accept your session request...');
           return;
-        default: throw new Error(result.value || 'The remote computer refused login');
+        default: {
+          const reason = result.value || 'The remote computer refused login';
+          if (this.isAdministratorTerminal) throw new AdministratorLoginError(reason);
+          throw new Error(reason);
+        }
       }
     }
     if (result?.$case !== 'peer_info') return;
     const info = result.value;
+    if (this.isAdministratorTerminal && (info.platform !== 'Windows' || !info.features?.terminal)) {
+      throw new AdministratorLoginError('Remote terminal is not supported by the remote side');
+    }
     if (this.kvm) {
       if (!info.hardware_kvm || info.displays.length !== 1 || info.current_display !== 0 ||
         info.displays[0].width <= 0 || info.displays[0].height <= 0) {
@@ -465,9 +538,10 @@ export class BrowserSession {
       this.receiveHardwareKvmStatus(info.hardware_kvm, true);
       return;
     }
+    this.peerControls?.initialize(info);
     this.callbacks.displayLayout(info.displays, info.current_display);
     const stored = { ...this.settings.getPeer(this.request.id), info, tm: Date.now() } as Record<string, unknown>;
-    if (this.request.loginMethod !== 'request-approval' && this.password && this.challenge && !this.request.sharedPassword) {
+    if (!isApprovalLogin(this.request.loginMethod) && this.password && this.challenge && !this.request.sharedPassword) {
       if (this.rememberPassword) {
         stored.password = sodium.to_base64(this.password, sodium.base64_variants.ORIGINAL);
         stored.password_salt = this.challenge.salt;
@@ -482,6 +556,7 @@ export class BrowserSession {
       ...peerInfo, displays: displays.map(displayEvent), features: features ?? {}, resolutions: resolutions?.resolutions ?? [],
     });
     this.callbacks.inputAllowed(this.hasPermission('keyboard'));
+    this.peerControls?.offerWindowsSessions();
   }
 
   private receiveMisc(misc: Misc): void {
@@ -492,6 +567,9 @@ export class BrowserSession {
         const key = permissionNames.get(update.value.permission);
         if (key) {
           this.permissions.set(key, update.value.enabled);
+          if (!update.value.enabled && ['keyboard', 'block_input', 'privacy_mode'].includes(key)) {
+            this.peerControls?.permissionChanged();
+          }
           if (key === 'keyboard') this.callbacks.inputAllowed(this.hasPermission('keyboard'));
           this.callbacks.event('permission', { [key]: update.value.enabled });
         }
@@ -500,6 +578,7 @@ export class BrowserSession {
       case 'close_reason': throw new PeerClosed(update.value || 'The remote side closed the connection');
       case 'switch_display':
         if (this.authenticated) {
+          this.peerControls?.syncDisplay(update.value);
           const { original_resolution, cursor_embedded, resolutions, ...display } = update.value;
           this.callbacks.event('switch_display', {
             ...display, cursor_embedded: Number(cursor_embedded),
@@ -510,6 +589,13 @@ export class BrowserSession {
         break;
       case 'chat_message':
         if (this.authenticated) this.callbacks.event('chat_client_mode', { text: update.value.text });
+        break;
+      case 'back_notification':
+      case 'elevation_response':
+      case 'portable_service_running':
+      case 'uac':
+      case 'foreground_window_elevated':
+        this.peerControls?.receive(update);
         break;
       default:
         if (this.authenticated) this.callbacks.media({ union: { $case: 'misc', value: misc } });

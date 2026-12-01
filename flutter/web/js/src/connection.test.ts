@@ -2,7 +2,7 @@ import sodium from 'libsodium-wrappers';
 import { BrowserSession } from './connection';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
-import { DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, SupportedDecoding } from './generated/message';
+import { DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, SupportedDecoding } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
@@ -14,7 +14,7 @@ const rootSocket = globalThis.WebSocket;
 
 afterEach(() => { globalThis.WebSocket = rootSocket; });
 
-function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false, cameraStatus?: KvmStatus | null) {
+function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false, cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string) {
   const server = sodium.crypto_sign_keypair();
   const host = sodium.crypto_sign_keypair();
   const ephemeral = sodium.crypto_box_keypair();
@@ -70,6 +70,13 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
         const request = Message.decode(this.cipher.open(data)).union;
         if (request?.$case === 'login_request') {
           onLogin(request.value);
+          if (terminalPeer) {
+            this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+              union: typeof terminalPeer === 'string' ? { $case: 'error', value: terminalPeer }
+                : { $case: 'peer_info', value: terminalPeer },
+            }) });
+            return;
+          }
           if (cameraStatus !== undefined) {
             const display = DisplayInfo.fromPartial({ name: 'KVM camera', width: 1280, height: 720 });
             this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
@@ -131,13 +138,13 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
 }
 
 function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
-  loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN) {
+  loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN, password = 'wrong') {
   const storage = {
     getItem: (key: string) => map.get(key) ?? null,
     setItem: (key: string, value: string) => map.set(key, value),
   } as unknown as Storage;
   return new BrowserSession({
-    id: peerId, sessionId: 'ui-session', password: 'wrong', sharedPassword: false, mode, loginMethod,
+    id: peerId, sessionId: 'ui-session', password, sharedPassword: false, mode, loginMethod,
   }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
   new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn() },
   'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }));
@@ -219,6 +226,64 @@ test('approval preserves a remembered password and an explicit remote close does
   }
 });
 
+test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-approval', 'terminal-admin-login-request-approval']])(
+  '%s waits for OS credentials, sends the separate terminal service ID and preserves the remembered peer hash', async (method, prompt) => {
+    await cryptoReady;
+    const login = jest.fn<void, [LoginRequest]>();
+    const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false } });
+    const password = saltedPassword('correct', salt);
+    const saved = { password: sodium.to_base64(password, sodium.base64_variants.ORIGINAL), password_salt: salt,
+      'terminal-service-id': 'regular', 'terminal-admin-service-id': 'admin' };
+    const storage = new Map([['peers', JSON.stringify({ [peerId]: saved })]]);
+    let controller: BrowserSession | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        controller = session(key, (event, content) => {
+          if (event === 'msgbox' && content?.type === prompt) {
+            expect(login).not.toHaveBeenCalled();
+            controller?.login({ password: '', osUsername: '', osPassword: 'ignored', remember: false });
+            controller?.login({ password: '', osUsername: ' Administrator ', osPassword: 'example', remember: false });
+          } else if (event === 'msgbox') {
+            reject(new Error(String(content?.text)));
+          } else if (event === 'peer_info') resolve();
+        }, method, storage, ConnType.TERMINAL, '');
+        controller.start();
+      });
+      expect(login.mock.calls).toHaveLength(1);
+      expect(login.mock.calls[0][0]).toMatchObject({
+        union: { $case: 'terminal', value: { service_id: 'admin' } },
+        os_login: { username: 'Administrator', password: 'example' },
+        password: method.endsWith('request-approval') ? new Uint8Array() : challengePassword(password, challenge),
+      });
+      expect(JSON.parse(storage.get('peers') ?? '{}')[peerId]).toMatchObject(saved);
+      expect([...storage.values()].join('')).not.toContain('example');
+    } finally {
+      controller?.close();
+    }
+  });
+
+test('an administrator login refused by the peer is shown as plain text and never opens the terminal', async () => {
+  await cryptoReady;
+  const reason = 'Please visit https://peer.invalid/refusal';
+  const { key } = pair(peerId, 1, jest.fn(), false, undefined, reason);
+  let controller: BrowserSession | undefined;
+  try {
+    const error = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+      controller = session(key, (event, content) => {
+        if (event === 'peer_info') reject(new Error('The declined terminal opened'));
+        if (event !== 'msgbox') return;
+        if (content?.type === 'terminal-admin-login') {
+          controller?.login({ password: '', osUsername: 'Administrator', osPassword: 'example', remember: false });
+        } else resolve(content);
+      }, 'terminal-admin', new Map(), ConnType.TERMINAL);
+      controller.start();
+    });
+    expect(error).toMatchObject({ title: 'Login Error', text: reason, link: '', allowLinks: false });
+  } finally {
+    controller?.close();
+  }
+});
+
 test('using an advertised cross-host relay requires an explicit setting', () => {
   const options = { rendezvous: 'rendezvous.test', relay: '', key: '', websocketPort: '' };
   const rendezvous = new URL('wss://rendezvous.test:8443/ws/id');
@@ -233,7 +298,7 @@ test('saved custom image quality and FPS are sent on login and reconnect', async
   const login = jest.fn<void, [LoginRequest]>();
   const { key, stats } = pair(peerId, 1, login);
   const storage = new Map([['peers', JSON.stringify({ [peerId]: {
-    image_quality: 'custom', custom_image_quality: '73', 'custom-fps': '54',
+    image_quality: 'custom', custom_image_quality: '73', 'custom-fps': '54', 'lock-after-session-end': 'Y',
   } })]]);
   let controller: BrowserSession | undefined;
   let authenticated = 0;
@@ -256,7 +321,8 @@ test('saved custom image quality and FPS are sent on login and reconnect', async
     expect(stats().relayConnections).toBe(2);
     expect(login.mock.calls).toHaveLength(3);
     for (const [request] of login.mock.calls) {
-      expect(request.option).toMatchObject({ image_quality: ImageQuality.NotSet, custom_image_quality: 73 << 8, custom_fps: 54 });
+      expect(request.option).toMatchObject({ image_quality: ImageQuality.NotSet, custom_image_quality: 73 << 8, custom_fps: 54,
+        lock_after_session_end: OptionMessage_BoolOption.Yes });
     }
   } finally {
     controller?.close();

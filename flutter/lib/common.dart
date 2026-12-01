@@ -1181,7 +1181,8 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     ReconnectHandle? reconnect,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
-    int? submitTimeout}) {
+    int? submitTimeout,
+    bool allowLinks = true}) {
   dialogManager.dismissAll();
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
@@ -1296,13 +1297,14 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         ));
     buttons.insert(0, button);
   }
-  if (link.isNotEmpty) {
+  if (allowLinks && link.isNotEmpty) {
     buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));
   }
   dialogManager.show(
     (setState, close, context) => CustomAlertDialog(
       title: null,
-      content: SelectionArea(child: msgboxContent(type, title, text)),
+      content: SelectionArea(
+          child: msgboxContent(type, title, text, allowLinks: allowLinks)),
       actions: buttons,
       onSubmit: hasOk ? submit : null,
       onCancel: hasCancel == true ? cancel : null,
@@ -1350,7 +1352,8 @@ Widget msgboxIcon(String type) {
 }
 
 // title should be null
-Widget msgboxContent(String type, String title, String text) {
+Widget msgboxContent(String type, String title, String text,
+    {bool allowLinks = true}) {
   String translateText(String text) {
     if (text.indexOf('Failed') == 0 && text.indexOf(': ') > 0) {
       List<String> words = text.split(': ');
@@ -1382,7 +1385,11 @@ Widget msgboxContent(String type, String title, String text) {
               translate(title),
               style: TextStyle(fontSize: 21),
             ).marginOnly(bottom: 10),
-            createDialogContent(translateText(text)),
+            if (allowLinks)
+              createDialogContent(translateText(text))
+            else
+              SelectableText(translateText(text),
+                  style: const TextStyle(fontSize: 15)),
           ],
         ),
       ),
