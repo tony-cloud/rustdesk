@@ -9,6 +9,7 @@ import '../common/widgets/dialog.dart'
     show desktopTryShowTabAuditDialogCloseCancelled;
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_actions.dart';
+import '../common/widgets/setting_widgets.dart' show isPeerDisplayLocked;
 import '../common/widgets/toolbar.dart'
     show allowDisplaySwitchInPrivacyMode, showVirtualDisplayMenu;
 import '../consts.dart';
@@ -651,7 +652,11 @@ void registerSessionShortcutActions(
   // Toggle Reverse mouse wheel — read current 'Y'/'N' (falling back to user
   // default), flip, write back.
   ffi.shortcutModel.register(kShortcutActionToggleReverseMouseWheel, () async {
-    if (!ffi.ffiModel.keyboard || ffi.ffiModel.viewOnly) return;
+    if (!ffi.ffiModel.keyboard ||
+        ffi.ffiModel.viewOnly ||
+        isPeerDisplayLocked(sessionId, kKeyReverseMouseWheel)) {
+      return;
+    }
     var cur = bind.sessionGetReverseMouseWheelSync(sessionId: sessionId) ?? '';
     if (cur == '') {
       cur = bind.mainGetUserDefaultOption(key: kKeyReverseMouseWheel);

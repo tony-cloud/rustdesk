@@ -61,7 +61,7 @@ The active host handles single-key edits. Bulk options and service configuration
 
 ## 5. Per-peer session preferences
 
-Resolve the per-peer candidates at their session controls and consumers.
+These rules apply on the next native Flutter desktop connection, including a reconnect. The generic Display page uses the current policy. In an open session, the connection keeps its resolved preferences. A newly enforced rule protects the saved value immediately, and a lock captured by the connection lasts until reconnect.
 
 | Controls | Policy keys |
 | --- | --- |
@@ -69,9 +69,13 @@ Resolve the per-peer candidates at their session controls and consumers.
 | Mouse | `reverse-mouse-wheel`, `swap-left-right-mouse` |
 | Multiple displays | `displays-as-individual-windows`, `use-all-my-displays-for-the-remote-session` |
 | Scrolling and trackpad | `scroll-style` (`scrollauto`, `scrollbar`, `scrolledge`), `edge-scroll-edge-thickness` (`20..=150`), `trackpad-speed` (`10..=1000`) |
-| Touch gestures | Keep `touch-mode` unsupported until a native desktop gesture consumer produces an observable effect. |
+| Touch gestures | `touch-mode` remains unsupported pending a native desktop gesture consumer. |
 
-Extend the existing `PeerDisplayOption` and `Rules` path. Map each setting to its exact flattened boolean, string, integer, or nested `options` leaf. Preserve individual leaves and their siblings. Resolve fixed, enforced, explicit peer, explicit user display, server default, and shipped fallback in that order where those layers exist. Keep policy-derived values in memory and retain raw values or omissions through general saves, credential issuance, and encryption repair. The generic Display settings and session controls must agree with the effective action. Exercise the corresponding UI and session behavior with a real peer and test the capability-dependent states. [Native peer setters](../src/client.rs)
+The session resolves fixed, enforced, explicit peer, explicit user display, server default, and shipped fallback values in that order. The twelve rules leave the peer's writable settings separate from the connection's effective choices. Ordinary installed Flutter saves preserve each corresponding TOML leaf or omission, except the leaf the user deliberately changes. Credential issuance and encryption repair also preserve these leaves. [Native display resolver](../src/managed_policy/display.rs) · [Peer TOML storage](../libs/hbb_common/src/config.rs)
+
+On first creation, a managed default prevents a shipped fallback from becoming an explicit peer choice. A fixed or explicit user default can still supply the initial value. For an existing peer file, an absent nested toggle retains the legacy off behavior when policy is clear. An intentional off stores an empty value, and a reset removes the entry. Older files can use omission for either off or inheritance. A shipped fallback skipped at first creation leaves no peer value to restore when a rule is cleared. [Peer TOML storage](../libs/hbb_common/src/config.rs)
+
+Managed follow-cursor and follow-window take effect once an authenticated desktop session confirms support. Follow-cursor can request a visible cursor without saving a new cursor preference. A separately managed or fixed hidden cursor still takes precedence outside view-only mode. Existing display counts, peer capabilities, and input constraints continue to govern the controls. Live acceptance still requires publishing the family in the admin console and verifying the native session, enforced controls, and raw choices after release with a real peer. [Native peer setters](../src/client.rs) · [Session controls](../flutter/lib/common/widgets/toolbar.dart)
 
 ## 6. Video negotiation and startup backends
 

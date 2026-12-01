@@ -3077,6 +3077,11 @@ pub fn main_set_common(_key: String, _value: String) {
 
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if key == "peer-display-follow-eligible" {
+            s.sync_managed_follow_options(value == "Y");
+            return;
+        }
         if key == "continue-insecure-connection"
         {
             s.continue_insecure_connection(value == "Y");
@@ -3103,6 +3108,21 @@ pub fn session_get_common(
             s.is_screenshot_supported().to_string()
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
+        } else if key == "peer-display-locked" {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            return Some(s.lc.read().unwrap().peer_display_locked(&param).to_string());
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            return None;
+        } else if key == "peer-display-managed" {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            return Some(s.lc.read().unwrap().peer_display_managed(&param).to_string());
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            return None;
+        } else if key == "refresh-peer-display-ui" {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            return Some(s.lc.read().unwrap().refresh_peer_display_ui().to_string());
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            return None;
         } else {
             "".to_owned()
         };

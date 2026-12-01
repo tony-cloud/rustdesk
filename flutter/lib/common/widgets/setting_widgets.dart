@@ -165,6 +165,21 @@ bool hasManagedDisplayRule(String key, {String? mode}) {
 bool isManagedDisplayFixed(String key) =>
     hasManagedDisplayRule(key) && isOptionFixed(key);
 
+bool isPeerDisplayLocked(SessionID sessionId, String key) =>
+    _peerDisplayFlag(sessionId, 'peer-display-locked', key);
+
+bool hasSessionPeerDisplayRule(SessionID sessionId, String key) =>
+    _peerDisplayFlag(sessionId, 'peer-display-managed', key);
+
+bool refreshPeerDisplayUi(SessionID sessionId) =>
+    _peerDisplayFlag(sessionId, 'refresh-peer-display-ui', '');
+
+bool _peerDisplayFlag(SessionID sessionId, String flag, String key) =>
+    isDesktop &&
+    !isWeb &&
+    bind.sessionGetCommonSync(sessionId: sessionId, key: flag, param: key) ==
+        'true';
+
 customImageQualitySetting({bool lockedByPolicy = false}) {
   final qualityKey = 'custom_image_quality';
   final fpsKey = 'custom-fps';
@@ -297,6 +312,7 @@ bool isOtherDefaultSettingReadOnly(String key) =>
 
 class TrackpadSpeedWidget extends StatefulWidget {
   final SimpleWrapper<int> value;
+  final bool enabled;
   // If null, no debouncer will be applied.
   final Function(int)? onDebouncer;
   final ValueChanged<String>? onTextChanged;
@@ -307,6 +323,7 @@ class TrackpadSpeedWidget extends StatefulWidget {
   TrackpadSpeedWidget({
     Key? key,
     required this.value,
+    this.enabled = true,
     this.onDebouncer,
     this.onTextChanged,
     this.onTextSubmitted,
@@ -386,7 +403,8 @@ class TrackpadSpeedWidgetState extends State<TrackpadSpeedWidget> {
             min: kMinTrackpadSpeed.toDouble(),
             max: kMaxTrackpadSpeed.toDouble(),
             divisions: ((kMaxTrackpadSpeed - kMinTrackpadSpeed) / 10).round(),
-            onChanged: (double v) => updateValue(v.round()),
+            onChanged:
+                widget.enabled ? (double v) => updateValue(v.round()) : null,
           ),
         ),
         Expanded(
@@ -397,6 +415,7 @@ class TrackpadSpeedWidgetState extends State<TrackpadSpeedWidget> {
                   width: 56,
                   child: TextField(
                     controller: _controller,
+                    enabled: widget.enabled,
                     keyboardType: TextInputType.number,
                     textAlign: TextAlign.center,
                     onChanged: updateTextValue,

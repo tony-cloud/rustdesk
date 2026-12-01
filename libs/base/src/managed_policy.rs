@@ -17,6 +17,8 @@ const CATALOG_23: &[u8] = include_bytes!("../policy/catalog-v1-23.json");
 const CATALOG_23_SHA256: &str = "f4cc510af5471715b9767c1bd7ab9fcd4e8d9a6f8e56824643c947d64c04e9ca";
 const CATALOG_33: &[u8] = include_bytes!("../policy/catalog-v1-33.json");
 const CATALOG_33_SHA256: &str = "95051e0567fe1b654caeb0cdc62c9e8303ccc66772e43b56c42a1de37ac4cba1";
+const CATALOG_38: &[u8] = include_bytes!("../policy/catalog-v1-38.json");
+const CATALOG_38_SHA256: &str = "9a1007764213857e4b6852d4c05305c21892318630af1b42a246eaef75de4040";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -117,10 +119,12 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_20: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_23: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_33: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_38: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
         CATALOG_33_SHA256 => parse_catalog(CATALOG_33, &PARSED_33),
+        CATALOG_38_SHA256 => parse_catalog(CATALOG_38, &PARSED_38),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -405,6 +409,10 @@ mod tests {
         assert_eq!(s.enforced["keep-awake-during-incoming-sessions"].value, false);
         assert_eq!(s.enforced["allow-auto-disconnect"].value, true);
         assert_eq!(s.enforced["auto-disconnect-timeout"].value, 7);
+        assert_eq!(s.defaults["follow-remote-cursor"].value, true);
+        assert_eq!(s.defaults["scroll-style"].value, "scrolledge");
+        assert_eq!(s.defaults["edge-scroll-edge-thickness"].value, 20);
+        assert_eq!(s.enforced["trackpad-speed"].value, 1000);
         assert_eq!(s.unsupported, ["main-window-always-on-top"]);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
@@ -426,6 +434,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claim["effective_sources"]["image-quality"], "unsupported");
+        assert_eq!(
+            claim["effective_sources"]["scroll-style"],
+            "session_dependent"
+        );
+        assert_eq!(claim["effective_sources"]["trackpad-speed"], "enforced");
         assert!(verify_bytes(&proof, field("device_public_key"), SNAPSHOT_CONTEXT).is_err());
     }
 
@@ -434,11 +447,13 @@ mod tests {
         assert_eq!(digest(PREDECESSOR_CATALOG), PREDECESSOR_SHA256);
         assert_eq!(digest(CATALOG_23), CATALOG_23_SHA256);
         assert_eq!(digest(CATALOG_33), CATALOG_33_SHA256);
+        assert_eq!(digest(CATALOG_38), CATALOG_38_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
             ("predecessor_23_snapshot", CATALOG_23_SHA256),
             ("predecessor_33_snapshot", CATALOG_33_SHA256),
+            ("predecessor_38_snapshot", CATALOG_38_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -544,6 +559,31 @@ mod tests {
         for value in ["0", "-1", "65536", "1.0", "12.5", "\"10\"", "true"] {
             assert!(!timeout.allows_value(&serde_json::from_str(value).unwrap()));
         }
+    }
+
+    #[test]
+    fn peer_navigation_catalog_accepts_only_supported_styles_and_bounded_integers() {
+        let catalog = catalog().unwrap();
+        let lookup = |key: &str| catalog.iter().find(|entry| entry.key == key).unwrap();
+        let styles = lookup("scroll-style");
+        assert_eq!(styles.modes, ["default", "enforced"]);
+        assert!(styles.allows_value(&Value::from("scrollauto")));
+        assert!(styles.allows_value(&Value::from("scrollbar")));
+        assert!(styles.allows_value(&Value::from("scrolledge")));
+        assert!(!styles.allows_value(&Value::from("adaptive")));
+        for (key, min, max) in [
+            ("edge-scroll-edge-thickness", 20, 150),
+            ("trackpad-speed", 10, 1000),
+        ] {
+            let entry = lookup(key);
+            assert_eq!(entry.modes, ["default", "enforced"]);
+            assert!(entry.allows_value(&Value::from(min)));
+            assert!(entry.allows_value(&Value::from(max)));
+            assert!(!entry.allows_value(&Value::from(min - 1)));
+            assert!(!entry.allows_value(&Value::from(max + 1)));
+            assert!(!entry.allows_value(&Value::from(min as f64)));
+        }
+        assert!(lookup("touch-mode").modes.is_empty());
     }
 
     #[test]

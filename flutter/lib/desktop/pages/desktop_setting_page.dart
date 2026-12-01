@@ -2265,6 +2265,7 @@ class _DisplayState extends State<_Display> {
     return _Card(title: 'Default trackpad speed', children: [
       TrackpadSpeedWidget(
         value: curSpeed,
+        enabled: !isOptionFixed(kKeyTrackpadSpeed),
         onDebouncer: onDebouncer,
       ),
     ]);

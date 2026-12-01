@@ -14,6 +14,7 @@ import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
+import '../../common/widgets/setting_widgets.dart' show refreshPeerDisplayUi;
 import '../../models/model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
@@ -171,6 +172,18 @@ class _RemotePageState extends State<RemotePage>
       // side effect of registering callbacks (inside toolbarControls) is
       // what we want here.
       if (mounted) {
+        if (refreshPeerDisplayUi(sessionId)) {
+          widget.toolbarState.collapse.value = bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: kOptionCollapseToolbar);
+          _zoomCursor.value = bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: kOptionZoomCursor);
+          if (!_ffi.ffiModel.viewOnly) {
+            _showRemoteCursor.value = bind.sessionGetToggleOptionSync(
+                sessionId: sessionId, arg: 'show-remote-cursor');
+          }
+          _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+          unawaited(_ffi.inputModel.updateTrackpadSpeed());
+        }
         toolbarControls(context, widget.id, _ffi);
         registerSessionShortcutActions(_ffi,
             tabController: widget.tabController,

@@ -995,16 +995,40 @@ Future<List<TToggleMenu>> toolbarCursor(
   final pi = ffiModel.pi;
   final sessionId = ffi.sessionId;
   const showCursorOption = 'show-remote-cursor';
+  const followCursorOption = 'follow-remote-cursor';
   final cursorManaged = hasManagedDisplayRule(showCursorOption);
+  const followWindowOption = 'follow-remote-window';
+  final followCursorManaged =
+      hasSessionPeerDisplayRule(sessionId, followCursorOption);
+  final followWindowManaged =
+      hasSessionPeerDisplayRule(sessionId, followWindowOption);
+  final canShowCursor = pi.platform != kPeerPlatformAndroid &&
+      !ffi.canvasModel.cursorEmbedded &&
+      !pi.isWayland;
+  final canFollow = canShowCursor &&
+      versionCmp(pi.version, "1.2.4") >= 0 &&
+      pi.displays.length > 1 &&
+      pi.currentDisplay != kAllDisplayValue &&
+      !bind.sessionIsMultiUiSession(sessionId: sessionId);
+
+  if (followCursorManaged || followWindowManaged) {
+    await bind.sessionSetCommon(
+        sessionId: sessionId,
+        key: 'peer-display-follow-eligible',
+        value: canFollow ? 'Y' : 'N');
+    if (followCursorManaged && canShowCursor && !ffiModel.viewOnly) {
+      ShowRemoteCursorState.find(id).value = bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: showCursorOption);
+    }
+  }
 
   // show remote cursor
-  if (pi.platform != kPeerPlatformAndroid &&
-      !ffi.canvasModel.cursorEmbedded &&
-      !pi.isWayland) {
+  if (canShowCursor) {
     final state = ShowRemoteCursorState.find(id);
     final lockState = ShowRemoteCursorLockState.find(id);
     final enabled = !ffiModel.viewOnly;
-    final policyLocked = cursorManaged && isOptionFixed(showCursorOption);
+    final policyLocked = (cursorManaged && isOptionFixed(showCursorOption)) ||
+        (followCursorManaged && isPeerDisplayLocked(sessionId, showCursorOption));
     if (pi.currentDisplay == kAllDisplayValue ||
         bind.sessionIsMultiUiSession(sessionId: sessionId)) {
       lockState.value = false;
@@ -1027,14 +1051,9 @@ Future<List<TToggleMenu>> toolbarCursor(
             : null));
   }
   // follow remote cursor
-  if (pi.platform != kPeerPlatformAndroid &&
-      !ffi.canvasModel.cursorEmbedded &&
-      !pi.isWayland &&
-      versionCmp(pi.version, "1.2.4") >= 0 &&
-      pi.displays.length > 1 &&
-      pi.currentDisplay != kAllDisplayValue &&
-      !bind.sessionIsMultiUiSession(sessionId: sessionId)) {
-    final option = 'follow-remote-cursor';
+  if (canFollow) {
+    const option = followCursorOption;
+    final locked = isPeerDisplayLocked(sessionId, option);
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     final showCursorState = ShowRemoteCursorState.find(id);
@@ -1042,7 +1061,7 @@ Future<List<TToggleMenu>> toolbarCursor(
     final showCursorEnabled = bind.sessionGetToggleOptionSync(
         sessionId: sessionId, arg: showCursorOption);
     showCursorLockState.value = value && !cursorManaged;
-    if (value && !showCursorEnabled && !cursorManaged) {
+    if (value && !showCursorEnabled && !cursorManaged && !followCursorManaged && !locked) {
       await bind.sessionToggleOption(
           sessionId: sessionId, value: showCursorOption);
       showCursorState.value = bind.sessionGetToggleOptionSync(
@@ -1052,42 +1071,45 @@ Future<List<TToggleMenu>> toolbarCursor(
         child: Text(translate('Follow remote cursor')),
         value: value,
         actionId: kShortcutActionToggleFollowRemoteCursor,
-        onChanged: (value) async {
-          if (value == null) return;
-          await bind.sessionToggleOption(sessionId: sessionId, value: option);
-          value = bind.sessionGetToggleOptionSync(
-              sessionId: sessionId, arg: option);
-          final managed = hasManagedDisplayRule(showCursorOption);
-          showCursorLockState.value = value && !managed;
-          if (!showCursorEnabled && !managed) {
-            await bind.sessionToggleOption(
-                sessionId: sessionId, value: showCursorOption);
-            showCursorState.value = bind.sessionGetToggleOptionSync(
-                sessionId: sessionId, arg: showCursorOption);
-          }
-        }));
+        onChanged: locked
+            ? null
+            : (value) async {
+                if (value == null || isPeerDisplayLocked(sessionId, option)) {
+                  return;
+                }
+                await bind.sessionToggleOption(sessionId: sessionId, value: option);
+                value = bind.sessionGetToggleOptionSync(
+                    sessionId: sessionId, arg: option);
+                final managed = hasManagedDisplayRule(showCursorOption);
+                showCursorLockState.value = value && !managed;
+                if (followCursorManaged) {
+                  if (!ffiModel.viewOnly) {
+                    showCursorState.value = bind.sessionGetToggleOptionSync(
+                        sessionId: sessionId, arg: showCursorOption);
+                  }
+                } else if (!showCursorEnabled && !managed) {
+                  await bind.sessionToggleOption(
+                      sessionId: sessionId, value: showCursorOption);
+                  showCursorState.value = bind.sessionGetToggleOptionSync(
+                      sessionId: sessionId, arg: showCursorOption);
+                }
+              }));
   }
   // follow remote window focus
-  if (pi.platform != kPeerPlatformAndroid &&
-      !ffi.canvasModel.cursorEmbedded &&
-      !pi.isWayland &&
-      versionCmp(pi.version, "1.2.4") >= 0 &&
-      pi.displays.length > 1 &&
-      pi.currentDisplay != kAllDisplayValue &&
-      !bind.sessionIsMultiUiSession(sessionId: sessionId)) {
-    final option = 'follow-remote-window';
+  if (canFollow) {
+    const option = followWindowOption;
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
     v.add(TToggleMenu(
         child: Text(translate('Follow remote window focus')),
         value: value,
         actionId: kShortcutActionToggleFollowRemoteWindow,
-        onChanged: (value) async {
-          if (value == null) return;
-          await bind.sessionToggleOption(sessionId: sessionId, value: option);
-          value = bind.sessionGetToggleOptionSync(
-              sessionId: sessionId, arg: option);
-        }));
+        onChanged: isPeerDisplayLocked(sessionId, option)
+            ? null
+            : (value) async {
+                if (value == null) return;
+                await bind.sessionToggleOption(sessionId: sessionId, value: option);
+              }));
   }
   // zoom cursor
   final viewStyle = await bind.sessionGetViewStyle(sessionId: sessionId) ?? '';
@@ -1100,12 +1122,14 @@ Future<List<TToggleMenu>> toolbarCursor(
       child: Text(translate('Zoom cursor')),
       value: peerState.value,
       actionId: kShortcutActionToggleZoomCursor,
-      onChanged: (value) async {
-        if (value == null) return;
-        await bind.sessionToggleOption(sessionId: sessionId, value: option);
-        peerState.value =
-            bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
-      },
+      onChanged: isPeerDisplayLocked(sessionId, option)
+          ? null
+          : (value) async {
+              if (value == null) return;
+              await bind.sessionToggleOption(sessionId: sessionId, value: option);
+              peerState.value = bind.sessionGetToggleOptionSync(
+                  sessionId: sessionId, arg: option);
+            },
     ));
   }
   return _registerToggleMenuShortcuts(ffi, v,
@@ -1126,11 +1150,13 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   v.add(TToggleMenu(
       value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
       actionId: kShortcutActionToggleQualityMonitor,
-      onChanged: (value) async {
-        if (value == null) return;
-        await bind.sessionToggleOption(sessionId: sessionId, value: option);
-        ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
-      },
+      onChanged: isPeerDisplayLocked(sessionId, option)
+          ? null
+          : (value) async {
+              if (value == null) return;
+              await bind.sessionToggleOption(sessionId: sessionId, value: option);
+              ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+            },
       child: Text(translate('Show quality monitor'))));
   // mute
   if (isDefaultConn && perms['audio'] != false) {
@@ -1221,11 +1247,13 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
             'Y';
     v.add(TToggleMenu(
         value: value,
-        onChanged: (value) {
-          if (value == null) return;
-          bind.sessionSetDisplaysAsIndividualWindows(
-              sessionId: sessionId, value: value ? 'Y' : 'N');
-        },
+        onChanged: isPeerDisplayLocked(sessionId, kKeyShowDisplaysAsIndividualWindows)
+            ? null
+            : (value) {
+                if (value == null) return;
+                bind.sessionSetDisplaysAsIndividualWindows(
+                    sessionId: sessionId, value: value ? 'Y' : 'N');
+              },
         child: Text(translate('Show displays as individual windows'))));
   }
 
@@ -1236,11 +1264,13 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         'Y';
     v.add(TToggleMenu(
         value: value,
-        onChanged: (value) {
-          if (value == null) return;
-          bind.sessionSetUseAllMyDisplaysForTheRemoteSession(
-              sessionId: sessionId, value: value ? 'Y' : 'N');
-        },
+        onChanged: isPeerDisplayLocked(sessionId, kKeyUseAllMyDisplaysForTheRemoteSession)
+            ? null
+            : (value) {
+                if (value == null) return;
+                bind.sessionSetUseAllMyDisplaysForTheRemoteSession(
+                    sessionId: sessionId, value: value ? 'Y' : 'N');
+              },
         child: Text(translate('Use all my displays for the remote session'))));
   }
 
@@ -1457,7 +1487,9 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
     final enabled = !ffi.ffiModel.viewOnly;
     v.add(TToggleMenu(
         value: optionValue == 'Y',
-        onChanged: enabled ? onChanged : null,
+        onChanged: enabled && !isPeerDisplayLocked(sessionId, kKeyReverseMouseWheel)
+            ? onChanged
+            : null,
         child: Text(translate('Reverse mouse wheel'))));
   }
 
@@ -1475,7 +1507,9 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
     v.add(TToggleMenu(
         value: value,
         actionId: kShortcutActionToggleSwapLeftRightMouse,
-        onChanged: enabled ? onChanged : null,
+        onChanged: enabled && !isPeerDisplayLocked(sessionId, option)
+            ? onChanged
+            : null,
         child: Text(translate('swap-left-right-mouse'))));
   }
   return _registerToggleMenuShortcuts(ffi, v,

@@ -14,6 +14,8 @@ use base::fs;
 use base::message_proto::*;
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use hbb_common::config::PeerDisplayOption;
 use hbb_common::{
     allow_err,
     config::{Config, LocalConfig, PeerConfig},
@@ -257,11 +259,24 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_scroll_style(&self) -> String {
-        self.lc.read().unwrap().scroll_style.clone()
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc.peer_display_value(PeerDisplayOption::ScrollStyle) {
+            return value.to_owned();
+        }
+        lc.scroll_style.clone()
     }
 
     pub fn get_edge_scroll_edge_thickness(&self) -> i32 {
-        self.lc.read().unwrap().edge_scroll_edge_thickness
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc
+            .peer_display_value(PeerDisplayOption::EdgeScrollEdgeThickness)
+            .and_then(|value| value.parse().ok())
+        {
+            return value;
+        }
+        lc.edge_scroll_edge_thickness
     }
 
     pub fn get_image_quality(&self) -> String {
@@ -277,7 +292,15 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_trackpad_speed(&self) -> i32 {
-        self.lc.read().unwrap().trackpad_speed
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc
+            .peer_display_value(PeerDisplayOption::TrackpadSpeed)
+            .and_then(|value| value.parse().ok())
+        {
+            return value;
+        }
+        lc.trackpad_speed
     }
 
     pub fn fallback_keyboard_mode(&self) -> String {
@@ -331,23 +354,32 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_reverse_mouse_wheel(&self) -> String {
-        self.lc.read().unwrap().reverse_mouse_wheel.clone()
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc.peer_display_value(PeerDisplayOption::ReverseMouseWheel) {
+            return value.to_owned();
+        }
+        lc.reverse_mouse_wheel.clone()
     }
 
     pub fn get_displays_as_individual_windows(&self) -> String {
-        self.lc
-            .read()
-            .unwrap()
-            .displays_as_individual_windows
-            .clone()
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc.peer_display_value(PeerDisplayOption::DisplaysAsIndividualWindows) {
+            return value.to_owned();
+        }
+        lc.displays_as_individual_windows.clone()
     }
 
     pub fn get_use_all_my_displays_for_the_remote_session(&self) -> String {
-        self.lc
-            .read()
-            .unwrap()
-            .use_all_my_displays_for_the_remote_session
-            .clone()
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) =
+            lc.peer_display_value(PeerDisplayOption::UseAllMyDisplaysForTheRemoteSession)
+        {
+            return value.to_owned();
+        }
+        lc.use_all_my_displays_for_the_remote_session.clone()
     }
 
     pub fn save_reverse_mouse_wheel(&self, value: String) {
@@ -416,6 +448,26 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn get_toggle_option(&self, name: String) -> bool {
         self.lc.read().unwrap().get_toggle_option(&name)
+    }
+
+    #[cfg(all(
+        feature = "flutter",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn sync_managed_follow_options(&self, eligible: bool) {
+        let eligible = eligible && !self.is_multi_ui_session();
+        let options = {
+            let mut lc = self.lc.write().unwrap();
+            let eligible = eligible && lc.peer_info.is_some();
+            lc.managed_follow_options(eligible, &crate::managed_policy::display::Rules::current())
+        };
+        if let Some(options) = options {
+            let mut misc = Misc::new();
+            misc.set_option(options);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            self.send(Data::Message(msg));
+        }
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1234,7 +1286,12 @@ impl<T: InvokeUiSession> Session<T> {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn is_scroll_reverse_mode(&self) -> bool {
-        self.lc.read().unwrap().reverse_mouse_wheel.eq("Y")
+        let lc = self.lc.read().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = lc.peer_display_value(PeerDisplayOption::ReverseMouseWheel) {
+            return value == "Y";
+        }
+        lc.reverse_mouse_wheel.eq("Y")
     }
 
     #[inline]
@@ -1352,7 +1409,12 @@ impl<T: InvokeUiSession> Session<T> {
             lc.policy_relay = true;
             lc.peer_relay = true;
         }
-        self.lc.write().unwrap().peer_info = None;
+        {
+            let mut lc = self.lc.write().unwrap();
+            lc.peer_info = None;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            lc.capture_peer_display();
+        }
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.

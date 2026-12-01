@@ -7,7 +7,7 @@ use hbb_common::{
     ResultType,
 };
 
-use PeerDisplayOption::{ImageQuality, ShowRemoteCursor, ViewStyle};
+use PeerDisplayOption::*;
 
 pub(super) const MONITOR_TOOLBAR: &str = "show-monitors-toolbar";
 
@@ -66,22 +66,78 @@ fn policy_key(option: PeerDisplayOption) -> &'static str {
         ViewStyle => "view-style",
         ImageQuality => "image-quality",
         ShowRemoteCursor => "show-remote-cursor",
+        CollapseToolbar => "collapse-toolbar",
+        FollowRemoteCursor => "follow-remote-cursor",
+        FollowRemoteWindow => "follow-remote-window",
+        ZoomCursor => "zoom-cursor",
+        ShowQualityMonitor => "show-quality-monitor",
+        ReverseMouseWheel => "reverse-mouse-wheel",
+        SwapLeftRightMouse => "swap-left-right-mouse",
+        DisplaysAsIndividualWindows => "displays-as-individual-windows",
+        UseAllMyDisplaysForTheRemoteSession => "use-all-my-displays-for-the-remote-session",
+        ScrollStyle => "scroll-style",
+        EdgeScrollEdgeThickness => "edge-scroll-edge-thickness",
+        TrackpadSpeed => "trackpad-speed",
     }
 }
 
+fn integer_range(option: PeerDisplayOption) -> Option<std::ops::RangeInclusive<i32>> {
+    match option {
+        EdgeScrollEdgeThickness => Some(20..=150),
+        TrackpadSpeed => Some(10..=1000),
+        _ => None,
+    }
+}
+
+fn is_boolean(option: PeerDisplayOption) -> bool {
+    matches!(
+        option,
+        ShowRemoteCursor
+            | CollapseToolbar
+            | FollowRemoteCursor
+            | FollowRemoteWindow
+            | ZoomCursor
+            | ShowQualityMonitor
+            | ReverseMouseWheel
+            | SwapLeftRightMouse
+            | DisplaysAsIndividualWindows
+            | UseAllMyDisplaysForTheRemoteSession
+    )
+}
+
+pub(crate) fn option_for_key(key: &str) -> Option<PeerDisplayOption> {
+    PeerDisplayOption::ALL
+        .into_iter()
+        .find(|&option| option.key() == key || policy_key(option) == key)
+}
+
 fn fixed_value(option: PeerDisplayOption) -> Option<String> {
-    OVERWRITE_DISPLAY_SETTINGS
+    let stored = OVERWRITE_DISPLAY_SETTINGS
         .read()
         .unwrap()
         .get(option.key())
-        .cloned()
+        .cloned()?;
+    Some(match option {
+        ScrollStyle => {
+            local_value(option, Some(stored), false).unwrap_or_else(|| "scrollauto".to_owned())
+        }
+        EdgeScrollEdgeThickness | TrackpadSpeed => {
+            local_value(option, Some(stored), false).unwrap_or_else(|| "100".to_owned())
+        }
+        _ if is_boolean(option) && option != ShowRemoteCursor => {
+            if stored == "Y" { "Y" } else { "N" }.to_owned()
+        }
+        _ => stored,
+    })
 }
 
 fn value(option: PeerDisplayOption, value: &serde_json::Value) -> Option<String> {
-    if option == ShowRemoteCursor {
+    if is_boolean(option) {
         value
             .as_bool()
             .map(|value| if value { "Y" } else { "N" }.to_owned())
+    } else if integer_range(option).is_some() {
+        value.as_i64().map(|value| value.to_string())
     } else {
         value.as_str().map(str::to_owned)
     }
@@ -107,7 +163,13 @@ fn local_value(option: PeerDisplayOption, value: Option<String>, peer: bool) -> 
             matches!(value.as_str(), "original" | "adaptive") || (peer && value == "custom")
         }
         ImageQuality => matches!(value.as_str(), "best" | "balanced" | "low" | "custom"),
-        ShowRemoteCursor => matches!(value.as_str(), "Y" | "N"),
+        ScrollStyle => matches!(value.as_str(), "scrollauto" | "scrollbar" | "scrolledge"),
+        EdgeScrollEdgeThickness | TrackpadSpeed => integer_range(option).is_some_and(|range| {
+            value
+                .parse::<i32>()
+                .is_ok_and(|value| range.contains(&value))
+        }),
+        _ => matches!(value.as_str(), "Y" | "N"),
     })
 }
 
@@ -127,7 +189,7 @@ impl Rules {
         Self(snapshot)
     }
 
-    fn applies_to(&self, option: PeerDisplayOption) -> bool {
+    pub(crate) fn applies_to(&self, option: PeerDisplayOption) -> bool {
         self.0.as_ref().is_some_and(|snapshot| {
             let key = policy_key(option);
             snapshot.enforced.contains_key(key) || snapshot.defaults.contains_key(key)
@@ -144,12 +206,24 @@ impl Rules {
             .is_some_and(|snapshot| snapshot.enforced.contains_key(policy_key(option)))
     }
 
+    pub(crate) fn cursor_can_follow(&self, peer: &str) -> bool {
+        fixed_value(ShowRemoteCursor)
+            .or_else(|| self.resolve(ShowRemoteCursor, Some(peer)))
+            .is_none_or(|value| value == "Y")
+    }
+
     pub(crate) fn resolve(&self, option: PeerDisplayOption, peer: Option<&str>) -> Option<String> {
         self.resolve_with(
             option,
             || fixed_value(option),
             || peer.and_then(|id| log_read(PeerConfig::explicit_display_option(id, option))),
-            || log_read(UserDefaultConfig::explicit_display_option(option)),
+            || {
+                if option.is_nested() {
+                    return log_read(UserDefaultConfig::explicit_user_default_option(option.key()))
+                        .map(|value| if value.is_empty() { "N".to_owned() } else { value });
+                }
+                log_read(UserDefaultConfig::explicit_display_option(option))
+            },
         )
     }
 
@@ -188,16 +262,24 @@ impl Rules {
         id: &str,
         changed: Option<PeerDisplayOption>,
     ) -> bool {
-        let active = PeerDisplayOption::ALL
-            .into_iter()
-            .filter(|&option| self.applies_to(option));
-        let mut active = active.peekable();
-        if active.peek().is_none() {
+        let preserve_peer = self.preserves_peer_preferences();
+        if !preserve_peer
+            && ![ViewStyle, ImageQuality, ShowRemoteCursor]
+                .into_iter()
+                .any(|option| self.applies_to(option))
+        {
             config.store(id);
             return true;
         }
-        let preserve: Vec<_> = active.filter(|&option| Some(option) != changed).collect();
-        match config.store_preserving_display(id, &preserve) {
+        let preserve: Vec<_> = PeerDisplayOption::ALL
+            .into_iter()
+            .filter(|&option| {
+                Some(option) != changed
+                    && ((preserve_peer && is_session_preference(option)) || self.applies_to(option))
+            })
+            .collect();
+        let explicit_seeds = self.explicit_seed_options();
+        match config.store_preserving_display_with_explicit_seeds(id, &preserve, &explicit_seeds) {
             Ok(()) => true,
             Err(err) => {
                 hbb_common::throttled_log!(
@@ -209,6 +291,122 @@ impl Rules {
             }
         }
     }
+
+    pub(crate) fn preserves_peer_preferences(&self) -> bool {
+        // Peer-info saves also run after a rule is cleared. An absent leaf must stay absent.
+        (cfg!(feature = "flutter") && super::store::installed())
+            || PeerDisplayOption::ALL
+                .into_iter()
+                .any(|option| is_session_preference(option) && self.applies_to(option))
+    }
+
+    pub(crate) fn explicit_seed_options(&self) -> Vec<PeerDisplayOption> {
+        let Some(snapshot) = &self.0 else {
+            return Vec::new();
+        };
+        PeerDisplayOption::ALL
+            .into_iter()
+            .filter(|&option| {
+                is_session_preference(option) && snapshot.defaults.contains_key(policy_key(option))
+            })
+            .collect()
+    }
+}
+
+fn is_session_preference(option: PeerDisplayOption) -> bool {
+    !matches!(option, ViewStyle | ImageQuality | ShowRemoteCursor)
+}
+
+#[derive(Default)]
+pub(crate) struct SessionPreferences {
+    values: Vec<SessionPreference>,
+    refresh_ui: bool,
+    pub(crate) follow_eligible: bool,
+    pub(crate) follow_cursor_applied: bool,
+    pub(crate) follow_window_applied: bool,
+}
+
+struct SessionPreference {
+    option: PeerDisplayOption,
+    value: String,
+    locked: bool,
+}
+
+impl SessionPreferences {
+    pub(crate) fn capture(&mut self, rules: &Rules, peer: &str) {
+        self.follow_eligible = false;
+        self.follow_cursor_applied = false;
+        self.follow_window_applied = false;
+        self.values = PeerDisplayOption::ALL
+            .into_iter()
+            .filter(|&option| is_session_preference(option))
+            .filter_map(|option| {
+                let value = rules.resolve(option, Some(peer))?;
+                Some(SessionPreference {
+                    option,
+                    value,
+                    locked: rules.locked(option),
+                })
+            })
+            .collect();
+        self.refresh_ui |= [
+            CollapseToolbar,
+            FollowRemoteCursor,
+            ZoomCursor,
+            ShowQualityMonitor,
+            TrackpadSpeed,
+        ]
+        .into_iter()
+        .any(|option| self.get(option).is_some());
+    }
+
+    pub(crate) fn get(&self, option: PeerDisplayOption) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|entry| entry.option == option)
+            .map(|entry| entry.value.as_str())
+    }
+
+    pub(crate) fn get_toggle(&self, key: &str) -> Option<bool> {
+        self.values
+            .iter()
+            .find(|entry| {
+                is_boolean(entry.option)
+                    && (entry.option.key() == key || policy_key(entry.option) == key)
+            })
+            .map(|entry| entry.value == "Y")
+    }
+
+    pub(crate) fn get_nested(&self, key: &str) -> Option<bool> {
+        self.values
+            .iter()
+            .find(|entry| {
+                entry.option.is_nested()
+                    && (entry.option.key() == key || policy_key(entry.option) == key)
+            })
+            .map(|entry| entry.value == "Y")
+    }
+
+    pub(crate) fn locked(&self, option: PeerDisplayOption) -> bool {
+        self.values
+            .iter()
+            .any(|entry| entry.option == option && entry.locked)
+    }
+
+    pub(crate) fn edit(&mut self, option: PeerDisplayOption, value: String) {
+        if let Some(entry) = self.values.iter_mut().find(|entry| entry.option == option) {
+            entry.value = value;
+        }
+    }
+
+    #[cfg(feature = "flutter")]
+    pub(crate) fn refresh_ui(&self) -> bool {
+        self.refresh_ui
+    }
+}
+
+pub(crate) fn valid_peer_value(option: PeerDisplayOption, stored: &str) -> bool {
+    local_value(option, Some(stored.to_owned()), true).is_some()
 }
 
 pub(crate) fn locked(key: &str) -> bool {
@@ -218,10 +416,7 @@ pub(crate) fn locked(key: &str) -> bool {
                 monitor_toolbar_winner(&snapshot, monitor_toolbar_fixed).is_some()
             });
     }
-    PeerDisplayOption::ALL
-        .into_iter()
-        .find(|&option| option.key() == key || policy_key(option) == key)
-        .is_some_and(|option| Rules::current().locked(option))
+    option_for_key(key).is_some_and(|option| Rules::current().locked(option))
 }
 
 pub(super) fn unsupported(key: &str) -> bool {
@@ -248,8 +443,10 @@ pub(super) fn report(
         return None;
     }
     let winner = if let Some(value) = fixed_value(option) {
-        let value = if option == ShowRemoteCursor {
+        let value = if is_boolean(option) {
             (value == "Y").into()
+        } else if integer_range(option).is_some() {
+            value.parse::<i32>().ok()?.into()
         } else {
             value.into()
         };
@@ -258,7 +455,17 @@ pub(super) fn report(
         enforced.map(|setting| (EffectiveSource::Enforced, setting.value.clone()))
     };
     if let Some((source, value)) = winner {
-        if option != ShowRemoteCursor || value.as_bool() == Some(true) {
+        let session_dependent = match option {
+            ShowRemoteCursor => value.as_bool() == Some(false),
+            FollowRemoteCursor
+            | FollowRemoteWindow
+            | ZoomCursor
+            | DisplaysAsIndividualWindows
+            | UseAllMyDisplaysForTheRemoteSession => value.as_bool() == Some(true),
+            ScrollStyle | EdgeScrollEdgeThickness => true,
+            _ => false,
+        };
+        if !session_dependent {
             return Some((source, Some(value)));
         }
     }
@@ -313,7 +520,7 @@ pub(crate) fn write_user_default(key: &str, value: &str) -> bool {
     }
     if !rules.locked(option) {
         let value = match (option, value) {
-            (ShowRemoteCursor, "") => Some("N".to_owned()),
+            (option, "") if is_boolean(option) => Some("N".to_owned()),
             (_, "") => Some(String::new()),
             _ => local_value(option, Some(value.to_owned()), false),
         };
@@ -432,5 +639,58 @@ mod tests {
         assert!(rules.locked(ShowRemoteCursor));
         assert!(!Rules::default().locked(ShowRemoteCursor));
         assert_eq!(Rules::default().resolve(ViewStyle, None), None);
+    }
+
+    #[test]
+    fn managed_peer_navigation_resolves_fixed_enforced_peer_and_generic_values() {
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "authority": "https://policy.example",
+            "device_guid": "test-device",
+            "enrollment_id": "test-enrollment",
+            "revision": "1",
+            "disposition": "active",
+            "catalog_sha256": "test-catalog",
+            "defaults": {
+                "collapse-toolbar": {"value": true, "scope": {"kind": "global", "id": "all"}},
+                "scroll-style": {"value": "scrolledge", "scope": {"kind": "global", "id": "all"}},
+                "edge-scroll-edge-thickness": {"value": 20, "scope": {"kind": "global", "id": "all"}}
+            },
+            "enforced": {
+                "trackpad-speed": {"value": 1000, "scope": {"kind": "global", "id": "all"}},
+                "zoom-cursor": {"value": false, "scope": {"kind": "global", "id": "all"}}
+            }
+        }))
+        .unwrap();
+        let rules = Rules::from_snapshot(Some(snapshot));
+        assert!(rules.explicit_seed_options() == [CollapseToolbar, ScrollStyle, EdgeScrollEdgeThickness]);
+        let resolve = |option, fixed: Option<&str>, peer: Option<&str>, user: Option<&str>| {
+            rules.resolve_with(
+                option,
+                || fixed.map(str::to_owned),
+                || peer.map(str::to_owned),
+                || user.map(str::to_owned),
+            )
+        };
+        assert_eq!(
+            resolve(CollapseToolbar, None, Some("N"), None).as_deref(),
+            Some("N")
+        );
+        assert_eq!(
+            resolve(ScrollStyle, None, None, Some("scrollbar")).as_deref(),
+            Some("scrollbar")
+        );
+        assert_eq!(
+            resolve(EdgeScrollEdgeThickness, None, Some("19"), None).as_deref(),
+            Some("20")
+        );
+        assert_eq!(
+            resolve(TrackpadSpeed, None, Some("100"), None).as_deref(),
+            Some("1000")
+        );
+        assert_eq!(
+            resolve(TrackpadSpeed, Some("100"), None, None).as_deref(),
+            Some("100")
+        );
     }
 }

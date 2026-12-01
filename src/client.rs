@@ -49,7 +49,7 @@ use hbb_common::{
     anyhow::{anyhow, Context},
     bail,
     config::{
-        self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
+        self, use_ws, Config, LocalConfig, PeerConfig, PeerDisplayOption, PeerInfoSerde, Resolution,
         CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
@@ -97,6 +97,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+mod peer_preferences;
 pub(crate) mod hardware_kvm;
 
 #[cfg(not(target_os = "linux"))]
@@ -2877,9 +2878,7 @@ struct ConnToken {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use crate::managed_policy::display::Rules as DisplayRules;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use hbb_common::config::PeerDisplayOption;
+use crate::managed_policy::display::{self, Rules as DisplayRules, SessionPreferences};
 
 /// Login config handler for [`Client`].
 #[derive(Default)]
@@ -2892,6 +2891,8 @@ pub struct LoginConfigHandler {
     pub remember: bool,
     login_method: login_method::LoginMethod,
     config: PeerConfig,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    peer_display: SessionPreferences,
     pub port_forward: (String, i32),
     /// This login's `multiplex`, filled with `port_forward` under the turn
     /// lock. `port_forward_mux` says whether a mapping probes for the tunnel;
@@ -3016,6 +3017,8 @@ impl LoginConfigHandler {
         let config = self.load_config();
         self.remember = !config.password.is_empty();
         self.config = config;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.capture_peer_display();
 
         let conn_token = conn_token
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
@@ -3163,6 +3166,21 @@ impl LoginConfigHandler {
     /// * `k` - key of option
     /// * `v` - value of option
     pub fn set_option(&mut self, k: String, v: String) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(option) = display::option_for_key(&k).filter(|option| option.is_nested()) {
+            let rules = DisplayRules::current();
+            if self.save_nested_display_option(option, &v, &rules) {
+                return;
+            }
+            if option.key() == k && rules.preserves_peer_preferences() {
+                if v != self.get_option(&k) {
+                    let mut config = self.load_config();
+                    config.options.insert(k, v);
+                    self.save_display_config(config, &rules, Some(option));
+                }
+                return;
+            }
+        }
         let mut config = self.load_config();
         if v == self.get_option(&k) {
             return;
@@ -3210,9 +3228,9 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The reverse mouse wheel ("", "Y").
     pub fn save_reverse_mouse_wheel(&mut self, value: String) {
-        let mut config = self.load_config();
-        config.reverse_mouse_wheel = value;
-        self.save_config(config);
+        self.save_peer_display_preference(PeerDisplayOption::ReverseMouseWheel, value, |c, v| {
+            c.reverse_mouse_wheel = v;
+        });
     }
 
     /// Save "displays_as_individual_windows" ("", "Y") to the current config.
@@ -3221,9 +3239,11 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The "displays_as_individual_windows" value ("", "Y").
     pub fn save_displays_as_individual_windows(&mut self, value: String) {
-        let mut config = self.load_config();
-        config.displays_as_individual_windows = value;
-        self.save_config(config);
+        self.save_peer_display_preference(
+            PeerDisplayOption::DisplaysAsIndividualWindows,
+            value,
+            |c, v| c.displays_as_individual_windows = v,
+        );
     }
 
     /// Save "use_all_my_displays_for_the_remote_session" ("", "Y") to the current config.
@@ -3232,9 +3252,11 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The "use_all_my_displays_for_the_remote_session" value ("", "Y").
     pub fn save_use_all_my_displays_for_the_remote_session(&mut self, value: String) {
-        let mut config = self.load_config();
-        config.use_all_my_displays_for_the_remote_session = value;
-        self.save_config(config);
+        self.save_peer_display_preference(
+            PeerDisplayOption::UseAllMyDisplaysForTheRemoteSession,
+            value,
+            |c, v| c.use_all_my_displays_for_the_remote_session = v,
+        );
     }
 
     /// Save scroll style to the current config.
@@ -3243,9 +3265,9 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The scroll style to be saved.
     pub fn save_scroll_style(&mut self, value: String) {
-        let mut config = self.load_config();
-        config.scroll_style = value;
-        self.save_config(config);
+        self.save_peer_display_preference(PeerDisplayOption::ScrollStyle, value, |c, v| {
+            c.scroll_style = v;
+        });
     }
 
     /// Save edge scroll edge thickness to the current config.
@@ -3254,9 +3276,13 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The edge thickness to be saved.
     pub fn save_edge_scroll_edge_thickness(&mut self, value: i32) {
-        let mut config = self.load_config();
-        config.edge_scroll_edge_thickness = value;
-        self.save_config(config);
+        self.save_peer_display_preference(
+            PeerDisplayOption::EdgeScrollEdgeThickness,
+            value,
+            |c, v| {
+                c.edge_scroll_edge_thickness = v;
+            },
+        );
     }
 
     /// Set a ui config of flutter for handler's [`PeerConfig`].
@@ -3308,12 +3334,33 @@ impl LoginConfigHandler {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let rules = DisplayRules::current();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        let changed =
-            (name == "show-remote-cursor").then_some(PeerDisplayOption::ShowRemoteCursor);
+        let changed = match name.as_str() {
+            "show-remote-cursor" => Some(PeerDisplayOption::ShowRemoteCursor),
+            "follow-remote-cursor" => Some(PeerDisplayOption::FollowRemoteCursor),
+            "follow-remote-window" => Some(PeerDisplayOption::FollowRemoteWindow),
+            "show-quality-monitor" => Some(PeerDisplayOption::ShowQualityMonitor),
+            name => display::option_for_key(name).filter(|option| option.is_nested()),
+        };
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        if changed.is_some_and(|option| rules.locked(option)) {
-            return None;
+        if let Some(changed) = changed {
+            if self.peer_display_edit_locked(changed, &rules) {
+                return None;
+            }
+            if changed.is_nested() {
+                let value = if self.get_toggle_option(&name) {
+                    "N"
+                } else {
+                    "Y"
+                };
+                if self.save_nested_display_option(changed, value, &rules) {
+                    return None;
+                }
+            }
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let managed_toggle = changed
+            .and_then(|option| self.peer_display.get(option))
+            .map(|v| v == "Y");
         let mut option = OptionMessage::default();
         let mut config = self.load_config();
         if name == "show-remote-cursor" {
@@ -3330,7 +3377,10 @@ impl LoginConfigHandler {
             })
             .into();
         } else if name == "follow-remote-cursor" {
-            config.follow_remote_cursor.v = !config.follow_remote_cursor.v;
+            let shown = config.follow_remote_cursor.v;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            let shown = managed_toggle.unwrap_or(shown);
+            config.follow_remote_cursor.v = !shown;
             option.follow_remote_cursor = (if config.follow_remote_cursor.v {
                 BoolOption::Yes
             } else {
@@ -3338,7 +3388,10 @@ impl LoginConfigHandler {
             })
             .into();
         } else if name == "follow-remote-window" {
-            config.follow_remote_window.v = !config.follow_remote_window.v;
+            let shown = config.follow_remote_window.v;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            let shown = managed_toggle.unwrap_or(shown);
+            config.follow_remote_window.v = !shown;
             option.follow_remote_window = (if config.follow_remote_window.v {
                 BoolOption::Yes
             } else {
@@ -3398,7 +3451,10 @@ impl LoginConfigHandler {
         } else if name == "unblock-input" {
             option.block_input = BoolOption::No.into();
         } else if name == "show-quality-monitor" {
-            config.show_quality_monitor.v = !config.show_quality_monitor.v;
+            let shown = config.show_quality_monitor.v;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            let shown = managed_toggle.unwrap_or(shown);
+            config.show_quality_monitor.v = !shown;
         } else if name == "allow_swap_key" {
             config.allow_swap_key.v = !config.allow_swap_key.v;
         } else if name == "view-only" {
@@ -3448,7 +3504,7 @@ impl LoginConfigHandler {
                 } else {
                     self.config.options.insert(name.clone(), "Y".to_owned())
                 };
-                if !rules.store(&self.config, &self.id, None) {
+                if !rules.store(&self.config, &self.id, changed) {
                     if let Some(value) = previous {
                         self.config.options.insert(name, value);
                     } else {
@@ -3478,6 +3534,8 @@ impl LoginConfigHandler {
             if !self.save_display_config(config, &rules, changed) {
                 return None;
             }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            self.update_peer_display_toggle(changed, &name, &rules, &mut option);
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             self.save_config(config);
         }
@@ -3586,6 +3644,8 @@ impl LoginConfigHandler {
         if self.get_toggle_option("follow-remote-window") {
             msg.follow_remote_window = BoolOption::Yes.into();
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.managed_initial_follow_options(&mut msg);
         if !view_only && self.get_toggle_option("lock-after-session-end") {
             msg.lock_after_session_end = BoolOption::Yes.into();
         }
@@ -3644,7 +3704,27 @@ impl LoginConfigHandler {
     // `get_toggle_option()` is only called in a session.
     // Custom client advanced settings will not effect this function.
     pub fn get_toggle_option(&self, name: &str) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(enabled) = match name {
+            "follow-remote-cursor" | "follow_remote_cursor" => {
+                self.managed_follow_state(PeerDisplayOption::FollowRemoteCursor)
+            }
+            "follow-remote-window" | "follow_remote_window" => {
+                self.managed_follow_state(PeerDisplayOption::FollowRemoteWindow)
+            }
+            _ => None,
+        } {
+            return enabled;
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(enabled) = self.peer_display.get_toggle(name) {
+            return enabled;
+        }
         if name == "show-remote-cursor" {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if self.peer_display.follow_cursor_applied {
+                return true;
+            }
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if let Some(value) =
                 DisplayRules::current().resolve(PeerDisplayOption::ShowRemoteCursor, Some(&self.id))
@@ -3774,9 +3854,9 @@ impl LoginConfigHandler {
     }
 
     pub fn save_trackpad_speed(&mut self, speed: i32) {
-        let mut config = self.load_config();
-        config.trackpad_speed = speed;
-        self.save_config(config);
+        self.save_peer_display_preference(PeerDisplayOption::TrackpadSpeed, speed, |c, v| {
+            c.trackpad_speed = v;
+        });
     }
 
     /// Create a [`Message`] for saving custom fps.
@@ -3805,6 +3885,10 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(enabled) = self.peer_display.get_nested(k) {
+            return if enabled { "Y" } else { "" }.to_owned();
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -6053,6 +6137,103 @@ fn login_options_use_managed_display_values_and_restore_the_local_choices() {
         .unwrap();
     assert_eq!(options.image_quality.enum_value(), Ok(ImageQuality::Low));
     assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+#[test]
+fn managed_peer_preferences_apply_to_the_round_and_follow_only_after_eligibility() {
+    let mut snapshot: base::managed_policy::Snapshot = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "authority": "https://policy.example",
+        "device_guid": "test-device",
+        "enrollment_id": "test-enrollment",
+        "revision": "1",
+        "disposition": "active",
+        "catalog_sha256": "test-catalog",
+        "defaults": {},
+        "enforced": {
+            "follow-remote-cursor": {"value": true, "scope": {"kind": "global", "id": "all"}},
+            "follow-remote-window": {"value": true, "scope": {"kind": "global", "id": "all"}},
+            "swap-left-right-mouse": {"value": true, "scope": {"kind": "global", "id": "all"}}
+        }
+    }))
+    .unwrap();
+    let rules = DisplayRules::from_snapshot(Some(snapshot.clone()));
+    let mut handler = LoginConfigHandler {
+        id: format!("peer-preferences-round-test-{}", Uuid::new_v4()),
+        conn_type: ConnType::DEFAULT_CONN,
+        ..Default::default()
+    };
+    handler.config.show_remote_cursor.v = false;
+    handler.config.follow_remote_cursor.v = true;
+    handler.config.follow_remote_window.v = true;
+    handler.config.view_only.v = false;
+    handler.config.options.remove("swap-left-right-mouse");
+    handler.peer_display.capture(&rules, &handler.id);
+    assert!(handler.get_toggle_option("swap-left-right-mouse"));
+    assert!(handler
+        .toggle_option("follow-remote-window".to_owned())
+        .is_none());
+
+    handler.conn_type = ConnType::VIEW_CAMERA;
+    let camera = handler.get_option_message_with_display(true, &rules).unwrap();
+    assert_eq!(camera.follow_remote_cursor.enum_value(), Ok(BoolOption::NotSet));
+    assert_eq!(camera.follow_remote_window.enum_value(), Ok(BoolOption::NotSet));
+    assert!(handler.managed_follow_options(true, &rules).is_none());
+
+    handler.conn_type = ConnType::DEFAULT_CONN;
+    let options = handler
+        .get_option_message_with_display(true, &rules)
+        .unwrap();
+    assert_eq!(
+        options.follow_remote_cursor.enum_value(),
+        Ok(BoolOption::No)
+    );
+    assert_eq!(
+        options.follow_remote_window.enum_value(),
+        Ok(BoolOption::No)
+    );
+    assert!(handler.managed_follow_options(false, &rules).is_none());
+    let options = handler.managed_follow_options(true, &rules).unwrap();
+    assert_eq!(
+        options.follow_remote_cursor.enum_value(),
+        Ok(BoolOption::Yes)
+    );
+    assert_eq!(options.follow_remote_window.enum_value(), Ok(BoolOption::Yes));
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+    assert!(handler.get_toggle_option("follow-remote-cursor"));
+    assert!(handler.get_toggle_option("follow-remote-window"));
+
+    let options = handler.managed_follow_options(false, &rules).unwrap();
+    assert_eq!(
+        options.follow_remote_cursor.enum_value(),
+        Ok(BoolOption::No)
+    );
+    assert_eq!(options.follow_remote_window.enum_value(), Ok(BoolOption::No));
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::No));
+    let mut force_hidden = snapshot.enforced["follow-remote-cursor"].clone();
+    force_hidden.value = false.into();
+    snapshot.enforced.insert("show-remote-cursor".to_owned(), force_hidden);
+    let hidden = DisplayRules::from_snapshot(Some(snapshot));
+    handler.peer_display.capture(&hidden, &handler.id);
+    let options = handler.managed_follow_options(true, &hidden).unwrap();
+    assert_eq!(options.follow_remote_cursor.enum_value(), Ok(BoolOption::NotSet));
+    assert_eq!(options.follow_remote_window.enum_value(), Ok(BoolOption::Yes));
+    assert!(!handler.get_toggle_option("follow-remote-cursor"));
+    handler.config.view_only.v = true;
+    let options = handler.managed_follow_options(true, &hidden).unwrap();
+    assert_eq!(options.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+
+    handler
+        .peer_display
+        .capture(&DisplayRules::default(), &handler.id);
+    assert!(handler.get_toggle_option("follow-remote-window"));
+    assert!(!handler.get_toggle_option("swap-left-right-mouse"));
+    let legacy = handler
+        .get_option_message_with_display(true, &DisplayRules::default())
+        .unwrap();
+    assert_eq!(legacy.follow_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+    assert_eq!(legacy.follow_remote_window.enum_value(), Ok(BoolOption::Yes));
 }
 
 #[cfg(test)]

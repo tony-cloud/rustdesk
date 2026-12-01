@@ -294,6 +294,14 @@ class ToolbarState {
   }
 
   switchCollapse(SessionID sessionId) async {
+    if (isPeerDisplayLocked(sessionId, kOptionCollapseToolbar)) return;
+    if (isDesktop && !isWeb) {
+      await bind.sessionToggleOption(
+          sessionId: sessionId, value: kOptionCollapseToolbar);
+      collapse.value = bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: kOptionCollapseToolbar);
+      return;
+    }
     bind.sessionToggleOption(
         sessionId: sessionId, value: kOptionCollapseToolbar);
     collapse.value = !collapse.value;
@@ -1128,11 +1136,14 @@ class _MonitorMenu extends StatelessWidget {
             'Y';
     return CkbMenuButton(
         value: value,
-        onChanged: (value) async {
-          if (value == null) return;
-          await bind.sessionSetDisplaysAsIndividualWindows(
-              sessionId: ffi.sessionId, value: value ? 'Y' : 'N');
-        },
+        onChanged:
+            isPeerDisplayLocked(ffi.sessionId, kKeyShowDisplaysAsIndividualWindows)
+                ? null
+                : (value) async {
+                    if (value == null) return;
+                    await bind.sessionSetDisplaysAsIndividualWindows(
+                        sessionId: ffi.sessionId, value: value ? 'Y' : 'N');
+                  },
         ffi: ffi,
         child: Text(translate('Show displays as individual windows')));
   }
@@ -1909,6 +1920,9 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       if (!visible) return Offstage();
       final groupValue = data['scrollStyle'] as String;
       final edgeScrollEdgeThickness = data['edgeScrollEdgeThickness'] as int;
+      final styleLocked = isPeerDisplayLocked(ffi.sessionId, kOptionScrollStyle);
+      final thicknessLocked =
+          isPeerDisplayLocked(ffi.sessionId, kOptionEdgeScrollEdgeThickness);
 
       onChangeScrollStyle(String? value) async {
         if (value == null) return;
@@ -1923,7 +1937,11 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         final newThickness = value.round();
         await bind.sessionSetEdgeScrollEdgeThickness(
             sessionId: ffi.sessionId, value: newThickness);
-        widget.ffi.canvasModel.updateEdgeScrollEdgeThickness(newThickness);
+        final effectiveThickness =
+            await bind.sessionGetEdgeScrollEdgeThickness(sessionId: ffi.sessionId);
+        if (effectiveThickness != null) {
+          widget.ffi.canvasModel.updateEdgeScrollEdgeThickness(effectiveThickness);
+        }
         state.setState(() {});
       }
 
@@ -1932,7 +1950,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               child: Text(translate('ScrollAuto')),
               value: kRemoteScrollStyleAuto,
               groupValue: groupValue,
-              onChanged: widget.ffi.canvasModel.imageOverflow.value
+              onChanged: !styleLocked && widget.ffi.canvasModel.imageOverflow.value
                   ? (value) => onChangeScrollStyle(value)
                   : null,
               closeOnActivate: groupValue != kRemoteScrollStyleEdge,
@@ -1942,7 +1960,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               child: Text(translate('Scrollbar')),
               value: kRemoteScrollStyleBar,
               groupValue: groupValue,
-              onChanged: widget.ffi.canvasModel.imageOverflow.value
+              onChanged: !styleLocked && widget.ffi.canvasModel.imageOverflow.value
                   ? (value) => onChangeScrollStyle(value)
                   : null,
               closeOnActivate: groupValue != kRemoteScrollStyleEdge,
@@ -1954,7 +1972,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                 value: kRemoteScrollStyleEdge,
                 groupValue: groupValue,
                 closeOnActivate: false,
-                onChanged: widget.ffi.canvasModel.imageOverflow.value
+                onChanged: !styleLocked && widget.ffi.canvasModel.imageOverflow.value
                     ? (value) => onChangeScrollStyle(value)
                     : null,
                 ffi: widget.ffi,
@@ -1963,7 +1981,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                   offstage: groupValue != kRemoteScrollStyleEdge,
                   child: EdgeThicknessControl(
                     value: edgeScrollEdgeThickness.toDouble(),
-                    onChanged: onChangeEdgeScrollEdgeThickness,
+                    onChanged: thicknessLocked ? null : onChangeEdgeScrollEdgeThickness,
                     colorScheme: colorScheme,
                   )),
             ],
@@ -3631,9 +3649,11 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                 ),
               )),
         buttonWrapper(
-          () => setState(() {
-            widget.toolbarState.switchCollapse(widget.sessionId);
-          }),
+          isPeerDisplayLocked(widget.sessionId, kOptionCollapseToolbar)
+              ? null
+              : () => setState(() {
+                    widget.toolbarState.switchCollapse(widget.sessionId);
+                  }),
           Obx((() => Tooltip(
                 message: translate(
                     collapse.isFalse ? 'Hide Toolbar' : 'Show Toolbar'),

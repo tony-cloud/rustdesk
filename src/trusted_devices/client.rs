@@ -223,6 +223,19 @@ impl Credentials {
             issuer: self.issuer.clone(),
             ciphertext,
         };
-        PeerConfig::set_trusted_device_v2(&self.peer_id, serde_json::to_string(&saved)?, info)
+        let value = serde_json::to_string(&saved)?;
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let explicit_seeds = crate::managed_policy::display::Rules::current().explicit_seed_options();
+            if !explicit_seeds.is_empty() {
+                return PeerConfig::set_trusted_device_v2_with_explicit_display_seeds(
+                    &self.peer_id,
+                    value,
+                    info,
+                    &explicit_seeds,
+                );
+            }
+        }
+        PeerConfig::set_trusted_device_v2(&self.peer_id, value, info)
     }
 }

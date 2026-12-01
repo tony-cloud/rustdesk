@@ -375,6 +375,36 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        use crate::managed_policy::display::{option_for_key, Rules};
+        if let Some(option) = option_for_key(&name).filter(|option| option.is_nested()) {
+            let rules = Rules::current();
+            if rules.applies_to(option) {
+                if !rules.locked(option) && matches!(value.as_str(), "Y" | "N" | "") {
+                    let mut c = PeerConfig::load(&id);
+                    if value.is_empty() {
+                        c.options.remove(option.key());
+                    } else {
+                        let value = if value == "Y" { "Y" } else { "" };
+                        c.options.insert(option.key().to_owned(), value.to_owned());
+                    }
+                    rules.store(&c, &id, Some(option));
+                }
+                return;
+            }
+            if option.key() == name && rules.preserves_peer_preferences() {
+                let mut c = PeerConfig::load(&id);
+                if value.is_empty() {
+                    c.options.remove(&name);
+                } else {
+                    c.options.insert(name, if value == "N" { String::new() } else { value });
+                }
+                rules.store(&c, &id, Some(option));
+                return;
+            }
+        }
+    }
     let mut c = PeerConfig::load(&id);
     if value.is_empty() {
         c.options.remove(&name);

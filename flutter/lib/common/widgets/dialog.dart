@@ -2047,6 +2047,7 @@ void _showTrackpadSpeedSaveError(Object error, StackTrace stackTrace) {
 
 List<Widget> _trackpadSpeedDialogActions({
   required bool isSubmitting,
+  required bool locked,
   required VoidCallback close,
   required VoidCallback submit,
 }) {
@@ -2060,7 +2061,7 @@ List<Widget> _trackpadSpeedDialogActions({
     dialogButton(
       'OK',
       icon: Icon(Icons.done_rounded),
-      onPressed: isSubmitting ? null : submit,
+      onPressed: isSubmitting || locked ? null : submit,
     ),
   ];
 }
@@ -2071,8 +2072,9 @@ void trackpadSpeedDialog(SessionID sessionId, FFI ffi) {
   var speedText = initSpeed.toString();
   var isSubmitting = false;
   ffi.dialogManager.show((setState, close, context) {
+    final locked = isPeerDisplayLocked(sessionId, kKeyTrackpadSpeed);
     Future<void> submit([String? submittedText]) async {
-      if (isSubmitting) {
+      if (isSubmitting || isPeerDisplayLocked(sessionId, kKeyTrackpadSpeed)) {
         return;
       }
       speedText = submittedText ?? speedText;
@@ -2102,15 +2104,17 @@ void trackpadSpeedDialog(SessionID sessionId, FFI ffi) {
       ),
       content: TrackpadSpeedWidget(
         value: curSpeed,
+        enabled: !locked,
         onTextChanged: (text) => speedText = text,
         onTextSubmitted: submit,
       ),
       actions: _trackpadSpeedDialogActions(
         isSubmitting: isSubmitting,
+        locked: locked,
         close: close,
         submit: submit,
       ),
-      onSubmit: isSubmitting ? null : submit,
+      onSubmit: isSubmitting || locked ? null : submit,
       onCancel: isSubmitting ? null : close,
     );
   });
