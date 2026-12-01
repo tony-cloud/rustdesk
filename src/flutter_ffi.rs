@@ -2792,7 +2792,7 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 pub fn main_get_common(key: String) -> String {
     if key == "managed-policy-status" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        return crate::managed_policy::status().to_string();
+        return crate::managed_policy::ui_status().to_string();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         return r#"{"state":"unsupported","scope":"mobile"}"#.to_owned();
     }

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 pub(crate) mod delivery;
 pub(crate) mod desktop;
 pub(crate) mod display;
+pub(crate) mod host;
 mod store;
 
 #[derive(Serialize, Deserialize)]
@@ -122,9 +123,17 @@ fn is_profile_key(key: &str) -> bool {
         || (desktop::is_key(key) && !desktop::unsupported(key))
 }
 
+fn host_profile_source(s: &Snapshot, key: &str) -> bool {
+    host::is_key(key)
+        && !host::unsupported(key)
+        && (s.defaults.contains_key(key) || s.enforced.contains_key(key))
+        && host::delivery_source(s, key).is_none()
+}
+
 fn unsupported_on_build(key: &str) -> bool {
     display::unsupported(key)
         || desktop::unsupported(key)
+        || host::unsupported(key)
         || (!cfg!(feature = "flutter") && is_address_book_key(key))
 }
 
@@ -267,6 +276,7 @@ pub(crate) fn locked(key: &str) -> bool {
     host_denied(key) || ui_snapshot(key).is_some_and(|s| s.enforced.contains_key(key))
         || display::locked(key)
         || desktop::locked(key)
+        || host::locked(key)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -294,8 +304,16 @@ pub(crate) fn profile_sources() -> Option<String> {
         .defaults
         .keys()
         .filter(|key| is_profile_key(key) && !s.enforced.contains_key(*key))
+        .chain(
+            s.defaults
+                .keys()
+                .chain(s.enforced.keys())
+                .filter(|key| host_profile_source(&s, key)),
+        )
     {
-        let source = if desktop::is_key(key) {
+        let source = if host::is_key(key) {
+            host::report(&s, key, &config::Config2::get().options).1
+        } else if desktop::is_key(key) {
             let Some((_, source)) = desktop::report(&s, key) else {
                 continue;
             };
@@ -336,6 +354,11 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             EffectiveSource::Unsupported
         } else if HOST.iter().any(|&(host, _, _)| key == host) {
             EffectiveSource::PermissionCeiling
+        } else if host::is_key(key) {
+            let Some(source) = host::delivery_source(s, key) else {
+                continue;
+            };
+            source
         } else if let Some((source, _)) = display::report(s, key) {
             source
         } else if desktop::is_key(key) {
@@ -361,6 +384,10 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
     if s.defaults
         .keys()
         .any(|k| is_profile_key(k) && !sources.contains_key(k))
+        || s.defaults
+            .keys()
+            .chain(s.enforced.keys())
+            .any(|key| host_profile_source(s, key))
     {
         // This synchronous IPC entry runs only on the CLI or dedicated delivery thread.
         let _scope = crate::ipc::UserMainIpcScope::new();
@@ -369,7 +396,16 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                 if let Ok(report) = serde_json::from_str::<ProfileSources>(&raw) {
                     if report.enrollment_id == s.enrollment_id && report.revision == s.revision {
                         for (key, source) in report.sources {
-                            if is_profile_key(&key)
+                            if (host_profile_source(s, &key)
+                                && matches!(
+                                    source,
+                                    EffectiveSource::Fixed
+                                        | EffectiveSource::Enforced
+                                        | EffectiveSource::Local
+                                        | EffectiveSource::Default
+                                        | EffectiveSource::SessionDependent
+                                ))
+                                || is_profile_key(&key)
                                 && s.defaults.contains_key(&key)
                                 && (matches!(
                                     source,
@@ -392,6 +428,15 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
 }
 
 pub(crate) fn status() -> Value {
+    status_with_host_profile(false)
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn ui_status() -> Value {
+    status_with_host_profile(true)
+}
+
+fn status_with_host_profile(from_ui: bool) -> Value {
     if !store::installed() {
         return json!({"state":"unsupported","scope":"portable"});
     }
@@ -411,6 +456,14 @@ pub(crate) fn status() -> Value {
         "active"
     };
     let local_host_options = config::Config2::get().options;
+    let cached_host_options = from_ui
+        .then(crate::ui_interface::confirmed_host_options)
+        .flatten();
+    let host_options = if from_ui {
+        cached_host_options.as_ref()
+    } else {
+        Some(&local_host_options)
+    };
     let mut unsupported = s.unsupported.clone();
     let mut settings = Vec::new();
     for (mode, values) in [("default", &s.defaults), ("enforced", &s.enforced)] {
@@ -438,6 +491,17 @@ pub(crate) fn status() -> Value {
                         "effect":base::managed_policy::effect(key),
                         "effective":effective,"source":source}));
                 }
+                continue;
+            }
+            if host::is_key(key) {
+                let (effective, source) = host::status_report(&s, key, host_options);
+                let mut entry = json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                    "effect":base::managed_policy::effect(key),
+                    "effective":effective,"source":source});
+                if let Some(raw) = host_options {
+                    entry["local_value"] = json!(raw.get(key));
+                }
+                settings.push(entry);
                 continue;
             }
             let (raw, effective, source) = if is_ui_key(key) {

@@ -15,6 +15,8 @@ const PREDECESSOR_CATALOG: &[u8] = include_bytes!("../policy/catalog-v1-predeces
 const PREDECESSOR_SHA256: &str = "712b950634b3f917956a40e606255de739e0d81f1de60dbe3c04d556986db2ee";
 const CATALOG_23: &[u8] = include_bytes!("../policy/catalog-v1-23.json");
 const CATALOG_23_SHA256: &str = "f4cc510af5471715b9767c1bd7ab9fcd4e8d9a6f8e56824643c947d64c04e9ca";
+const CATALOG_33: &[u8] = include_bytes!("../policy/catalog-v1-33.json");
+const CATALOG_33_SHA256: &str = "95051e0567fe1b654caeb0cdc62c9e8303ccc66772e43b56c42a1de37ac4cba1";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -41,11 +43,11 @@ struct CatalogEntry {
     platforms: Vec<String>,
     value_type: String,
     allowed_values: Vec<serde_json::Value>,
-    numeric_range: Option<DecimalRange>,
+    numeric_range: Option<NumericRange>,
 }
 
 #[derive(Deserialize)]
-struct DecimalRange {
+struct NumericRange {
     min: i32,
     max: i32,
     scale: u32,
@@ -53,6 +55,11 @@ struct DecimalRange {
 
 impl CatalogEntry {
     fn allows_value(&self, value: &serde_json::Value) -> bool {
+        if let Some(range) = self.numeric_range.as_ref().filter(|_| self.value_type == "integer") {
+            return range.scale == 1 && value.as_i64().is_some_and(|value| {
+                (i64::from(range.min)..=i64::from(range.max)).contains(&value)
+            });
+        }
         if self.value_type != "decimal" {
             return self.allowed_values.contains(value);
         }
@@ -109,9 +116,11 @@ fn catalog() -> ResultType<&'static [CatalogEntry]> {
 fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_20: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_23: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_33: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
+        CATALOG_33_SHA256 => parse_catalog(CATALOG_33, &PARSED_33),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -391,6 +400,11 @@ mod tests {
         assert_eq!(s.defaults["peer-sorting"].value, "Status");
         assert_eq!(s.defaults["relay-fallback-delay"].value, 0.3);
         assert_eq!(s.enforced["enable-tcp-punch"].value, false);
+        assert_eq!(s.defaults["allow-remove-wallpaper"].value, true);
+        assert_eq!(s.defaults["enable-abr"].value, false);
+        assert_eq!(s.enforced["keep-awake-during-incoming-sessions"].value, false);
+        assert_eq!(s.enforced["allow-auto-disconnect"].value, true);
+        assert_eq!(s.enforced["auto-disconnect-timeout"].value, 7);
         assert_eq!(s.unsupported, ["main-window-always-on-top"]);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
@@ -419,10 +433,12 @@ mod tests {
     fn stored_predecessor_policy_remains_usable_until_upgrade_or_signed_revocation() {
         assert_eq!(digest(PREDECESSOR_CATALOG), PREDECESSOR_SHA256);
         assert_eq!(digest(CATALOG_23), CATALOG_23_SHA256);
+        assert_eq!(digest(CATALOG_33), CATALOG_33_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
             ("predecessor_23_snapshot", CATALOG_23_SHA256),
+            ("predecessor_33_snapshot", CATALOG_33_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -509,6 +525,24 @@ mod tests {
                 "accepted {}",
                 value
             );
+        }
+    }
+
+    #[test]
+    fn idle_disconnect_catalog_accepts_only_bounded_whole_minutes_and_restrictive_enable() {
+        let catalog = catalog().unwrap();
+        let lookup = |key: &str| catalog.iter().find(|entry| entry.key == key).unwrap();
+        let enable = lookup("allow-auto-disconnect");
+        assert_eq!(enable.modes, ["enforced"]);
+        assert!(enable.allows_value(&Value::Bool(true)));
+        assert!(!enable.allows_value(&Value::Bool(false)));
+        let timeout = lookup("auto-disconnect-timeout");
+        assert_eq!(timeout.modes, ["default", "enforced"]);
+        for value in [1, 65535] {
+            assert!(timeout.allows_value(&Value::from(value)));
+        }
+        for value in ["0", "-1", "65536", "1.0", "12.5", "\"10\"", "true"] {
+            assert!(!timeout.allows_value(&serde_json::from_str(value).unwrap()));
         }
     }
 

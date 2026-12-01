@@ -1263,7 +1263,9 @@ impl Connection {
                         let impl_key = impl_key.clone();
                         conn.turn_on_privacy(impl_key).await;
                     }
-                    raii::AuthedConnID::check_wake_lock_on_setting_changed();
+                    if conn.authorized {
+                        raii::AuthedConnID::check_wake_lock_on_setting_changed();
+                    }
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
                             conn.send_close_reason_no_retry("Connection failed due to inactivity").await;
@@ -2462,10 +2464,7 @@ impl Connection {
     fn on_remote_authorized(&self) {
         self.update_codec_on_login();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if config::option2bool(
-            "allow-remove-wallpaper",
-            &Config::get_option("allow-remove-wallpaper"),
-        ) {
+        if crate::managed_policy::host::bool_option(keys::OPTION_ALLOW_REMOVE_WALLPAPER) {
             // multi connections set once
             let mut wallpaper = WALLPAPER_REMOVER.lock().unwrap();
             if wallpaper.is_none() {
@@ -6015,6 +6014,10 @@ impl Connection {
     }
 
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(minutes) = crate::managed_policy::host::policy_idle_minutes() {
+            return minutes.map(|minutes| (Instant::now(), minutes));
+        }
         if Config::get_option("allow-auto-disconnect") == "Y" {
             let mut minute: u64 = Config::get_option("auto-disconnect-timeout")
                 .parse()
@@ -6977,6 +6980,14 @@ impl FileRemoveLogControl {
     }
 }
 
+fn keep_awake_during_incoming_sessions() -> bool {
+    let key = keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS;
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::managed_policy::host::bool_option(key);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    return Config::get_bool_option(key);
+}
+
 fn start_wakelock_thread() -> std::sync::mpsc::Sender<(usize, usize)> {
     // Check if we should keep awake during incoming sessions
     use crate::platform::{get_wakelock, WakeLock};
@@ -6987,9 +6998,7 @@ fn start_wakelock_thread() -> std::sync::mpsc::Sender<(usize, usize)> {
         loop {
             match rx.recv() {
                 Ok((conn_count, remote_count)) => {
-                    let keep_awake = config::Config::get_bool_option(
-                        keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
-                    );
+                    let keep_awake = keep_awake_during_incoming_sessions();
                     *WAKELOCK_KEEP_AWAKE_OPTION.lock().unwrap() = Some(keep_awake);
                     if conn_count == 0 || !keep_awake {
                         if wakelock.is_some() {
@@ -7280,8 +7289,7 @@ mod raii {
         }
 
         pub fn check_wake_lock_on_setting_changed() {
-            let current =
-                config::Config::get_bool_option(keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS);
+            let current = keep_awake_during_incoming_sessions();
             let cached = *WAKELOCK_KEEP_AWAKE_OPTION.lock().unwrap();
             if cached != Some(current) {
                 Self::check_wake_lock();

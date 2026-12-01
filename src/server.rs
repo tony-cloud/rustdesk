@@ -792,8 +792,10 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                                     if Config::set(config) {
                                         log::info!("config synced");
                                     }
-                                    if Config2::set(config2) {
-                                        log::info!("config2 synced");
+                                    match crate::trusted_devices::config::replace_synced_config2(config2, &[]) {
+                                        Ok(true) => log::info!("config2 synced"),
+                                        Ok(false) => {}
+                                        Err(error) => log::error!("Could not sync config2: {error}"),
                                     }
                                 }
                             }

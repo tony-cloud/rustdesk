@@ -399,7 +399,15 @@ impl VideoQoS {
             ..Default::default()
         };
         self.users.insert(id, user);
-        self.abr_config = Config::get_option("enable-abr") != "N";
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            self.abr_config =
+                crate::managed_policy::host::bool_option(base::config::keys::OPTION_ENABLE_ABR);
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            self.abr_config = Config::get_option("enable-abr") != "N";
+        }
     }
 
     // Clean up user session

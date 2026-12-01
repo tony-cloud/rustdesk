@@ -76,7 +76,7 @@ lazy_static::lazy_static! {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref OPTION_SYNCED: Arc<Mutex<bool>> = Default::default();
-    static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(Config::get_options()));
+    static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(writable_options()));
     pub static ref SENDER : Mutex<mpsc::UnboundedSender<ipc::Data>> = Mutex::new(check_connect_status(true));
     static ref CHILDREN : Children = Default::default();
 }
@@ -161,11 +161,19 @@ pub fn get_license() -> String {
     Default::default()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn writable_options() -> HashMap<String, String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::managed_policy::host::writable_options();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    return Config::get_options();
+}
+
 #[inline]
 pub fn refresh_options() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        *OPTIONS.lock().unwrap() = Config::get_options();
+        cache_written_options(writable_options());
     }
 }
 
@@ -177,6 +185,12 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = crate::managed_policy::host::ui_value(key.as_ref(), |k| {
+            OPTIONS.lock().unwrap().get(k).cloned()
+        }) {
+            return value;
+        }
         let map = OPTIONS.lock().unwrap();
         if let Some(v) = map.get(key.as_ref()) {
             v.to_owned()
@@ -449,16 +463,32 @@ pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn cache_written_options(mut options: HashMap<String, String>) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let stored_keys = crate::managed_policy::host::stored_keys();
+    let mut current = OPTIONS.lock().unwrap();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    for &key in stored_keys {
+        if let Some(raw) = current.get(key) {
+            options.insert(key.to_owned(), raw.clone());
+        } else {
+            options.remove(key);
+        }
+    }
+    *current = options;
+}
+
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !crate::trusted_devices::config::changes_authentication(&m) {
-            *OPTIONS.lock().unwrap() = m.clone();
+            cache_written_options(m.clone());
             hbb_common::allow_err!(ipc::set_options(m));
             return Ok(());
         }
         ipc::set_options(m.clone())?;
-        *OPTIONS.lock().unwrap() = m;
+        cache_written_options(m);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::trusted_devices::config::set_options(m)?;
@@ -487,6 +517,20 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 pub fn set_option(key: String, value: String) {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if crate::managed_policy::host_denied(&key) {
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::host::manages_edits(&key) {
+        let value = crate::managed_policy::host::ui_write_value(&key, value);
+        match ipc::set_managed_host_option(&key, value) {
+            Ok(Some(raw)) => {
+                OPTIONS.lock().unwrap().insert(key, raw);
+            }
+            Ok(None) => {
+                OPTIONS.lock().unwrap().remove(&key);
+            }
+            Err(error) => log::warn!("Host setting update failed: {error}"),
+        }
         return;
     }
     if key == "2fa"
@@ -1539,6 +1583,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                     }
                 }
             }
+            *OPTION_SYNCED.lock().unwrap() = false;
         }
         if !reconnect {
             OPTIONS
@@ -1572,6 +1617,12 @@ pub fn option_synced() -> bool {
     {
         true
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn confirmed_host_options() -> Option<HashMap<String, String>> {
+    let synced = OPTION_SYNCED.lock().unwrap();
+    (*synced).then(|| OPTIONS.lock().unwrap().clone())
 }
 
 #[cfg(any(target_os = "android", feature = "flutter"))]

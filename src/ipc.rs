@@ -402,6 +402,8 @@ pub enum Data {
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
     Options(Option<HashMap<String, String>>),
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    ManagedHostOption(String, Option<String>),
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
@@ -1113,6 +1115,9 @@ async fn handle(data: Data, stream: &mut Connection) {
         },
         Data::Options(value) => match value {
             None => {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                let mut v = crate::managed_policy::host::writable_options();
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 let mut v = Config::get_options();
                 remove_preserved_keys(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
@@ -1148,6 +1153,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
             }
         },
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        Data::ManagedHostOption(key, Some(value)) => {
+            let result = crate::trusted_devices::config::update(move || {
+                crate::managed_policy::host::write_local(&key, value).map(|value| (key, value))
+            })
+            .await;
+            let reply = match result {
+                Ok((key, value)) => Data::ManagedHostOption(key, value),
+                Err(error) => Data::SecurityConfigError(error.to_string()),
+            };
+            allow_err!(stream.send(&reply).await);
+        }
         Data::NatType(_) => {
             let t = Config::get_nat_type();
             allow_err!(stream.send(&Data::NatType(Some(t))).await);
@@ -2075,19 +2092,20 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
-fn cache_ipc_options(options: HashMap<String, String>) {
-    if crate::trusted_devices::config::uses_windows_host_profile() {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
+fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<()> {
+    let preserved = if crate::trusted_devices::config::uses_windows_host_profile() {
+        keys::IPC_PRESERVED_KEYS
     } else {
-        Config::set_options(options);
-    }
+        &[]
+    };
+    crate::trusted_devices::config::replace_options(options, preserved)
 }
 
 async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Options(None)).await?;
     if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
-        cache_ipc_options(value.clone());
+        allow_err!(cache_ipc_options(value.clone()));
         Ok(value)
     } else {
         Ok(Config::get_options())
@@ -2112,6 +2130,11 @@ pub async fn get_option_async(key: &str) -> String {
 }
 
 pub fn set_option(key: &str, value: &str) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::host::manages_edits(key) {
+        allow_err!(set_managed_host_option(key, value.to_owned()));
+        return;
+    }
     let mut options = get_options();
     if value.is_empty() {
         options.remove(key);
@@ -2119,6 +2142,18 @@ pub fn set_option(key: &str, value: &str) {
         options.insert(key.to_owned(), value.to_owned());
     }
     allow_err!(set_options(options));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn set_managed_host_option(key: &str, value: String) -> ResultType<Option<String>> {
+    let mut c = connect(1000, "").await?;
+    c.send(&Data::ManagedHostOption(key.to_owned(), Some(value))).await?;
+    match c.next_timeout(1000).await? {
+        Some(Data::ManagedHostOption(reply_key, saved)) if reply_key == key => Ok(saved),
+        Some(Data::SecurityConfigError(error)) => bail!(error),
+        _ => bail!("The host did not confirm the setting update"),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2144,9 +2179,9 @@ pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
             _ if affected => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
-        cache_ipc_options(value);
+        cache_ipc_options(value)?;
     } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        crate::trusted_devices::config::replace_options(value, keys::IPC_PRESERVED_KEYS)?;
     }
     Ok(())
 }
