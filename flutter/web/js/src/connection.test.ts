@@ -148,15 +148,15 @@ function session(key: string, event: (name: string, content?: Record<string, unk
     id: peerId, sessionId: 'ui-session', password, sharedPassword: false, mode, loginMethod,
   }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
   new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn(), addressBookOwner },
-  'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }));
+  'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }), { audio: false, clipboard: mode === ConnType.DEFAULT_CONN });
 }
 
-test.each([0, 1])('verified proxy pairing uses key exchange v%i and completes password and 2FA retry', async (version) => {
+test.each([[0, false], [1, true]] as const)('key exchange v%i with View Mode=%s completes password and 2FA retry', async (version, viewOnly) => {
   await cryptoReady;
-  const loginAttempts = jest.fn();
+  const loginAttempts = jest.fn<void, [LoginRequest]>();
   const { key, stats } = pair(peerId, version, loginAttempts);
   const events: string[] = [];
-  const storage = new Map<string, string>();
+  const storage = new Map([['peers', JSON.stringify({ [peerId]: { 'view-only': viewOnly ? 'Y' : '' } })]]);
   let controller: BrowserSession | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
@@ -176,6 +176,8 @@ test.each([0, 1])('verified proxy pairing uses key exchange v%i and completes pa
     });
     expect(stats()).toEqual({ relayConnections: 1, clientKeyVersion: version, clientCode: '123456' });
     expect(loginAttempts).toHaveBeenCalledTimes(2);
+    const expectedClipboard = viewOnly ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No;
+    expect(loginAttempts.mock.calls.map(([login]) => login.option?.disable_clipboard)).toEqual([expectedClipboard, expectedClipboard]);
     expect(events[0]).toBe('connection_ready');
     expect(controller?.hasPermission('keyboard')).toBe(true);
     expect(JSON.parse(storage.get('peers') ?? '{}')[peerId]).toMatchObject({

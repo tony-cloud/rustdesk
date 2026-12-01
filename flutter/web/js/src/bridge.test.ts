@@ -1,7 +1,8 @@
 import { webcrypto } from 'node:crypto';
 import { AccountScope } from './account_scope';
 import { installBridge, RuntimeWindow } from './bridge';
-import { DisplayInfo, VideoFrame as WireVideoFrame } from './generated/message';
+import { BrowserSession } from './connection';
+import { DisplayInfo, OptionMessage_BoolOption, VideoFrame as WireVideoFrame } from './generated/message';
 import { translations } from './generated/translations';
 import { BrowserSettings } from './settings';
 import { BrowserTerminal } from './terminal';
@@ -221,6 +222,35 @@ test('the toolbar can be hidden and restored per peer across reloads', async () 
     expect(browser.dialog).not.toHaveBeenCalled();
     browser.setByName?.('session_close', 'reloaded');
   } finally {
+    globalThis.VideoDecoder = decoder;
+  }
+});
+
+test.each(['', 'Y'])('View Mode restores the saved clipboard preference %j on exit', async (saved) => {
+  const decoder = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = { isConfigSupported: async () => ({ supported: true }) } as unknown as typeof VideoDecoder;
+  const send = jest.spyOn(BrowserSession.prototype, 'send');
+  const browser = makeBrowser();
+  const toggle = (name: string) => browser.setByName?.('option:toggle', name, null, 'remote');
+  const { Yes, No } = OptionMessage_BoolOption;
+  const expectClipboardOption = (disabled: OptionMessage_BoolOption) => {
+    expect(send).toHaveBeenLastCalledWith({ $case: 'misc', value: { union: {
+      $case: 'option', value: expect.objectContaining({ disable_clipboard: disabled }),
+    } } });
+  };
+  try {
+    browser.localStorage.setItem('peers', JSON.stringify({ host: { 'disable-clipboard': saved } }));
+    await installBridge(browser);
+    expect(browser.setByName?.('session_add_sync', '{"id":"host","sessionId":"remote"}')).toBe('');
+    toggle('view-only');
+    expectClipboardOption(Yes);
+    toggle('disable-clipboard');
+    toggle('view-only');
+    expectClipboardOption(saved ? Yes : No);
+    expect(browser.getByName?.('option:session', 'disable-clipboard', 'remote')).toBe(saved);
+  } finally {
+    browser.setByName?.('session_close', 'remote');
+    send.mockRestore();
     globalThis.VideoDecoder = decoder;
   }
 });

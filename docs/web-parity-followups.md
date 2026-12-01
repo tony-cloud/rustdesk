@@ -12,6 +12,26 @@ Full Web parity is open. This page records the behavior to preserve and the live
 
 The milestone acceptance matrix remains the checklist for claims about the broader W3 and W4 scope. [Browser controller milestones](design-web-policy-rkmpp.md#browser-controller) · [Browser build and hosting](web-client.md) · [Hardware KVM acceptance](design-hardware-kvm.md)
 
+## Remaining Web V2 parity goals
+
+The December 2024 Web V2 release and the upstream Web toolbar establish the reference behavior for these goals. An item stays open until its applicable browser and peer checks pass. [Web V2 release](https://github.com/tony-cloud/rustdesk-web-deps/releases/tag/v2) · [Upstream Web toolbar](https://github.com/rustdesk/rustdesk/blob/459b4141ee9173583f91029ef039783416db411c/flutter/lib/desktop/widgets/remote_toolbar.dart)
+
+| Goal | Acceptance |
+| --- | --- |
+| Keyboard and cursor preferences | Apply Reverse mouse wheel, Swap left/right mouse, Swap control-command and Zoom cursor from their visible menus. Verify persistence across reload, both input sources, modifier and mouse press/release packets, and cursor size on a scaled display. |
+| Quality monitor and true color | Implement the quality monitor toggle and report FPS, throughput, codec and decoded chroma. Verify initial and updated true-color negotiation for supported VP9 and AV1 profiles, and confirm decoded 4:4:4 output. |
+| View Mode clipboard | Disable incoming clipboard writes and outgoing clipboard data at login and on entering View Mode, including conversion already in progress. On exit, restore the saved clipboard preference and continue honoring peer clipboard permission. |
+| AV1, H.264 and HEVC software decoding | Extend the source-built decoder beyond VP8 and VP9. Verify capability negotiation and changing frames with WebCodecs disabled or the negotiated profile rejected. |
+| Single-file download streaming | Stream a single download beyond the current 128 MiB aggregate limit on a supported browser. Verify bounded buffering, an identical checksum, and clean cancellation and disconnect. |
+| Trusted-device V2 | Offer Remember this browser when the peer permits it. Use the current token protocol with a browser credential protection design agreed with the maintainer. Verify explicit consent, same-peer recognition, authority and browser isolation, revocation, and ordinary 2FA fallback. |
+
+### Implemented tools awaiting live validation
+
+- File tools need native-peer checks for exact upload and download bytes, folder metadata, skip and overwrite, and cancellation. The ZIP test covers exact bytes and empty directories.
+- The single-terminal path needs live shell I/O, resize, close, clipboard and authorization checks, including administrator terminal on Windows. Protocol checks already cover terminal commands and replacement of an ordinary terminal with an administrator terminal.
+- Standard camera needs a live native peer with camera permission. Hardware KVM needs a physical lease, UVC capture, CH9329 input and recovery check. Signed synthetic KVM video and input already passed.
+- Accounts, groups, address book, presence and audit still need applicable provider, peer and deployment checks. The live Chromium A/B account isolation check already passed.
+
 ## Keyboard and touch input
 
 The keyboard menu offers two input sources. The selected source controls event routing, and the peer's platform, version and permissions determine the available keyboard modes. [Browser input](../flutter/web/js/src/input.ts) · [Dart bridge](../flutter/lib/web/bridge.dart) · [Flutter input model](../flutter/lib/models/input_model.dart) · [Native keyboard](../src/keyboard.rs) · [Native capability checks](../src/common.rs)

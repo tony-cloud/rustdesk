@@ -459,7 +459,8 @@ export class BrowserSession {
         supported_decoding: this.decoding,
         ...(this.kvm ? {} : {
           disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
-          disable_clipboard: this.browserMedia.clipboard && this.getOption('disable-clipboard') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
+          disable_clipboard: this.browserMedia.clipboard && this.getOption('view-only') !== 'Y' && this.getOption('disable-clipboard') !== 'Y'
+            ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
           lock_after_session_end: this.request.mode === ConnType.DEFAULT_CONN &&
             this.getOption('view-only') !== 'Y' && this.getOption('lock-after-session-end') === 'Y'
             ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.NotSet,

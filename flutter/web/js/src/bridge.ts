@@ -206,7 +206,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       (message) => event('toast', { text: message }),
     ) : undefined;
     const clipboard: BrowserClipboard | undefined = mode === ConnType.DEFAULT_CONN ? new BrowserClipboard(browser,
-      () => active?.session === session && session.hasPermission('clipboard') && session.getOption('disable-clipboard') !== 'Y',
+      () => active?.session === session && session.hasPermission('clipboard') &&
+        session.getOption('view-only') !== 'Y' && session.getOption('disable-clipboard') !== 'Y',
       () => input.hasFocus(), () => input.pasteClipboard(session.platform === 'Mac OS'), () => session.bufferedAmount,
       (packet) => session.send(packet), (message) => event('toast', { type: 'error', text: message }),
       (target) => input.ownsTextInput(target),
@@ -640,16 +641,24 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'hide-toolbar':
           case 'collapse_toolbar': break;
           case 'view-only':
+            if (enabled) active?.clipboard?.clear();
             if (active) {
               active.input.allow(!enabled && session.hasPermission('keyboard') && session.request.mode === ConnType.DEFAULT_CONN);
               warnLegacyInputSource(active.input);
             }
-            sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_keyboard: option }) });
+            sendMisc({ $case: 'option', value: OptionMessage.fromPartial({
+              disable_keyboard: option,
+              ...(active?.clipboard ? {
+                disable_clipboard: enabled || session.getOption('disable-clipboard') === 'Y'
+                  ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No,
+              } : {}),
+            }) });
             break;
           case 'show-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_remote_cursor: option }) }); break;
           case 'lock-after-session-end': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ lock_after_session_end: option }) }); break;
           case 'disable-audio': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_audio: option }) }); break;
           case 'disable-clipboard':
+            if (active?.clipboard && session.getOption('view-only') === 'Y') return;
             if (enabled) active?.clipboard?.clear();
             sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_clipboard: option }) });
             break;
