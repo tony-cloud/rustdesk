@@ -1926,7 +1926,7 @@ class RustdeskImpl {
 
   bool sessionGetEnableTrustedDevices(
       {required UuidValue sessionId, dynamic hint}) {
-    return js.context.callMethod('getByName', ['enable_trusted_devices']) ==
+    return js.context.callMethod('getByName', ['enable_trusted_devices', '', sessionId.toString()]) ==
         'Y';
   }
 
@@ -2052,6 +2052,17 @@ class RustdeskImpl {
 
   Future<void> mainSetCommon(
       {required String key, required String value, dynamic hint}) {
+    if (key == 'forget-browser-grants') {
+      final result = Completer<void>();
+      js.context.callMethod('setByName', ['forget_browser_grants', '', (bool ok) {
+        if (ok) {
+          result.complete();
+        } else {
+          result.completeError(StateError('Could not forget trusted devices.'));
+        }
+      }]);
+      return result.future;
+    }
     throw UnimplementedError("mainSetCommon");
   }
 
@@ -2062,6 +2073,9 @@ class RustdeskImpl {
 
   Future<void> sessionSetCommon(
       {required UuidValue sessionId, required String key, required String value, dynamic hint}) {
+      if (key == 'reconnect-with-code') {
+        return _setPeerControl(sessionId, ['reconnect_with_code', value]);
+      }
       _setSession(sessionId, [
         'common',
         jsonEncode({'name': key, 'value': value})
@@ -2077,6 +2091,8 @@ class RustdeskImpl {
     if (const {
       'login_method',
       'peer_control_attempt',
+      'verification_prompt',
+      'can_reconnect_with_code',
       'can_elevate',
       'can_auto_login',
       'can_enter_os_password',

@@ -2501,6 +2501,9 @@ void change2fa({Function()? callback}) async {
 void enter2FaDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) async {
   final current = capturePeerControlAttempt(sessionId);
+  final prompt = isWeb ? getWebPeerControl(sessionId, 'verification_prompt') : null;
+  bool promptCurrent() => current() && (!isWeb || (prompt != null &&
+      prompt.isNotEmpty && prompt == getWebPeerControl(sessionId, 'verification_prompt')));
   final tag = isWeb ? '$sessionId-web-terminal-login' : null;
   final controller = TextEditingController();
   final RxBool submitReady = false.obs;
@@ -2514,7 +2517,7 @@ void enter2FaDialog(
     }
 
     submit() {
-      if (!current()) {
+      if (!promptCurrent()) {
         close();
         return;
       }
@@ -2538,7 +2541,7 @@ void enter2FaDialog(
           contentPadding: const EdgeInsets.all(0),
           dense: true,
           controlAffinity: ListTileControlAffinity.leading,
-          title: Text(translate("Trust this device")),
+          title: Text(translate(isWeb ? 'Remember this browser' : 'Trust this device')),
           value: trustThisDevice.value,
           onChanged: (value) {
             if (value == null) return;
@@ -2553,6 +2556,16 @@ void enter2FaDialog(
             codeField,
             if (bind.sessionGetEnableTrustedDevices(sessionId: sessionId))
               trustField,
+            if (isWeb && getWebPeerControl(sessionId, 'can_reconnect_with_code') == 'true')
+              TextButton(
+                onPressed: () {
+                  if (!promptCurrent()) return;
+                  close();
+                  bind.sessionSetCommon(sessionId: sessionId,
+                      key: 'reconnect-with-code', value: prompt!);
+                },
+                child: Text(translate('Use a verification code for this connection')),
+              ),
           ],
         ),
         actions: [

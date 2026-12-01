@@ -878,5 +878,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Next app start", ""),
         ("Sign in before connecting to add session notes", ""),
         ("Keep the main window on top", ""),
+        ("Remember this browser", ""),
+        ("Use a verification code for this connection", ""),
+        ("Forget trusted devices in this browser", ""),
+        ("Forget all trusted-device credentials in this browser?", ""),
+        ("Trusted-device credentials forgotten.", ""),
+        ("Could not forget trusted devices.", ""),
+        ("Connected, but this browser could not be remembered.", ""),
     ].iter().cloned().collect();
 }

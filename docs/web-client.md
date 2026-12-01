@@ -55,7 +55,7 @@ When mounting the API under a URL prefix, also route the server’s OAuth callba
 
 The browser negotiates the video codecs it can decode. It uses WebCodecs for VP8, VP9, AV1, H.264 and HEVC when the engine accepts the configuration. The same-origin software decoder supplies VP8 and VP9 through RGBA rendering when WebCodecs is unavailable. AV1, H.264 and HEVC require a supported WebCodecs profile in this build. The controller can select up to eight displays at once.
 
-Desktop sessions support pointer and keyboard control, cursor shapes, chat, display selection, quality controls, and audio when authorized by the peer. Opus playback requires Web Audio and a browser gesture. The browser supplies a software Opus decoder when native Opus decoding is unavailable. Two-factor login accepts codes. Trusted device enrollment is unavailable.
+Desktop sessions support pointer and keyboard control, cursor shapes, chat, display selection, quality controls, and audio when authorized by the peer. Opus playback requires Web Audio and a browser gesture. The browser supplies a software Opus decoder when native Opus decoding is unavailable. During two-factor login, a host offering trusted-device V2 can remember this browser after you enter a verification code and select **Remember this browser**. General settings can forget all trusted-device credentials in this browser. [Browser trusted devices](design-web-trusted-devices.md)
 
 Clipboard access depends on browser permissions and a secure origin. When the remote session has keyboard focus, a paste gesture transfers text or a PNG up to 4 MiB to the peer before sending the paste keystroke. An incoming clipboard update can show a permission error if the browser requires a local gesture.
 

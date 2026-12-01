@@ -1,11 +1,16 @@
 import sodium from 'libsodium-wrappers';
-import { BrowserSession } from './connection';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
 import { DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, SupportedDecoding } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
+import type { BrowserGrant } from './trusted_devices';
+
+const mockBrowserGrant = jest.fn(jest.requireActual<typeof import('./trusted_devices')>('./trusted_devices').browserGrant);
+jest.doMock('./trusted_devices', () => ({ browserGrant: mockBrowserGrant }));
+const { BrowserSession } = jest.requireActual<typeof import('./connection')>('./connection');
+type BrowserSession = InstanceType<typeof BrowserSession>;
 
 const peerId = 'test-host';
 const salt = 'deploy-salt';
@@ -14,7 +19,14 @@ const rootSocket = globalThis.WebSocket;
 
 afterEach(() => { globalThis.WebSocket = rootSocket; });
 
-function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false, cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string) {
+interface TrustPeer {
+  supported: boolean;
+  issued: Uint8Array;
+  onCode: (code: string, trust: boolean) => void;
+}
+
+function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false,
+  cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string, trust?: TrustPeer) {
   const server = sodium.crypto_sign_keypair();
   const host = sodium.crypto_sign_keypair();
   const ephemeral = sodium.crypto_box_keypair();
@@ -94,7 +106,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           const goodPassword = challengePassword(saltedPassword('correct', salt), challenge);
           const valid = sodium.memcmp(request.value.password, goodPassword);
           this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
-            enable_trusted_devices: true,
+            enable_trusted_devices: true, trusted_device_v2_supported: trust?.supported,
             union: { $case: 'error', value: valid ? '2FA Required' : 'Wrong Password' },
           }) });
         } else if (request?.$case === 'hardware_kvm_input') {
@@ -103,8 +115,25 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           ordinaryInputs++;
         } else if (request?.$case === 'auth_2fa') {
           clientCode = request.value.code;
-          expect(request.value.trust_this_device).toBe(false);
           expect(request.value.hwid).toHaveLength(0);
+          if (trust) {
+            trust.onCode(clientCode, request.value.trust_this_device);
+            if (clientCode === '000000') {
+              this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+                trusted_device_v2_supported: trust.supported, union: { $case: 'error', value: 'Wrong 2FA Code' },
+                trusted_device_v2_token: trust.issued,
+              }) });
+              return;
+            }
+            const accepted = LoginResponse.fromPartial({
+              trusted_device_v2_supported: trust.supported, trusted_device_v2_token: trust.issued,
+              union: { $case: 'peer_info', value: { hostname: peerId } },
+            });
+            this.message({ $case: 'login_response', value: accepted });
+            this.message({ $case: 'login_response', value: accepted });
+            return;
+          }
+          expect(request.value.trust_this_device).toBe(false);
           this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
             union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [] } },
           }) });
@@ -139,7 +168,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
 
 function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
   loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN, password = 'wrong',
-  addressBookOwner?: () => string) {
+  addressBookOwner?: () => string, trustCurrent?: () => boolean) {
   const storage = {
     getItem: (key: string) => map.get(key) ?? null,
     setItem: (key: string, value: string) => map.set(key, value),
@@ -147,7 +176,8 @@ function session(key: string, event: (name: string, content?: Record<string, unk
   return new BrowserSession({
     id: peerId, sessionId: 'ui-session', password, sharedPassword: false, mode, loginMethod,
   }, { rendezvous: 'wss://test.invalid', relay: '', key, websocketPort: '' },
-  new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn(), addressBookOwner },
+  new BrowserSettings(storage, globalThis.crypto), { event, media: jest.fn(), clear: jest.fn(), inputAllowed: jest.fn(), displayLayout: jest.fn(), addressBookOwner,
+    trustedDevice: trustCurrent && { current: trustCurrent, origin: 'https://page.invalid', owner: '' } },
   'Linux', SupportedDecoding.fromPartial({ ability_vp9: 1 }), { audio: false, clipboard: mode === ConnType.DEFAULT_CONN });
 }
 
@@ -185,6 +215,101 @@ test.each([[0, false], [1, true]] as const)('key exchange v%i with View Mode=%s 
     });
   } finally {
     controller?.close();
+  }
+});
+
+test.each([
+  { supported: true, check: true, size: 32 },
+  { supported: true, check: false, size: 32 },
+  { supported: false, check: true, size: 32 },
+  { supported: true, check: true, size: 31 },
+  { supported: true, check: true, size: 0 },
+  { supported: true, check: true, size: 32, mode: ConnType.TERMINAL },
+  { supported: true, check: true, size: 32, forget: true },
+])('signed trusted-device challenge %j', async ({ supported, check, size, mode, forget }) => {
+  await cryptoReady;
+  const issued = new Uint8Array(size).fill(47);
+  const saved: Uint8Array[] = [];
+  let forgotten = false;
+  mockBrowserGrant.mockResolvedValueOnce({
+    withCredential: async (_, current, send) => { if (current()) send(!forgotten); },
+    save: async (token) => { saved.push(token.slice()); return true; },
+  });
+  const codes: boolean[] = [];
+  const { key } = pair(peerId, 1, (login) => {
+    expect(login.trusted_device_v2_supported).toBe(true);
+    expect(login.hwid).toHaveLength(0);
+  }, false, undefined, undefined, { supported, issued, onCode: (_, trust) => codes.push(trust) });
+  let prompts = 0;
+  let warnings = 0;
+  let controller: BrowserSession;
+  const completed = new Promise<void>((resolve, reject) => {
+    controller = session(key, (name, content) => {
+      if (name === 'msgbox' && content?.type === 'input-2fa') {
+        expect(controller.canTrustBrowser).toBe(supported);
+        expect(controller.canReconnectWithCode).toBe(supported);
+        if (prompts++ === 0) controller.send2FA('000000', true);
+        else {
+          forgotten = forget === true;
+          controller.send2FA('123456', check);
+        }
+      } else if (name === 'msgbox') reject(new Error(String(content?.text)));
+      else if (name === 'toast') warnings++;
+      else if (name === 'peer_info') setImmediate(resolve);
+    }, '', undefined, mode ?? ConnType.DEFAULT_CONN, 'correct', undefined, () => true);
+    controller.start();
+  });
+  try {
+    await completed;
+    expect(codes).toEqual([supported, supported && check && !forget]);
+    const eligible = size === 32 && mode !== ConnType.TERMINAL && !forget;
+    expect(saved).toEqual(supported && check && eligible ? [issued] : []);
+    expect(warnings).toBe(Number(supported && check && !eligible));
+  } finally {
+    controller!.close();
+  }
+});
+
+test('a changed account and a fresh code-only connection do not present a saved credential', async () => {
+  await cryptoReady;
+  const token = new Uint8Array(32).fill(73);
+  let currentAccount = true;
+  const grant: BrowserGrant = {
+    withCredential: async (_, current, send) => { if (current()) send(true, token); },
+    save: jest.fn(),
+  };
+  mockBrowserGrant.mockResolvedValueOnce(grant);
+  const logins: LoginRequest[] = [];
+  const enrollments: boolean[] = [];
+  const { key } = pair(peerId, 1, login => logins.push(login), false, undefined, undefined, {
+    supported: true, issued: token, onCode: (_, trust) => enrollments.push(trust),
+  });
+  let controller: BrowserSession;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      controller = session(key, (name, content) => {
+        if (name === 'msgbox' && content?.type === 'input-2fa') {
+          if (logins.length === 1) {
+            currentAccount = false;
+            expect(controller.canTrustBrowser).toBe(false);
+            controller.reconnectWithCode(controller.verificationPrompt);
+          } else {
+            expect(controller.canTrustBrowser).toBe(false);
+            controller.send2FA('123456', true);
+          }
+        } else if (name === 'msgbox') reject(new Error(String(content?.text)));
+        else if (name === 'peer_info') resolve();
+      }, '', undefined, ConnType.DEFAULT_CONN, 'correct', undefined, () => currentAccount);
+      controller.start();
+    });
+    expect(logins.map(login => login.trusted_device_v2_supported)).toEqual([true, false]);
+    expect(logins[0].session_id).not.toBe(logins[1].session_id);
+    expect(logins[0].trusted_device_v2_token).toEqual(token);
+    expect(logins[1].trusted_device_v2_token).toHaveLength(0);
+    expect(enrollments).toEqual([false]);
+    expect(grant.save).not.toHaveBeenCalled();
+  } finally {
+    controller!.close();
   }
 });
 

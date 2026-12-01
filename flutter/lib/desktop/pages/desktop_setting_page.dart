@@ -639,6 +639,18 @@ class _GeneralState extends State<_General> {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
     final children = <Widget>[
+      if (isWeb)
+        _Button('Forget trusted devices in this browser', () {
+          CommonConfirmDialog(gFFI.dialogManager,
+              translate('Forget all trusted-device credentials in this browser?'), () async {
+            try {
+              await bind.mainSetCommon(key: 'forget-browser-grants', value: '');
+              showToast(translate('Trusted-device credentials forgotten.'));
+            } catch (_) {
+              showToast(translate('Could not forget trusted devices.'));
+            }
+          });
+        }),
       if (!isWeb && !incomingOnly)
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
             kOptionEnableConfirmClosingTabs,

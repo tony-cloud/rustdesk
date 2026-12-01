@@ -14,9 +14,14 @@ import { challengePassword, createSessionKey, passwordHashSize, rendezvousPublic
 import { BrowserPeerControls, isAdministratorTerminal, isApprovalLogin } from './peer_controls';
 import { BrowserSettings, text, webDeviceName } from './settings';
 import { BinarySocket, SocketFailure } from './transport';
+import { browserGrant, type BrowserGrant } from './trusted_devices';
 
 const receiveTimeout = 35_000;
 let nextAttempt = 0;
+
+function newWireSessionId(): bigint {
+  return BigInt(new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)) + 1n;
+}
 
 class PeerClosed extends Error {}
 class AdministratorLoginError extends Error {}
@@ -37,6 +42,7 @@ interface SessionCallbacks {
   inputAllowed: (allowed: boolean) => void;
   displayLayout: (displays: DisplayInfo[], initial?: number) => void;
   addressBookOwner?: () => string;
+  trustedDevice?: { origin: string; owner: string; current: () => boolean };
 }
 
 const permissionNames = new Map([
@@ -71,10 +77,17 @@ export class BrowserSession {
   private peer?: PeerInfo;
   private password?: Uint8Array;
   private preset: string;
-  private readonly wireSessionId = BigInt(new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0)) + 1n;
+  private wireSessionId = newWireSessionId();
+  private codeOnly = false;
   private readonly permissions = new Map<string, boolean>();
   private authenticated = false;
   private administratorSubmitted = false;
+  private grant?: BrowserGrant;
+  private loginRound = 0;
+  private advertisedTrust = false;
+  private awaitingCode = false;
+  private offeredTrust = false;
+  private requestedTrust?: 'sent' | 'unavailable';
   private connected = false;
   private rememberPassword = false;
   private rememberAddressBookPassword = false;
@@ -109,6 +122,11 @@ export class BrowserSession {
   }
   get peerControlAttempt(): string { return this.attempt ? String(this.round) : ''; }
   get platform(): string { return this.peer?.platform ?? ''; }
+  get verificationPrompt(): string { return this.awaitingCode ? `${this.round}/${this.loginRound}` : ''; }
+  get canReconnectWithCode(): boolean { return this.awaitingCode && this.offeredTrust && !this.codeOnly; }
+  get canTrustBrowser(): boolean {
+    return this.awaitingCode && this.offeredTrust && this.callbacks.trustedDevice?.current() === true;
+  }
   get persistentPassword(): boolean { return this.rememberPassword; }
   get sessionId(): string { return this.wireSessionId.toString(); }
   get status(): number { return this.connected ? 1 : 0; }
@@ -151,6 +169,14 @@ export class BrowserSession {
     this.start();
   }
 
+  reconnectWithCode(prompt: string): void {
+    if (!this.canReconnectWithCode || this.verificationPrompt !== prompt) return;
+    this.codeOnly = true;
+    const previous = this.wireSessionId;
+    do { this.wireSessionId = newWireSessionId(); } while (this.wireSessionId === previous);
+    this.reconnect();
+  }
+
   close(): void {
     this.reset();
     this.password?.fill(0);
@@ -170,6 +196,8 @@ export class BrowserSession {
     this.attempt = undefined;
     this.socket = undefined;
     this.challenge = undefined;
+    this.grant = undefined;
+    this.clearVerification();
     this.peer = undefined;
     this.connected = false;
     this.authenticated = false;
@@ -232,6 +260,13 @@ export class BrowserSession {
       throw error;
     }
     relay.setCipher(cipher);
+    const partition = this.callbacks.trustedDevice;
+    if (partition && !this.codeOnly) {
+      const current = () => this.socket === relay && this.attempt === attempt && !attempt.signal.aborted && partition.current();
+      const grant = await browserGrant(partition.origin, address.href, rootKey, peerIdentity.id, peerIdentity.pk,
+        partition.owner, current);
+      if (current()) this.grant = grant;
+    }
 
     while (!attempt.signal.aborted) {
       const bytes = await relay.read(receiveTimeout);
@@ -265,9 +300,42 @@ export class BrowserSession {
     if (this.isAdministratorTerminal) this.administratorSubmitted = true;
   }
 
-  send2FA(code: string): void {
-    if (!this.challenge || this.authenticated || !code.trim()) return;
-    this.send({ $case: 'auth_2fa', value: { code, trust_this_device: false, hwid: new Uint8Array() } }, true);
+  private clearVerification(): void {
+    ++this.loginRound;
+    this.awaitingCode = this.offeredTrust = this.advertisedTrust = false;
+    this.requestedTrust = undefined;
+  }
+
+  private dispatchCredential(password: boolean, useGrant: boolean,
+    send: (supported: boolean, token?: Uint8Array) => void): void {
+    const socket = this.socket;
+    const round = this.loginRound;
+    const active = () => this.socket === socket && this.loginRound === round && !this.authenticated;
+    const current = () => active() && this.callbacks.trustedDevice?.current() === true;
+    if (!useGrant || !this.grant || !current()) {
+      send(false);
+      return;
+    }
+    let dispatched = false;
+    void this.grant.withCredential(password, current, (supported, token) => {
+      if (!active()) return;
+      dispatched = true;
+      send(supported, token);
+    }).then(() => {
+      if (!dispatched && active()) send(false);
+    }).catch(() => {
+      if (active()) socket?.close(new Error('The connection could not send a packet'));
+    });
+  }
+
+  send2FA(code: string, trust = false): void {
+    if (!this.awaitingCode || this.authenticated || !code.trim()) return;
+    const requested = trust && this.offeredTrust;
+    this.awaitingCode = false;
+    this.dispatchCredential(false, requested, (supported) => {
+      if (requested) this.requestedTrust = supported ? 'sent' : 'unavailable';
+      this.send({ $case: 'auth_2fa', value: { code, trust_this_device: requested && supported, hwid: new Uint8Array() } }, true);
+    });
   }
 
   setOption(name: string, value: string): void {
@@ -346,7 +414,11 @@ export class BrowserSession {
         }
         break;
       case 'login_response':
-        this.receiveLoginResponse(command.value);
+        try {
+          this.receiveLoginResponse(command.value);
+        } finally {
+          command.value.trusted_device_v2_token.fill(0);
+        }
         break;
       case 'hardware_kvm_status':
         if (this.authenticated && this.kvm) this.receiveHardwareKvmStatus(command.value);
@@ -395,6 +467,7 @@ export class BrowserSession {
   private receiveChallenge(challenge: Hash): void {
     if (this.authenticated) return;
     if (this.challenge && this.isAdministratorTerminal) return;
+    this.clearVerification();
     this.challenge = challenge;
     const approval = isApprovalLogin(this.request.loginMethod);
     if (!approval && this.preset) {
@@ -449,6 +522,7 @@ export class BrowserSession {
 
   private sendLogin(osUsername = '', osPassword = ''): void {
     if (!this.challenge) return;
+    this.clearVerification();
     const usePassword = !isApprovalLogin(this.request.loginMethod) && this.password;
     const password = usePassword ? challengePassword(usePassword, this.challenge.challenge) : new Uint8Array();
     const login = LoginRequest.fromPartial({
@@ -482,11 +556,15 @@ export class BrowserSession {
           : { username: '', password: '' };
         break;
     }
-    try {
-      this.send({ $case: 'login_request', value: login }, true);
-    } finally {
-      password.fill(0);
-    }
+    this.dispatchCredential(password.length > 0, true, (supported, token) => {
+      this.advertisedTrust = login.trusted_device_v2_supported = supported;
+      if (token) login.trusted_device_v2_token = token;
+      try {
+        this.send({ $case: 'login_request', value: login }, true);
+      } finally {
+        password.fill(0);
+      }
+    });
   }
 
   private promptAdministratorLogin(): void {
@@ -499,6 +577,9 @@ export class BrowserSession {
     if (this.authenticated && (this.kvm || this.peerControls)) return;
     if (this.isAdministratorTerminal && !this.administratorSubmitted) return;
     const result = response.union;
+    const advertised = this.advertisedTrust;
+    const requested = !this.authenticated && this.requestedTrust;
+    if (!this.authenticated) this.clearVerification();
     if (result?.$case === 'error') {
       switch (result.value) {
         case 'Empty Password':
@@ -515,6 +596,9 @@ export class BrowserSession {
           return;
         case '2FA Required':
         case 'Wrong 2FA Code':
+          this.awaitingCode = true;
+          this.advertisedTrust = advertised;
+          this.offeredTrust = advertised && response.trusted_device_v2_supported;
           this.msgbox('input-2fa', result.value);
           return;
         case 'No Password Access':
@@ -542,6 +626,7 @@ export class BrowserSession {
     this.authenticated = true;
     if (this.kvm && info.hardware_kvm) {
       this.receiveHardwareKvmStatus(info.hardware_kvm, true);
+      if (requested) this.rememberBrowser(response, requested === 'sent');
       return;
     }
     this.peerControls?.initialize(info);
@@ -571,6 +656,22 @@ export class BrowserSession {
     });
     this.callbacks.inputAllowed(this.hasPermission('keyboard'));
     this.peerControls?.offerWindowsSessions();
+    if (requested) this.rememberBrowser(response, requested === 'sent');
+  }
+
+  private rememberBrowser(response: LoginResponse, sentConsent: boolean): void {
+    const socket = this.socket;
+    const grant = this.grant;
+    const round = this.loginRound;
+    const active = () => this.socket === socket && this.authenticated && this.grant === grant && this.loginRound === round;
+    const current = () => active() && this.callbacks.trustedDevice?.current() === true;
+    const token = response.trusted_device_v2_token;
+    const terminalSupported = this.request.mode !== ConnType.TERMINAL || this.peer?.features?.terminal;
+    const saved = sentConsent && response.trusted_device_v2_supported && terminalSupported && token.length === 32 && grant && current()
+      ? grant.save(token, current) : Promise.resolve(false);
+    void saved.then((ok) => {
+      if (!ok && active()) this.callbacks.event('toast', { type: 'error', text: 'Connected, but this browser could not be remembered.' });
+    });
   }
 
   private receiveMisc(misc: Misc): void {

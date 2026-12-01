@@ -21,6 +21,7 @@ import { ShortcutMatcher } from './shortcut_matcher';
 import { type SoftwareVideoCodec, probeSoftwareDecoders } from './software_decode';
 import { BrowserTerminal } from './terminal';
 import { BinarySocket } from './transport';
+import { forgetBrowserGrants } from './trusted_devices';
 import { BrowserVideo, maxDisplayDecoders, probeDecoders, sessionDecoding } from './video';
 
 type CursorCallback = (hotx: number, hoty: number, width: number, height: number, pixels: Uint8Array | null) => void;
@@ -257,6 +258,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
       addressBookOwner: () => accountScope.revision === auditRevision ? addressBookOwner : '',
+      trustedDevice: {
+        origin: browser.location.origin, owner: addressBookOwner,
+        current: () => active?.session === session && accountScope.revision === auditRevision,
+      },
       inputAllowed: (allowed) => {
         input.allow(allowed && mode === ConnType.DEFAULT_CONN && session.getOption('view-only') !== 'Y');
         warnLegacyInputSource(input);
@@ -390,7 +395,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
       case 'fullscreen': return browser.document.fullscreenElement ? 'Y' : 'N';
       case 'main_display': return { w: browser.screen.availWidth, h: browser.screen.availHeight, scaleFactor: browser.devicePixelRatio };
-      case 'enable_trusted_devices': return 'N';
+      case 'enable_trusted_devices': return active?.session.canTrustBrowser ? 'Y' : 'N';
+      case 'verification_prompt': return active?.session.verificationPrompt ?? '';
+      case 'can_reconnect_with_code': return active?.session.canReconnectWithCode ?? false;
       case 'alternative_codecs': return Object.fromEntries((['vp8s', 'vp9s', 'av1s', 'h264s', 'h265s'] as const).map((codec) => [codec.slice(0, -1), availableDecoders.has(codec)]));
       case 'account_auth_result': return accountAuth.result() ?? '';
       case 'account_scope_revision': return accountScope.revision;
@@ -430,6 +437,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     }
     const value = text(raw);
     switch (name) {
+      case 'forget_browser_grants':
+        if (typeof extra === 'function') void forgetBrowserGrants().then(() => extra(true), () => extra(false));
+        return;
       case 'option':
       case 'option:local':
       case 'option:flutter:local':
@@ -607,6 +617,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         return;
       }
       case 'reconnect': active?.session.reconnect(); return;
+      case 'reconnect_with_code': active?.session.reconnectWithCode(value); return;
       case 'refresh':
         if (Number.isInteger(raw)) sendMisc({ $case: 'refresh_video_display', value: raw as number });
         else sendMisc({ $case: 'refresh_video', value: true });
@@ -621,7 +632,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
       case 'send_2fa': {
         const payload = parseObject(value);
-        active?.session.send2FA(text(payload.code));
+        active?.session.send2FA(text(payload.code), payload.trust_this_device === true);
         return;
       }
       case 'option:session': {

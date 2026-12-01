@@ -23,7 +23,7 @@ The December 2024 Web V2 release and the upstream Web toolbar establish the refe
 | View Mode clipboard | Disable incoming clipboard writes and outgoing clipboard data at login and on entering View Mode, including conversion already in progress. On exit, restore the saved clipboard preference and continue honoring peer clipboard permission. |
 | AV1, H.264 and HEVC software decoding | Extend the source-built decoder beyond VP8 and VP9. Verify capability negotiation and changing frames with WebCodecs disabled or the negotiated profile rejected. |
 | Single-file download streaming | Stream a single download beyond the current 128 MiB aggregate limit on a supported browser. Verify bounded buffering, an identical checksum, and clean cancellation and disconnect. |
-| Trusted-device V2 | Offer Remember this browser when the peer permits it. Use the current token protocol with a browser credential protection design agreed with the maintainer. Verify explicit consent, same-peer recognition, authority and browser isolation, revocation, and ordinary 2FA fallback. |
+| Trusted-device V2 | Offer Remember this browser when the peer permits it. Use the current token protocol and [browser credential protection design](design-web-trusted-devices.md). Verify explicit consent, same-peer recognition, authority and browser isolation, revocation, and ordinary 2FA fallback. |
 
 ### Implemented tools awaiting live validation
 
@@ -78,7 +78,7 @@ Automatic sync only exports recent sessions that authenticated under the current
 ## Browser limits
 
 - A browser picker that returns files only cannot discover empty local directories. Downloads have a 128 MiB aggregate cap across active jobs and cannot resume. Browser guards keep native filesystem stubs unreachable.
-- Voice calls, session recording, screenshots, switching sides, local SOCKS, and trusted-device enrollment stay gated in the browser.
+- Voice calls, session recording, screenshots, switching sides and local SOCKS stay gated in the browser.
 - Control Actions includes **Hide Toolbar**. The visible **Show Toolbar** button restores it, and the browser remembers the setting per peer. Source and bridge checks passed. The live mouse flow is pending. [Toolbar build and check results](implementation-status.md#web-settings-recent-peer-export-and-clipboard)
 - Source-built software video decoding supports VP8 and VP9. AV1, H.264, and HEVC require a supported WebCodecs profile and can be unavailable in some engines. Record the actual engine and profile when reporting codec coverage.
 

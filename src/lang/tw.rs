@@ -878,5 +878,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Next app start", ""),
         ("Sign in before connecting to add session notes", ""),
         ("Keep the main window on top", ""),
+        ("Remember this browser", "記住此瀏覽器"),
+        ("Use a verification code for this connection", "本次連線使用驗證碼"),
+        ("Forget trusted devices in this browser", "清除此瀏覽器中的受信任裝置憑證"),
+        ("Forget all trusted-device credentials in this browser?", "要清除此瀏覽器中的所有受信任裝置憑證嗎？"),
+        ("Trusted-device credentials forgotten.", "已清除受信任裝置憑證。"),
+        ("Could not forget trusted devices.", "無法清除受信任裝置憑證。"),
+        ("Connected, but this browser could not be remembered.", "已連線，但未能記住此瀏覽器。"),
     ].iter().cloned().collect();
 }
