@@ -748,9 +748,9 @@ class InputModel {
   }
 
   KeyEventResult handleRawKeyEvent(RawKeyEvent e) {
+    if (isWeb) return KeyEventResult.ignored;
     if (_localFlutterShortcuts.tryDispatchRaw(e)) return KeyEventResult.handled;
     if (isViewOnly) {
-      if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
       _tryDispatchRawFlutterShortcut(e, releaseModifiers: false);
       return KeyEventResult.handled;
     }
@@ -758,8 +758,6 @@ class InputModel {
     if (!isInputSourceFlutter) {
       if (isDesktop) {
         return KeyEventResult.handled;
-      } else if (isWeb) {
-        return KeyEventResult.ignored;
       }
     }
     _syncFlutterShortcutModifiersAfterViewOnly(e.physicalKey, raw: true);
@@ -893,6 +891,35 @@ class InputModel {
       handleKeyDownEventModifiers(e);
     }
 
+    if (isWeb) {
+      final keyboard = HardwareKeyboard.instance;
+      if ((e is KeyDownEvent || e is KeyRepeatEvent) &&
+          e.physicalKey == PhysicalKeyboardKey.keyV &&
+          keyboard.isControlPressed != keyboard.isMetaPressed &&
+          !keyboard.isAltPressed &&
+          !keyboard.isShiftPressed &&
+          ffiGetByName(
+                  'keyboard_local_paste',
+                  json.encode({
+                    'sessionId': sessionId.toString(),
+                    'meta': keyboard.isMetaPressed,
+                  })) ==
+              'true') {
+        return KeyEventResult.ignored;
+      }
+      _restoreFlutterShortcutModifiers(e);
+      _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
+          down: e is KeyDownEvent || e is KeyRepeatEvent,
+          up: e is KeyUpEvent,
+          mapMode: true);
+      newKeyboardMode(
+          e.character ?? e.logicalKey.keyLabel,
+          e.physicalKey.usbHidUsage,
+          e is KeyDownEvent || e is KeyRepeatEvent,
+          false);
+      return KeyEventResult.handled;
+    }
+
     bool isMobileAndMapMode = false;
     if (isMobile) {
       // Do not use map mode if mobile -> Android. Android does not support map mode for now.
@@ -939,17 +966,8 @@ class InputModel {
       _releaseTrackedShiftKeyEventIfNeeded();
     }
 
-    final isDesktopAndMapMode =
-        isDesktop || (isWebDesktop && keyboardMode == kKeyMapMode);
-    if (isMobileAndMapMode || isDesktopAndMapMode) {
+    if (isMobileAndMapMode || isDesktop) {
       _restoreFlutterShortcutModifiers(e);
-      // Native map input is matched and tracked by Rust before forwarding.
-      if (isWeb) {
-        _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
-            down: e is KeyDownEvent || e is KeyRepeatEvent,
-            up: e is KeyUpEvent,
-            mapMode: true);
-      }
       // FIXME: e.character is wrong for dead keys, eg: ^ in de
       newKeyboardMode(
           e.character ?? '',
@@ -958,7 +976,7 @@ class InputModel {
           e is KeyDownEvent || e is KeyRepeatEvent,
           iosCapsLock);
     } else {
-      if (!isWeb && _tryDispatchFlutterShortcut(e)) return KeyEventResult.handled;
+      if (_tryDispatchFlutterShortcut(e)) return KeyEventResult.handled;
       _restoreFlutterShortcutModifiers(e, mapMode: false);
       _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
           down: e is KeyDownEvent, up: e is KeyUpEvent);
@@ -1067,11 +1085,11 @@ class InputModel {
       LogicalKeyboardKey.metaRight: PhysicalKeyboardKey.metaRight,
     }.entries) {
       if (!pressed.contains(entry.key)) continue;
-      if (isWebDesktop) {
+      if (isWeb) {
         // The action can switch from Legacy to Map while modifiers stay held.
         _localFlutterShortcuts.recordReleasedModifiers([entry.value]);
       }
-      if (isWebDesktop && keyboardMode == kKeyMapMode) {
+      if (isWeb) {
         releases.add(bind.sessionHandleFlutterKeyEvent(
           sessionId: sessionId,
           character: '',
@@ -1473,7 +1491,7 @@ class InputModel {
     }
     _relativeMouse.onEnterOrLeaveImage(enter);
     _flingTimer?.cancel();
-    if (!isInputSourceFlutter) {
+    if (isWeb || !isInputSourceFlutter) {
       bind.sessionEnterOrLeave(sessionId: sessionId, enter: enter);
     }
     if (!isWeb && enter) {
@@ -1975,6 +1993,23 @@ class InputModel {
   void onPointerSignalImage(PointerSignalEvent e) {
     if (isViewOnly) return;
     if (isViewCamera) return;
+    if (isWeb &&
+        e is PointerScaleEvent &&
+        peerPlatform == kPeerPlatformWindows) {
+      if (!keyboardPerm || !e.scale.isFinite) return;
+      final scale =
+          ((e.scale - 1) * 1000).clamp(-0x80000000, 0x7fffffff).toInt();
+      if (scale == 0) return;
+      // The browser reports wheel pinch deltas without a gesture end.
+      for (final delta in [scale, 0]) {
+        bind.sessionSendPointer(
+            sessionId: sessionId,
+            msg: json.encode(
+                PointerEventToRust(kPointerEventKindTouch, 'scale', delta)
+                    .toJson()));
+      }
+      return;
+    }
     if (e is PointerScrollEvent) {
       final rawDx = e.scrollDelta.dx;
       final rawDy = e.scrollDelta.dy;

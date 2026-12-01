@@ -13,7 +13,7 @@ import { appName, buildDate, version } from './generated/metadata';
 import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, SwitchDisplay } from './generated/message';
 import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvous';
 import { languages } from './generated/translations';
-import { BrowserInput } from './input';
+import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
 import { hardwareKvmRequest } from './kvm';
 import { browserPlatform, BrowserSettings, parseObject, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
@@ -70,7 +70,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const accountAuth = new AccountAuth(browser, settings, accountScope);
   const accountHttp = new AccountHttp(browser, accountScope);
   const localPlatform = browserPlatform(browser.navigator.userAgent);
-  const shortcuts = new ShortcutMatcher(['Mac OS', 'iOS'].includes(localPlatform), (action) => browser.onShortcutTriggered?.(action));
+  const applePrimaryKey = ['Mac OS', 'iOS'].includes(localPlatform);
+  const shortcuts = new ShortcutMatcher(applePrimaryKey, (action) => browser.onShortcutTriggered?.(action));
   const terminalClipboard = new TerminalClipboard(browser);
   let nativeDecoders: Awaited<ReturnType<typeof probeDecoders>> = new Set();
   let softwareDecoders = new Set<SoftwareVideoCodec>();
@@ -144,6 +145,16 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     browser.onGlobalEvent?.(JSON.stringify({ ...fields, name }));
   }
 
+  function warnLegacyInputSource(input: BrowserInput): void {
+    if (input.needsLegacyInputSource()) {
+      event('toast', { text: 'Switch to Input source 2 to use the keyboard with this remote version.' });
+    }
+  }
+
+  function ownsLocalPaste(clipboard: BrowserClipboard | undefined, metaPressed: unknown): boolean {
+    return metaPressed === applePrimaryKey && clipboard?.allowsLocalPaste() === true;
+  }
+
   function rawEvent(name: string, content: Record<string, unknown>) {
     browser.onGlobalEvent?.(JSON.stringify({ ...content, name }, stringifyBigInt));
   }
@@ -180,7 +191,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       } : undefined,
     );
     const input: BrowserInput = new BrowserInput(browser, (message) => session.send(message),
-      (key) => shortcuts.consume(key), () => clipboard?.allowsLocalPaste() === true);
+      (key) => shortcuts.consume(key), (meta) => ownsLocalPaste(clipboard, meta));
+    input.setKeyboardSource(settings.get('option:local:input-source'));
     const cursors = new CursorShapes(browser, (id) => session.send({
       $case: 'misc', value: { union: { $case: 'request_cursor_data', value: id } },
     }));
@@ -192,6 +204,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       () => session.hasPermission('clipboard') && session.getOption('disable-clipboard') !== 'Y',
       () => input.hasFocus(), () => input.pasteClipboard(session.platform === 'Mac OS'), () => session.bufferedAmount,
       (packet) => session.send(packet), (message) => event('toast', { text: message }),
+      (target) => input.ownsTextInput(target),
     ) : undefined;
     const files = mode === ConnType.FILE_TRANSFER ? new BrowserFiles(browser,
       (packet) => session.send(packet), () => session.bufferedAmount, event,
@@ -205,7 +218,20 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
       sharedPassword: payload.is_shared_password === true, loginMethod,
     }, networkOptions(), settings, {
-      event,
+      event: (name, content = {}) => {
+        if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN && active?.session === session) {
+          let additions: unknown;
+          const rawAdditions = text(content.platform_additions);
+          try {
+            if (rawAdditions) additions = JSON.parse(rawAdditions);
+          } catch {
+            console.debug('Could not read the remote platform additions');
+          }
+          input.setPeer(text(content.platform), text(content.version), additions, session.getOption('keyboard_mode'));
+          input.allow(session.hasPermission('keyboard') && session.getOption('view-only') !== 'Y');
+        }
+        event(name, content);
+      },
       clear: () => {
         if (kvm && active?.session === session) browser.onVideoFramesRetired?.();
         input.allow(false);
@@ -218,7 +244,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         terminalClipboard.cancel();
       },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
-      inputAllowed: (allowed) => input.allow(allowed && mode === ConnType.DEFAULT_CONN && session.getOption('view-only') !== 'Y'),
+      inputAllowed: (allowed) => {
+        input.allow(allowed && mode === ConnType.DEFAULT_CONN && session.getOption('view-only') !== 'Y');
+        warnLegacyInputSource(input);
+      },
       media: (message) => {
         const packet = message.union;
         switch (packet?.$case) {
@@ -286,6 +315,12 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       case 'envvar': return settings.get(`${name}:${arg}`);
       case 'option:user:default': return settings.userDefault(arg);
       case 'option:session': return active?.session.getOption(arg) ?? settings.userDefault(arg);
+      case 'keyboard_mode': return active?.input.keyboardMode() ?? '';
+      case 'keyboard_mode_supported': return active?.input.supportsKeyboardMode(arg) ?? false;
+      case 'keyboard_local_paste': {
+        const { sessionId, meta } = parseObject(arg);
+        return !!active && sessionId === active.session.request.sessionId && ownsLocalPaste(active.clipboard, meta);
+      }
       case 'image_quality': return active?.session.getOption('image_quality') ?? settings.userDefault('image_quality');
       case 'option:peer': {
         const payload = parseObject(arg);
@@ -372,6 +407,16 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const key = text(payload.name);
         if (!key) throw new Error('Missing option name');
         if (name === 'option:local') {
+          if (key === 'input-source') {
+            const source = text(payload.value);
+            if (source !== defaultKeyboardSource && source !== flutterKeyboardSource) return;
+            settings.set('option:local:input-source', source);
+            if (active) {
+              active.input.setKeyboardSource(source);
+              warnLegacyInputSource(active.input);
+            }
+            return;
+          }
           if (key === 'access_token') {
             const token = text(payload.value);
             if (!token && text(payload.revision) !== String(accountScope.revision)) return;
@@ -539,7 +584,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
       case 'option:session': {
         const payload = extra != null ? { name: value, value: extra } : parseObject(value);
-        active?.session.setOption(text(payload.name), text(payload.value));
+        const key = text(payload.name);
+        const valueToSave = text(payload.value);
+        if (key === 'keyboard_mode' && !active?.input.setKeyboardMode(valueToSave)) return;
+        active?.session.setOption(key, valueToSave);
         return;
       }
       case 'option:toggle': {
@@ -549,7 +597,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const option = enabled ? OptionMessage_BoolOption.Yes : OptionMessage_BoolOption.No;
         switch (value) {
           case 'view-only':
-            active?.input.allow(!enabled && session.hasPermission('keyboard') && session.request.mode === ConnType.DEFAULT_CONN);
+            if (active) {
+              active.input.allow(!enabled && session.hasPermission('keyboard') && session.request.mode === ConnType.DEFAULT_CONN);
+              warnLegacyInputSource(active.input);
+            }
             sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ disable_keyboard: option }) });
             break;
           case 'show-remote-cursor': sendMisc({ $case: 'option', value: OptionMessage.fromPartial({ show_remote_cursor: option }) }); break;
@@ -606,6 +657,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         else if (!payload.hardware_kvm) active?.input.mouse(payload);
         return;
       }
+      case 'send_pointer':
+        if (active) active.input.pointer(parseObject(value), active.session.getOption('reverse_mouse_wheel') === 'Y');
+        return;
       case 'input_key': active?.input.inputKey(parseObject(value)); return;
       case 'flutter_key_event': active?.input.flutterKey(parseObject(value)); return;
       case 'input_string': active?.input.inputText(value); return;

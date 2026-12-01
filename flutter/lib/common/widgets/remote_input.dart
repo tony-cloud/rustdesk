@@ -62,6 +62,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
   final bool isCamera;
+  final bool remoteViewport;
   late final InputModel inputModel = ffi.inputModel;
   late final FfiModel ffiModel = ffi.ffiModel;
 
@@ -69,6 +70,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
     required this.child,
     required this.ffi,
     this.isCamera = false,
+    this.remoteViewport = false,
   });
 
   @override
@@ -92,6 +94,7 @@ class _RawTouchGestureDetectorRegionState
   int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
   double _scale = 1;
+  Offset? _webAndroidPanFocalPoint;
 
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
@@ -116,12 +119,23 @@ class _RawTouchGestureDetectorRegionState
   bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
+  bool get _webViewport => isWeb && widget.remoteViewport;
+  bool get _webWindowsScale =>
+      _webViewport &&
+      ffiModel.pi.platform == kPeerPlatformWindows &&
+      inputModel.keyboardPerm &&
+      !inputModel.isViewOnly;
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
+    final detector = RawGestureDetector(
       child: widget.child,
       gestures: makeGestures(context),
+    );
+    if (!_webViewport) return detector;
+    return Listener(
+      onPointerDown: (event) => lastDeviceKind = event.kind,
+      child: detector,
     );
   }
 
@@ -455,7 +469,9 @@ class _RawTouchGestureDetectorRegionState
     if (isSpecialHoldDragActive) {
       // Initialize the last focal point to calculate deltas manually.
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
+      return;
     }
+    if (_webWindowsScale) _scale = 1;
   }
 
   onTwoFingerScaleUpdate(ScaleUpdateDetails d) async {
@@ -474,7 +490,19 @@ class _RawTouchGestureDetectorRegionState
 
     if (canvasLocked) return;
 
-    if ((isDesktop || isWebDesktop)) {
+    if (_webViewport &&
+        ffiModel.isPeerAndroid &&
+        inputModel.keyboardPerm &&
+        !inputModel.isViewOnly) {
+      if (d.pointerCount == 2) {
+        _updateWebAndroidPan(d.focalPoint);
+      } else {
+        _endWebAndroidPan();
+      }
+      return;
+    }
+
+    if (isDesktop || isWebDesktop || _webWindowsScale) {
       final scale = ((d.scale - _scale) * 1000).toInt();
       _scale = d.scale;
 
@@ -496,10 +524,17 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    if (_webWindowsScale) _scale = 1;
     if (isNotTouchBasedDevice()) {
       return;
     }
-    if ((isDesktop || isWebDesktop)) {
+    if (_endWebAndroidPan()) {
+      if (!isSpecialHoldDragActive) {
+        await inputModel.sendMouse('up', MouseButtons.left);
+      }
+      return;
+    }
+    if (isDesktop || isWebDesktop || _webWindowsScale) {
       if (widget.isCamera) return;
       await bind.sessionSendPointer(
           sessionId: sessionId,
@@ -514,6 +549,43 @@ class _RawTouchGestureDetectorRegionState
     if (!isSpecialHoldDragActive) {
       await inputModel.sendMouse('up', MouseButtons.left);
     }
+  }
+
+  void _updateWebAndroidPan(Offset focalPoint) {
+    final previous = _webAndroidPanFocalPoint;
+    _webAndroidPanFocalPoint = focalPoint;
+    // The recognizer can reuse its two-finger state on a quick second swipe.
+    if (previous == null) {
+      inputModel.handlePointerEvent(
+          kPointerEventKindTouch, kMouseEventTypePanStart, focalPoint);
+      return;
+    }
+    Point? remotePosition(Offset point) => inputModel.handlePointerDevicePos(
+        kPointerEventKindTouch,
+        point.dx,
+        point.dy,
+        false,
+        kMouseEventTypePanUpdate);
+    final from = remotePosition(previous);
+    final to = remotePosition(focalPoint);
+    if (from == null || to == null) return;
+    // Android subtracts the scroll delta from the current touch position.
+    final delta = Offset(
+        (from.x.toInt() - to.x.toInt()).toDouble(),
+        (from.y.toInt() - to.y.toInt()).toDouble());
+    if (delta != Offset.zero) {
+      inputModel.handlePointerEvent(
+          kPointerEventKindTouch, kMouseEventTypePanUpdate, delta);
+    }
+  }
+
+  bool _endWebAndroidPan() {
+    final focalPoint = _webAndroidPanFocalPoint;
+    if (focalPoint == null) return false;
+    _webAndroidPanFocalPoint = null;
+    inputModel.handlePointerEvent(
+        kPointerEventKindTouch, kMouseEventTypePanEnd, focalPoint);
+    return true;
   }
 
   get onHoldDragCancel => null;
@@ -585,6 +657,11 @@ class _RawTouchGestureDetectorRegionState
           ..onTwoFingerScaleStart = onTwoFingerScaleStart
           ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
           ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
+          ..onThreeFingerVerticalDragStart = _webViewport
+              ? (_) {
+                  _endWebAndroidPan();
+                }
+              : null
           ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate;
       }),
     };

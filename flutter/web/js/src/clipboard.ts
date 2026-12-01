@@ -21,6 +21,7 @@ export class BrowserClipboard {
     private queuedBytes: () => number,
     private send: SendPacket,
     private notify: (message: string) => void,
+    private ownsTextInput: (target: EventTarget | null) => boolean = () => false,
   ) {
     browser.addEventListener('paste', this.paste, { capture: true, signal: this.events.signal });
   }
@@ -74,7 +75,8 @@ export class BrowserClipboard {
   private paste = (event: ClipboardEvent): void => {
     if (!this.allowsLocalPaste() || !event.clipboardData) return;
     const target = event.target;
-    if (target instanceof HTMLElement && (target.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+    if (!this.ownsTextInput(target) && target instanceof HTMLElement &&
+      (target.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
     const plain = event.clipboardData.getData('text/plain');
     const image = [...event.clipboardData.files].find((file) => file.type === 'image/png');
     if (!plain && !image) return;

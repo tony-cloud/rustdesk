@@ -415,9 +415,9 @@ class RustdeskImpl {
 
   Future<String?> sessionGetKeyboardMode(
       {required UuidValue sessionId, dynamic hint}) {
-    final mode =
-        js.context.callMethod('getByName', ['option:session', 'keyboard_mode']);
-    return Future(() => mode == '' ? null : mode);
+    final mode = js.context
+        .callMethod('getByName', ['keyboard_mode', '', sessionId.toString()]);
+    return Future.value(mode == '' ? null : mode as String);
   }
 
   Future<void> sessionSetKeyboardMode(
@@ -477,11 +477,9 @@ class RustdeskImpl {
 
   bool sessionIsKeyboardModeSupported(
       {required UuidValue sessionId, required String mode, dynamic hint}) {
-    if (mainGetInputSource(hint: hint) == 'Input source 1') {
-      return [kKeyMapMode, kKeyTranslateMode].contains(mode);
-    } else {
-      return [kKeyLegacyMode, kKeyMapMode].contains(mode);
-    }
+    return js.context.callMethod(
+            'getByName', ['keyboard_mode_supported', mode, sessionId.toString()]) ==
+        'true';
   }
 
   bool sessionIsMultiUiSession({required UuidValue sessionId, dynamic hint}) {
@@ -532,15 +530,17 @@ class RustdeskImpl {
       required int lockModes,
       required bool downOrUp,
       dynamic hint}) {
-    return Future(() => _setSession(sessionId, [
-          'flutter_key_event',
-          jsonEncode({
-            'name': character,
-            'usb_hid': usbHid,
-            'lock_modes': lockModes,
-            if (downOrUp) 'down': 'true',
-          })
-        ]));
+    return Future<void>.sync(() {
+      _setSession(sessionId, [
+        'flutter_key_event',
+        jsonEncode({
+          'name': character,
+          'usb_hid': usbHid,
+          'lock_modes': lockModes,
+          if (downOrUp) 'down': 'true',
+        })
+      ]);
+    });
   }
 
   Future<void> sessionHandleFlutterRawKeyEvent(
@@ -1443,7 +1443,9 @@ class RustdeskImpl {
 
   Future<void> sessionSendPointer(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
-    throw UnimplementedError("sessionSendPointer");
+    return Future<void>.sync(() {
+      _setSession(sessionId, ['send_pointer', msg]);
+    });
   }
 
   Future<void> sessionSendMouse(

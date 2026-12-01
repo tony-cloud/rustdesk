@@ -742,7 +742,10 @@ class _RemotePageState extends State<RemotePage>
                     debugPrint(
                         "onFocusChange(window active:${!_isWindowBlur}) $imageFocused");
                     // See [onWindowBlur].
-                    if (isWindows) {
+                    if (isWeb) {
+                      _ffi.inputModel.enterOrLeave(
+                          imageFocused && _cursorOverImage.value);
+                    } else if (isWindows) {
                       if (_isWindowBlur) {
                         imageFocused = false;
                         Future.delayed(Duration.zero, () {
@@ -915,6 +918,7 @@ class _RemotePageState extends State<RemotePage>
     return RawTouchGestureDetectorRegion(
       child: _buildRawPointerMouseRegion(child, onEnter, onExit),
       ffi: _ffi,
+      remoteViewport: onEnter != null && onExit != null,
     );
   }
 
@@ -927,6 +931,12 @@ class _RemotePageState extends State<RemotePage>
       onEnter: onEnter,
       onExit: onExit,
       onPointerDown: (event) {
+        if (isWeb && onEnter != null && onExit != null) {
+          _cursorOverImage.value = true;
+          _rawKeyFocusNode.requestFocus();
+          _ffi.inputModel.enterOrLeave(true);
+          return;
+        }
         // A double check for blur status on Windows and macOS.
         // Note: If there's an `onPointerDown` event is triggered, `_isWindowBlur` is expected being false.
         // Sometimes the system does not send the necessary focus event to flutter. We should manually
