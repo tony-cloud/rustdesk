@@ -33,10 +33,17 @@ jobs:
         with:
           channel: stable
           flutter-version: '3.44.9'
-      - name: Install protoc
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/tcdesk-web-codecs
+          key: tcdesk-web-codecs-${{ hashFiles('flutter/web/js/codecs/build.py', 'flutter/web/js/codecs/inputs.lock.json', 'flutter/web/js/codecs/libav-on-worker.patch') }}
+      - name: Install protoc and ARM64 emulation
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler qemu-user-static
+          sudo systemctl restart systemd-binfmt
+      - name: Prepare video decoder assets
+        run: python3 flutter/web/js/codecs/build.py prepare
       - name: Check browser runtime and protocol vectors
         working-directory: flutter/web/js
         run: |

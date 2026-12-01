@@ -1,0 +1,953 @@
+{
+  "width": 64,
+  "height": 48,
+  "sampleCoordinates": {
+    "detailEven": [
+      6,
+      8
+    ],
+    "detailOdd": [
+      7,
+      8
+    ],
+    "patch": [
+      48,
+      36
+    ]
+  },
+  "rgbChannelTolerance": 6,
+  "versions": {
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.0.2 Copyright (c) 2007-2026 the FFmpeg developers",
+    "vpx": "1.17.0",
+    "aom": "3.14.1",
+    "x264": "0.165.3222",
+    "x265": "4.3"
+  },
+  "streams": {
+    "vp8": {
+      "codec": "VP8",
+      "profile": "0",
+      "pixelFormat": "yuv420p",
+      "container": "ivf",
+      "containerSha256": "d071eafb05a603c367b4d094363f10cb39f3c5cd201be2039dcfbf741e1d538c",
+      "encode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "sample.yuv",
+        "-an",
+        "-threads",
+        "1",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "smpte170m",
+        "-color_primaries",
+        "smpte170m",
+        "-color_trc",
+        "smpte170m",
+        "-c:v",
+        "libvpx",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "6",
+        "-lag-in-frames",
+        "0",
+        "-b:v",
+        "1M",
+        "-crf",
+        "4",
+        "-f",
+        "ivf",
+        "sample.ivf"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.ivf"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.ivf",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 44,
+          "size": 131,
+          "sha256": "e5286c2c80996eacda247f44d1fd0dc1f193d3788d13b83118b6ec1ab665d005",
+          "data": "cAcAnQEqQAAwAABHCIWFiJmEiAICAvoFC/gP4gaorwH8QP1V4wTwB/gP4A3f/dgP8B7P/T5Kw585QvqqkF1mE56bChQAjR8zqSj+zChCEW9r+yPP//9FLI8IXJtMvMG8E6pHoA+UUwFOHhsmMphmItdtM5mGbi9rb7uiHg3XtKOh7oA=",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 187,
+          "size": 93,
+          "sha256": "9c45ff6df0612243221416b5fac748e0d9412b289112dff872112f74674cf4a9",
+          "data": "sQQAARAQABgEB//wF7f/8BEebZtlAVLm3AD0UCDRz1czHg//aGkAAI0fM6ko/swoQhFva/sjz///LRRXdRYOQj5sl5LURwzYNabNPfVpyhDaFyf/UHuW18MfsMkA",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              255,
+              208,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "vp9": {
+      "codec": "VP9",
+      "profile": "Profile 0",
+      "pixelFormat": "yuv420p",
+      "container": "ivf",
+      "containerSha256": "586a36525faaee58fb98a1f543b501179b21f38649857b3bf59cf3754f3ad28d",
+      "encode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "sample.yuv",
+        "-an",
+        "-threads",
+        "1",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "smpte170m",
+        "-color_primaries",
+        "smpte170m",
+        "-color_trc",
+        "smpte170m",
+        "-c:v",
+        "libvpx-vp9",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "6",
+        "-lag-in-frames",
+        "0",
+        "-b:v",
+        "1M",
+        "-crf",
+        "0",
+        "-profile:v",
+        "0",
+        "-lossless",
+        "1",
+        "-f",
+        "ivf",
+        "sample.ivf"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.ivf"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.ivf",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 44,
+          "size": 90,
+          "sha256": "cf91353b93b03e73c3c0be32bff63b38a89ff05a62185e7ed6436994c9b03e52",
+          "data": "gkmDQmAD8AL2ADgkHBgAAADwf0fRg0D9j9j9jzb9wgAAZGWE0YxDGFAMEAfEqJPfqDN8qj7MHu2/DwXKpPuOkBauCH6VrPx/j7WS3xQH06OXoImRwxqnlxsA",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 146,
+          "size": 48,
+          "sha256": "289f01856854b586996f7ef16c46841417b938a9fdfdc032fbf219418a971b06",
+          "data": "hgBAkpwAQAAAB3qO4pAAAAB6jTE4saJRvoeEsRGgBIhHlcsYlgQiRoo264BKfusA",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              255,
+              208,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "vp9-i444": {
+      "codec": "VP9",
+      "profile": "Profile 1",
+      "pixelFormat": "yuv444p",
+      "container": "ivf",
+      "containerSha256": "f718b1935cfab68a6650a3e986d11fb41515783a47accb0fc9f6e1d9ef5a24cf",
+      "encode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv444p",
+        "-video_size",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "sample.yuv",
+        "-an",
+        "-threads",
+        "1",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "smpte170m",
+        "-color_primaries",
+        "smpte170m",
+        "-color_trc",
+        "smpte170m",
+        "-c:v",
+        "libvpx-vp9",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "6",
+        "-lag-in-frames",
+        "0",
+        "-b:v",
+        "1M",
+        "-crf",
+        "0",
+        "-profile:v",
+        "1",
+        "-lossless",
+        "1",
+        "-f",
+        "ivf",
+        "sample.ivf"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.ivf"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.ivf",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 44,
+          "size": 1058,
+          "sha256": "7d36651a7af6f460838ca86dd71e3faa3258b585375a1bb46720092e1ca2e4ba",
+          "data": "okmDQmAAfgBewAcEg4MAAAAsf0fRgy79H/zn/if4/oMY/fe31fdIAGRFvEMbZqp3v9wqqo1O9/uFVVGp3v9wqqoxtgustH6mgF1lo/U0AustH6mgF1lo89iLL6hyUap1VkOSjVOqshyUap1VkLdz9TQC6y0fqaAXWWj9TQC6y0fqaAT8Q5KNU6qyHJRqnVWQ5KNU6qyHJRqjbBdZaP1NALrLR+poBdZaP1NALrLR57EWX1Dko1TqrIclGqdVZDko1TqrIW7n6mgF1lo/U0AustH6mgF1lo/U0Ay+NGO+vrPbYox319Z7bFGO+vrPbYox319G+oKlscVDbBUtjiobYKlscVDbBUtjV1rkHCuR0oMimpyOlBkU1OR0oMimpisDfN44nyAb5vHE+QDfN44nyAb5vGyMOnDkGRTU5HSgyKanI6UGRTU5HSgbucT5AN83jifIBvm8cT5AN83jifIBUiDIpqcjpQZFNTkdKDIpqcjpQZFNTFYG+bxxPkA3zeOJ8gG+bxxPkA3zeOX5s+aGNs1U73+4VVUZ1VkOSjVOqshyUap1VkOSjVOqshyUap1VkOSjVOqshyUaqnbp2FJfi/bdOwpL8XI6UGRTU5HSgyKanI6UGRTU5HSgyKanI6UGRTU5HSgyKaluQqo1O9/uFVVGp3v9r7SWdVZDko1TqrIclGqdVZDko1TqrIclGqdVZDko1TqrIhjHtP23TsKS/F+26dcg4VyOlBkU1OR0oMimpyOlBkU1OR0oMimpyOlBkU1OR0oPC4SDbLxnJRqnVWQ5FNTkdKDIpqcjpQIe7hFl9Q5KNU6qyHIpqcjpQZFNTkdKBD3cIsvqHJRqnVWQ5FNTkdKDIpqcjpQhY0zfiNAf2vtJZ1KwCaTA6cOQZDQAjpRqnVWQ5KNU6qyHIpqcjpQZFNTkdKBD3cIsvqHJRqnVWQ5FNTkdKDIpqcjpQdqNK8ustHbewAG+bxpT6KRqe53C5232Du208UM//q4A4nyAQlWC6y0fqaAXWWj9TQC6y0fqaAXWWjz2IsvqHJRqnVWQ5KNU6qyHJRqnVWQt3P1NALrLR+poBdZaP1NALrLR+poBPxDko1TqrIclGqdVZDko1TqrIclGqNsDfN44nyAb5vHE+QDfN44nyAb5vGyMOnDkGRTU5HSgyKanI6UGRTU5HSgbucT5AN83jifIBvm8cT5AN83jifIBUiDIpqcjpQZFNTkdKDIpqcjpQZFNThjDu23KU2GjtfaSzp0oMimpyOlBkU1L3ypIa1ENXEGriAbn1Dko1TqrIclGqdOlBkU1OR0oMimp++s9oNb6h8C522gg1hyDvyHTj6ew5KNUbYLrLR57Dpw5A3c4nyAd+iwIGKLxm1HiiTgAJKAM9zuG2XjOSjVG2Bvm8cT5AN83jSg=",
+          "rgba": {
+            "detailEven": [
+              217,
+              108,
+              21,
+              255
+            ],
+            "detailOdd": [
+              44,
+              153,
+              239,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 1114,
+          "size": 105,
+          "sha256": "1e6001296e86ff015edbb2d75d25fa658dc0f752c104365441f83277b7f1a0f8",
+          "data": "pgBAkpwAQAAACnqO4pHQdcwAAAB6jTE4saJRvrmUduMVLVSaKZFxOiTkfWjRLtLcom8CqRMyPCUDg0JpTznOGSt1XAsCESNHECWAEo+aCUg5VJyszWsP9jbnZ0Dm4VWqzouDQmlPOgYA",
+          "rgba": {
+            "detailEven": [
+              217,
+              108,
+              21,
+              255
+            ],
+            "detailOdd": [
+              44,
+              153,
+              239,
+              255
+            ],
+            "patch": [
+              255,
+              209,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "av1": {
+      "codec": "AV1",
+      "profile": "Main",
+      "pixelFormat": "yuv420p",
+      "container": "ivf",
+      "containerSha256": "42808df934822b17c46aaebb918f19045a49c37984f23979524ab2a28f34f500",
+      "encode": [
+        "aomenc",
+        "--i420",
+        "--profile=0",
+        "--ivf",
+        "--width=64",
+        "--height=48",
+        "--fps=30/1",
+        "--passes=1",
+        "--limit=2",
+        "--threads=1",
+        "--cpu-used=8",
+        "--lag-in-frames=0",
+        "--auto-alt-ref=0",
+        "--end-usage=q",
+        "--cq-level=0",
+        "--lossless=1",
+        "--kf-min-dist=30",
+        "--kf-max-dist=30",
+        "--debug",
+        "--color-primaries=bt601",
+        "--transfer-characteristics=bt601",
+        "--matrix-coefficients=bt601",
+        "-o",
+        "sample.ivf",
+        "sample.yuv"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.ivf"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.ivf",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 44,
+          "size": 66,
+          "sha256": "62d3a6038d35920b875fcdf8d8d549404aa90f8ec022528a235da6c264a73694",
+          "data": "EgAKDQAAAAKv95tfMgwMDAgyLxQAIAAAuj+aaRXaZJu17DhWNvNFftpRPXSJsZfWmLAUbpbbH+Po5+Aq6Y4gtm1g",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 122,
+          "size": 35,
+          "sha256": "6c1e22707e0366475d4992973cd041e6e96ecff59de9109421e1d4ac9e458019",
+          "data": "EgAyHzIB4EAAAD0AAgACBz8P6NExijTan8B43AAnK88hMT8=",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              255,
+              208,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "av1-i444": {
+      "codec": "AV1",
+      "profile": "High",
+      "pixelFormat": "yuv444p",
+      "container": "ivf",
+      "containerSha256": "49b1f60fa54d9383dd756236de2ccfa7556166b08e39a99435ba4cf6ec46a961",
+      "encode": [
+        "aomenc",
+        "--i444",
+        "--profile=1",
+        "--ivf",
+        "--width=64",
+        "--height=48",
+        "--fps=30/1",
+        "--passes=1",
+        "--limit=2",
+        "--threads=1",
+        "--cpu-used=8",
+        "--lag-in-frames=0",
+        "--auto-alt-ref=0",
+        "--end-usage=q",
+        "--cq-level=0",
+        "--lossless=1",
+        "--kf-min-dist=30",
+        "--kf-max-dist=30",
+        "--debug",
+        "--color-primaries=bt601",
+        "--transfer-characteristics=bt601",
+        "--matrix-coefficients=bt601",
+        "-o",
+        "sample.ivf",
+        "sample.yuv"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.ivf"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.ivf",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 44,
+          "size": 122,
+          "sha256": "71ffc4f4393701ae1c637cb04683177e39b24059e7df49e40a5fc720276ead67",
+          "data": "EgAKDSAAAAKv95tfNBgYGEAyZxQAIAAA26DIlrY1dYooNP/z/hG2afusT4Wk2j4flNxbUOjiWgU/8cXObrW1sbKvssryzbFgHPbxZ+7t6t7axqQ/OlMifDwY6wDU3wsmPXc5Dd0MYS8m4jTApx/TnP4ZxfRsLHA1BDw=",
+          "rgba": {
+            "detailEven": [
+              217,
+              108,
+              21,
+              255
+            ],
+            "detailOdd": [
+              44,
+              153,
+              239,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 178,
+          "size": 160,
+          "sha256": "be439f4ff3bce111749bfd2ad65a26764fdeab05293f0d77ae1b29b65972d66b",
+          "data": "EgAymwEyAeBAAAAjQACAACU27RswwyWDhIBMPBCQnNiTqU43PUBLb0YaVNxzJStlPahPX5XCD3F5hkDvkY3S4Rpk1aPcn53FdpL98pKWEvAHCKxm1hybg7psleEpYColHxBysL8TFKXL5uCDQGK0IvLEhTQ1ES2VDz0Mi/ufv1nJ8MWaIriaQCnEs/gR81Vt0zJRLS5fX9RR8ik3WRYT8A==",
+          "rgba": {
+            "detailEven": [
+              217,
+              108,
+              21,
+              255
+            ],
+            "detailOdd": [
+              44,
+              153,
+              239,
+              255
+            ],
+            "patch": [
+              255,
+              209,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "h264": {
+      "codec": "H264",
+      "profile": "Constrained Baseline",
+      "pixelFormat": "yuv420p",
+      "container": "h264",
+      "containerSha256": "9afcd9e44a4672f725fc924cf44aed3a400315bd09a00695d34b33ba1b49a491",
+      "encode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "sample.yuv",
+        "-an",
+        "-threads",
+        "1",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "smpte170m",
+        "-color_primaries",
+        "smpte170m",
+        "-color_trc",
+        "smpte170m",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-crf",
+        "12",
+        "-x264-params",
+        "aud=1:repeat-headers=1:scenecut=0",
+        "-f",
+        "h264",
+        "sample.h264"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.h264"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.h264",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 0,
+          "size": 885,
+          "sha256": "5accd31b1c61ec3252b99f0ffb3f6b9d6be23437ec9d0923b0d73ff6565a67a6",
+          "data": "AAAAAQkQAAAAAWdCwAraEemoEBAyAAADAAIAAAMAeR4kTUAAAAABaM4DvIAAAAEGBf//TtxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgcjMyMjIgYjM1NjA1YSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0xIGRlYmxvY2s9MDowOjAgYW5hbHlzZT0wOjAgbWU9ZGlhIHN1Ym1lPTAgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MCBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTAgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9MCB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0wIHdlaWdodHA9MCBrZXlpbnQ9MzAga2V5aW50X21pbj0zIHNjZW5lY3V0PTAgaW50cmFfcmVmcmVzaD0wIHJjPWNyZiBtYnRyZWU9MCBjcmY9MTIuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0wAIAAAAFliIQ6EccAARyY4AAjkScnJ11xWAIAAEJ0AAQgAABBEAB0Hp8Ph9fgQAAgOAACACA0cCAAEB0AAQAAGDvBwABAEAAEDUzwcAAQBQABA0MinAEAACE4AAIQAAAgigA4D0+H0+vwIAAQHQABABAYOBAACA4AAIAADR3BwABAEAAEDUzwcAAQBQABA0M11xWAIAAEJwAAQgQABBFABwHh9Pp8fi8HAAEAUAAQNDPBwABAEAAEDUyKcAQAAIToAAhAgACCIADoPD6fD4/AgABAcAAEAABo6EAAIDoAAgAgMHMHAAEAUAAQNDPBwABAEAAEDUzg",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              34,
+              34,
+              34,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 885,
+          "size": 162,
+          "sha256": "c389e4655fd48b64dd5d4be241e42d05a956da41367c870d70b9c10ed9eefa5b",
+          "data": "AAAAAQkwAAABQZoho4/AEAACDMAAIJYAAgHgFgmI5HIz8CACK1gQABMMUXwcIFM8HAEAxmPcAQAAIM4AAglgACAcAXCYjkYjPwIAEVjAgACQYsvBwgUzwcAQDGbH4AgAAQZwABBKAAEA4AuE5GIxHfi8HBAhng4BAOZj3AEAACDMAAIJQAAgHgFgnIxHI78CACI1oQABMOUVg4IEM8HAIBzO",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              255,
+              208,
+              143,
+              255
+            ]
+          }
+        }
+      ]
+    },
+    "hevc": {
+      "codec": "H265",
+      "profile": "Main",
+      "pixelFormat": "yuv420p",
+      "container": "hevc",
+      "containerSha256": "0e5b811632b252bcb7da0922a0db6d89ec6eb0a5391ebc8403f88c06aa5d92ae",
+      "encode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "sample.yuv",
+        "-an",
+        "-threads",
+        "1",
+        "-g",
+        "30",
+        "-bf",
+        "0",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "smpte170m",
+        "-color_primaries",
+        "smpte170m",
+        "-color_trc",
+        "smpte170m",
+        "-c:v",
+        "libx265",
+        "-profile:v",
+        "main",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-crf",
+        "12",
+        "-x265-params",
+        "aud=1:repeat-headers=1:scenecut=0:pools=none:frame-threads=1",
+        "-f",
+        "hevc",
+        "sample.hevc"
+      ],
+      "inspect": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=profile,pix_fmt,width,height:packet=pos,size,flags",
+        "-of",
+        "json",
+        "sample.hevc"
+      ],
+      "referenceDecode": [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        "sample.hevc",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=flags=bilinear:in_color_matrix=bt601:in_range=tv:out_range=pc,format=rgba",
+        "-f",
+        "rawvideo",
+        "-"
+      ],
+      "packets": [
+        {
+          "key": true,
+          "offset": 0,
+          "size": 3160,
+          "sha256": "5d279a0c23e799e13224e9b5263590ec4a5926c3b391abfdb080cf967b0f33a3",
+          "data": "AAAAAUYBEAAAAAFAAQwB//8BYAAAAwCQAAADAAADAB66AkAAAAABQgEBAWAAAAMAkAAAAwAAAwAeoCCDFlukpMLmoEBAwIAAAAMAgAAADwQAAAABRAHAcYESAAABTgEF////////////ECyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTcpIC0gNC4zKzEtZTliODgxMjpbTWFjIE9TIFhdW2NsYW5nIDIxLjAuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTk4IGZyYW1lLXRocmVhZHM9MSBudW1hLXBvb2xzPW5vbmUgbm8td3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPTAgYml0ZGVwdGg9OCBpbnB1dC1jc3A9MSBmcHM9MzAvMSBpbnB1dC1yZXM9NjR4NDggaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBhdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0zIGtleWludD0zMCBnb3AtbG9va2FoZWFkPTAgYmZyYW1lcz0wIGItYWRhcHQ9MCBuby1iLXB5cmFtaWQgYmZyYW1lLWJpYXM9MCByYy1sb29rYWhlYWQ9MCBsb29rYWhlYWQtc2xpY2VzPTAgc2NlbmVjdXQ9MCBuby1oaXN0LXNjZW5lY3V0IHJhZGw9MCBuby1zcGxpY2Ugbm8taW50cmEtcmVmcmVzaCBjdHU9MzIgbWluLWN1LXNpemU9MTYgbm8tcmVjdCBuby1hbXAgbWF4LXR1LXNpemU9MzIgdHUtaW50ZXItZGVwdGg9MSB0dS1pbnRyYS1kZXB0aD0xIGxpbWl0LXR1PTAgcmRvcS1sZXZlbD0wIGR5bmFtaWMtcmQ9MC4wMCBuby1zc2ltLXJkIG5vLXNpZ25oaWRlIG5vLXRza2lwIG5yLWludHJhPTAgbnItaW50ZXI9MCBuby1jb25zdHJhaW5lZC1pbnRyYSBzdHJvbmctaW50cmEtc21vb3RoaW5nIG1heC1tZXJnZT0yIGxpbWl0LXJlZnM9MCBuby1saW1pdC1tb2RlcyBtZT0wIHN1Ym1lPTAgbWVyYW5nZT01NyB0ZW1wb3JhbC1tdnAgbm8tZnJhbWUtZHVwIG5vLWhtZSBuby13ZWlnaHRwIG5vLXdlaWdodGIgbm8tYW5hbHl6ZS1zcmMtcGljcyBkZWJsb2NrPTA6MCBuby1zYW8gbm8tc2FvLW5vbi1kZWJsb2NrIHJkPTIgc2VsZWN0aXZlLXNhbz0wIGVhcmx5LXNraXAgcnNraXAgZmFzdC1pbnRyYSBuby10c2tpcC1mYXN0IG5vLWN1LWxvc3NsZXNzIG5vLWItaW50cmEgbm8tc3BsaXRyZC1za2lwIHJkcGVuYWx0eT0wIHBzeS1yZD0yLjAwIHBzeS1yZG9xPTAuMDAgbm8tcmQtcmVmaW5lIG5vLWxvc3NsZXNzIGNicXBvZmZzPTAgY3JxcG9mZnM9MCByYz1jcmYgY3JmPTEyLjAgcWNvbXA9MC42MCBxcHN0ZXA9NCBzdGF0cy13cml0ZT0wIHN0YXRzLXJlYWQ9MCBpcHJhdGlvPTEuNDAgYXEtbW9kZT0wIGFxLXN0cmVuZ3RoPTAuMDAgbm8tY3V0cmVlIHpvbmUtY291bnQ9MCBuby1zdHJpY3QtY2JyIHFnLXNpemU9MzIgbm8tcmMtZ3JhaW4gcXBtYXg9NjkgcXBtaW49MCBuby1jb25zdC12YnYgc2FyPTAgb3ZlcnNjYW49MCB2aWRlb2Zvcm1hdD01IHJhbmdlPTAgY29sb3JwcmltPTIgdHJhbnNmZXI9MiBjb2xvcm1hdHJpeD02IGNocm9tYWxvYz0wIGRpc3BsYXktd2luZG93PTAgY2xsPTAsMCBtaW4tbHVtYT0wIG1heC1sdW1hPTI1NSBsb2cyLW1heC1wb2MtbHNiPTggdnVpLXRpbWluZy1pbmZvIHZ1aS1ocmQtaW5mbyBzbGljZXM9MSBuby1vcHQtcXAtcHBzIG5vLW9wdC1yZWYtbGlzdC1sZW5ndGgtcHBzIG5vLW11bHRpLXBhc3Mtb3B0LXJwcyBzY2VuZWN1dC1iaWFzPTAuMDUgbm8tb3B0LWN1LWRlbHRhLXFwIG5vLWFxLW1vdGlvbiBuby1oZHIxMCBuby1oZHIxMC1vcHQgbm8tZGhkcjEwLW9wdCBuby1pZHItcmVjb3Zlcnktc2VpIGFuYWx5c2lzLXJldXNlLWxldmVsPTAgYW5hbHlzaXMtc2F2ZS1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLWxvYWQtcmV1c2UtbGV2ZWw9MCBzY2FsZS1mYWN0b3I9MCByZWZpbmUtaW50cmE9MCByZWZpbmUtaW50ZXI9MCByZWZpbmUtbXY9MSByZWZpbmUtY3R1LWRpc3RvcnRpb249MCBuby1saW1pdC1zYW8gY3R1LWluZm89MCBuby1sb3dwYXNzLWRjdCByZWZpbmUtYW5hbHlzaXMtdHlwZT0wIGNvcHktcGljPTEgbWF4LWF1c2l6ZS1mYWN0b3I9MS4wIG5vLWR5bmFtaWMtcmVmaW5lIG5vLXNpbmdsZS1zZWkgbm8taGV2Yy1hcSBuby1zdnQgbm8tZmllbGQgcXAtYWRhcHRhdGlvbi1yYW5nZT0xLjAwIHNjZW5lY3V0LWF3YXJlLXFwPTBjb25mb3JtYW5jZS13aW5kb3ctb2Zmc2V0cyByaWdodD0wIGJvdHRvbT0wIGRlY29kZXItbWF4LXJhdGU9MCBuby12YnYtbGl2ZS1tdWx0aS1wYXNzIG5vLW1jc3RmIG5vLXNicmMgbm8tZnJhbWUtcmOAAAABKAGsEeDm5f//Kv2y+pi6xoljD18hlSNUBQNpnv5UtQLFYqTfaGDZchH5blYLTW6vc6KANA6qkf8lob749vQJ5zvndDXaapsEu/LkJo2TP62BcHCZ9CVfPEqQ3l1hflVLY2R0K5ZgngZpzuFGBfRYfnKO2IWVK+4F3qYk99gWCb42yHX1u/O3sPm5IXaTNqTbvrPlD8MqgS/YPVa1A9gRHEDQdVv6n0uRJqWjAQk9ffk/lxvt+GVQR14q0NExWd+uQXhEeyxy33xtZjZMNFkYeH8oB05zeAYcSOkDBL5CEM5C2NCwYcx983yJ9ssIAr1bWiha3CSb5vEBr1MqtwvZ9bWRXNB9IHvf9G7mMnW/OD3rtZ20v1AxLCuD9pNEUnza2kS2MvAMhnEsdpqyCwL0GIA14qwKwrzuhFRjU6SfB0uPEwlUpVEMwu6BWgXl5H2X93KOVb0i9F7WXbM9KiqsmJy9ZWOOW8yt7VXNPH9NQV6keP4CyDBAkrHqTs9EDYeQLi4cWRbHFd8ONNpTqFtdZ2+KqXcOrA2Uu6P6sVs/ZCdE33zBe+sp3f+x79bPqz8ZOdTZPPhOmNvKAatbDftlQ2wrpXaEX+sDAiwXC9MN/FmwEMp4g4fRCV2SNVRJMgXXxBs2Qc+Hyxb0U+A9Pbe3/dkoidDkoLkepZG/iKiqnFnDnNVcO0BpTnB0M1AyTTQFZPkot1CmMk8kOAlWuMdXo/H8DHVE5AeAJsJ//cyQFQ/VMHW8z1Gh5WrSfnNACyceRm5k2JFqGQn3blbumFmHTnkipljKTjMrL3cY2mAACjyUz1vMZDREz5fn6kTkQv+m3c81D7yyJ45xMYkUoEjdzSyHDqj2RCZSdRmFTh8ZXSInWCSfgMQVBc+zbAGhRaYjwnrTmhBPXm4LpvcOlhU7FQ6IRnAWTK99cmlGTfkPHLUdqjFHoPgunLyIH0C5+WsXjx0dsE97PSjBQzHjmRvJBit02A==",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              35,
+              32,
+              36,
+              255
+            ]
+          }
+        },
+        {
+          "key": false,
+          "offset": 3160,
+          "size": 543,
+          "sha256": "d801e844d39229a4d31d98c2cd75974040b010f89e8cf836c24046f64c3bf048",
+          "data": "AAAAAUYBMAAAAQIB0Al4gfyLiGOHEPVbqrsSDoIKTDL7Yu2nladhsfmHe0yhIVVdAEJ3ClNVxxuzo2UsLu9LcdP8XMgHRKZhonxzLqx2jW2U12cdg+gM3eTqWp7qYkZtXt16a8FeLlBzPNczXn6gumzGno+0XZ5Q37HuwGP0PTk6BYUXq5QFr7EdT/DtLIhsmHscRhXP0sEwFwF6kZZJ0CmDt5wNciMT2vjnWlk1IvT+YBsR78gmLvQ31qZAoRzpO0c5cBthFgKcyAdGdmFWPD306m8W6cA3smoLbbAmHQxp3f2DWP1MMKxKp5sSHqXNhaXHww1qJY895fGVuUX7sQ4bF0d+c/N9zk0AmCPWOgNq1ENMNFtMJIhk2TF/rNanYxA/vjK/x0oNd0/cL03pGuRPAjlEcciqyOQR9uTsn6bg3sN26xwUd4ZsFLMOepNXq4aVqJwu6kdzTIZvy5nwYyIidaqnhfYKGLcy2qNPSZrFRtX1rkuG391R9b2+PhGXemhYPYezY8mzB48YGIADVHfX29q2fPWAG9ExRKGrLTXf2cbslCoUKQ5oUO4U/Q4EjwBwIcF4cF9foHSztqGDNX+hDu/H0rmN2wToXXG3RwAxlU1s+k4ySrY9bw3fm3UV3T8abLQxlWREwk7e8ppIEyzkiJRRQfUuWIlqmXPYZ6QtSX9VE10orD/h05BB9DnEmZPRcHzLWep9tgcfUd5g",
+          "rgba": {
+            "detailEven": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "detailOdd": [
+              216,
+              107,
+              21,
+              255
+            ],
+            "patch": [
+              255,
+              209,
+              141,
+              255
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

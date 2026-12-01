@@ -1,0 +1,131 @@
+{
+  "platform": "linux/arm64",
+  "image": "emscripten/emsdk@sha256:eb0da3268cd7460ba5636f90410615136e2b71493cc01b52c9a401d24d2a32ed",
+  "libavCommit": "2baa971a01bdea4545c1c7e4d42855a33d5b8cc2",
+  "wrapperPatchSha256": "2ef35c4b3f203f2f22a5429c02323cdade57c324e347fb6e0f8faab7d4fcff3f",
+  "licenses": {
+    "libav.js": "LICENSE.md",
+    "emfiberthreads": "LICENSE.md"
+  },
+  "tools": {
+    "meson": "meson-1.8.5-py3-none-any.whl",
+    "ninja": "ninja-linux-aarch64.zip",
+    "pkgconf": "pkgconf-2.3.0.tar.xz"
+  },
+  "archives": {
+    "libav.js.tar.gz": {
+      "url": "https://codeload.github.com/Yahweasel/libav.js/tar.gz/2baa971a01bdea4545c1c7e4d42855a33d5b8cc2",
+      "sha256": "8b307f5050558c7b3ae0fa3e81c01e60b237b7bcdb2b7db2119139be836f5ae7"
+    },
+    "ffmpeg-9.0.2.tar.xz": {
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+      "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+    },
+    "dav1d-1.5.4.tar.xz": {
+      "url": "https://download.videolan.org/pub/videolan/dav1d/1.5.4/dav1d-1.5.4.tar.xz",
+      "sha256": "686616b7c69eb88d44459391ab25cac13b6647a3b288835c5784e71c1514a5c5"
+    },
+    "emfiberthreads-1.3.tar.gz": {
+      "url": "https://codeload.github.com/Yahweasel/emfiberthreads/tar.gz/refs/tags/v1.3",
+      "sha256": "0fe933d7742de3b3213608e0fb087a1ae0d060604d5835f7c9cdfcee0fc8cbcb"
+    },
+    "meson-1.8.5-py3-none-any.whl": {
+      "url": "https://files.pythonhosted.org/packages/22/a3/9b9ca250146b2eace017d7931cabb44a65c04b79f6f046d74e9c94bd5da3/meson-1.8.5-py3-none-any.whl",
+      "sha256": "15ab2cca08271bc055bc33a4929b7c58f15ad67df4c1fa65dc223e822b882bef"
+    },
+    "ninja-linux-aarch64.zip": {
+      "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux-aarch64.zip",
+      "sha256": "740f1b9f9d8ae68438240a6a2f3f7a27fc8b1946d2024a6a6b25857ee877987b"
+    },
+    "ninja-1.13.1-COPYING": {
+      "url": "https://raw.githubusercontent.com/ninja-build/ninja/v1.13.1/COPYING",
+      "sha256": "eb7e9ab9690124c5c9f42bdc81383d886a3dede26345b6ed15bbad7caf81f7ea"
+    },
+    "pkgconf-2.3.0.tar.xz": {
+      "url": "https://distfiles.ariadne.space/pkgconf/pkgconf-2.3.0.tar.xz",
+      "sha256": "3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b"
+    }
+  },
+  "npm": {
+    "node_modules/@jridgewell/gen-mapping": {
+      "url": "https://registry.npmjs.org/@jridgewell/gen-mapping/-/gen-mapping-0.3.5.tgz",
+      "sha256": "25c46a88ee35f8480c4b3762c4ba4efae0d13a0d623703fa856c712e108a0c6b"
+    },
+    "node_modules/@jridgewell/resolve-uri": {
+      "url": "https://registry.npmjs.org/@jridgewell/resolve-uri/-/resolve-uri-3.1.2.tgz",
+      "sha256": "db52f9f62558baab13353dd39e3200750fc33e6a129a575b46226f493776e230"
+    },
+    "node_modules/@jridgewell/set-array": {
+      "url": "https://registry.npmjs.org/@jridgewell/set-array/-/set-array-1.2.1.tgz",
+      "sha256": "6fa2237de1ac707fb3e93152272ca5478319db7f97ed301821963a3780bf0648"
+    },
+    "node_modules/@jridgewell/source-map": {
+      "url": "https://registry.npmjs.org/@jridgewell/source-map/-/source-map-0.3.6.tgz",
+      "sha256": "359aa9f6efb7c78e9bc06ec2ee2c0e60f35130c0265a24631c2fd2e9ff40d61c"
+    },
+    "node_modules/@jridgewell/sourcemap-codec": {
+      "url": "https://registry.npmjs.org/@jridgewell/sourcemap-codec/-/sourcemap-codec-1.5.0.tgz",
+      "sha256": "bb27e266358b0ab7ab8a776d875d195c57ae9f24224045716dce2b51205f1b5d"
+    },
+    "node_modules/@jridgewell/trace-mapping": {
+      "url": "https://registry.npmjs.org/@jridgewell/trace-mapping/-/trace-mapping-0.3.25.tgz",
+      "sha256": "fff09d294a0cffa226f658d6b7c2ca897b57b80f54cc6eeac545ab11574241ed"
+    },
+    "node_modules/@nodable/entities": {
+      "url": "https://registry.npmjs.org/@nodable/entities/-/entities-3.1.0.tgz",
+      "sha256": "3b7cbfe696f570ada57df3eb6981f6c668737a2158ec88a53134f243f9f1db8e"
+    },
+    "node_modules/acorn": {
+      "url": "https://registry.npmjs.org/acorn/-/acorn-8.12.1.tgz",
+      "sha256": "47c9c4a94898462530bf1f651b5d16483b54d00738f14e9998a23de72db752b6"
+    },
+    "node_modules/anynum": {
+      "url": "https://registry.npmjs.org/anynum/-/anynum-1.0.1.tgz",
+      "sha256": "705d5c67f0438588aded995c6f88fee65495d0bf6a785a5fa2c448a2fb1f341a"
+    },
+    "node_modules/buffer-from": {
+      "url": "https://registry.npmjs.org/buffer-from/-/buffer-from-1.1.2.tgz",
+      "sha256": "9c2b03d59eca8f463a1927e07273ddaa87785fe3f61626c42b005540e962e343"
+    },
+    "node_modules/commander": {
+      "url": "https://registry.npmjs.org/commander/-/commander-2.20.3.tgz",
+      "sha256": "3c02903de017a98d4dc3fe2bed4900beb0d04cf7b679dca0915fd8c759652b55"
+    },
+    "node_modules/fast-xml-builder": {
+      "url": "https://registry.npmjs.org/fast-xml-builder/-/fast-xml-builder-1.3.1.tgz",
+      "sha256": "0e9583b397ee65ab8cfd32b2f78461bc7d9d4c2d398a03506f524d1973d7642a"
+    },
+    "node_modules/fast-xml-parser": {
+      "url": "https://registry.npmjs.org/fast-xml-parser/-/fast-xml-parser-5.12.0.tgz",
+      "sha256": "104218e11e0bb8e2708211c76b649082d940c45149ccd1b4f7da4aafeb397aec"
+    },
+    "node_modules/is-unsafe": {
+      "url": "https://registry.npmjs.org/is-unsafe/-/is-unsafe-2.0.3.tgz",
+      "sha256": "e3e2374d34a8999f03f2ed9aa85c143ef143b259fe130032812ad15583f28a35"
+    },
+    "node_modules/path-expression-matcher": {
+      "url": "https://registry.npmjs.org/path-expression-matcher/-/path-expression-matcher-1.6.2.tgz",
+      "sha256": "a501b52ebf8236b2264e98b23000ca67e30d0d6cbb2815a041e8b2c0e3818a36"
+    },
+    "node_modules/source-map": {
+      "url": "https://registry.npmjs.org/source-map/-/source-map-0.6.1.tgz",
+      "sha256": "bdbca10d17ff5a5802d5acfc7b2f22f9f9bf587632a95650d3c5f513c7092b86"
+    },
+    "node_modules/source-map-support": {
+      "url": "https://registry.npmjs.org/source-map-support/-/source-map-support-0.5.21.tgz",
+      "sha256": "5d9b04ef3e6824fdcf91cfcc03ab427fae486bc6859735805593f51b3554f636"
+    },
+    "node_modules/strnum": {
+      "url": "https://registry.npmjs.org/strnum/-/strnum-2.5.1.tgz",
+      "sha256": "ced67dded4b9d8122292bc5f41e0c5e65fee378c4fb902e3680790abcb1b90bd"
+    },
+    "node_modules/terser": {
+      "url": "https://registry.npmjs.org/terser/-/terser-5.34.1.tgz",
+      "sha256": "07b00ebc5469e540ca7a5c3edc7020283d560123783a3150385f4dac49591d8d"
+    },
+    "node_modules/xml-naming": {
+      "url": "https://registry.npmjs.org/xml-naming/-/xml-naming-0.3.0.tgz",
+      "sha256": "da0925864bd4c04ef3384e89ef5d4774d82ed6d9fa241519b003ddbcc0effac8"
+    }
+  }
+}

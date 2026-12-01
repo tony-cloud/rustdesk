@@ -34,6 +34,7 @@ def build(output, base_href, codec_source_archive):
     version = json.loads(subprocess.check_output([flutter, "--version", "--machine"], text=True))
     if version["frameworkVersion"] != SDK_VERSION:
         raise SystemExit(f"Flutter {SDK_VERSION} required, found {version['frameworkVersion']}")
+    run("python3", "codecs/build.py", "prepare", directory=HERE)
     if shutil.which("gsed"):
         with tempfile.TemporaryDirectory(prefix="tcdesk-web-gnu-") as commands:
             Path(commands, "sed").symlink_to(shutil.which("gsed"))

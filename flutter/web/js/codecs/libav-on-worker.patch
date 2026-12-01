@@ -1,0 +1,11 @@
+diff --git a/src/frontend.in.js b/src/frontend.in.js
+--- a/src/frontend.in.js
++++ b/src/frontend.in.js
+@@ -341,5 +341,6 @@
+                 ret.worker = new Worker(toImport
+ @E6                 , {type: useES6 ? "module" : "classic"}
+                 );
+-
++                if (opts.onWorker) opts.onWorker(ret.worker);
++
+                 // Report our readiness

@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,7 @@ const root = dirname(fileURLToPath(import.meta.url));
 const output = resolve(process.argv[2] || join(root, 'dist'));
 const mediaPackage = '@libav.js/variant-webm-vp9';
 const mediaAsset = 'libav-6.11.9.0.2-webm-vp9';
+const videoVariant = 'tcdesk-video-r1';
 const mediaSources = [
   'Corresponding source archives are in the sources directory of the libav.js release.',
   'https://github.com/Yahweasel/libav.js/releases/download/v6.11.9.0.2/libav.js-6.11.9.0.2.zip',
@@ -33,6 +35,7 @@ for (const suffix of ['.mjs', '.js', '.wasm.mjs', '.wasm.js', '.wasm.wasm']) {
   const filename = mediaAsset + suffix;
   await copyFile(join(root, 'node_modules', mediaPackage, 'dist', filename), join(mediaOutput, filename));
 }
+execFileSync('python3', [join(root, 'codecs/build.py'), 'package', mediaOutput], { stdio: 'inherit' });
 
 const packages = new Set([mediaPackage]);
 for (const input of Object.keys(result.metafile.inputs)) {
@@ -53,8 +56,10 @@ for (const name of [...packages].sort()) {
 }
 
 const license = await readFile(join(root, '../../../LICENCE'), 'utf8');
+const videoNotices = await readFile(join(mediaOutput, videoVariant, 'LICENSES.txt'), 'utf8');
 await writeFile(join(output, 'LICENSES.txt'), [
   'TcDesk web client\n\n' + license,
   ...sections,
+  `tcdesk-video\n\nCorresponding sources and relink instructions are in codecs/${videoVariant}/sources/.\n\n${videoNotices}`,
 ].join('\n\n------------------------------------------------------------\n\n'));
 console.log(`Built ${relative(process.cwd(), join(output, 'tcdesk.js'))}`);

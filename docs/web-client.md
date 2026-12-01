@@ -67,11 +67,17 @@ Hardware KVM uses the gateway’s configured capture and input devices. Choose V
 
 The build packages `@libav.js/variant-webm-vp9@6.11.9` under `js/dist/codecs/`. The package corresponds to libav.js 6.11.9.0.2 at commit `2baa971a01bdea4545c1c7e4d42855a33d5b8cc2`. It includes FFmpeg 9.0.2, libvpx, and Opus. The codec paths are relative to the bundled JavaScript and use the same deployment origin. [Upstream build instructions](https://github.com/Yahweasel/libav.js/blob/2baa971a01bdea4545c1c7e4d42855a33d5b8cc2/README.md#variants-and-building-libavjs)
 
+The build also packages `tcdesk-video-r1`, a single-threaded Wasm worker for AV1, H.264 and HEVC. It uses the same libav.js ABI, FFmpeg 9.0.2 with its LGPL 2.1 configuration, dav1d 1.5.4, and emfiberthreads 1.3. The worker has a 384 MiB Wasm memory limit. On a cache miss, run Docker with Linux ARM64 support. The wrapper downloads the SHA-256-locked inputs and uses the pinned Emscripten 6.0.5 image to build without network access. `TCDESK_CODEC_CACHE` overrides the default build cache at `~/.cache/tcdesk-web-codecs`.
+
+The new variant ships with its input archives, patches, configuration, notices and offline relink instructions under `js/dist/codecs/tcdesk-video-r1/`. `build.json` records the build inputs and output SHA-256 values. Keep the loader, worker scripts and Wasm in that directory together when deploying or replacing the decoder. The license notices describe copyright terms. Review applicable H.264 and HEVC patent terms separately for the distribution.
+
 For a distributable build, pass the upstream release ZIP to the build wrapper. It verifies the archive and adds only the corresponding sources to `js/dist/codecs/sources/`. The upstream binary release contains the exact archives in `libav.js-6.11.9.0.2/sources/`. Its SHA-256 is `62fdbaad35e49be43f3cd864120b9f540ddc8c4599abef2f26e6c4b0a5d37d3f`. The upstream `make build-webm-vp9` recipe builds the variant from these sources with Emscripten. [Corresponding source release](https://github.com/Yahweasel/libav.js/releases/tag/v6.11.9.0.2)
 
 ```sh
 python3 flutter/web/js/build_flutter.py --base-href /webui/ \
   --codec-source-archive libav.js-6.11.9.0.2.zip
 ```
+
+The synthetic access units in `flutter/web/js/codecs/vectors/` cover a keyframe followed by a changed patch for each wire codec. VP9 and AV1 also have separate 4:4:4 samples with alternating chroma at adjacent pixels. `make_vectors.py` regenerates them and records the encoder versions, commands, byte ranges, SHA-256 values and FFmpeg reference pixels in `streams.json`.
 
 The build tests cover password retries and 2FA over paired v0/v1 fixtures, signed peer identity, session replacement, cursor replay, terminal messages and ZIP output. A Chromium codec fixture exercised actual RGBA frames with a resolution change and decoded Opus samples with WebCodecs disabled. See the [browser controller milestones](design-web-policy-rkmpp.md#browser-controller) for the remaining endpoint, browser, and native-host checks.
