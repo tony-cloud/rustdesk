@@ -4,7 +4,7 @@ The 59-key policy, Web input preferences, View Mode clipboard controls and brows
 
 | Checkout | Branch | Pushed source at this checkpoint |
 | --- | --- | --- |
-| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `361f811b09d3c66909730a64ff0dee7e5e735fd9` |
+| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `afe59d14a34a3d0eca7a4425ce5c20bab2c83c41` |
 | `rustdesk-server` | `tonycloud/runtime-policy-20261201` | `fc9d5bc41a68fddea0c32c43a37a0305eb3eca7f` |
 | `rustdesk/libs/hbb_common` | `tonycloud/policy-explicit-options-20261201` | `809a9ee8ef7c303c36b69c56ff9517a421d224e5` |
 
@@ -19,7 +19,9 @@ Passive sync preserves saved DirectX, software GL and hardware codec choices or 
 - On Rust 1.81.0, the root `managed_` selection passed 24 tests, including six older policy tests outside the narrower module-prefix filter. Eight `base` tests, two `hbb_common` tests, eleven focused server tests and one separate direct profile and hardware-cache probe test passed.
 - The Rust 1.81.0 and Flutter 3.44.9 build produced `/private/tmp/rustdesk-backend-policy-59-final2/flutter/build/macos/Build/Products/Release/TcDesk.app`. Its app and service are arm64, with bundle ID `org.tonycloud.tcdesk` and minimum macOS 12.3. The frozen checkout used matching ignored native bridge files. The logs are in `/private/tmp/rustdesk-backend-policy-59-final2/logs/`.
 - Flutter 3.44.9 built the Web distribution for `/webui/`. The output and log are `/private/tmp/rustdesk-backend-59-webbuild/web-bundle` and `/private/tmp/rustdesk-backend-59-webbuild/build.log`.
-- The Windows compile stopped at SDK dependency setup before RustDesk compilation. A fresh Ubuntu 24.04.5 arm64 QEMU VM is running and build dependencies are being prepared. The Linux compile and installed GDI, DXGI, D3D texture and software GL checks remain open.
+- The native Linux root library and standalone `scrap` release Cargo checks passed on Ubuntu 24.04.5 arm64 with Rust 1.75 and vcpkg `9e593bb`. The input was client `07abfaa6c` plus the frozen 59-key overlay above, with `hbb_common` `809a9ee`. Both checks finished with unused-code and lint warnings. They covered type checking only. The VM is powered off after the Linux and codec checks and retained for future use. The Windows attempt stopped at SDK dependency setup. Windows compile, installed GDI, DXGI, D3D texture and software GL behavior, and hardware checks remain open.
+  - `cargo check --locked --release --lib --jobs 2 --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake` logged to `/Users/tonylu/.cache/rustdesk/backend-policy-59-linuxvm-20261202/root-linux-cargo-check-vcpkg.log`.
+  - `cargo check --locked --release -p scrap --jobs 2 --features drm,hwcodec` logged to `/Users/tonylu/.cache/rustdesk/backend-policy-59-linuxvm-20261202/scrap-linux-cargo-check.log`.
 
 ## Browser trust
 
@@ -27,7 +29,9 @@ Host `73ad36a5e` keeps browser grants independent. A successful compiled `MASTER
 
 Browser `361f811b0` stores an opt-in grant in IndexedDB under a non-extractable AES-GCM wrapping key. The approved revision 4 patch has SHA-256 `db7d1acf1be95ea0456042b67f83f6842a685aceab93ba51bef2001b83c17afe`. It passed TypeScript and 63 Jest tests. Chrome 158 and WebKit 26 passed real key cloning, ciphertext persistence across reload, concurrent tab setup, account/authority/peer isolation, a Forget race and storage denial. The storage report is `/tmp/trusted-devices-browser.BgxzDa/report.json`. [Browser trust design](design-web-trusted-devices.md)
 
-An earlier Flutter 3.44.9 build with the same trust UI and default paths passed. A signed synthetic Chromium peer verified the rendered unchecked **Remember this browser** control and V2 with empty hardware IDs. A later run stopped when the harness selected Remote ID by an HTML `type` attribute Flutter does not emit. Clicking the rendered field and inserting text kept the value. The logs and build are in `/tmp/rustdesk-web-trust-check.QAMwsU/`. Checkbox submission, reuse after reload, General settings Forget, the localStorage inspection and code-only retry still need the rendered run. Then pair two isolated browser profiles with a native host and use fresh wire session IDs to verify TOTP, recognition and selective revocation.
+Chrome passed all six rendered Flutter trust cases against a signed loopback fixture using TypeScript `361f811b0` and the earlier Flutter 3.44.9 build with matching trust controls. Unchecked TOTP advertised V2 with an empty hardware ID, left trust off and stored no grant. Opt-in stored an encrypted, scope-bound grant. Reload reused the exact bearer with a valid password and a fresh wire session ID. Code-only recovery used a fresh challenge, password and TOTP without sending a bearer or advertising V2. **Forget** in General settings cleared the grant and led to MFA on the next login. A legacy-only peer used ordinary TOTP and showed no trust controls.
+
+The fixture found no token in local or session storage or Dart events. It recorded no page, console or fixture errors and no external requests. The browser and gateway were cleaned up. The report is `/tmp/rustdesk-trust-ui.nnrJtU/run8/result.json`. Native host TOTP, recognition and selective revocation remain open.
 
 ## Web input and View Mode
 
@@ -39,9 +43,15 @@ Client `07abfaa6c` applies Web mouse, modifier and cursor preferences. `8ceef9ee
 
 Earlier signed synthetic fixtures also passed visible Hide Toolbar and Show Toolbar, keyboard menus, paste with both input sources, clipboard-denial feedback, malformed-image text fallback and permission/disconnect retirement. An account UI fixture completed A sign-in, sign-out and B sign-in through the real form, with HTTP 200 and correct account bearers. Its report is `/private/tmp/tcdesk-account-browser.6TOSLL/run1/result.json`. Native peer and physical input effects remain separate acceptance cases. [Web settings history](implementation-status.md#web-settings-recent-peer-export-and-clipboard)
 
+## Web codec source assets
+
+The codec source assets are pushed as `afe59d14a`. Source review passed for exact patch SHA-256 `552d6d2b08998fc481ae61dd698e67fad1324e1df047a257ce03f4700267869e`. A cold native build and an independent offline rebuild from the packaged sources passed with identical hashes for all five loader, worker and Wasm files. The Wasm SHA-256 is `a26a3bb9170dd781dc4a1c05e295442ac4b1239973ef8ac378d0e39a032ba755`. The decoder-only LGPL build has H.264, HEVC and libdav1d with one unshared 384 MiB Wasm memory. Evidence and the artifact cache are in `/Users/tonylu/.cache/rustdesk/web-codec-native-20261202`. [Web media design](design-web-media.md)
+
+The combined `/webui/` build passed. With WebCodecs disabled, Chrome 158 passed all seven synthetic codec vectors sent directly through `BrowserVideo.push`. Each produced two 64×48 frames, with pixel differences within 6 and the expected chroma, including VP9 and AV1 4:4:4. The build artifact, browser report and build log are `web`, `browser-report.json` and `build.log` in `/tmp/rustdesk-web-media-browser-acceptance-20261202`. Native WebCodecs results for the small vectors are still being compared.
+
 ## Next checks
 
-1. Finish the rendered and native-host browser trust flows above. Preserve the actual prompt and wire observations for each action.
-2. Finish the owned-source media asset and runtime changes already assigned. The design is in `da94ae8d1`. Seven synthetic codec inputs reproduced with FFmpeg 9, libvpx and libaom. Exercise actual WASM AV1, H.264 and HEVC decoding, VP9 and AV1 4:4:4 output, fallback, quality reporting and Flutter controls on the built Web client. Streaming downloads remain planned. [Web media design](design-web-media.md) · [Web parity work](web-parity-followups.md)
-3. Complete the Ubuntu 24.04 arm64 compile and retry Windows with the SDK dependency available. Publish the 59-key catalog in the live console and verify signed delivery, applied-source display, startup backend changes and raw preference restoration on installed Flutter peers. Finish console import/export, rule removal, rollback, group deletion and the administrator authorization matrix. Later restrictive policy families remain planned. [Policy expansion plan](policy-expansion-plan.md)
+1. Pair two isolated browser profiles with a native host and use fresh wire session IDs to verify TOTP, recognition and selective revocation. Preserve the prompt and wire observations.
+2. The uncommitted media runtime revision 3 follows design `da94ae8d1` and passed source review and 70 Jest tests. Seven synthetic codec inputs reproduced with FFmpeg 9, libvpx and libaom. Authenticated peer playback, Flutter Display controls and quality reporting, normal-session codec negotiation, fallback and failure paths, and native host checks remain open. Streaming download revision 3 passed 68 isolated tests and the pinned Flutter build. Review fixes, browser runtime and native LAN checks remain open. [Web media design](design-web-media.md) · [Web parity work](web-parity-followups.md)
+3. Retry Windows with the SDK dependency available. Publish the 59-key catalog in the live console and verify signed delivery, applied-source display, startup backend changes and raw preference restoration on installed Flutter peers. Finish console import/export, rule removal, rollback, group deletion and the administrator authorization matrix. Later restrictive policy families remain planned. [Policy expansion plan](policy-expansion-plan.md)
 4. Resume physical RK3588 NanoPi-M6 MPP H.264 and HEVC encode/decode and UVC/CH9329 KVM checks when reliable access to the board and target PC is available. The prior desktop entry gave intermittent control, and usable access credentials are unavailable. [Board evidence](implementation-status.md#rkmpp-on-ubuntu-arm64) · [Hardware KVM acceptance](design-hardware-kvm.md)
