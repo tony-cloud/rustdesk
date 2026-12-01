@@ -105,6 +105,8 @@ export class BrowserFiles {
   private downloads = new Map<number, DownloadJob>();
   private streaming?: StreamingDownload;
   private readonly streamedIds = new Set<number>();
+  private windowedReadSupported = false;
+  private lastWindowedReadId = 0;
   private serial = 0;
   private internalId = -1;
   private generation = 0;
@@ -112,7 +114,8 @@ export class BrowserFiles {
   constructor(private browser: DirectoryPicker, private send: SendPacket, private buffered: () => number, private emit: Emit) {}
 
   clear(): void {
-    this.retireStream();
+    this.revokeFilePermission();
+    this.lastWindowedReadId = 0;
     ++this.generation;
     this.streamedIds.clear();
     this.selected.clear();
@@ -128,7 +131,8 @@ export class BrowserFiles {
     const includeHidden = payload.include_hidden === true;
     const listed = text(payload.listed_size);
     const expected = Number(listed);
-    const picker = owner.canStream() ? savePicker(this.browser) : undefined;
+    const windowed = this.windowedReadSupported;
+    const picker = windowed || owner.canStream() ? savePicker(this.browser) : undefined;
     if (!picker) {
       if (expected > maxDownloadBytes) {
         this.streamingError(id, 'Browser downloads are limited to 128 MiB for this connection');
@@ -138,6 +142,7 @@ export class BrowserFiles {
       return true;
     }
     if (!owner.current()) return false;
+    if (windowed && id <= this.lastWindowedReadId) return false;
     const name = text(payload.name);
     if (!path || !safePart(name) || /[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(name)) {
       this.streamingError(id, 'The selected file name is invalid');
@@ -157,7 +162,8 @@ export class BrowserFiles {
     }
     const generation = this.generation;
     const job: StreamingDownload = new StreamingDownload({ id, path, name, expected, includeHidden }, picker, {
-      current: () => this.streaming === job && this.generation === generation && owner.current() && owner.canStream(),
+      current: () => this.streaming === job && this.generation === generation && owner.current() &&
+        (windowed ? this.windowedReadSupported : owner.canStream()),
       canCancel: () => this.generation === generation && owner.canCancel(),
       request: (action) => this.request(action),
       directory: (directory) => this.emit('file_dir', {
@@ -172,7 +178,8 @@ export class BrowserFiles {
         else if (result.error) this.streamingError(id, result.error);
       },
       release: () => { if (slot.job === job) slot.job = undefined; },
-    });
+    }, windowed);
+    if (windowed) this.lastWindowedReadId = id;
     this.streamedIds.add(id);
     this.streaming = job;
     slot.job = job;
@@ -182,6 +189,11 @@ export class BrowserFiles {
 
   retireStream(notify = true): void {
     this.streaming?.retire(notify ? downloadCancelled : undefined);
+  }
+
+  revokeFilePermission(): void {
+    this.windowedReadSupported = false;
+    this.retireStream();
   }
 
   waitForDownloadCapacity(): Promise<void> | undefined {
@@ -319,6 +331,11 @@ export class BrowserFiles {
     if (packet?.$case !== 'file_response') return;
     const response = packet.value.union;
     if (!response) return;
+    if (response.$case === 'windowed_read_supported') {
+      this.windowedReadSupported = response.value;
+      if (!response.value && this.streaming?.windowed) this.retireStream();
+      return;
+    }
     if ('id' in response.value && this.streamedIds.has(response.value.id)) {
       if (this.streaming?.id === response.value.id) this.streaming.receive(response);
       return;

@@ -245,7 +245,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       event: (name, content = {}) => {
         if (active?.session !== session) return;
         if (name === 'permission' && content.clipboard === false) clipboard?.clear();
-        if (name === 'permission' && content.file === false) files?.retireStream();
+        if (name === 'permission' && content.file === false) files?.revokeFilePermission();
         if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN) {
           let additions: unknown;
           const rawAdditions = text(content.platform_additions);
@@ -465,7 +465,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       if (!attempt || !canDownload() || session.canStreamDownload === undefined) return false;
       try {
         return files.startSingleDownload(parseObject(text(raw)), streamingDownloads, {
-          current: () => canDownload() && accountScope.revision === auditRevision,
+          current: () => canDownload() && session.canStreamDownload !== undefined && accountScope.revision === auditRevision,
           canCancel, uiCurrent: () => active === current,
           canStream: () => session.canStreamDownload === true,
         });

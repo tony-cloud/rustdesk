@@ -1,5 +1,5 @@
 import { BrowserFiles, type StreamingDownloadSlot } from './files';
-import { FileEntry, FileTransferDigest, FileType, Message, type FileResponse } from './generated/message';
+import { FileEntry, FileTransferDigest, FileType, Message, type FileAction, type FileResponse } from './generated/message';
 
 const path = '/remote/file.bin';
 const owner = { current: () => true, canCancel: () => true, uiCurrent: () => true, canStream: () => true };
@@ -40,11 +40,15 @@ function setup(withPicker = true, canStream = true) {
     $case: 'block', value: { id, data, compressed, file_num: 0, blk_id: 0 },
   });
   const done = (id: number) => reply({ $case: 'done', value: { id, file_num: 1 } });
-  const start = (id: number, size: number, scopeCurrent = true) =>
+  const advertise = (enabled: boolean) => reply({ $case: 'windowed_read_supported', value: enabled });
+  const start = (id: number, size: number, scopeCurrent: boolean | (() => boolean) = true) =>
     files.startSingleDownload({ id, path, name: 'file.bin', listed_size: String(size), include_hidden: true },
-      slot, { ...owner, canStream: () => canStream, current: () => scopeCurrent });
-  return { writer, createWritable, picker, send, emit, files, reply, header, block, done, start };
+      slot, { ...owner, canStream: () => canStream, current: typeof scopeCurrent === 'function' ? scopeCurrent : () => scopeCurrent });
+  return { writer, createWritable, picker, send, emit, files, reply, header, block, done, advertise, start };
 }
+
+const wireAction = (union: NonNullable<FileAction['union']>) =>
+  ({ $case: 'file_action', value: { union } });
 
 test('single-file download opens the picker immediately and finishes after ordered writes and close', async () => {
   const { writer, createWritable, picker, send, emit, files, reply, header, block, done, start } = setup();
@@ -263,3 +267,129 @@ test.each(['cancel', 'account or permission change', 'attempt reset', 'disk time
     await flush();
     expect(emit).not.toHaveBeenCalledWith('job_done', expect.anything());
   });
+
+test('an empty windowed file is saved from offset zero and completes after closing', async () => {
+  const { writer, send, emit, header, block, done, advertise, start } = setup(true, false);
+  const heldClose = pending();
+  writer.close.mockReturnValueOnce(heldClose.promise);
+  advertise(true);
+  expect(start(1, 0)).toBe(true);
+  await flush();
+  header(1, 0);
+  expect(send).toHaveBeenLastCalledWith(wireAction({ $case: 'next_read_window', value: { id: 1, written_blocks: 0n } }));
+  block(1, new Uint8Array());
+  done(1);
+  expect(writer.write).not.toHaveBeenCalled();
+  expect(writer.close).toHaveBeenCalledTimes(1);
+  expect(emit).not.toHaveBeenCalledWith('job_done', expect.anything());
+  heldClose.resolve();
+  await flush();
+  expect(emit).toHaveBeenLastCalledWith('job_done', { id: 1, file_num: 1 });
+});
+
+test.each(['before header', 'outside credit', 'oversized', 'empty compressed'])(
+  'a windowed block %s is rejected before decompression', async (violation) => {
+    const { writer, send, emit, header, block, advertise, start } = setup(true, false);
+    const held = pending();
+    writer.write.mockReturnValueOnce(held.promise);
+    advertise(true);
+    start(1, 33);
+    await flush();
+    if (violation !== 'before header') header(1, 33);
+    if (violation === 'outside credit') {
+      for (let i = 0; i < 32; i++) block(1, Uint8Array.of(i));
+    }
+    const size = violation === 'oversized' ? 128 * 1024 + 1 : violation === 'empty compressed' ? 0 : 1;
+    block(1, new Uint8Array(size), true);
+    expect(send).toHaveBeenLastCalledWith(wireAction({ $case: 'cancel', value: { id: 1 } }));
+    expect(emit).toHaveBeenCalledWith('job_error', {
+      id: 1, file_num: -1, err: violation === 'outside credit'
+        ? 'The remote computer sent a block outside its download window'
+        : 'The remote computer sent an invalid download block',
+    });
+    expect(writer.write).toHaveBeenCalledTimes(violation === 'outside credit' ? 1 : 0);
+    expect(writer.abort).toHaveBeenCalledTimes(1);
+    held.resolve();
+    await flush();
+    expect(writer.close).not.toHaveBeenCalled();
+  });
+
+test.each(['cancel', 'account change', 'permission withdrawal', 'capability withdrawal', 'attempt reset'])(
+  '%s prevents another grant and suppresses late completion', async (retirement) => {
+    const { writer, files, send, emit, header, block, done, advertise, start } = setup(true, false);
+    const held = pending();
+    writer.write.mockReturnValueOnce(held.promise);
+    let accountCurrent = true;
+    advertise(true);
+    start(1, 32, () => accountCurrent);
+    await flush();
+    header(1, 32);
+    for (let i = 0; i < 32; i++) block(1, Uint8Array.of(i));
+    switch (retirement) {
+      case 'cancel': files.cancelStream(1); break;
+      case 'account change': accountCurrent = false; break;
+      case 'permission withdrawal': files.revokeFilePermission(); break;
+      case 'capability withdrawal': advertise(false); break;
+      case 'attempt reset': files.clear(); break;
+    }
+    held.resolve();
+    await flush();
+    if (retirement !== 'attempt reset') done(1);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenLastCalledWith(wireAction({ $case: 'cancel', value: { id: 1 } }));
+    expect(writer.abort).toHaveBeenCalledTimes(1);
+    expect(writer.close).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalledWith('job_done', expect.anything());
+  });
+
+test.each(['header', 'block', 'done'])('a windowed download times out waiting for %s', async (response) => {
+  const { writer, send, emit, reply, header, block, advertise, start } = setup(true, false);
+  jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+  try {
+    advertise(true);
+    start(1, 0);
+    await flush();
+    if (response !== 'header') header(1, 0);
+    if (response === 'done') block(1, new Uint8Array());
+    jest.advanceTimersByTime(29_999);
+    reply({ $case: 'dir', value: { id: -1, path: '/other', entries: [] } });
+    advertise(true);
+    jest.advanceTimersByTime(1);
+    expect(send).toHaveBeenLastCalledWith(wireAction({ $case: 'cancel', value: { id: 1 } }));
+    expect(emit).toHaveBeenCalledWith('job_error', {
+      id: 1, file_num: -1, err: 'The remote computer stopped sending the download',
+    });
+    expect(writer.abort).toHaveBeenCalledTimes(1);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('windowed downloads require a picker and increasing int32 IDs for the live attempt', async () => {
+  const noPicker = setup(false, false);
+  noPicker.advertise(true);
+  expect(noPicker.start(1, 128 * 1024 * 1024 + 1)).toBe(true);
+  expect(noPicker.picker).not.toHaveBeenCalled();
+  expect(noPicker.send).not.toHaveBeenCalled();
+  expect(noPicker.start(2, 1, false)).toBe(true);
+  expect(noPicker.send).toHaveBeenLastCalledWith(wireAction({
+    $case: 'send', value: { id: 2, path, file_num: 0, file_type: 0, include_hidden: true },
+  }));
+
+  const { picker, send, files, advertise, start } = setup(true, false);
+  advertise(true);
+  expect(() => start(0x80000000, 1)).toThrow('Invalid transfer ID');
+  expect(picker).not.toHaveBeenCalled();
+  expect(start(8, 1)).toBe(true);
+  await flush();
+  files.cancelStream(8);
+  await flush();
+  expect(start(7, 1)).toBe(false);
+  expect(picker).toHaveBeenCalledTimes(1);
+  files.clear();
+  expect(start(9, 1)).toBe(true);
+  expect(picker).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenLastCalledWith(wireAction({
+    $case: 'send', value: { id: 9, path, file_num: 0, file_type: 0, include_hidden: true },
+  }));
+});

@@ -13,7 +13,9 @@ type Result = { done: number } | { error?: string };
 const blockSize = 128 * 1024;
 const maxQueuedBytes = 4 * 1024 * 1024;
 const maxQueuedBlocks = 64;
+const windowBlocks = 32;
 const diskTimeout = 30_000;
+const responseTimeout = 30_000;
 export const downloadCancelled = 'The download was cancelled';
 export const oneWayTransferError = 'one-way-file-transfer-tip';
 
@@ -52,6 +54,9 @@ export class StreamingDownload {
   private written = 0;
   private writer?: FileSystemWritableFileStream;
   private deadline?: ReturnType<typeof setTimeout>;
+  private responseDeadline?: ReturnType<typeof setTimeout>;
+  private windowRemaining = 0;
+  private writtenBlocks = 0n;
   private opening = false;
   private draining = false;
   private aborting = false;
@@ -64,12 +69,13 @@ export class StreamingDownload {
   private done?: number;
   private started = 0;
 
-  constructor(private file: SelectedFile, private picker: SavePicker, private callbacks: Callbacks) {}
+  constructor(private file: SelectedFile, private picker: SavePicker, private callbacks: Callbacks,
+    readonly windowed: boolean) {}
 
   get id(): number { return this.file.id; }
 
   waitForCapacity(): Promise<void> | undefined {
-    if (this.retired || this.closing || this.hasCapacity()) return;
+    if (this.windowed || this.retired || this.closing || this.hasCapacity()) return;
     return this.capacity ??= new Promise<void>((resume) => { this.resumeReader = resume; });
   }
 
@@ -118,7 +124,11 @@ export class StreamingDownload {
       const { id, path, includeHidden } = this.file;
       this.started = performance.now();
       this.sent = true;
-      this.callbacks.request({ $case: 'send', value: { id, path, include_hidden: includeHidden, file_num: 0, file_type: 0 } });
+      if (this.windowed) this.armResponseDeadline();
+      this.callbacks.request({
+        $case: this.windowed ? 'open_windowed_read' : 'send',
+        value: { id, path, include_hidden: includeHidden, file_num: 0, file_type: 0 },
+      });
     } catch {
       if (!this.retired) this.retire('Could not start the download');
     } finally {
@@ -144,11 +154,12 @@ export class StreamingDownload {
           }
           this.header = true;
           this.callbacks.directory(directory);
+          if (this.windowed) this.grantWindow();
           break;
         }
         case 'digest': {
           const { file_num, is_upload, file_size } = response.value;
-          if (!this.header || this.confirmed || this.accepted || this.eof || this.done !== undefined ||
+          if (this.windowed || !this.header || this.confirmed || this.accepted || this.eof || this.done !== undefined ||
             file_num !== 0 || is_upload || file_size !== BigInt(this.file.expected)) {
             throw new Error('The remote computer returned invalid download confirmation data');
           }
@@ -163,8 +174,16 @@ export class StreamingDownload {
           if (!this.header || file_num !== 0 || data.length > blockSize) {
             throw new Error('The remote computer sent an invalid download block');
           }
+          if (this.windowed) {
+            if (!this.windowRemaining) throw new Error('The remote computer sent a block outside its download window');
+            if (this.eof || this.done !== undefined || (!data.length &&
+              (compressed || this.accepted !== this.file.expected))) {
+              throw new Error('The remote computer sent an invalid download block');
+            }
+          }
           if (!data.length && !compressed) {
             this.eof = true;
+            if (this.windowed) this.armResponseDeadline();
             break;
           }
           if (this.eof || this.done !== undefined) throw new Error('The remote computer sent data after the end of the file');
@@ -173,11 +192,12 @@ export class StreamingDownload {
         }
         case 'done': {
           const { file_num } = response.value;
-          if (!this.header || (file_num !== 0 && file_num !== 1) || this.done !== undefined ||
+          if (!this.header || (this.windowed && !this.eof) || (file_num !== 0 && file_num !== 1) || this.done !== undefined ||
             this.accepted !== this.file.expected) {
             throw new Error('The remote download ended before all data arrived');
           }
           this.done = file_num;
+          clearTimeout(this.responseDeadline);
           this.startDrain();
           break;
         }
@@ -204,6 +224,10 @@ export class StreamingDownload {
     this.accepted += size;
     this.pendingBlocks++;
     this.pendingBytes += size;
+    if (this.windowed) {
+      if (--this.windowRemaining === 0) clearTimeout(this.responseDeadline);
+      else this.armResponseDeadline();
+    }
     this.startDrain();
   }
 
@@ -229,6 +253,10 @@ export class StreamingDownload {
         if (this.hasCapacity()) this.resumeReads();
         this.written += chunk.byteLength;
         this.callbacks.progress(this.written, this.started);
+        if (this.windowed) {
+          this.writtenBlocks++;
+          if (this.windowRemaining === 0 && this.pendingBlocks === 0) this.grantWindow();
+        }
       }
       if (this.done === undefined || !this.ownsJob()) return;
       if (this.written !== this.file.expected) {
@@ -264,6 +292,7 @@ export class StreamingDownload {
     this.retired = true;
     this.resumeReads();
     clearTimeout(this.deadline);
+    clearTimeout(this.responseDeadline);
     this.queue.length = 0;
     this.abortWriter();
     this.callbacks.terminal({ error: reason });
@@ -292,6 +321,18 @@ export class StreamingDownload {
 
   private armDeadline(): void {
     this.deadline = setTimeout(() => this.retire('The destination stopped responding. Try saving to another location.'), diskTimeout);
+  }
+
+  private armResponseDeadline(): void {
+    clearTimeout(this.responseDeadline);
+    this.responseDeadline = setTimeout(() => this.retire('The remote computer stopped sending the download'), responseTimeout);
+  }
+
+  private grantWindow(): void {
+    if (!this.ownsJob()) return;
+    this.windowRemaining = windowBlocks;
+    this.armResponseDeadline();
+    this.callbacks.request({ $case: 'next_read_window', value: { id: this.id, written_blocks: this.writtenBlocks } });
   }
 
   private releaseWhenIdle(): void {

@@ -1,7 +1,7 @@
 import sodium from 'libsodium-wrappers';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
-import { Chroma, DisplayInfo, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, SupportedDecoding, SupportedEncoding, VideoFrame as WireVideoFrame } from './generated/message';
+import { Chroma, DisplayInfo, type FileAction, type FileResponse, FileType, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, PermissionInfo_Permission, SupportedDecoding, SupportedEncoding, VideoFrame as WireVideoFrame } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
 import { BrowserSettings } from './settings';
@@ -37,6 +37,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
   const hardwareInputs: HardwareKvmInput[] = [];
   let ordinaryInputs = 0;
   const decodingUpdates: SupportedDecoding[] = [];
+  const fileActions: FileAction['union'][] = [];
   let sendFromPeer: ((union: NonNullable<Message['union']>) => number) | undefined;
   const signedHost = sodium.crypto_sign(IdPk.encode(IdPk.fromPartial({ id: signedId, pk: host.publicKey })).finish(), server.privateKey);
 
@@ -117,6 +118,8 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           hardwareInputs.push(request.value);
         } else if (request?.$case === 'key_event') {
           ordinaryInputs++;
+        } else if (request?.$case === 'file_action') {
+          fileActions.push(request.value.union);
         } else if (request?.$case === 'misc' && request.value.union?.$case === 'option') {
           const decoding = request.value.union.value.supported_decoding;
           if (decoding) decodingUpdates.push(decoding);
@@ -172,12 +175,108 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
     hardwareInputs: () => hardwareInputs,
     ordinaryInputs: () => ordinaryInputs,
     decodingUpdates,
+    fileActions,
     sendFromPeer: (union: NonNullable<Message['union']>) => {
       if (!sendFromPeer) throw new Error('The signed peer session is unavailable');
       return sendFromPeer(union);
     },
   };
 }
+
+test('a signed Windows peer can stream on classic WebSocket and waits for all 32 writes before the EOF grant', async () => {
+  await cryptoReady;
+  const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
+  const capability = { $case: 'file_response', value: { union: { $case: 'windowed_read_supported', value: true } } } as const;
+  const peer = pair(peerId, 1, () => { peer.sendFromPeer(capability); }, false, undefined, { hostname: peerId, platform: 'Windows' });
+  const storage = new Map<string, string>();
+  let releaseFirst!: () => void;
+  let releaseLast!: () => void;
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const last = new Promise<void>((resolve) => { releaseLast = resolve; });
+  const written: number[] = [];
+  const close = jest.fn(async () => {});
+  const createWritable = async () => ({
+    write: async (data: Uint8Array) => {
+      written.push(data[0]);
+      if (written.length === 1) await first;
+      if (written.length === 32) await last;
+    },
+    close, abort: async () => {},
+  });
+  const picker = jest.fn(async () => ({ createWritable }));
+  const events: Array<Record<string, unknown>> = [];
+  const browser = {
+    localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
+    crypto: globalThis.crypto, navigator: { userAgent: 'Windows NT', userActivation: { isActive: true } },
+    location: new URL('https://page.invalid/webui/'), isSecureContext: true,
+    FileSystemFileHandle: { prototype: { createWritable } }, showSaveFilePicker: picker,
+    document: { addEventListener: jest.fn() }, addEventListener: jest.fn(),
+    onGlobalEvent: (value: string) => events.push(JSON.parse(value)),
+  } as unknown as RuntimeWindow;
+  Object.assign(browser, { top: browser });
+  const sessionId = 'file-transfer';
+  const path = 'C:\\test\\window.bin';
+  const size = 32 * 128 * 1024;
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const download = (id: number, listedSize: number) => browser.setByName?.('download_single_file',
+    JSON.stringify({ id, path, name: 'window.bin', listed_size: String(listedSize) }), null, sessionId);
+  const reply = (union: NonNullable<FileResponse['union']>) =>
+    peer.sendFromPeer({ $case: 'file_response', value: { union } });
+  const permission = (enabled: boolean) => peer.sendFromPeer({ $case: 'misc', value: { union: {
+    $case: 'permission_info', value: { permission: PermissionInfo_Permission.File, enabled },
+  } } });
+  try {
+    await installBridge(browser, { 'custom-rendezvous-server': 'wss://test.invalid', key: peer.key });
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: peerId, sessionId, password: 'test', isFileTransfer: true }))).toBe('');
+    browser.setByName?.('session_start', JSON.stringify({ sessionId }));
+    await flush();
+    expect(events).toContainEqual(expect.objectContaining({ name: 'peer_info', platform: 'Windows' }));
+    expect(download(1, 128 * 1024 * 1024 + 1)).toBe(true);
+    expect(picker).not.toHaveBeenCalled();
+    expect(peer.fileActions).toHaveLength(0);
+
+    permission(false);
+    peer.sendFromPeer(capability);
+    await flush();
+    expect(download(2, size)).toBe(false);
+    permission(true);
+    await flush();
+    expect(download(2, size)).toBe(true);
+    expect(picker).toHaveBeenCalledWith({ suggestedName: 'window.bin' });
+    await flush();
+    const open = { $case: 'open_windowed_read', value: { id: 2, path, include_hidden: false, file_num: 0, file_type: 0 } };
+    expect(peer.fileActions).toEqual([open]);
+    reply({ $case: 'dir', value: { id: 2, path, entries: [{
+      entry_type: FileType.File, name: '', size: BigInt(size), modified_time: 0n, is_hidden: false,
+    }] } });
+    await flush();
+    const grant = (written_blocks: bigint) => ({ $case: 'next_read_window', value: { id: 2, written_blocks } });
+    expect(peer.fileActions).toEqual([open, grant(0n)]);
+    for (let i = 0; i < 32; i++) {
+      reply({ $case: 'block', value: { id: 2, file_num: 0, blk_id: 0, compressed: false, data: new Uint8Array(128 * 1024).fill(i) } });
+    }
+    await flush();
+    expect(written).toEqual([0]);
+    expect(peer.fileActions).toEqual([open, grant(0n)]);
+    releaseFirst();
+    await flush();
+    expect(written).toEqual(Array.from({ length: 32 }, (_, i) => i));
+    expect(peer.fileActions).toEqual([open, grant(0n)]);
+    releaseLast();
+    await flush();
+    expect(peer.fileActions).toEqual([open, grant(0n), grant(32n)]);
+    expect(close).not.toHaveBeenCalled();
+    reply({ $case: 'block', value: { id: 2, file_num: 0, blk_id: 0, compressed: false, data: new Uint8Array() } });
+    reply({ $case: 'done', value: { id: 2, file_num: 1 } });
+    await flush();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(events).toContainEqual({ name: 'job_done', id: '2', file_num: '1' });
+  } finally {
+    releaseFirst();
+    releaseLast();
+    browser.setByName?.('session_close', sessionId);
+  }
+});
 
 function session(key: string, event: (name: string, content?: Record<string, unknown>) => void,
   loginMethod = '', map = new Map<string, string>(), mode = ConnType.DEFAULT_CONN, password = 'wrong',
