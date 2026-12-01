@@ -5,6 +5,7 @@ import {
   type FileTransferDigest, type FileTransferSendConfirmRequest, type Message,
 } from './generated/message';
 import { text } from './settings';
+import { StreamingDownload, downloadCancelled, oneWayTransferError, savePicker } from './streaming_download';
 
 type WireAction = NonNullable<FileAction['union']>;
 type WireResponse = NonNullable<FileResponse['union']>;
@@ -12,6 +13,18 @@ type SendPacket = (message: NonNullable<Message['union']>) => void;
 type Emit = (name: string, payload: Record<string, unknown>) => void;
 type DirectoryPicker = Window & { showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle> };
 type DirectoryEntries = FileSystemDirectoryHandle & { values(): AsyncIterable<FileSystemHandle> };
+
+export interface StreamingDownloadSlot {
+  job?: StreamingDownload;
+}
+
+interface DownloadOwner {
+  current(): boolean;
+  canCancel(): boolean;
+  uiCurrent(): boolean;
+  canStream(): boolean;
+}
+
 const blockSize = 128 * 1024;
 const maxDownloadBytes = 128 * 1024 * 1024;
 const maxTreeEntries = 10_000;
@@ -90,6 +103,8 @@ export class BrowserFiles {
   private selected = new Map<number, SelectedTree>();
   private uploads = new Map<number, UploadJob>();
   private downloads = new Map<number, DownloadJob>();
+  private streaming?: StreamingDownload;
+  private readonly streamedIds = new Set<number>();
   private serial = 0;
   private internalId = -1;
   private generation = 0;
@@ -97,11 +112,92 @@ export class BrowserFiles {
   constructor(private browser: DirectoryPicker, private send: SendPacket, private buffered: () => number, private emit: Emit) {}
 
   clear(): void {
+    this.retireStream();
     ++this.generation;
+    this.streamedIds.clear();
     this.selected.clear();
     this.uploads.clear();
     for (const job of this.downloads.values()) clearTimeout(job.metadataTimer);
     this.downloads.clear();
+  }
+
+  startSingleDownload(payload: Record<string, unknown>, slot: StreamingDownloadSlot, owner: DownloadOwner): boolean {
+    const id = idFrom(payload.id);
+    if (this.streamedIds.has(id) || this.downloads.has(id) || this.uploads.has(id)) return true;
+    const path = text(payload.path);
+    const includeHidden = payload.include_hidden === true;
+    const listed = text(payload.listed_size);
+    const expected = Number(listed);
+    const picker = owner.canStream() ? savePicker(this.browser) : undefined;
+    if (!picker) {
+      if (expected > maxDownloadBytes) {
+        this.streamingError(id, 'Browser downloads are limited to 128 MiB for this connection');
+        return true;
+      }
+      this.download(id, { path, include_hidden: includeHidden, is_remote: true, is_dir: false });
+      return true;
+    }
+    if (!owner.current()) return false;
+    const name = text(payload.name);
+    if (!path || !safePart(name) || /[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(name)) {
+      this.streamingError(id, 'The selected file name is invalid');
+      return true;
+    }
+    if (!/^(0|[1-9]\d{0,15})$/.test(listed) || !Number.isSafeInteger(expected)) {
+      this.streamingError(id, 'The listed file size is invalid. Refresh the file list and try again.');
+      return true;
+    }
+    if (slot.job) {
+      this.streamingError(id, 'Finish or cancel the current download first');
+      return true;
+    }
+    if (this.browser.navigator.userActivation?.isActive === false) {
+      this.streamingError(id, 'Click Download to choose where to save the file');
+      return true;
+    }
+    const generation = this.generation;
+    const job: StreamingDownload = new StreamingDownload({ id, path, name, expected, includeHidden }, picker, {
+      current: () => this.streaming === job && this.generation === generation && owner.current() && owner.canStream(),
+      canCancel: () => this.generation === generation && owner.canCancel(),
+      request: (action) => this.request(action),
+      directory: (directory) => this.emit('file_dir', {
+        is_local: false, value: { ...directory, entries: directory.entries.map(displayEntry) },
+      }),
+      progress: (written, started) => this.progress({ id, transferred: written, started }, 0),
+      terminal: (result) => {
+        if (this.streaming !== job) return;
+        this.streaming = undefined;
+        if (!owner.uiCurrent()) return;
+        if ('done' in result) this.emit('job_done', { id, file_num: result.done });
+        else if (result.error) this.streamingError(id, result.error);
+      },
+      release: () => { if (slot.job === job) slot.job = undefined; },
+    });
+    this.streamedIds.add(id);
+    this.streaming = job;
+    slot.job = job;
+    job.start();
+    return true;
+  }
+
+  retireStream(notify = true): void {
+    this.streaming?.retire(notify ? downloadCancelled : undefined);
+  }
+
+  waitForDownloadCapacity(): Promise<void> | undefined {
+    return this.streaming?.waitForCapacity();
+  }
+
+  cancelStream(id: number): boolean {
+    if (!this.streamedIds.has(id)) return false;
+    if (this.streaming?.id === id) this.streaming.retire();
+    return true;
+  }
+
+  private streamingError(id: number, message: string): void {
+    // The job row shows the status label, and the toast gives the reason.
+    if (message !== oneWayTransferError) this.emit('toast', { type: 'error', text: message });
+    this.error(id, message);
   }
 
   async selectDirectories(directory: boolean): Promise<void> {
@@ -223,6 +319,10 @@ export class BrowserFiles {
     if (packet?.$case !== 'file_response') return;
     const response = packet.value.union;
     if (!response) return;
+    if ('id' in response.value && this.streamedIds.has(response.value.id)) {
+      if (this.streaming?.id === response.value.id) this.streaming.receive(response);
+      return;
+    }
     try {
       switch (response.$case) {
         case 'dir': this.directory(response.value); break;
@@ -451,6 +551,7 @@ export class BrowserFiles {
   }
 
   private cancel(id: number): void {
+    if (this.cancelStream(id)) return;
     this.uploads.delete(id);
     clearTimeout(this.downloads.get(id)?.metadataTimer);
     this.downloads.delete(id);

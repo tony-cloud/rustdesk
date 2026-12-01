@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js' as js;
 
+export 'bridge.dart' show webDownloadSingleFile, webRetireStreamingDownload;
+
 Future<void> webselectFiles({required String sessionId, required bool is_folder}) async {
   return Future.sync(() => js.context.callMethod(
       'setByName', ['select_files', is_folder, null, sessionId]));

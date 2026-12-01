@@ -8,7 +8,8 @@ import { BrowserSession } from './connection';
 import { cryptoReady } from './crypto';
 import { CursorShapes } from './cursors';
 import { rendezvousEndpoint } from './endpoints';
-import { BrowserFiles } from './files';
+import type { FileRelayStream } from './file_relay_socket';
+import { BrowserFiles, type StreamingDownloadSlot } from './files';
 import { appName, buildDate, version } from './generated/metadata';
 import { CaptureDisplays, Misc, OptionMessage, OptionMessage_BoolOption, type SupportedDecoding, SwitchDisplay } from './generated/message';
 import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvous';
@@ -19,6 +20,7 @@ import { isAdministratorTerminal } from './peer_controls';
 import { browserPlatform, BrowserSettings, parseObject, previewApiServer, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
 import { probeSoftwareDecoders } from './software_decode';
+import { savePicker } from './streaming_download';
 import { BrowserTerminal } from './terminal';
 import { BinarySocket } from './transport';
 import { forgetBrowserGrants } from './trusted_devices';
@@ -28,6 +30,7 @@ import { type VideoCapabilities, emptyDecoders, supportsCodec, wireCodecs } from
 type CursorCallback = (hotx: number, hoty: number, width: number, height: number, pixels: Uint8Array | null) => void;
 
 export interface RuntimeWindow extends Window {
+  WebSocketStream?: FileRelayStream;
   isMobile?: () => boolean;
   init?: () => Promise<void>;
   getByName?: (name: string, arg?: string, sessionId?: string) => string;
@@ -73,6 +76,7 @@ let pageVideoProbes: ReturnType<typeof probePageVideo> | undefined;
 export function installBridge(browser: RuntimeWindow, networkDefaults: Record<string, string> = {}): Promise<void> {
   const settings = new BrowserSettings(browser.localStorage, browser.crypto, networkDefaults);
   const accountScope = new AccountScope(settings, browser.location, networkOptions, (external) => {
+    active?.files?.retireStream();
     settings.clearRecentChanges();
     if (external) accountAuth.serverChanged();
     browser.onAccountScopeChanged?.();
@@ -83,6 +87,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const applePrimaryKey = ['Mac OS', 'iOS'].includes(localPlatform);
   const shortcuts = new ShortcutMatcher(applePrimaryKey, (action) => browser.onShortcutTriggered?.(action));
   const terminalClipboard = new TerminalClipboard(browser);
+  const streamingDownloads: StreamingDownloadSlot = {};
   let capabilities: VideoCapabilities = { native: emptyDecoders(), software: emptyDecoders() };
   let nativeAudio = false;
   let softwareAudio = false;
@@ -240,6 +245,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       event: (name, content = {}) => {
         if (active?.session !== session) return;
         if (name === 'permission' && content.clipboard === false) clipboard?.clear();
+        if (name === 'permission' && content.file === false) files?.retireStream();
         if (name === 'peer_info' && mode === ConnType.DEFAULT_CONN) {
           let additions: unknown;
           const rawAdditions = text(content.platform_additions);
@@ -266,6 +272,11 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       },
       displayLayout: (layout, initial) => video.setDisplayLayout(layout, initial),
       videoSample: videoSession ? (elapsed) => video.sample(elapsed) : undefined,
+      fileRelayStream: files ? () => {
+        const Stream = browser.WebSocketStream;
+        return typeof Stream === 'function' && savePicker(browser) ? Stream : undefined;
+      } : undefined,
+      waitForDownloadCapacity: files ? () => files.waitForDownloadCapacity() : undefined,
       addressBookOwner: () => accountScope.revision === auditRevision ? addressBookOwner : '',
       trustedDevice: {
         origin: browser.location.origin, owner: addressBookOwner,
@@ -440,6 +451,28 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   }
 
   function write(name: string, raw: unknown, extra: unknown, sessionId: string): unknown {
+    if (name === 'retire_streaming_download') {
+      if (sessionId && sessionId === active?.session.request.sessionId) active.files?.retireStream(false);
+      return;
+    }
+    if (name === 'download_single_file') {
+      const current = active;
+      if (!current?.files || !sessionId || current.session.request.sessionId !== sessionId) return false;
+      const { session, files, auditRevision } = current;
+      const attempt = session.peerControlAttempt;
+      const canCancel = () => active === current && session.peerControlAttempt === attempt;
+      const canDownload = () => canCancel() && session.hasPermission('file');
+      if (!attempt || !canDownload() || session.canStreamDownload === undefined) return false;
+      try {
+        return files.startSingleDownload(parseObject(text(raw)), streamingDownloads, {
+          current: () => canDownload() && accountScope.revision === auditRevision,
+          canCancel, uiCurrent: () => active === current,
+          canStream: () => session.canStreamDownload === true,
+        });
+      } catch {
+        return false;
+      }
+    }
     if (sessionId) {
       if (sessionId === active?.session.request.sessionId) return writeSession(name, raw, extra);
       return;
@@ -790,7 +823,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       case 'resize_terminal':
       case 'close_terminal':
         return active?.terminal?.command(name, parseObject(value));
-      case 'cancel_job': return active?.files?.action(name, { id: raw });
+      case 'cancel_job':
+        if (extra === true) return typeof raw === 'number' && (active?.files?.cancelStream(raw) ?? false);
+        return active?.files?.action(name, { id: raw });
       case 'read_remote_dir':
       case 'send_files':
       case 'send_local_files':

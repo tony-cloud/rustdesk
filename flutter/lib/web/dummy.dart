@@ -15,3 +15,15 @@ Future<void> webSendLocalFiles(
 }
 
 Future<void> loadLocalTerminalFontIfNeeded() async {}
+
+bool? webDownloadSingleFile({
+  required String sessionId,
+  required int actId,
+  required String path,
+  required String name,
+  required int listedSize,
+  required bool includeHidden,
+}) =>
+    null;
+
+void webRetireStreamingDownload(String? sessionId) {}

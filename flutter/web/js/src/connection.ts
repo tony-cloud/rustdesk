@@ -1,6 +1,7 @@
 import sodium from 'libsodium-wrappers';
 import { cryptoReady } from './crypto';
 import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './endpoints';
+import { FileRelaySocket, type FileRelayStream } from './file_relay_socket';
 import { publicServerKey, version } from './generated/metadata';
 import {
   DisplayInfo, Hash, ImageQuality, KvmStatus, LoginRequest, LoginResponse, Message, Misc, OptionMessage, OptionMessage_BoolOption, PeerInfo,
@@ -44,6 +45,8 @@ interface SessionCallbacks {
   inputAllowed: (allowed: boolean) => void;
   displayLayout: (displays: DisplayInfo[], initial?: number) => void;
   videoSample?: (elapsedSeconds: number) => VideoQualitySample;
+  fileRelayStream?: () => FileRelayStream | undefined;
+  waitForDownloadCapacity?: () => Promise<void> | undefined;
   addressBookOwner?: () => string;
   trustedDevice?: { origin: string; owner: string; current: () => boolean };
 }
@@ -75,7 +78,7 @@ export class BrowserSession {
   private attempt?: AbortController;
   private round = 0;
   peerControls?: BrowserPeerControls;
-  private socket?: BinarySocket;
+  private socket?: BinarySocket | FileRelaySocket;
   private challenge?: Hash;
   private peer?: PeerInfo;
   private password?: Uint8Array;
@@ -137,6 +140,14 @@ export class BrowserSession {
   get sessionId(): string { return this.wireSessionId.toString(); }
   get status(): number { return this.connected ? 1 : 0; }
   get bufferedAmount(): number { return this.socket?.bufferedAmount ?? 0; }
+  get canStreamDownload(): boolean | undefined {
+    const socket = this.socket;
+    if (!this.authenticated || !socket) return;
+    if (!(socket instanceof FileRelaySocket)) return false;
+    if (!socket.isOpen) return;
+    // The Windows service can queue file blocks in the connection manager before the relay sees them.
+    return this.platform === 'Linux' || this.platform === 'Mac OS' || this.platform === 'Android';
+  }
 
   hasPermission(name: string): boolean {
     return this.authenticated && this.permissions.get(name) !== false;
@@ -256,7 +267,9 @@ export class BrowserSession {
     })();
     const peerIdentity = verifyPeerId(reply.union?.$case === 'pk' ? reply.union.value : new Uint8Array(), rootKey, id);
     attempt.signal.throwIfAborted();
-    const relay = new BinarySocket(relayEndpoint(this.options, address, reply.relay_server), attempt.signal);
+    const relayUrl = relayEndpoint(this.options, address, reply.relay_server);
+    const Stream = mode === ConnType.FILE_TRANSFER ? this.callbacks.fileRelayStream?.() : undefined;
+    const relay = Stream ? new FileRelaySocket(relayUrl, attempt.signal, Stream) : new BinarySocket(relayUrl, attempt.signal);
     this.socket = relay;
     await relay.ready;
     relay.send(RendezvousMessage.encode({
@@ -284,6 +297,11 @@ export class BrowserSession {
     }
 
     while (!attempt.signal.aborted) {
+      if (relay instanceof FileRelaySocket) {
+        const capacity = this.callbacks.waitForDownloadCapacity?.();
+        if (capacity) await capacity;
+        attempt.signal.throwIfAborted();
+      }
       const bytes = await relay.read(receiveTimeout);
       attempt.signal.throwIfAborted();
       if (bytes.length === 0) continue;

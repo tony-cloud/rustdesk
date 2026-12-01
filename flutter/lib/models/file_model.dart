@@ -99,6 +99,7 @@ class FileModel {
   }
 
   Future<void> close() async {
+    webRetireStreamingDownload(parent.target?.sessionId.toString());
     await evtLoop.close();
     parent.target?.dialogManager.dismissAll();
     await localController.close();
@@ -669,6 +670,27 @@ class FileController {
     }
     jobController.registerTransferConflictBatch(transferJobIds);
     for (final (from, jobID) in transferJobs) {
+      if (isRemoteToLocal && items.items.length == 1 && from.isRegularFile) {
+        // The picker needs the Download gesture. The native helper returns null.
+        final accepted = webDownloadSingleFile(
+          sessionId: sessionId.toString(),
+          actId: jobID,
+          path: from.path,
+          name: from.name,
+          listedSize: from.size,
+          includeHidden: showHidden,
+        );
+        if (accepted != null) {
+          if (!accepted) {
+            jobController.jobError({
+              'id': '$jobID',
+              'file_num': '0',
+              'err': 'The file transfer session is no longer available',
+            });
+          }
+          return;
+        }
+      }
       bind.sessionSendFiles(
           sessionId: sessionId,
           actId: jobID,
@@ -1804,6 +1826,8 @@ class Entry {
   }
 
   bool get isFile => entryType > 3;
+
+  bool get isRegularFile => entryType == 4;
 
   bool get isDirectory => entryType < 3;
 

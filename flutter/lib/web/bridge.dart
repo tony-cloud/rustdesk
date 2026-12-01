@@ -9,6 +9,34 @@ import 'dart:html' as html;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 
+bool? webDownloadSingleFile({
+  required String sessionId,
+  required int actId,
+  required String path,
+  required String name,
+  required int listedSize,
+  required bool includeHidden,
+}) =>
+    js.context.callMethod('setByName', [
+      'download_single_file',
+      jsonEncode({
+        'id': actId,
+        'path': path,
+        'name': name,
+        'listed_size': listedSize.toString(),
+        'include_hidden': includeHidden,
+      }),
+      null,
+      sessionId,
+    ]) ==
+    true;
+
+void webRetireStreamingDownload(String? sessionId) {
+  if (sessionId == null) return;
+  js.context.callMethod(
+      'setByName', ['retire_streaming_download', null, null, sessionId]);
+}
+
 final _privateConstructorUsedError = UnsupportedError(
     'It seems like you constructed your class using `MyClass._()`. This constructor is only meant to be used by freezed and you are not supposed to need it nor use it.\nPlease check the documentation here for more information: https://github.com/rrousselGit/freezed#adding-getters-and-methods-to-our-models');
 
@@ -734,8 +762,10 @@ class RustdeskImpl {
 
   Future<void> sessionCancelJob(
       {required UuidValue sessionId, required int actId, dynamic hint}) {
-    return Future(
-        () => _setSession(sessionId, ['cancel_job', actId]));
+    if (_setSession(sessionId, ['cancel_job', actId, true]) == true) {
+      return Future.value();
+    }
+    return Future(() => _setSession(sessionId, ['cancel_job', actId]));
   }
 
   Future<void> sessionCreateDir(
