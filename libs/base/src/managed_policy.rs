@@ -21,6 +21,8 @@ const CATALOG_38: &[u8] = include_bytes!("../policy/catalog-v1-38.json");
 const CATALOG_38_SHA256: &str = "9a1007764213857e4b6852d4c05305c21892318630af1b42a246eaef75de4040";
 const CATALOG_50: &[u8] = include_bytes!("../policy/catalog-v1-50.json");
 const CATALOG_50_SHA256: &str = "e33204b23a8184b5f572b1a1b95cddc12ac5e67613dd90340afd9122bb3a3d59";
+const CATALOG_54: &[u8] = include_bytes!("../policy/catalog-v1-54.json");
+const CATALOG_54_SHA256: &str = "038a88189f4293b1cb58f1e8df470044a1ea7d95552062dd50a8760df28dbaef";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -123,12 +125,14 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_33: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_38: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_50: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_54: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
         CATALOG_33_SHA256 => parse_catalog(CATALOG_33, &PARSED_33),
         CATALOG_38_SHA256 => parse_catalog(CATALOG_38, &PARSED_38),
         CATALOG_50_SHA256 => parse_catalog(CATALOG_50, &PARSED_50),
+        CATALOG_54_SHA256 => parse_catalog(CATALOG_54, &PARSED_54),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -417,6 +421,9 @@ mod tests {
         assert_eq!(s.defaults["scroll-style"].value, "scrolledge");
         assert_eq!(s.defaults["edge-scroll-edge-thickness"].value, 20);
         assert_eq!(s.enforced["trackpad-speed"].value, 1000);
+        assert_eq!(s.defaults["allow-always-software-render"].value, true);
+        assert_eq!(s.defaults["use-texture-render"].value, false);
+        assert_eq!(s.enforced["enable-hwcodec"].value, false);
         assert_eq!(s.unsupported, ["main-window-always-on-top"]);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
@@ -443,6 +450,7 @@ mod tests {
             "session_dependent"
         );
         assert_eq!(claim["effective_sources"]["trackpad-speed"], "enforced");
+        assert_eq!(claim["effective_sources"]["enable-hwcodec"], "enforced");
         assert!(verify_bytes(&proof, field("device_public_key"), SNAPSHOT_CONTEXT).is_err());
     }
 
@@ -453,6 +461,7 @@ mod tests {
         assert_eq!(digest(CATALOG_33), CATALOG_33_SHA256);
         assert_eq!(digest(CATALOG_38), CATALOG_38_SHA256);
         assert_eq!(digest(CATALOG_50), CATALOG_50_SHA256);
+        assert_eq!(digest(CATALOG_54), CATALOG_54_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
@@ -460,6 +469,7 @@ mod tests {
             ("predecessor_33_snapshot", CATALOG_33_SHA256),
             ("predecessor_38_snapshot", CATALOG_38_SHA256),
             ("predecessor_50_snapshot", CATALOG_50_SHA256),
+            ("predecessor_54_snapshot", CATALOG_54_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -616,6 +626,36 @@ mod tests {
         assert!(i444.allows_value(&Value::from(false)));
         assert!(!i444.allows_value(&Value::from("Y")));
         assert!(!lookup("image-quality").allows_value(&Value::from("custom")));
+    }
+
+    #[test]
+    fn backend_catalog_admits_only_supported_booleans_in_both_modes() {
+        let entries = catalog().unwrap();
+        for (key, platforms, yes, no) in [
+            (
+                "use-texture-render",
+                &["windows", "macos", "linux"][..],
+                true,
+                true,
+            ),
+            ("enable-directx-capture", &["windows"][..], true, true),
+            ("allow-d3d-render", &["windows"][..], true, true),
+            ("allow-always-software-render", &["linux"][..], true, false),
+            (
+                "enable-hwcodec",
+                &["windows", "macos", "linux"][..],
+                false,
+                true,
+            ),
+        ] {
+            let entry = entries.iter().find(|entry| entry.key == key).unwrap();
+            assert_eq!(entry.platforms, platforms);
+            assert_eq!(entry.modes, ["default", "enforced"]);
+            assert_eq!(entry.effect, "next-app-start");
+            assert_eq!(entry.allows_value(&Value::Bool(true)), yes);
+            assert_eq!(entry.allows_value(&Value::Bool(false)), no);
+            assert!(!entry.allows_value(&Value::from("N")));
+        }
     }
 
     #[test]

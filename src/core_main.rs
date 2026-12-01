@@ -58,6 +58,8 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(not(all(target_os = "linux", feature = "drm")))]
     crate::load_custom_client();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    crate::managed_policy::backend::initialize();
     crate::platform::managed_service::initialize();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
@@ -129,10 +131,10 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(feature = "flutter")]
     {
         let (k, v) = ("LIBGL_ALWAYS_SOFTWARE", "1");
-        if config::option2bool(
-            "allow-always-software-render",
-            &config::Config::get_option("allow-always-software-render"),
-        ) {
+        let key = keys::OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER;
+        if crate::managed_policy::backend::option(key)
+            .unwrap_or_else(|| config::Config::get_bool_option(key))
+        {
             std::env::set_var(k, v);
         } else {
             std::env::remove_var(k);

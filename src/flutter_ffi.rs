@@ -55,6 +55,8 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     } else {
         crate::read_custom_client(custom_client_config);
     }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    crate::managed_policy::backend::initialize();
     #[cfg(target_os = "android")]
     {
         // flexi_logger can't work when android_logger initialized.
@@ -1033,6 +1035,10 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = ui_interface::set_backend_option(&key, &value) {
+        return result;
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1290,10 +1296,16 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(keys::OPTION_TEXTURE_RENDER);
     let is_d3d_render_key = key.eq(keys::OPTION_ALLOW_D3D_RENDER);
-    set_local_option(key, value.clone());
+    if !ui_interface::try_set_local_option(key, value.clone()) {
+        return;
+    }
     let is_render_target =
         |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let value = crate::managed_policy::backend::option(keys::OPTION_TEXTURE_RENDER)
+            .map(|enabled| if enabled { "Y" } else { "N" }.to_owned())
+            .unwrap_or(value);
         let session_event = [("v", &value)];
         for session in sessions::get_sessions() {
             if !is_render_target(&session) {
@@ -1305,6 +1317,10 @@ pub fn main_set_local_option(key: String, value: String) {
         }
     }
     if is_d3d_render_key {
+        #[cfg(all(windows, feature = "vram"))]
+        if crate::managed_policy::backend::d3d_admitted_at_start() == Some(false) {
+            return;
+        }
         for session in sessions::get_sessions() {
             if !is_render_target(&session) {
                 continue;
@@ -2557,6 +2573,10 @@ pub fn main_has_file_clipboard() -> SyncReturn<bool> {
 }
 
 pub fn main_has_gpu_texture_render() -> SyncReturn<bool> {
+    #[cfg(all(windows, feature = "vram"))]
+    if crate::managed_policy::backend::d3d_admitted_at_start() == Some(false) {
+        return SyncReturn(false);
+    }
     SyncReturn(cfg!(feature = "vram"))
 }
 

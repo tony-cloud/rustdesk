@@ -2131,6 +2131,11 @@ pub async fn get_option_async(key: &str) -> String {
 
 pub fn set_option(key: &str, value: &str) {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = crate::ui_interface::set_backend_option(key, value) {
+        allow_err!(result);
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if crate::managed_policy::host::manages_edits(key) {
         allow_err!(set_managed_host_option(key, value.to_owned()));
         return;
@@ -2151,6 +2156,27 @@ pub(crate) async fn set_managed_host_option(key: &str, value: String) -> ResultT
     c.send(&Data::ManagedHostOption(key.to_owned(), Some(value))).await?;
     match c.next_timeout(1000).await? {
         Some(Data::ManagedHostOption(reply_key, saved)) if reply_key == key => Ok(saved),
+        Some(Data::SecurityConfigError(error)) => bail!(error),
+        _ => bail!("The host did not confirm the setting update"),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn set_backend_host_option(
+    key: &str,
+    value: String,
+) -> ResultType<crate::managed_policy::backend::HostWrite> {
+    use crate::managed_policy::backend::HostWrite;
+
+    let Ok(mut c) = connect(1000, "").await else {
+        return Ok(HostWrite::Unavailable);
+    };
+    c.send(&Data::ManagedHostOption(key.to_owned(), Some(value))).await?;
+    match c.next_timeout(1000).await? {
+        Some(Data::ManagedHostOption(reply_key, saved)) if reply_key == key => {
+            Ok(HostWrite::Saved(saved))
+        }
         Some(Data::SecurityConfigError(error)) => bail!(error),
         _ => bail!("The host did not confirm the setting update"),
     }
@@ -2388,6 +2414,9 @@ pub fn client_get_hwcodec_config_thread(wait_sec: u64) {
 #[cfg(feature = "hwcodec")]
 #[tokio::main(flavor = "current_thread")]
 pub async fn hwcodec_process() {
+    if scrap::codec::backend_option(keys::OPTION_ENABLE_HWCODEC) == Some(false) {
+        return;
+    }
     let s = scrap::hwcodec::check_available_hwcodec();
     for _ in 0..5 {
         match crate::ipc::connect(1000, "").await {

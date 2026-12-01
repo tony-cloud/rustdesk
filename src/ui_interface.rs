@@ -206,6 +206,11 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
 
 #[inline]
 pub fn use_texture_render() -> bool {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+    if let Some(value) = crate::managed_policy::backend::option(keys::OPTION_TEXTURE_RENDER) {
+        return value;
+    }
+
     #[cfg(target_os = "android")]
     return false;
     #[cfg(target_os = "ios")]
@@ -277,11 +282,26 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    try_set_local_option(key, value);
+}
+
+pub(crate) fn try_set_local_option(key: String, value: String) -> bool {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = crate::managed_policy::backend::write_local(&key, &value) {
+        return match result {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("Backend setting update failed: {error}");
+                false
+            }
+        };
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if crate::managed_policy::write_local(&key, &value) {
-        return;
+        return true;
     }
     LocalConfig::set_option(key.clone(), value);
+    true
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL
@@ -564,6 +584,14 @@ pub fn set_option(key: String, value: String) {
         return;
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(result) = set_backend_option(
+        &key,
+        if config::option2bool(&key, &value) { "Y" } else { "N" },
+    ) {
+        hbb_common::allow_err!(result);
+        return;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if crate::managed_policy::host::manages_edits(&key) {
         let value = crate::managed_policy::host::ui_write_value(&key, value);
         match ipc::set_managed_host_option(&key, value) {
@@ -630,6 +658,36 @@ pub fn set_option(key: String, value: String) {
         let _nat = crate::CheckTestNatType::new();
         Config::set_option(key, value);
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn set_backend_option(key: &str, value: &str) -> Option<hbb_common::ResultType<()>> {
+    use crate::managed_policy::backend::{self, Config2Write, HostWrite};
+
+    if !backend::manages_config2_edits(key) {
+        return None;
+    }
+    let cache_host = |saved: Option<&str>| {
+        let mut host_options = OPTIONS.lock().unwrap();
+        if let Some(raw) = saved {
+            host_options.insert(key.to_owned(), raw.to_owned());
+        } else {
+            host_options.remove(key);
+        }
+    };
+    let governed = backend::config2_rule_applies(key);
+    Some(backend::write_config2_option(key, value, governed, |value| {
+        let result = ipc::set_backend_host_option(key, value)?;
+        if let HostWrite::Saved(saved) = &result {
+            cache_host(saved.as_deref());
+        }
+        Ok(result)
+    })
+    .map(|outcome| {
+        if let Config2Write::LocalFallback = outcome {
+            cache_host(Config::get_explicit_option(key).as_deref());
+        }
+    }))
 }
 
 #[inline]

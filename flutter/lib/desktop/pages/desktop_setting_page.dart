@@ -401,6 +401,28 @@ Map<String, dynamic> _managedPolicy() {
   return raw.isEmpty ? {} : jsonDecode(raw) as Map<String, dynamic>;
 }
 
+bool _isManagedBackendLocalOption(String key) {
+  final managed = _managedPolicy()['managed_backend_local_options'];
+  return managed is List && managed.contains(key);
+}
+
+Future<void> _setBackendBoolOption(String key, bool value) async {
+  try {
+    final managed = _managedPolicy()['managed_backend_config2_options'];
+    if (managed is List && managed.contains(key)) {
+      await bind.mainSetOption(key: key, value: value ? 'Y' : 'N');
+    } else {
+      await mainSetBoolOption(key, value);
+    }
+  } catch (error) {
+    showToast(error.toString());
+    return;
+  }
+  if (key == kOptionEnableHwcodec && mainGetBoolOptionSync(key)) {
+    bind.mainCheckHwcodec();
+  }
+}
+
 class _General extends StatefulWidget {
   const _General({Key? key}) : super(key: key);
 
@@ -658,6 +680,7 @@ class _GeneralState extends State<_General> {
               context,
               "Always use software rendering",
               kOptionAllowAlwaysSoftwareRender,
+              optSetter: _setBackendBoolOption,
             ),
           ),
         if (!isWeb)
@@ -674,12 +697,22 @@ class _GeneralState extends State<_General> {
           ),
         if (isWindows)
           Tooltip(
-            message: translate('d3d_render_tip'),
+            message: _managedPolicy()['d3d_requires_restart'] == true
+                ? "${translate('d3d_render_tip')}\n${translate('Next app start')}"
+                : translate('d3d_render_tip'),
             child: _OptionCheckBox(
               context,
               "Use D3D rendering",
               kOptionD3DRender,
               isServer: false,
+              optSetter: (key, value) async {
+                if (_isManagedBackendLocalOption(key)) {
+                  await bind.mainSetLocalOption(
+                      key: key, value: value ? 'Y' : 'N');
+                } else {
+                  await mainSetLocalBoolOption(key, value);
+                }
+              },
             ),
           ),
       ],
@@ -707,6 +740,7 @@ class _GeneralState extends State<_General> {
           context,
           'Capture screen using DirectX',
           kOptionDirectxCapture,
+          optSetter: _setBackendBoolOption,
         ),
       if (!isWeb && !incomingOnly) ...[
         _OptionCheckBox(
@@ -859,11 +893,7 @@ class _GeneralState extends State<_General> {
           context,
           'Enable hardware codec',
           kOptionEnableHwcodec,
-          update: (bool v) {
-            if (v) {
-              bind.mainCheckHwcodec();
-            }
-          },
+          optSetter: _setBackendBoolOption,
         )
       ]),
     );

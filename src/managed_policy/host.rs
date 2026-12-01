@@ -1,4 +1,4 @@
-use super::{active_snapshot, store};
+use super::{active_snapshot, backend, store};
 use base::{
     config::keys::{self, OPTION_ALLOW_AUTO_DISCONNECT, OPTION_AUTO_DISCONNECT_TIMEOUT},
     managed_policy::{Disposition, EffectiveSource, Snapshot},
@@ -18,6 +18,12 @@ const KEYS: &[&str] = &[
     keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
     OPTION_ALLOW_AUTO_DISCONNECT,
     OPTION_AUTO_DISCONNECT_TIMEOUT,
+    #[cfg(windows)]
+    keys::OPTION_ENABLE_DIRECTX_CAPTURE,
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    keys::OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER,
+    #[cfg(feature = "hwcodec")]
+    keys::OPTION_ENABLE_HWCODEC,
 ];
 
 pub(super) fn is_key(key: &str) -> bool {
@@ -36,15 +42,43 @@ fn current() -> Option<Snapshot> {
 }
 
 pub(crate) fn manages_edits(key: &str) -> bool {
-    is_key(key) && !unsupported(key) && current().is_some()
+    if !is_key(key) || unsupported(key) {
+        return false;
+    }
+    if backend::is_key(key) {
+        return store::installed();
+    }
+    current().is_some()
+}
+
+fn backend_stored_keys() -> &'static [&'static str] {
+    let index = KEYS
+        .iter()
+        .position(|key| backend::is_key(key))
+        .unwrap_or(KEYS.len());
+    &KEYS[index..]
 }
 
 pub(crate) fn stored_keys() -> &'static [&'static str] {
-    if current().is_some() {
+    let installed = store::installed();
+    let disposition = installed
+        .then(active_snapshot)
+        .flatten()
+        .map(|snapshot| snapshot.disposition);
+    stored_keys_for_scope(installed, disposition)
+}
+
+fn stored_keys_for_scope(
+    installed: bool,
+    disposition: Option<Disposition>,
+) -> &'static [&'static str] {
+    if !installed {
+        &[]
+    } else if disposition == Some(Disposition::Active) {
         // An enrolled host still needs raw choices after a rule is removed.
         KEYS
     } else {
-        &[]
+        backend_stored_keys()
     }
 }
 
@@ -182,6 +216,25 @@ pub(crate) fn ui_value(key: &str, read: impl Fn(&str) -> Option<String>) -> Opti
     if !is_key(key) || unsupported(key) {
         return None;
     }
+    if backend::is_key(key) {
+        if !store::installed() {
+            return None;
+        }
+        if backend::controller_config2_key(key) && backend::config2_rule_applies(key) {
+            if let Some(value) = backend::host_ui_value(key, || Config::get_explicit_option(key)) {
+                return Some(value);
+            }
+            return Some(Config::get_option(key));
+        }
+        if let Some(value) = backend::host_ui_value(key, || read(key)) {
+            return Some(value);
+        }
+        return Some(
+            fixed(key)
+                .or_else(|| read(key))
+                .unwrap_or_else(|| shipped(key)),
+        );
+    }
     let s = current()?;
     if key == OPTION_AUTO_DISCONNECT_TIMEOUT {
         if s.enforced.contains_key(key) || s.defaults.contains_key(key) {
@@ -197,7 +250,9 @@ pub(crate) fn ui_value(key: &str, read: impl Fn(&str) -> Option<String>) -> Opti
 }
 
 pub(super) fn locked(key: &str) -> bool {
-    is_key(key) && !unsupported(key) && current().is_some_and(|s| s.enforced.contains_key(key))
+    is_key(key)
+        && !unsupported(key)
+        && (backend::startup_locked(key) || current().is_some_and(|s| s.enforced.contains_key(key)))
 }
 
 pub(crate) fn ui_write_value(key: &str, value: String) -> String {
@@ -212,13 +267,21 @@ pub(crate) fn write_local(key: &str, value: String) -> ResultType<Option<String>
     if !is_key(key) || unsupported(key) {
         bail!("Managed host setting is unavailable");
     }
-    let Some(snapshot) = current() else {
+    let snapshot = current();
+    if snapshot.is_none() && !(backend::is_key(key) && store::installed()) {
         bail!("Managed host setting is unavailable");
-    };
-    if snapshot.enforced.contains_key(key) || fixed(key).is_some() {
+    }
+    if backend::startup_locked(key)
+        || snapshot.as_ref().is_some_and(|s| s.enforced.contains_key(key))
+        || fixed(key).is_some()
+    {
         bail!("Managed host setting is locked");
     }
-    Config::set_explicit_option(key, (!value.is_empty()).then_some(value), KEYS)?;
+    if backend::is_key(key) {
+        Config::write_explicit_option_leaf(key, (!value.is_empty()).then_some(value.as_str()))?;
+    } else {
+        Config::set_explicit_option(key, (!value.is_empty()).then_some(value), KEYS)?;
+    }
     Ok(Config::get_explicit_option(key))
 }
 
@@ -284,6 +347,16 @@ pub(super) fn status_report(
 mod tests {
     use super::*;
     use base::managed_policy::Signed;
+
+    #[test]
+    fn installed_backend_choices_survive_revocation_and_offline_unenrollment() {
+        for disposition in [Some(Disposition::Revoked), None] {
+            assert_eq!(stored_keys_for_scope(true, disposition), backend_stored_keys());
+            assert!(!stored_keys_for_scope(true, disposition).contains(&keys::OPTION_ENABLE_ABR));
+        }
+        assert_eq!(stored_keys_for_scope(true, Some(Disposition::Active)), KEYS);
+        assert!(stored_keys_for_scope(false, None).is_empty());
+    }
 
     fn signed_snapshot() -> Snapshot {
         let fixture: Value =

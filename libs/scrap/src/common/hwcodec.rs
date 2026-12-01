@@ -625,6 +625,9 @@ impl HwCodecConfig {
     }
 
     pub fn get() -> HwCodecConfig {
+        if crate::codec::backend_option(base::config::keys::OPTION_ENABLE_HWCODEC) == Some(false) {
+            return HwCodecConfig::default();
+        }
         #[cfg(target_os = "android")]
         {
             let info = crate::android::ffi::get_codec_info();

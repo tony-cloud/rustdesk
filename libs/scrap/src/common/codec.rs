@@ -917,11 +917,25 @@ impl Decoder {
     }
 }
 
+type BackendOptionReader = fn(&str) -> Option<bool>;
+static BACKEND_OPTION: std::sync::OnceLock<BackendOptionReader> = std::sync::OnceLock::new();
+
+pub fn register_backend_option(read: BackendOptionReader) {
+    BACKEND_OPTION.get_or_init(|| read);
+}
+
+pub fn backend_option(key: &str) -> Option<bool> {
+    (BACKEND_OPTION.get()?)(key)
+}
+
 #[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
 pub fn enable_hwcodec_option() -> bool {
     use base::config::keys::OPTION_ENABLE_HWCODEC;
 
     if !cfg!(target_os = "ios") {
+        if let Some(value) = backend_option(OPTION_ENABLE_HWCODEC) {
+            return value;
+        }
         return option2bool(
             OPTION_ENABLE_HWCODEC,
             &Config::get_option(OPTION_ENABLE_HWCODEC),
@@ -934,10 +948,12 @@ pub fn enable_vram_option(encode: bool) -> bool {
     use base::config::keys::OPTION_ENABLE_HWCODEC;
 
     if cfg!(windows) {
-        let enable = option2bool(
-            OPTION_ENABLE_HWCODEC,
-            &Config::get_option(OPTION_ENABLE_HWCODEC),
-        );
+        let enable = backend_option(OPTION_ENABLE_HWCODEC).unwrap_or_else(|| {
+            option2bool(
+                OPTION_ENABLE_HWCODEC,
+                &Config::get_option(OPTION_ENABLE_HWCODEC),
+            )
+        });
         if encode {
             enable && enable_directx_capture()
         } else {
@@ -951,13 +967,15 @@ pub fn enable_vram_option(encode: bool) -> bool {
 #[cfg(windows)]
 pub fn enable_directx_capture() -> bool {
     use base::config::keys::OPTION_ENABLE_DIRECTX_CAPTURE as OPTION;
-    option2bool(OPTION, &Config::get_option(OPTION))
+    backend_option(OPTION).unwrap_or_else(|| option2bool(OPTION, &Config::get_option(OPTION)))
 }
 
 #[cfg(windows)]
 pub fn allow_d3d_render() -> bool {
     use base::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;
-    option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
+    backend_option(OPTION).unwrap_or_else(|| {
+        option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
+    })
 }
 
 pub const BR_BEST: f32 = 1.5;

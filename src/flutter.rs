@@ -1960,6 +1960,10 @@ pub fn get_adapter_luid() -> Option<i64> {
     if !crate::ui_interface::use_texture_render() {
         return None;
     }
+    #[cfg(windows)]
+    if crate::managed_policy::backend::d3d_admitted_at_start() == Some(false) {
+        return None;
+    }
     let get_adapter_luid_func = match &*TEXTURE_GPU_RENDERER_PLUGIN {
         Ok(lib) => {
             let find_sym_res = unsafe {

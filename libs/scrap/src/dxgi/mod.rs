@@ -76,13 +76,14 @@ impl Capturer {
         let mut device = ptr::null_mut();
         let mut context = ptr::null_mut();
         let mut duplication = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };
-        #[allow(invalid_value)]
-        let mut adapter_desc1 = unsafe { mem::MaybeUninit::uninit().assume_init() };
+        let mut desc = unsafe { mem::zeroed::<DXGI_OUTDUPL_DESC>() };
+        let mut adapter_desc1 = unsafe { mem::zeroed::<DXGI_ADAPTER_DESC1>() };
         let mut gdi_capturer = None;
 
-        let mut res = if display.gdi {
+        let mut res = if display.gdi
+            || crate::codec::backend_option(base::config::keys::OPTION_ENABLE_DIRECTX_CAPTURE)
+                == Some(false)
+        {
             wrap_hresult(1)
         } else {
             let res = wrap_hresult(unsafe {

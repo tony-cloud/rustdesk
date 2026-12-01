@@ -13,6 +13,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub(crate) mod backend;
 pub(crate) mod delivery;
 pub(crate) mod desktop;
 pub(crate) mod display;
@@ -125,13 +126,22 @@ fn is_profile_key(key: &str) -> bool {
 
 fn host_profile_source(s: &Snapshot, key: &str) -> bool {
     host::is_key(key)
+        && !backend::is_key(key)
         && !host::unsupported(key)
         && (s.defaults.contains_key(key) || s.enforced.contains_key(key))
         && host::delivery_source(s, key).is_none()
 }
 
+fn backend_profile_source(s: &Snapshot, key: &str) -> bool {
+    backend::is_key(key)
+        && !backend::unsupported(key)
+        && s.defaults.contains_key(key)
+        && backend::delivery_source(s, key).is_none()
+}
+
 fn unsupported_on_build(key: &str) -> bool {
-    display::unsupported(key)
+    backend::unsupported(key)
+        || display::unsupported(key)
         || desktop::unsupported(key)
         || host::unsupported(key)
         || (!cfg!(feature = "flutter") && is_address_book_key(key))
@@ -235,6 +245,9 @@ pub(crate) fn active_snapshot() -> Option<Snapshot> {
 }
 
 pub(crate) fn local_value(key: &str) -> Option<String> {
+    if backend::is_local_key(key) {
+        return backend::local_value(key);
+    }
     let s = ui_snapshot(key)?;
     resolve_local(&s, key, || LocalConfig::get_explicit_option(key))
 }
@@ -274,6 +287,7 @@ pub(crate) fn write_local(key: &str, value: &str) -> bool {
 
 pub(crate) fn locked(key: &str) -> bool {
     host_denied(key) || ui_snapshot(key).is_some_and(|s| s.enforced.contains_key(key))
+        || backend::local_locked(key)
         || display::locked(key)
         || desktop::locked(key)
         || host::locked(key)
@@ -310,8 +324,11 @@ pub(crate) fn profile_sources() -> Option<String> {
                 .chain(s.enforced.keys())
                 .filter(|key| host_profile_source(&s, key)),
         )
+        .chain(s.defaults.keys().filter(|key| backend_profile_source(&s, key)))
     {
-        let source = if host::is_key(key) {
+        let source = if backend::is_key(key) {
+            backend::report(&s, key, Some(backend::profile_option(key))).1
+        } else if host::is_key(key) {
             host::report(&s, key, &config::Config2::get().options).1
         } else if desktop::is_key(key) {
             let Some((_, source)) = desktop::report(&s, key) else {
@@ -354,6 +371,11 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             EffectiveSource::Unsupported
         } else if HOST.iter().any(|&(host, _, _)| key == host) {
             EffectiveSource::PermissionCeiling
+        } else if backend::is_key(key) {
+            let Some(source) = backend::delivery_source(s, key) else {
+                continue;
+            };
+            source
         } else if host::is_key(key) {
             let Some(source) = host::delivery_source(s, key) else {
                 continue;
@@ -388,6 +410,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             .keys()
             .chain(s.enforced.keys())
             .any(|key| host_profile_source(s, key))
+        || s.defaults.keys().any(|key| backend_profile_source(s, key))
     {
         // This synchronous IPC entry runs only on the CLI or dedicated delivery thread.
         let _scope = crate::ipc::UserMainIpcScope::new();
@@ -396,7 +419,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                 if let Ok(report) = serde_json::from_str::<ProfileSources>(&raw) {
                     if report.enrollment_id == s.enrollment_id && report.revision == s.revision {
                         for (key, source) in report.sources {
-                            if (host_profile_source(s, &key)
+                            if ((host_profile_source(s, &key) || backend_profile_source(s, &key))
                                 && matches!(
                                     source,
                                     EffectiveSource::Fixed
@@ -424,6 +447,9 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             }
         }
     }
+    for key in s.defaults.keys().filter(|key| backend_profile_source(s, key)) {
+        sources.entry(key.clone()).or_insert(EffectiveSource::SessionDependent);
+    }
     (!sources.is_empty()).then_some(sources)
 }
 
@@ -433,7 +459,34 @@ pub(crate) fn status() -> Value {
 
 #[cfg(feature = "flutter")]
 pub(crate) fn ui_status() -> Value {
-    status_with_host_profile(true)
+    let mut status = status_with_host_profile(true);
+    let managed_local_keys: Vec<_> = [keys::OPTION_TEXTURE_RENDER, keys::OPTION_ALLOW_D3D_RENDER]
+        .into_iter()
+        .filter(|key| {
+            backend::has_startup_rule(key)
+                || status["settings"].as_array().is_some_and(|settings| {
+                    settings.iter().any(|entry| entry["key"] == *key)
+                })
+        })
+        .collect();
+    if !managed_local_keys.is_empty() {
+        status["managed_backend_local_options"] = json!(managed_local_keys);
+    }
+    let managed_config2_keys: Vec<_> = [
+        keys::OPTION_ENABLE_DIRECTX_CAPTURE,
+        keys::OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER,
+        keys::OPTION_ENABLE_HWCODEC,
+    ]
+    .into_iter()
+    .filter(|key| status["scope"] == "machine" && !backend::unsupported(key))
+    .collect();
+    if !managed_config2_keys.is_empty() {
+        status["managed_backend_config2_options"] = json!(managed_config2_keys);
+    }
+    if backend::d3d_admitted_at_start() == Some(false) {
+        status["d3d_requires_restart"] = json!(true);
+    }
+    status
 }
 
 fn status_with_host_profile(from_ui: bool) -> Value {
@@ -472,6 +525,24 @@ fn status_with_host_profile(from_ui: bool) -> Value {
                 if !unsupported.contains(key) {
                     unsupported.push(key.clone());
                 }
+                continue;
+            }
+            if backend::is_key(key) {
+                let profile = if backend::is_local_key(key) || backend::controller_config2_key(key) {
+                    (!crate::platform::is_root()).then(|| backend::profile_option(key))
+                } else if cfg!(windows) && !from_ui && crate::platform::is_root() {
+                    None
+                } else {
+                    host_options.map(|raw| raw.get(key).cloned())
+                };
+                let (effective, source) = backend::report(&s, key, profile.clone());
+                let mut entry = json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                    "effect":base::managed_policy::effect(key),
+                    "effective":effective,"source":source});
+                if let Some(raw) = profile {
+                    entry["local_value"] = json!(raw);
+                }
+                settings.push(entry);
                 continue;
             }
             let display_report = if key == display::MONITOR_TOOLBAR {
