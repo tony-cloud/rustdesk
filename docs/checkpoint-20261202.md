@@ -1,11 +1,11 @@
 # TcDesk checkpoint, 2026-12-02
 
-The 72-key policy is pushed. The current server console passed publication, group management and authorization checks. Combined native tests, a full macOS arm64 app build and Linux arm64 type checks also passed. Signed delivery of the current catalog to an installed Flutter client remains open. The owned-source Web media runtime, Web input preferences, View Mode clipboard controls, browser trust and native single-file read windows are pushed. Stage A Web downloads passed the released-native gate in `b685a5dea`. Web support for negotiated read windows is pushed in `8d7f6bf4e` and awaits live native acceptance. The published tags remain client `v1.5.3` and server `v1.1.16-tony.1`. [Client implementation status](implementation-status.md) · [Server implementation status](https://github.com/tony-cloud/rustdesk-server/blob/tonycloud/runtime-policy-20261201/docs/implementation-status.md)
+The 72-key policy is pushed. The server console passed publication, group management and authorization checks. The policy action bar in `fae5be8` passed the frontend build and keyboard reachability checks. Combined native tests, a full macOS arm64 app build and Linux arm64 type checks also passed. Signed delivery of the current catalog to an installed Flutter client remains open. The owned-source Web media runtime, Web input preferences, View Mode clipboard controls, browser trust and native single-file read windows are pushed. Stage A Web downloads passed the released-native gate in `b685a5dea`. Web support for negotiated read windows is pushed in `8d7f6bf4e` and awaits live credit verification. The published tags remain client `v1.5.3` and server `v1.1.16-tony.1`. [Transfer and console regression surface](transfer-and-console-regression-surface.md) · [Client implementation status](implementation-status.md) · [Server implementation status](https://github.com/tony-cloud/rustdesk-server/blob/tonycloud/runtime-policy-20261201/docs/implementation-status.md)
 
 | Checkout | Branch | Pushed revision at this checkpoint |
 | --- | --- | --- |
-| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `30c42bfda2c52e09c8856c4dab049b0b12f19579` |
-| `rustdesk-server` | `tonycloud/runtime-policy-20261201` | `99772c2e755cb3c769c69416aef927a0b838a880` |
+| `rustdesk` | `tonycloud/web-policy-rkmpp-20261201` | `4eb819b22d8d1d1a7aec10777ea1ba02017a7a16` |
+| `rustdesk-server` | `tonycloud/runtime-policy-20261201` | `fae5be8a6d62a59fec36402ccd219509bbcc3006` |
 | `rustdesk/libs/hbb_common` | `tonycloud/policy-explicit-options-20261201` | `204766a354154a4045ced6241a7bc8154734afca` |
 
 Client `30c42bfda` records build evidence over Web Stage B source `8d7f6bf4e`. Client `b685a5dea` follows native read-window commit `51179ea91` and its checkpoint `68cfe3ffd`. Server `99772c2` updates status over policy source `5fada0c`. Check the worktree and current owners before restarting a build or fixture. The paths below refer to local artifacts. Retain the revisions and observations if temporary storage is reclaimed.
@@ -87,6 +87,8 @@ Native Stage B is pushed in `51179ea91`. The reviewed patch has SHA-256 `c4501fc
 - The native library from `8d7f6bf4e` built on Ubuntu 24.04.5 arm64 with Rust 1.75, vcpkg `9e593bb` and `hwcodec,flutter,unix-file-copy-paste,drm,drm-wake`. Cargo exited successfully after 8m44s. The 48 MiB AArch64 library exports `rustdesk_core_main` and has no missing `ldd` dependencies; its SHA-256 is `712f423939158903fb4d1ccc2eac9397b4ff1b2210662b5ea681ff6e4c77cba5`. The launcher compiled with strict C warnings. This is build evidence only. The VM cargo log is `/home/builder/native-host-release-build.log`.
 
 The guest copy is `/home/builder/tcdesk-runtime-8d7f6bf/liblibrustdesk.so`. The completed `/home/builder/rustdesk-exact59/target` was removed, and the source and logs were retained. The owned QEMU drive uses `discard=unmap`, and guest trim reclaimed host space. The native transfer checker owns the VM for the pending negotiated run.
+
+The current Linux host authenticated through the Web bridge and listed files after the fixture started its connection manager. A forced classic WebSocket transfer matched the released-host test file's 268,435,473 bytes and SHA-256, with 2,049 resolved writes, at most one outstanding write and close before Done. The browser protocol session detached before the credit trace was captured. Capability advertisement, negotiated open and grants, a held window, cancellation and EOF still need live verification. [Transfer checks and limits](transfer-and-console-regression-surface.md)
 
 ## 72-key restrictive policy
 
