@@ -1,6 +1,6 @@
 # Transfer and console regression surface
 
-Stage A passed a released-native download test. The native and Web Stage B source passed review and tests. Live verification of negotiated read credits remains open. The sticky policy action bar passed frontend review, build and keyboard checks. The tables cover production files in the four source commits. [December 2 checkpoint](checkpoint-20261202.md)
+Stage A passed against a released Linux host. Stage B passed live negotiated transfers with the current Linux host and packaged Web client. The sticky policy action bar passed frontend review, build and keyboard checks. The tables cover production files in the four source commits. [December 2 checkpoint](checkpoint-20261202.md)
 
 ## Native read windows
 
@@ -35,7 +35,9 @@ Source review, protocol generation, TypeScript, 91 Jest tests and the Flutter bu
 
 Source review, protocol generation, TypeScript, 106 Jest tests and the Flutter 3.44.9 build passed. Rust 1.75 built the `8d7f6bf4e` Linux ARM64 library, SHA-256 `712f423939158903fb4d1ccc2eac9397b4ff1b2210662b5ea681ff6e4c77cba5`. Native-facing Dart analysis of the shared file model and platform glue found zero errors or warnings. The default command exited 1 for a 2023 `avoid_return_types_on_setters` info at `file_model.dart:385`, then exited 0 with `--no-fatal-infos`. The logs are `/private/tmp/rustdesk-native-file-ui-analyze-20261202.log` and `/private/tmp/rustdesk-native-file-ui-analyze-infos-nonfatal-20261202.log`. This analysis covers the Dart source. [Stage B source `8d7f6bf4e`](https://github.com/tony-cloud/rustdesk/commit/8d7f6bf4ed5952923d20c07cd8298b1611a03643)
 
-The live Linux fixture authenticated through the real Web bridge and listed files through the real connection manager after the launcher fixture started it via Dart `cmInit`. With classic WebSocket forced, the unpaced transfer of the same 268,435,473-byte file matched the Stage A hash, with 2,049 resolved writes, at most one outstanding write and close before Done. The first browser protocol session detached before recording the credit trace. Live capability, open, grants, held window, cancellation and EOF remain open, as do automated password-dialog clicks, Windows service and CM, the system picker, overwrite, physical LAN and hardware. [Live acceptance criteria](design-windowed-file-transfer.md#acceptance)
+The real Linux arm64 host and packaged Web client at `8d7f6bf4e` negotiated capability, open and grants with classic WebSocket forced. Authentication used the normal Web login bridge, and the injected picker provided a real OPFS writable. The unpaced 268,435,473-byte transfer matched the Stage A SHA-256 with 2,049 serial writes and close before `job_done`. Holding the first write stopped a separate transfer at 32 decoded 128 KiB blocks (4 MiB). Both that transfer and a held transfer of the large file recovered with exact hashes. Empty and exact 32-block downloads reached EOF and closed before `job_done`. Numeric-ID cancellation aborted a held write, and the next transfer passed.
+
+Active-transfer permission withdrawal, the visible file-transfer password confirmation, Windows service and CM, the system picker, overwrite, physical LAN and hardware remain unverified. The separate trust fixture passed the rendered password and TOTP flow. [Live transfer evidence](checkpoint-20261202.md#streaming-download-candidate) · [Live acceptance criteria](design-windowed-file-transfer.md#acceptance)
 
 ## Console policy actions
 
