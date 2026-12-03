@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "rustdesk-quiche-prototype"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+
+[features]
+openssl-coexistence = ["dep:native-tls", "dep:openssl"]
+
+[dependencies]
+native-tls = { version = "=0.2.12", optional = true }
+openssl = { version = "=0.10.68", optional = true }
+
+[dev-dependencies]
+quiche = "=0.30.1"
+rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "ring"] }
+ring = "=0.17.14"
+tempfile = "3"
+tokio = { version = "=1.44.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
