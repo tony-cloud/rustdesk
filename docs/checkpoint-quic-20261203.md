@@ -6,6 +6,8 @@ The goal is silent UDP recovery of an existing authorized RustDesk session. A re
 
 Native initial login and its fixtures are committed and pushed as `63fca3245`; WSS-loss verification is `9ead6a0aa`; the unactivated framed writer is `623ba14f6`. Activation still waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor described in the [session I/O handoff](design-quic-session-io.md). The [route-observer design](design-quic-route-observer.md) defines the native worker, route selection and sleep-inclusive deadline. The first implementation targets macOS without changing this laptop's routes or power state.
 
+The [file-activation handoff](design-quic-file-activation.md) keeps one authenticated CM pipe, with reserved receive capacity and independent native abort when a stalled record prevents close or revocation. It replaces the earlier proposed second file lane. This decision was checked with the user-requested 6 Pro consultation and then against the pinned IPC source; no production CM path is activated yet.
+
 | Component | Revision and status |
 | --- | --- |
 | Client app core and HBB | The initial core is `3cb83693b`. The current pin is published HBB `1bb4d3c` with framed-writer support. The preceding `163d512` passed eight strict WSS tests, including rejection of a frame ready after the receive-idle deadline. |
