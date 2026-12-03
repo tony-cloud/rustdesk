@@ -117,6 +117,30 @@ fn coalesced_route_loss_survives_restore_at_the_original_deadline() {
     );
 }
 
+#[test]
+fn installed_checks_keep_notices_and_reject_a_restored_route_after_loss() {
+    let (binding, identified) = binding(route(relay(), 3));
+    let mut lease = LeaseState::new(relay(), Arc::new(Notify::new()));
+    lease.policy = Some((1, RoutePolicyDecision::System));
+    lease.installed = Some((binding, identified));
+    lease.observe(Hint::Lookup, BootInstant(1));
+    assert!(lease
+        .check_installed(0, binding, Some(binding.revision))
+        .is_err());
+    lease.check_installed(0, binding, None).unwrap();
+    lease
+        .check_installed(0, binding, Some(lease.revision))
+        .unwrap();
+    assert!(lease.notice.unwrap().observed_at.is_some());
+    lease.observe(Hint::Gap, BootInstant(2));
+    let notice = lease.notice.take().unwrap();
+    assert!(notice.gap_at.is_some());
+    assert!(lease.check_installed(0, binding, None).is_err());
+    assert!(lease
+        .check_installed(0, binding, Some(lease.revision))
+        .is_err());
+}
+
 async fn candidate(lease: &RouteLease, destination: SocketAddr) -> RouteCandidate {
     for _ in 0..20 {
         match lease.socket_for(destination).await {

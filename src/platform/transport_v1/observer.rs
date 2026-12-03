@@ -74,6 +74,7 @@ struct LeaseState {
     signal: Arc<Notify>,
     policy: Option<(u64, RoutePolicyDecision)>,
     revision: u64,
+    last_loss_revision: u64,
     notice: Option<RouteNotice>,
     alarm: Option<BootInstant>,
     installed: Option<(RouteBinding, IdentifiedRoute)>,
@@ -465,6 +466,52 @@ impl RouteLease {
         })
     }
 
+    pub(crate) fn submit_candidate<T>(
+        &self,
+        binding: RouteBinding,
+        submit: impl FnOnce() -> T,
+    ) -> Result<T, RouteError> {
+        self.with_lease(|lease| {
+            lease.check_binding(self.id, binding)?;
+            if lease.revision != binding.revision {
+                return Err(RouteError::Stale);
+            }
+            Ok(submit())
+        })
+    }
+
+    pub(crate) async fn inspect_installed(&self, binding: RouteBinding) -> Result<u64, RouteError> {
+        match self
+            .query(Some(binding.key.relay), Query::Inspect(binding.local_port))
+            .await?
+        {
+            Outcome::Inspected {
+                key,
+                revision,
+                policy_generation,
+            } if key == binding.key && policy_generation == binding.policy_generation => {
+                self.with_installed(binding, revision, || revision)
+            }
+            _ => Err(RouteError::Stale),
+        }
+    }
+
+    pub(crate) fn with_installed<T>(
+        &self,
+        binding: RouteBinding,
+        revision: u64,
+        submit: impl FnOnce() -> T,
+    ) -> Result<T, RouteError> {
+        self.with_lease(|lease| {
+            lease.check_installed(self.id, binding, Some(revision))?;
+            Ok(submit())
+        })
+    }
+
+    pub(crate) fn validate_handoff(&self, binding: RouteBinding) -> Result<(), RouteError> {
+        self.with_lease(|lease| lease.check_installed(self.id, binding, None))
+    }
+
     pub(crate) fn discard_candidate(&self, binding: RouteBinding) {
         let mut state = self.observer.state.lock().unwrap();
         if let Some(lease) = state.leases.get_mut(&self.id) {
@@ -579,6 +626,7 @@ impl LeaseState {
             signal,
             policy: None,
             revision: 0,
+            last_loss_revision: 0,
             notice: None,
             alarm: None,
             installed: None,
@@ -608,6 +656,24 @@ impl LeaseState {
         self.require_generation(binding.policy_generation)?;
         if binding.lease != id
             || self.selected.as_ref().map(|(selected, _)| *selected) != Some(binding)
+        {
+            return Err(RouteError::Stale);
+        }
+        Ok(())
+    }
+
+    fn check_installed(
+        &self,
+        id: u64,
+        binding: RouteBinding,
+        required_revision: Option<u64>,
+    ) -> Result<(), RouteError> {
+        self.require_generation(binding.policy_generation)?;
+        if binding.lease != id
+            || binding.local_port == 0
+            || self.installed.as_ref().map(|(installed, _)| *installed) != Some(binding)
+            || required_revision.is_some_and(|revision| self.revision != revision)
+            || self.last_loss_revision > binding.revision
         {
             return Err(RouteError::Stale);
         }
@@ -668,6 +734,9 @@ impl LeaseState {
         gap: Option<BootInstant>,
     ) {
         self.revision += 1;
+        if invalidated.is_some() || gap.is_some() {
+            self.last_loss_revision = self.revision;
+        }
         let wake = self.notice.is_none();
         let notice = self.notice.get_or_insert_with(RouteNotice::default);
         notice.revision = self.revision;

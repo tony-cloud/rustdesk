@@ -1,8 +1,9 @@
 use super::{
     admission::{
         self, ControlPhase, ControlReceiveError, ControlReply, ExpectedAdmission, Id, OfferedRelay,
-        RecoveryHandshake, RedeemError, VerifiedRecovery,
+        RecoveryAuthority, RecoveryHandshake, RedeemError, RelayDial, VerifiedRecovery,
     },
+    authority::AuthorityError,
     config::{Profile, ServiceSnapshot},
     policy::{
         Choice, PeerCapabilities, PeerProfile, Purpose, RoutePolicy, ViewerPreferences,
@@ -291,7 +292,34 @@ async fn negotiate(
     let relay_address = relay.address();
     let (policy, preference) =
         refresh_policy(profile, purpose, intent, None, relay_address).await?;
-    let viewer_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, &[purpose]);
+    let mut viewer_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, &[purpose]);
+    let authority = if viewer_profile == PeerProfile::Recovery {
+        if purpose != Purpose::Files {
+            return Err(StartFailure::Policy);
+        }
+        match time::timeout_at(
+            first_deadline,
+            RecoveryAuthority::viewer(target, relay_address, profile),
+        )
+        .await
+        {
+            Ok(Ok(authority)) => Some(authority),
+            Ok(Err(error))
+                if matches!(
+                    error.downcast_ref::<AuthorityError>(),
+                    Some(AuthorityError::Unqualified(_) | AuthorityError::Busy)
+                ) =>
+            {
+                refresh_policy(profile, purpose, intent, None, relay_address).await?;
+                viewer_profile = PeerProfile::Base;
+                None
+            }
+            Ok(Err(error)) => return Err(StartFailure::Settings(error)),
+            Err(error) => return Err(StartFailure::Settings(error.into())),
+        }
+    } else {
+        None
+    };
     let prepare = TransportPrepare {
         target: target.to_owned(),
         purpose: purpose.conn_type().into(),
@@ -307,15 +335,24 @@ async fn negotiate(
         required_leg_features: QUIC_FEATURE,
         ..Default::default()
     };
-    let grant = exchange(
+    let exchange = exchange(
         &mut control,
         first_deadline,
         &attempt,
         Payload::Prepare(prepare),
         ControlPhase::Prepare(&attempt),
-    )
-    .await
-    .map_err(|error| precommit_error("Prepare", false, error))?;
+    );
+    let reply = if let Some(owner) = &authority {
+        let check = owner.check();
+        tokio::select! {
+            biased;
+            _ = check.revoked() => return Err(StartFailure::Policy),
+            grant = exchange => grant,
+        }
+    } else {
+        exchange.await
+    };
+    let grant = reply.map_err(|error| precommit_error("Prepare", false, error))?;
     let ControlReply::Grant(grant) = precommit_reply("Prepare", grant)? else {
         return Err(StartFailure::Control(
             "Prepare",
@@ -336,6 +373,89 @@ async fn negotiate(
     let deadline = Instant::now() + grant_remaining(expires)?.min(MAX_GRANT_LIFETIME);
     refresh_policy(profile, purpose, intent, Some(&host), relay_address).await?;
     check_grant_deadline(expires, deadline)?;
+    if let Some(handshake) = recovery_handshake {
+        let authority = authority.ok_or(StartFailure::Policy)?;
+        let check = authority.check();
+        let terminal = authority
+            .terminal_guard()
+            .map_err(|_| StartFailure::Policy)?;
+        if !setup
+            .round_state
+            .lock()
+            .unwrap()
+            .select_transport_v1_recovery(setup.round, &setup.cancellation, terminal)
+        {
+            return Err(StartFailure::Cancelled);
+        }
+        let selected = async {
+            let (mut stream, selected) = admission::redeem_recovery(
+                profile,
+                &relay,
+                ticket,
+                authority,
+                deadline.min(Instant::now() + RELAY_SETUP_TIMEOUT),
+            )
+            .await
+            .map_err(StartFailure::Peer)?;
+            refresh_policy(profile, purpose, intent, Some(&host), relay_address).await?;
+            let installed = time::timeout_at(deadline, selected.inspect())
+                .await
+                .map_err(|_| StartFailure::Expired)?
+                .map_err(StartFailure::Peer)?;
+            check_grant_deadline(expires, deadline)?;
+            {
+                let mut state = setup.round_state.lock().unwrap();
+                installed
+                    .submit(|| {
+                        if stream.quic_control().map_or(true, |leg| leg.is_closed()) {
+                            return Err(StartFailure::Peer(anyhow!(
+                                "The recovery relay leg closed before Commit"
+                            )));
+                        }
+                        state
+                            .try_begin_transport_v1_commit(setup.round)
+                            .then_some(())
+                            .ok_or(StartFailure::Cancelled)
+                    })
+                    .map_err(StartFailure::Peer)??;
+            }
+            commit(&mut control, deadline, &attempt, pairing).await?;
+            drop(control);
+            let finish = async {
+                let verified = secure_peer(&mut stream, target, &device_key, Some(handshake))
+                    .await?
+                    .context("Missing encrypted recovery Ready")?;
+                let installed = selected.inspect().await?;
+                let leg_id = stream
+                    .quic_control()
+                    .context("Missing original recovery leg")?
+                    .stable_id();
+                let mut handoff = Some(selected.join(verified, &stream)?);
+                let mut state = setup.round_state.lock().unwrap();
+                let stored = installed.submit(|| {
+                    state.install_transport_v1_recovery(
+                        setup.round,
+                        &setup.cancellation,
+                        leg_id,
+                        &mut handoff,
+                    )
+                })?;
+                ensure!(stored, "Transport V1 viewer round changed");
+                Ok::<_, Error>(())
+            };
+            time::timeout(PEER_SETUP_TIMEOUT, finish)
+                .await
+                .map_err(|error| StartFailure::Peer(error.into()))?
+                .map_err(StartFailure::Peer)?;
+            Ok((stream, device_key.0))
+        };
+        return tokio::select! {
+            biased;
+            _ = check.revoked() => Err(StartFailure::Policy),
+            result = selected => result,
+        };
+    }
+    drop(authority);
     let source = relay_source(relay_address)
         .map_err(|error| StartFailure::Unavailable("relay routing", error.into()))?;
     let socket = UdpSocket::bind(source)
@@ -344,7 +464,7 @@ async fn negotiate(
         profile,
         &relay,
         ticket,
-        socket,
+        RelayDial::Base(socket),
         deadline.min(Instant::now() + RELAY_SETUP_TIMEOUT),
     )
     .await
@@ -385,9 +505,9 @@ async fn negotiate(
     commit(&mut control, deadline, &attempt, pairing).await?;
     drop(control);
 
-    let recovery = time::timeout(
+    time::timeout(
         PEER_SETUP_TIMEOUT,
-        secure_peer(&mut stream, target, &device_key, recovery_handshake),
+        secure_peer(&mut stream, target, &device_key, None),
     )
     .await
     .map_err(|error| StartFailure::Peer(error.into()))?
@@ -402,16 +522,6 @@ async fn negotiate(
             .lock()
             .unwrap()
             .bind_transport_v1_files_leg(setup.round, leg.stable_id())
-        {
-            return Err(StartFailure::Cancelled);
-        }
-    }
-    if let Some(recovery) = recovery {
-        if !setup
-            .round_state
-            .lock()
-            .unwrap()
-            .install_transport_v1_recovery(setup.round, &setup.cancellation, &stream, recovery)
         {
             return Err(StartFailure::Cancelled);
         }

@@ -3,7 +3,7 @@
 use super::{Connection, ConnectionTmpl, Data};
 use crate::transport_v1::{
     authority::{
-        AuthorityCheck, AuthorityLease, AuthorityReservation, AuthorityScope,
+        AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
         AuthorityTerminalGuard, ProfileFingerprint,
     },
     policy::Purpose,
@@ -287,6 +287,29 @@ enum Owner {
 }
 
 impl ViewerAuthority {
+    pub(crate) fn terminal_guard(&self) -> Result<AuthorityTerminalGuard, AuthorityError> {
+        match &self.0 {
+            Owner::Local(lease) => Ok(lease.terminal_guard()),
+            Owner::Main { terminal, .. } => terminal
+                .as_ref()
+                .map(AuthorityTerminalGuard::terminal_guard)
+                .ok_or(AuthorityError::Denied),
+        }
+    }
+
+    pub(crate) fn attach_terminal(
+        &self,
+        action: impl FnOnce(NonZeroU64) + Send + 'static,
+    ) -> Result<(), AuthorityError> {
+        match &self.0 {
+            Owner::Local(lease) => lease.attach_terminal(action),
+            Owner::Main { terminal, .. } => terminal
+                .as_ref()
+                .ok_or(AuthorityError::Denied)?
+                .attach_terminal(action),
+        }
+    }
+
     pub(crate) fn scope(&self) -> &AuthorityScope {
         match &self.0 {
             Owner::Local(lease) => lease.scope(),

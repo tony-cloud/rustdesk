@@ -54,7 +54,7 @@ use crate::common::GrabState;
 use crate::keyboard;
 use crate::{client::Data, client::Interface};
 #[cfg(feature = "transport-v1")]
-use crate::transport_v1::admission::VerifiedRecovery;
+use crate::transport_v1::{admission::RecoveryHandoff, authority::AuthorityTerminalGuard};
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 #[path = "platform/mobile_wheel.rs"]
@@ -125,7 +125,7 @@ pub struct ConnectionRoundState {
     #[cfg(feature = "transport-v1")]
     transport_v1_files_leg: Option<usize>,
     #[cfg(feature = "transport-v1")]
-    transport_v1_recovery: Option<VerifiedRecovery>,
+    transport_v1_recovery: Option<(AuthorityTerminalGuard, Option<RecoveryHandoff>)>,
 }
 
 impl ConnectionRoundState {
@@ -211,15 +211,13 @@ impl ConnectionRoundState {
     }
 
     #[cfg(feature = "transport-v1")]
-    pub(crate) fn install_transport_v1_recovery(
+    pub(crate) fn select_transport_v1_recovery(
         &mut self,
         round: u32,
         cancellation: &tokio::sync::watch::Receiver<bool>,
-        stream: &Stream,
-        recovery: VerifiedRecovery,
+        terminal: AuthorityTerminalGuard,
     ) -> bool {
         if self.round != round
-            || !self.transport_v1_round_blocked
             || !matches!(self.state, ConnectionState::Connecting)
             || self.transport_v1_recovery.is_some()
             || *self.transport_v1_closed.borrow()
@@ -227,11 +225,35 @@ impl ConnectionRoundState {
                 .transport_v1_closed
                 .subscribe()
                 .same_channel(cancellation)
-            || !recovery.matches_leg(stream)
         {
             return false;
         }
-        self.transport_v1_recovery = Some(recovery);
+        self.transport_v1_recovery = Some((terminal, None));
+        true
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn install_transport_v1_recovery(
+        &mut self,
+        round: u32,
+        cancellation: &tokio::sync::watch::Receiver<bool>,
+        leg: usize,
+        recovery: &mut Option<RecoveryHandoff>,
+    ) -> bool {
+        if !self
+            .transport_v1_closed
+            .subscribe()
+            .same_channel(cancellation)
+            || !matches!(self.state, ConnectionState::Connecting)
+            || !matches!(self.transport_v1_recovery, Some((_, None)))
+            || recovery.is_none()
+            || !self.bind_transport_v1_files_leg(round, leg)
+        {
+            return false;
+        }
+        if let Some((_, slot)) = &mut self.transport_v1_recovery {
+            *slot = recovery.take();
+        }
         true
     }
 
@@ -240,16 +262,34 @@ impl ConnectionRoundState {
     pub(crate) fn take_transport_v1_recovery(
         &mut self,
         round: u32,
+        cancellation: &tokio::sync::watch::Receiver<bool>,
         stream: &Stream,
-    ) -> Option<VerifiedRecovery> {
-        if self.round != round
-            || !self.is_connected()
-            || *self.transport_v1_closed.borrow()
-            || !self.transport_v1_recovery.as_ref()?.matches_leg(stream)
-        {
-            return None;
-        }
-        self.transport_v1_recovery.take()
+    ) -> hbb_common::ResultType<Option<RecoveryHandoff>> {
+        let leg = stream
+            .quic_control()
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("Missing Transport V1 Files leg"))?;
+        hbb_common::anyhow::ensure!(
+            self.is_connected()
+                && stream.is_secured()
+                && !leg.is_closed()
+                && self.matches_transport_v1_files_leg(round, leg.stable_id())
+                && self
+                    .transport_v1_closed
+                    .subscribe()
+                    .same_channel(cancellation),
+            "Mismatched Transport V1 Files round"
+        );
+        let Some((_, slot)) = &mut self.transport_v1_recovery else {
+            return Ok(None);
+        };
+        let selected = slot
+            .take()
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("Missing Transport V1 recovery handoff"))?;
+        hbb_common::anyhow::ensure!(
+            selected.matches_leg(stream),
+            "Stale Transport V1 recovery handoff"
+        );
+        Ok(Some(selected))
     }
 
     #[cfg(feature = "transport-v1")]
@@ -1843,11 +1883,9 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[cfg(feature = "transport-v1")]
     pub(crate) fn cancel_transport_v1_setup(&self) {
-        self.connection_round_state
-            .lock()
-            .unwrap()
-            .transport_v1_closed
-            .send_replace(true);
+        let mut round = self.connection_round_state.lock().unwrap();
+        round.transport_v1_closed.send_replace(true);
+        round.transport_v1_recovery = None;
     }
 
     #[cfg(feature = "transport-v1")]

@@ -470,14 +470,43 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 struct Latch {
     generation: NonZeroU64,
     denied: NonZeroU64,
-    current: Mutex<bool>,
+    current: Mutex<LatchState>,
     revoked: Notify,
 }
 
+type TerminalAction = Box<dyn FnOnce(NonZeroU64) + Send>;
+
+struct LatchState {
+    current: bool,
+    terminal: Option<TerminalAction>,
+}
+
 impl Latch {
-    fn retire(&self) -> bool {
-        let mut current = self.current.lock().unwrap();
-        std::mem::replace(&mut *current, false)
+    fn retire(&self) -> Option<Option<TerminalAction>> {
+        let mut state = self.current.lock().unwrap();
+        std::mem::replace(&mut state.current, false).then(|| state.terminal.take())
+    }
+
+    fn finish_retirement(&self, action: Option<TerminalAction>) {
+        if let Some(action) = action {
+            action(self.denied);
+        }
+        self.revoked.notify_waiters();
+    }
+
+    fn attach(&self, action: TerminalAction) -> Result<(), AuthorityError> {
+        {
+            let mut state = self.current.lock().unwrap();
+            if state.current {
+                if state.terminal.is_some() {
+                    return Err(AuthorityError::Busy);
+                }
+                state.terminal = Some(action);
+                return Ok(());
+            }
+        }
+        action(self.denied);
+        Err(AuthorityError::Denied)
     }
 }
 
@@ -486,8 +515,8 @@ pub(crate) struct AuthorityCheck(Arc<Latch>);
 
 impl AuthorityCheck {
     fn retire(&self) {
-        if self.0.retire() {
-            self.0.revoked.notify_waiters();
+        if let Some(action) = self.0.retire() {
+            self.0.finish_retirement(action);
         }
     }
 
@@ -498,7 +527,7 @@ impl AuthorityCheck {
     /// The synchronous handoff must not acquire authority source locks or await completion.
     pub(crate) fn with_current<T>(&self, submit: impl FnOnce(NonZeroU64) -> T) -> Option<T> {
         let current = self.0.current.lock().unwrap();
-        current.then(|| submit(self.0.generation))
+        current.current.then(|| submit(self.0.generation))
     }
 
     pub(crate) async fn revoked(&self) -> NonZeroU64 {
@@ -518,6 +547,19 @@ pub(crate) struct AuthorityLease {
 
 pub(crate) struct AuthorityTerminalGuard(AuthorityCheck);
 
+impl AuthorityTerminalGuard {
+    pub(crate) fn terminal_guard(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    pub(crate) fn attach_terminal(
+        &self,
+        action: impl FnOnce(NonZeroU64) + Send + 'static,
+    ) -> Result<(), AuthorityError> {
+        self.0 .0.attach(Box::new(action))
+    }
+}
+
 impl Drop for AuthorityTerminalGuard {
     fn drop(&mut self) {
         self.0.retire();
@@ -536,7 +578,10 @@ impl AuthorityLease {
             check: AuthorityCheck(Arc::new(Latch {
                 generation,
                 denied,
-                current: Mutex::new(true),
+                current: Mutex::new(LatchState {
+                    current: true,
+                    terminal: None,
+                }),
                 revoked: Notify::new(),
             })),
             _slot: slot,
@@ -545,6 +590,13 @@ impl AuthorityLease {
 
     pub(crate) fn terminal_guard(&self) -> AuthorityTerminalGuard {
         AuthorityTerminalGuard(self.check())
+    }
+
+    pub(crate) fn attach_terminal(
+        &self,
+        action: impl FnOnce(NonZeroU64) + Send + 'static,
+    ) -> Result<(), AuthorityError> {
+        self.check.0.attach(Box::new(action))
     }
 
     pub(crate) fn scope(&self) -> &AuthorityScope {
@@ -601,10 +653,10 @@ impl Issuer {
                 return false;
             };
             if effective.is_some_and(|effective| effective.allows(&sub.scope)) {
-                return *latch.current.lock().unwrap();
+                return latch.current.lock().unwrap().current;
             }
-            if latch.retire() {
-                wake.push(latch);
+            if let Some(action) = latch.retire() {
+                wake.push((latch, action));
             }
             false
         });
@@ -612,8 +664,8 @@ impl Issuer {
             None
         } else {
             Some(Box::new(move || {
-                for latch in wake {
-                    latch.revoked.notify_waiters();
+                for (latch, action) in wake {
+                    latch.finish_retirement(action);
                 }
             }))
         }
@@ -646,7 +698,7 @@ impl Issuer {
         self.subscriptions.retain(|sub| {
             sub.latch
                 .upgrade()
-                .is_some_and(|latch| *latch.current.lock().unwrap())
+                .is_some_and(|latch| latch.current.lock().unwrap().current)
         });
         self.subscriptions.push(Subscriber {
             scope: lease.scope.clone(),
@@ -698,7 +750,8 @@ impl AuthorityReservation {
     }
 
     fn reserve(slots: &Arc<Semaphore>) -> Result<Self, AuthorityError> {
-        slots.clone()
+        slots
+            .clone()
             .try_acquire_owned()
             .map(|permit| Self(Arc::new(permit)))
             .map_err(|_| AuthorityError::Busy)
@@ -817,6 +870,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_attachment_runs_after_publication_and_on_late_attachment() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut issuer = issuer();
+        let lease = issuer.issue(viewer(), slot(&limit)).unwrap();
+        let check = lease.check();
+        let (sent, received) = std::sync::mpsc::channel();
+        lease
+            .attach_terminal(move |denied| {
+                assert!(check.current().is_none());
+                sent.send(denied).unwrap();
+            })
+            .unwrap();
+        assert!(lease
+            .attach_terminal(|_| panic!("duplicate attachment"))
+            .is_err());
+        let finish = Issuer::latch_ineligible(&mut issuer.subscriptions, None).unwrap();
+        assert!(received.try_recv().is_err());
+        finish();
+        let denied = received.try_recv().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        assert!(lease
+            .attach_terminal(move |denied| sent.send(denied).unwrap())
+            .is_err());
+        assert_eq!(received.try_recv().unwrap(), denied);
+        drop(lease);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
     fn local_file_denial_retires_only_file_scope() {
         let limit = Arc::new(Semaphore::new(3));
         let mut issuer = issuer();
@@ -863,6 +945,38 @@ mod tests {
         other_relay.set_scope_id(5);
         new_scope.relay = other_relay.into();
         assert_ne!(new_scope.fingerprint(), desktop.scope().fingerprint());
+    }
+
+    #[hbb_common::tokio::test]
+    async fn selected_round_with_missing_handoff_fails_and_replacement_retires_it() {
+        let pair = crate::transport_v1::session::tests::secured_pair().await;
+        let leg = pair.client.quic_control().unwrap().stable_id();
+        let mut state = crate::ui_session_interface::ConnectionRoundState::default();
+        let first = state.new_round();
+        let close = state.transport_v1_close_for(first).unwrap();
+        let lease = issuer()
+            .issue(viewer(), slot(&Arc::new(Semaphore::new(1))))
+            .unwrap();
+        assert!(state.select_transport_v1_recovery(first, &close, lease.terminal_guard()));
+        assert!(state.try_begin_transport_v1_commit(first));
+        assert!(state.bind_transport_v1_files_leg(first, leg));
+        state.set_connected();
+        assert!(state
+            .take_transport_v1_recovery(first, &close, &pair.client)
+            .is_err());
+        let next = state.new_round();
+        assert!(lease.check().current().is_none());
+        let fresh = state.transport_v1_close_for(next).unwrap();
+        assert!(state.try_begin_transport_v1_commit(next));
+        assert!(state.bind_transport_v1_files_leg(next, leg));
+        state.set_connected();
+        assert!(state
+            .take_transport_v1_recovery(next, &close, &pair.client)
+            .is_err());
+        assert!(state
+            .take_transport_v1_recovery(next, &fresh, &pair.client)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

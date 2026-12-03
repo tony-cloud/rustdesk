@@ -1,7 +1,14 @@
 use super::{
+    authority::{
+        AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
+        AuthorityTerminalGuard, HostPermission, HostRequirements, ProfileFingerprint,
+    },
     config::Profile,
     policy::{PeerProfile, Purpose},
     valid_identity, MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
+};
+use crate::platform::transport_v1::{
+    self as routes, RouteBinding, RouteCandidate, RouteLease, RoutePolicyDecision,
 };
 use hbb_common::{
     anyhow::{anyhow, ensure, Context, Error},
@@ -14,7 +21,10 @@ use hbb_common::{
     },
     sodiumoxide::crypto::{secretbox, sign},
     thiserror,
-    tokio::time::{self, Instant},
+    tokio::{
+        self,
+        time::{self, Instant},
+    },
     transport_v1::{
         control::{ControlClient, ControlError},
         quic::{self, LegControl, QuicError},
@@ -24,6 +34,7 @@ use hbb_common::{
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::Arc,
 };
 
 const ADMISSION_DOMAIN: &[u8] = b"RustDesk relay admission v1\0";
@@ -485,6 +496,7 @@ pub(super) struct RecoveryHandshake {
 
 /// The bilateral selection on this encrypted leg. Activation also needs the original login.
 pub(crate) struct VerifiedRecovery {
+    role: TransportRole,
     purpose: Purpose,
     peer_features: u64,
     host: String,
@@ -546,6 +558,7 @@ impl RecoveryHandshake {
         self.verify_ready(&bytes)?;
         ensure!(!leg.is_closed(), "The Transport V1 relay leg closed");
         Ok(VerifiedRecovery {
+            role: self.role,
             purpose: self.purpose,
             peer_features: ready.negotiated_peer_features,
             host: host.to_owned(),
@@ -607,6 +620,263 @@ fn ready_id_matches(wire: &mut CodedInputStream<'_>, expected: &Id) -> ResultTyp
     Ok(wire.read_raw_bytes(expected.len() as u32)?.as_slice() == expected)
 }
 
+pub(crate) enum RecoveryAuthority {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    Viewer(crate::ipc::transport_authority::ViewerAuthority),
+    Host(AuthorityLease),
+}
+
+impl RecoveryAuthority {
+    pub(super) async fn viewer(
+        target: &str,
+        relay: SocketAddr,
+        profile: &Profile,
+    ) -> ResultType<Self> {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            Ok(Self::Viewer(
+                crate::ipc::transport_authority::subscribe(
+                    target.to_owned(),
+                    Purpose::Files,
+                    relay,
+                    ProfileFingerprint::of(profile),
+                )
+                .await?,
+            ))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (target, relay, profile);
+            Err(anyhow!(
+                "Recovery requires a native route observer and settings owner"
+            ))
+        }
+    }
+
+    pub(super) fn host(
+        target: &str,
+        key: &sign::PublicKey,
+        relay: SocketAddr,
+        profile: &Profile,
+    ) -> ResultType<Self> {
+        let scope = AuthorityScope::host(
+            target.to_owned(),
+            Purpose::Files,
+            relay,
+            ProfileFingerprint::of(profile),
+            HostRequirements::new(key.0, None, &[HostPermission::Files], false, true)?,
+        )?;
+        Ok(Self::Host(AuthorityReservation::local()?.subscribe(scope)?))
+    }
+
+    pub(crate) fn check(&self) -> AuthorityCheck {
+        match self {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(owner) => owner.check(),
+            Self::Host(lease) => lease.check(),
+        }
+    }
+
+    pub(crate) fn terminal_guard(&self) -> Result<AuthorityTerminalGuard, AuthorityError> {
+        match self {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(owner) => owner.terminal_guard(),
+            Self::Host(lease) => Ok(lease.terminal_guard()),
+        }
+    }
+
+    fn attach_terminal(
+        &self,
+        action: impl FnOnce(std::num::NonZeroU64) + Send + 'static,
+    ) -> Result<(), AuthorityError> {
+        match self {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(owner) => owner.attach_terminal(action),
+            Self::Host(lease) => lease.attach_terminal(action),
+        }
+    }
+
+    pub(crate) async fn confirm_current(&mut self) -> ResultType<()> {
+        match self {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(owner) => owner.confirm_current().await,
+            Self::Host(lease) => {
+                ensure!(lease.check().current().is_some(), "Host authority expired");
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) struct RecoverySetup {
+    pub(crate) authority: RecoveryAuthority,
+    pub(crate) route: Arc<RouteLease>,
+    pub(crate) binding: RouteBinding,
+    leg_id: usize,
+    profile: ProfileFingerprint,
+}
+
+impl RecoverySetup {
+    pub(super) fn valid_for_handoff(&self) -> bool {
+        self.authority
+            .check()
+            .with_current(|_| self.route.validate_handoff(self.binding))
+            .is_some_and(|result| result.is_ok())
+    }
+
+    pub(crate) async fn inspect(&self) -> ResultType<InstalledCheck> {
+        let check = self.authority.check();
+        let revision = tokio::select! {
+            biased;
+            _ = check.revoked() => return Err(anyhow!("Transport V1 recovery authority expired")),
+            revision = self.route.inspect_installed(self.binding) => revision?,
+        };
+        Ok(InstalledCheck {
+            check,
+            route: self.route.clone(),
+            binding: self.binding,
+            revision,
+        })
+    }
+
+    pub(super) fn join(
+        self,
+        verified: VerifiedRecovery,
+        stream: &Stream,
+    ) -> ResultType<RecoveryHandoff> {
+        let fingerprint = self.profile;
+        let (target, key) = verified.host_identity();
+        let matches_scope = match &self.authority {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            RecoveryAuthority::Viewer(owner) => {
+                verified.role == TransportRole::TRANSPORT_ROLE_VIEWER
+                    && *owner.scope()
+                        == AuthorityScope::viewer(
+                            target.to_owned(),
+                            Purpose::Files,
+                            self.binding.key.relay,
+                            fingerprint,
+                        )?
+            }
+            RecoveryAuthority::Host(lease) => {
+                verified.role == TransportRole::TRANSPORT_ROLE_HOST
+                    && *lease.scope()
+                        == AuthorityScope::host(
+                            target.to_owned(),
+                            Purpose::Files,
+                            self.binding.key.relay,
+                            fingerprint,
+                            HostRequirements::new(
+                                key.0,
+                                None,
+                                &[HostPermission::Files],
+                                false,
+                                true,
+                            )?,
+                        )?
+            }
+        };
+        ensure!(
+            verified.purpose() == Purpose::Files
+                && verified.peer_features() == PeerProfile::Recovery.mask()
+                && matches_scope
+                && verified.matches_leg(stream)
+                && verified.leg.stable_id() == self.leg_id
+                && stream.local_addr().port() == self.binding.local_port,
+            "Mismatched Transport V1 recovery setup"
+        );
+        Ok(RecoveryHandoff {
+            verified,
+            setup: self,
+        })
+    }
+}
+
+pub(crate) struct InstalledCheck {
+    check: AuthorityCheck,
+    route: Arc<RouteLease>,
+    binding: RouteBinding,
+    revision: u64,
+}
+
+impl InstalledCheck {
+    /// Install already-prepared local state. The closure holds authority and observer locks
+    /// and must not query either owner, start producers, or call application callbacks.
+    pub(crate) fn submit<T>(&self, submit: impl FnOnce() -> T) -> ResultType<T> {
+        Ok(self
+            .check
+            .with_current(|_| {
+                self.route
+                    .with_installed(self.binding, self.revision, submit)
+            })
+            .context("Transport V1 recovery authority expired")??)
+    }
+}
+
+pub(crate) struct RecoveryHandoff {
+    pub(crate) verified: VerifiedRecovery,
+    pub(crate) setup: RecoverySetup,
+}
+
+impl RecoveryHandoff {
+    pub(crate) fn matches_leg(&self, stream: &Stream) -> bool {
+        self.verified.matches_leg(stream) && self.setup.valid_for_handoff()
+    }
+}
+
+pub(super) async fn redeem_recovery(
+    profile: &Profile,
+    relay: &OfferedRelay,
+    ticket: VerifiedAdmission,
+    authority: RecoveryAuthority,
+    deadline: Instant,
+) -> ResultType<(Stream, RecoverySetup)> {
+    let check = authority.check();
+    let redeem = async {
+        let route = Arc::new(routes::subscribe(relay.address()).await?);
+        check
+            .with_current(|generation| {
+                route.set_policy(generation.get(), RoutePolicyDecision::System)
+            })
+            .context("Transport V1 recovery authority expired")??;
+        let candidate = route.socket_for(relay.address()).await?;
+        let binding = candidate.binding;
+        let stream = redeem(
+            profile,
+            relay,
+            ticket,
+            RelayDial::Guarded(candidate, &authority, &route),
+            deadline,
+        )
+        .await?;
+        route.installed(binding)?;
+        let leg_id = stream
+            .quic_control()
+            .context("Missing Transport V1 recovery leg")?
+            .stable_id();
+        Ok((
+            stream,
+            RecoverySetup {
+                authority,
+                route,
+                binding,
+                leg_id,
+                profile: ProfileFingerprint::of(profile),
+            },
+        ))
+    };
+    tokio::select! {
+        biased;
+        _ = check.revoked() => Err(anyhow!("Transport V1 recovery authority expired")),
+        result = time::timeout_at(deadline, redeem) => result?,
+    }
+}
+
+pub(super) enum RelayDial<'a> {
+    Base(UdpSocket),
+    Guarded(RouteCandidate, &'a RecoveryAuthority, &'a Arc<RouteLease>),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RedeemError {
     #[error(transparent)]
@@ -621,11 +891,11 @@ pub(crate) enum RedeemError {
     Refused(TransportStatus),
 }
 
-pub(crate) async fn redeem(
+pub(super) async fn redeem(
     profile: &Profile,
     offered_relay: &OfferedRelay,
     verified: VerifiedAdmission,
-    socket: UdpSocket,
+    socket: RelayDial<'_>,
     deadline: Instant,
 ) -> Result<Stream, RedeemError> {
     let VerifiedAdmission {
@@ -667,20 +937,57 @@ pub(crate) async fn redeem(
             "Oversized Transport V1 redemption"
         )));
     }
-    let local_addr = socket.local_addr()?;
+    let local_addr = match &socket {
+        RelayDial::Base(socket) => socket.local_addr()?,
+        RelayDial::Guarded(candidate, ..) => candidate.socket.local_addr()?,
+    };
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
         .ok_or(RedeemError::Deadline)?;
     time::timeout_at(deadline, async {
-        let (control, duplex) = quic::dial(
-            socket,
-            offered_relay.address(),
-            &offered_relay.descriptor.tls_name,
-            &profile.trust,
-            remaining,
-        )
-        .await?;
+        let relay = offered_relay.address();
+        let tls_name = &offered_relay.descriptor.tls_name;
+        let (control, duplex) = match socket {
+            RelayDial::Base(socket) => {
+                quic::dial(socket, relay, tls_name, &profile.trust, remaining).await?
+            }
+            RelayDial::Guarded(candidate, authority, route) => {
+                let binding = candidate.binding;
+                let dial =
+                    quic::PreparedDial::new(candidate.socket, relay, tls_name, &profile.trust)?;
+                let close = dial.close_handle();
+                let terminal_route = route.clone();
+                authority
+                    .attach_terminal(move |denied| {
+                        close();
+                        if let Err(error) =
+                            terminal_route.set_policy(denied.get(), RoutePolicyDecision::Denied)
+                        {
+                            hbb_common::log::trace!("Transport V1 retired route: {error}");
+                        }
+                    })
+                    .map_err(|error| RedeemError::Protocol(error.into()))?;
+                let connecting = authority
+                    .check()
+                    .with_current(|_| {
+                        route.submit_candidate(binding, || {
+                            if Instant::now() >= deadline
+                                || std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(true, |now| now.as_secs() >= claims.expires)
+                            {
+                                return Err(RedeemError::Deadline);
+                            }
+                            dial.start().map_err(RedeemError::Quic)
+                        })
+                    })
+                    .context("Transport V1 recovery authority expired")
+                    .map_err(RedeemError::Protocol)?
+                    .map_err(|error| RedeemError::Protocol(error.into()))??;
+                connecting.await?
+            }
+        };
         let mut stream = Stream::from_quic(duplex, local_addr, control);
         stream.set_max_packet_length(MAX_FRAME_BYTES);
         stream.send(&request).await.map_err(RedeemError::Protocol)?;

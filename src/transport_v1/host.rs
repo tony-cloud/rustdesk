@@ -1,7 +1,7 @@
 use super::{
     admission::{
         self, ControlPhase, ControlReceiveError, ControlReply, ExpectedAdmission, Id, OfferedRelay,
-        RecoveryHandshake, VerifiedAdmission, VerifiedRecovery,
+        RecoveryAuthority, RecoveryHandshake, RecoverySetup, RelayDial, VerifiedAdmission,
     },
     config::{Profile, ServiceSnapshot},
     policy::{PeerCapabilities, PeerProfile, Purpose, RoutePolicy, PRODUCTION_RECOVERY},
@@ -416,7 +416,7 @@ async fn serve_invitations(
                     incoming = &mut incoming => break incoming,
                     ready = pending.join_next(), if !pending.is_empty() => {
                         match ready {
-                            Some(Ok(Ok((stream, admission)))) if admission.current() => {
+                            Some(Ok(Ok((stream, admission)))) if admission.current() && admission.ready_for_handoff() => {
                                 let server = server.clone();
                                 let origin = admission.control_origin;
                                 let meta = ConnectionMeta { transport_v1: Some(admission), ..Default::default() };
@@ -558,13 +558,48 @@ async fn redeem_invitation(
         .filter(|remaining| *remaining > 0)
         .context("Transport V1 host invitation expired")?;
     let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
+    if let Some(slot) = &admission.recovery {
+        ensure!(admission.is_files(), "Recovery requires a Files invitation");
+        let handshake = match slot.lock().unwrap().take() {
+            Some(RecoveryHandoff::Pending(handshake)) => handshake,
+            _ => bail!("Missing original Transport V1 recovery selection"),
+        };
+        let key = admission
+            .settings
+            .device_pk
+            .as_ref()
+            .context("Missing registered device identity")?;
+        let authority =
+            RecoveryAuthority::host(&admission.settings.target, key, relay.address(), &profile)?;
+        let expires = ticket.expires();
+        let redeem = async {
+            let (stream, selected) =
+                admission::redeem_recovery(&profile, &relay, ticket, authority, deadline).await?;
+            let installed = selected.inspect().await?;
+            ensure!(
+                admission.current() && unix_time()? < expires,
+                "Transport V1 host invitation expired"
+            );
+            let mut slot = slot.lock().unwrap();
+            let mut pending = Some(RecoveryHandoff::Redeemed(handshake, selected));
+            installed.submit(|| *slot = pending.take())?;
+            Ok::<_, Error>(stream)
+        };
+        let stream = tokio::select! {
+            biased;
+            _ = admission.registration_closed() => bail!("Transport V1 host registration changed"),
+            result = time::timeout_at(deadline, redeem) => result??,
+        };
+        return Ok((stream, admission));
+    }
     let local_ip = if relay.address().is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
     let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))?;
-    let stream = admission::redeem(&profile, &relay, ticket, socket, deadline).await?;
+    let stream =
+        admission::redeem(&profile, &relay, ticket, RelayDial::Base(socket), deadline).await?;
     Ok((stream, admission))
 }
 
@@ -617,7 +652,8 @@ pub(crate) struct HostAdmission {
 
 enum RecoveryHandoff {
     Pending(RecoveryHandshake),
-    Verified(VerifiedRecovery),
+    Redeemed(RecoveryHandshake, RecoverySetup),
+    Verified(admission::RecoveryHandoff),
 }
 
 impl HostAdmission {
@@ -634,16 +670,36 @@ impl HostAdmission {
         let _closed = active.changed().await;
     }
 
+    fn ready_for_handoff(&self) -> bool {
+        let Some(slot) = &self.recovery else {
+            return true;
+        };
+        matches!(&*slot.lock().unwrap(), Some(RecoveryHandoff::Redeemed(_, setup)) if setup.valid_for_handoff())
+    }
+
     #[allow(dead_code)]
-    pub(crate) fn take_verified_recovery(&self, stream: &Stream) -> Option<VerifiedRecovery> {
-        let mut handoff = self.recovery.as_ref()?.lock().unwrap();
-        if matches!(&*handoff, Some(RecoveryHandoff::Verified(recovery)) if recovery.matches_leg(stream))
-        {
-            if let Some(RecoveryHandoff::Verified(recovery)) = handoff.take() {
-                return Some(recovery);
-            }
-        }
-        None
+    pub(crate) fn take_verified_recovery(
+        &self,
+        stream: &Stream,
+    ) -> ResultType<Option<admission::RecoveryHandoff>> {
+        ensure!(
+            self.is_files()
+                && self.current()
+                && stream.is_secured()
+                && stream.quic_control().is_some_and(|leg| !leg.is_closed()),
+            "Invalid Transport V1 Files admission"
+        );
+        let Some(slot) = &self.recovery else {
+            return Ok(None);
+        };
+        let Some(RecoveryHandoff::Verified(recovery)) = slot.lock().unwrap().take() else {
+            bail!("Missing original Transport V1 recovery handoff");
+        };
+        ensure!(
+            recovery.matches_leg(stream),
+            "Mismatched Transport V1 recovery leg"
+        );
+        Ok(Some(recovery))
     }
 
     pub(crate) fn matches_login(&self, login: &LoginRequest, files: bool, desktop: bool) -> bool {
@@ -703,17 +759,24 @@ impl HostAdmission {
                 .context("Missing Transport V1 peer exchange")??;
             install_peer_key(stream, &bytes, &ephemeral, &ephemeral_secret)?;
             if let Some(handoff) = &self.recovery {
-                let Some(RecoveryHandoff::Pending(handshake)) = handoff.lock().unwrap().take()
+                let Some(RecoveryHandoff::Redeemed(handshake, setup)) =
+                    handoff.lock().unwrap().take()
                 else {
                     bail!("Missing Transport V1 recovery handshake");
                 };
-                let recovery = time::timeout_at(
-                    deadline,
-                    handshake.exchange(stream, &self.settings.target, current),
-                )
-                .await??;
+                let finish = async {
+                    let verified = handshake
+                        .exchange(stream, &self.settings.target, current)
+                        .await?;
+                    let installed = setup.inspect().await?;
+                    let recovery = setup.join(verified, stream)?;
+                    Ok::<_, Error>((recovery, installed))
+                };
+                let (recovery, installed) = time::timeout_at(deadline, finish).await??;
                 stream.set_max_packet_length(server::MAX_UNAUTHORIZED_MESSAGE);
-                *handoff.lock().unwrap() = Some(RecoveryHandoff::Verified(recovery));
+                let mut slot = handoff.lock().unwrap();
+                let mut pending = Some(RecoveryHandoff::Verified(recovery));
+                installed.submit(|| *slot = pending.take())?;
             }
             ensure!(self.current(), "Transport V1 host registration changed");
             Ok(())
