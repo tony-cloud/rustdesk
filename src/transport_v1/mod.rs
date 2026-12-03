@@ -15,6 +15,7 @@ pub(crate) mod session;
 pub(crate) mod viewer;
 pub(crate) mod viewer_file_io;
 pub(crate) mod viewer_file_work;
+pub(crate) mod vp8;
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod integration_tests;
