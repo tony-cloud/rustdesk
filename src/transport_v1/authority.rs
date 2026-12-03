@@ -485,6 +485,12 @@ impl Latch {
 pub(crate) struct AuthorityCheck(Arc<Latch>);
 
 impl AuthorityCheck {
+    fn retire(&self) {
+        if self.0.retire() {
+            self.0.revoked.notify_waiters();
+        }
+    }
+
     pub(crate) fn current(&self) -> Option<NonZeroU64> {
         self.with_current(|current| current)
     }
@@ -507,10 +513,40 @@ impl AuthorityCheck {
 pub(crate) struct AuthorityLease {
     scope: Arc<AuthorityScope>,
     check: AuthorityCheck,
-    _slot: OwnedSemaphorePermit,
+    _slot: Arc<OwnedSemaphorePermit>,
+}
+
+pub(crate) struct AuthorityTerminalGuard(AuthorityCheck);
+
+impl Drop for AuthorityTerminalGuard {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
 }
 
 impl AuthorityLease {
+    fn new(
+        scope: AuthorityScope,
+        generation: NonZeroU64,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<Self, AuthorityError> {
+        let denied = generation.checked_add(1).ok_or(AuthorityError::Exhausted)?;
+        Ok(Self {
+            scope: Arc::new(scope),
+            check: AuthorityCheck(Arc::new(Latch {
+                generation,
+                denied,
+                current: Mutex::new(true),
+                revoked: Notify::new(),
+            })),
+            _slot: slot,
+        })
+    }
+
+    pub(crate) fn terminal_guard(&self) -> AuthorityTerminalGuard {
+        AuthorityTerminalGuard(self.check())
+    }
+
     pub(crate) fn scope(&self) -> &AuthorityScope {
         &self.scope
     }
@@ -520,9 +556,7 @@ impl AuthorityLease {
     }
 
     pub(crate) fn retire(&self) {
-        if self.check.0.retire() {
-            self.check.0.revoked.notify_waiters();
-        }
+        self.check.retire();
     }
 }
 
@@ -588,7 +622,7 @@ impl Issuer {
     fn grant(
         &mut self,
         scope: AuthorityScope,
-        slot: OwnedSemaphorePermit,
+        slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<AuthorityLease, AuthorityError> {
         let effective = self
             .baseline
@@ -604,32 +638,21 @@ impl Issuer {
     fn issue(
         &mut self,
         scope: AuthorityScope,
-        slot: OwnedSemaphorePermit,
+        slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<AuthorityLease, AuthorityError> {
         let generation = NonZeroU64::new(self.next).ok_or(AuthorityError::Exhausted)?;
-        let denied = generation.checked_add(1).ok_or(AuthorityError::Exhausted)?;
-        self.next = denied.get().checked_add(1).unwrap_or(0);
+        let lease = AuthorityLease::new(scope, generation, slot)?;
+        self.next = generation.get().checked_add(2).unwrap_or(0);
         self.subscriptions.retain(|sub| {
             sub.latch
                 .upgrade()
                 .is_some_and(|latch| *latch.current.lock().unwrap())
         });
-        let scope = Arc::new(scope);
-        let latch = Arc::new(Latch {
-            generation,
-            denied,
-            current: Mutex::new(true),
-            revoked: Notify::new(),
-        });
         self.subscriptions.push(Subscriber {
-            scope: scope.clone(),
-            latch: Arc::downgrade(&latch),
+            scope: lease.scope.clone(),
+            latch: Arc::downgrade(&lease.check.0),
         });
-        Ok(AuthorityLease {
-            scope,
-            check: AuthorityCheck(latch),
-            _slot: slot,
-        })
+        Ok(lease)
     }
 }
 
@@ -645,9 +668,22 @@ fn on_source(change: Change) -> Option<Box<dyn FnOnce() + Send>> {
     LOCAL.get()?.issuer.lock().unwrap().publish(change)
 }
 
-pub(crate) struct AuthorityReservation(OwnedSemaphorePermit);
+pub(crate) struct AuthorityReservation(Arc<OwnedSemaphorePermit>);
 
 impl AuthorityReservation {
+    pub(crate) fn pipe_permit(&self) -> Arc<OwnedSemaphorePermit> {
+        self.0.clone()
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_main_grant(
+        self,
+        grant: crate::ipc::transport_authority::VerifiedMainGrant,
+    ) -> Result<AuthorityLease, AuthorityError> {
+        let (scope, generation) = grant.into_parts();
+        AuthorityLease::new(scope, generation, self.0)
+    }
+
     /// Keep the reserved slot through the initial request and the lifetime of its lease.
     pub(crate) fn local() -> Result<Self, AuthorityError> {
         let local = LOCAL.get_or_init(|| LocalPublisher {
@@ -658,11 +694,13 @@ impl AuthorityReservation {
             }),
             slots: Arc::new(Semaphore::new(SUBSCRIPTION_LIMIT)),
         });
-        local
-            .slots
-            .clone()
+        Self::reserve(&local.slots)
+    }
+
+    fn reserve(slots: &Arc<Semaphore>) -> Result<Self, AuthorityError> {
+        slots.clone()
             .try_acquire_owned()
-            .map(Self)
+            .map(|permit| Self(Arc::new(permit)))
             .map_err(|_| AuthorityError::Busy)
     }
 
@@ -699,6 +737,11 @@ pub(crate) fn missing_publisher(scope: &AuthorityScope) -> Option<MissingPublish
 }
 
 #[cfg(test)]
+pub(crate) fn isolated_reservation(slots: &Arc<Semaphore>) -> AuthorityReservation {
+    AuthorityReservation::reserve(slots).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -724,8 +767,8 @@ mod tests {
         }
     }
 
-    fn slot(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-        limit.clone().try_acquire_owned().unwrap()
+    fn slot(limit: &Arc<Semaphore>) -> Arc<OwnedSemaphorePermit> {
+        Arc::new(limit.clone().try_acquire_owned().unwrap())
     }
 
     fn effective() -> Effective<'static> {

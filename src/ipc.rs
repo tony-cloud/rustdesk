@@ -1,5 +1,11 @@
 #[path = "ipc/auth.rs"]
 mod ipc_auth;
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[path = "ipc/transport_authority.rs"]
+pub(crate) mod transport_authority;
 #[cfg(all(windows, test))]
 #[path = "ipc/config_tests.rs"]
 pub(crate) mod config_tests;
@@ -427,6 +433,11 @@ pub enum Data {
     Options(Option<HashMap<String, String>>),
     #[cfg(feature = "transport-v1")]
     GetTransportV1Profile,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    WatchTransportV1Authority,
     #[cfg(feature = "transport-v1")]
     TransportV1Profile(Option<Box<ServiceSnapshot>>),
     #[cfg(all(
@@ -707,6 +718,8 @@ pub async fn start(postfix: &str) -> ResultType<()> {
 }
 
 pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    let main_lifetime = postfix.is_empty().then(|| tokio::sync::watch::channel(()));
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -729,6 +742,8 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                             continue;
                         }
                     }
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    let main_lifetime = main_lifetime.as_ref().map(|(_, rx)| rx.clone());
                     tokio::spawn(async move {
                         loop {
                             match stream.next().await {
@@ -769,6 +784,15 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                     if matches!(data, Data::GetTransportV1Profile) {
                                         if postfix.is_empty() && crate::is_server_running() {
                                             send_transport_v1_profile(&mut stream).await;
+                                        }
+                                        break;
+                                    }
+                                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                    if matches!(data, Data::WatchTransportV1Authority) {
+                                        if let Some(lifetime) = main_lifetime {
+                                            if crate::is_server_running() {
+                                                transport_authority::serve(stream, lifetime).await;
+                                            }
                                         }
                                         break;
                                     }
