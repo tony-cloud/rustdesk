@@ -1327,11 +1327,9 @@ packages:
   texture_rgba_renderer:
     dependency: "direct main"
     description:
-      path: "."
-      ref: "42797e0f03141dc2b585f76c64a13974508058b4"
-      resolved-ref: "42797e0f03141dc2b585f76c64a13974508058b4"
-      url: "https://github.com/rustdesk-org/flutter_texture_rgba_renderer"
-    source: git
+      path: "vendor/texture_rgba_renderer"
+      relative: true
+    source: path
     version: "0.0.16"
   timing:
     dependency: transitive
