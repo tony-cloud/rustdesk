@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 pub(crate) mod backend;
 pub(crate) mod delivery;
 pub(crate) mod desktop;
+#[cfg(all(feature = "transport-v1", target_os = "macos"))]
+pub(crate) mod desktop_source;
 pub(crate) mod display;
 pub(crate) mod host;
 pub(crate) mod local_ui;
@@ -166,6 +168,17 @@ pub(crate) fn suppress_legacy_strategy() -> bool {
 pub(crate) struct Denials(u64);
 
 impl Denials {
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    pub(crate) fn desktop_ceiling(allows: impl Fn(&str) -> bool) -> Self {
+        let mut mask = 0;
+        for &(key, _, permission) in HOST {
+            if !allows(key) {
+                mask |= 1u64 << (2 * permission as u32);
+            }
+        }
+        Self(mask)
+    }
+
     pub(crate) fn current() -> Self {
         if !store::installed() {
             return Self::default();

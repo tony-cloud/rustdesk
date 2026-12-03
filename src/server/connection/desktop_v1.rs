@@ -33,6 +33,8 @@ enum CmContinuation {
 pub(super) struct HostDesktop {
     pending: Option<RecoveryHandoff>,
     profile: DesktopHostProfile,
+    #[cfg(target_os = "macos")]
+    source_facts: crate::transport_v1::authority::DesktopHostFacts,
     egress: DesktopEgress,
     stop: FileStop,
     _host_stop: HostStop,
@@ -77,6 +79,12 @@ impl HostDesktop {
             "Selected desktop keyboard backend unavailable"
         );
         let stop = FileStop::new(&pending.setup.authority)?;
+        #[cfg(target_os = "macos")]
+        let source_facts = pending
+            .setup
+            .authority
+            .desktop_host_facts()
+            .context("Missing watched Desktop host authority")?;
         let egress = DesktopEgress::new(
             stream,
             DesktopRole::Host,
@@ -88,6 +96,8 @@ impl HostDesktop {
         Ok(Some(Self {
             pending: Some(pending),
             profile,
+            #[cfg(target_os = "macos")]
+            source_facts,
             egress,
             stop,
             _host_stop: host_stop,
@@ -103,6 +113,23 @@ impl HostDesktop {
             early_fetch: None,
             input: None,
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn session_restrictions(
+        &self,
+    ) -> (crate::managed_policy::Denials, crate::managed_policy::host::SessionRestrictions) {
+        self.profile.session_restrictions()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn authority_current(&self) -> bool {
+        self.egress.authority().current().is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn idle_timer(&self) -> Option<(Instant, u64)> {
+        self.source_facts.idle_minutes.map(|minutes| (Instant::now(), minutes))
     }
 
     pub(super) async fn send_prelogin(&mut self, stream: &mut Stream, message: Message) {
@@ -577,6 +604,8 @@ impl Connection {
             _ = admission.registration_closed() => bail!("Desktop registration ended"),
             seat = tokio::task::spawn_blocking(selected_desktop_seat) => seat??,
         };
+        #[cfg(target_os = "macos")]
+        ensure!(seat == desktop.source_facts.seat, "Desktop console seat changed");
         let binding = DesktopBinding::new(
             self.inner.id,
             seat,
@@ -620,6 +649,8 @@ impl Connection {
         let cm = desktop.cm.as_ref().context("Missing desktop CM")?;
         let generation = cm.generation();
         let (login, seat) = desktop.cm_login.context("Missing bound desktop login")?;
+        #[cfg(target_os = "macos")]
+        ensure!(seat == desktop.source_facts.seat, "Desktop original console seat changed");
         ensure!(
             Some(login) == self.login_scope && cm.matches_owner(self.inner.id, seat, generation),
             "Desktop login or CM changed"
@@ -950,7 +981,7 @@ impl Connection {
     }
 
     fn desktop_keyboard_allowed(&self) -> bool {
-        self.desktop_v1.as_ref().is_some_and(|desktop| {
+        let captured = self.desktop_v1.as_ref().is_some_and(|desktop| {
             desktop
                 .profile
                 .requirements()
@@ -958,12 +989,19 @@ impl Connection {
                 && desktop
                     .cm_login
                     .is_some_and(|(login, _)| self.login_scope == Some(login))
-        }) && !self.managed_denials.blocks_switch("keyboard")
-            && !crate::managed_policy::host::SessionRestrictions::admit()
+        }) && !self.managed_denials.blocks_switch("keyboard");
+        #[cfg(target_os = "macos")]
+        {
+            captured && self.keyboard && self.desktop_v1.as_ref().is_some_and(HostDesktop::authority_current)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            captured && !crate::managed_policy::host::SessionRestrictions::admit()
                 .0
                 .blocks_switch("keyboard")
-            && Self::is_permission_enabled_locally(keys::OPTION_ENABLE_KEYBOARD)
-            && Self::permission(keys::OPTION_ENABLE_KEYBOARD, &self.control_permissions)
+                && Self::is_permission_enabled_locally(keys::OPTION_ENABLE_KEYBOARD)
+                && Self::permission(keys::OPTION_ENABLE_KEYBOARD, &self.control_permissions)
+        }
     }
 
     fn enable_desktop_input(&mut self) -> ResultType<()> {

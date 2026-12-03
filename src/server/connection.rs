@@ -617,6 +617,11 @@ impl Connection {
         let control_permissions = None;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let (control_permissions, managed_denials, host_restrictions) = {
+            #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+            let (denials, restrictions) = desktop_v1.as_ref()
+                .map(desktop_v1::HostDesktop::session_restrictions)
+                .unwrap_or_else(crate::managed_policy::host::SessionRestrictions::admit);
+            #[cfg(not(all(feature = "transport-v1", target_os = "macos")))]
             let (denials, restrictions) = crate::managed_policy::host::SessionRestrictions::admit();
             let mut capped = control_permissions;
             denials.cap(&mut capped);
@@ -2830,7 +2835,16 @@ impl Connection {
                 let mut s = s.write().unwrap();
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let _h = try_start_record_cursor_pos();
-                self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
+                #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+                {
+                    self.auto_disconnect_timer = self.desktop_v1.as_ref()
+                        .map(desktop_v1::HostDesktop::idle_timer)
+                        .unwrap_or_else(Self::get_auto_disconenct_timer);
+                }
+                #[cfg(not(all(feature = "transport-v1", target_os = "macos")))]
+                {
+                    self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
+                }
                 s.try_add_monitor_service(self.display_idx);
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
             }
@@ -3470,6 +3484,10 @@ impl Connection {
 
     #[cfg(feature = "transport-v1")]
     fn transport_v1_permissions_current(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(desktop) = &self.desktop_v1 {
+            return desktop.authority_current();
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             let (denials, directions) = crate::managed_policy::host::SessionRestrictions::admit();

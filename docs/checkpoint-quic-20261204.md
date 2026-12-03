@@ -22,6 +22,8 @@ Recovery must keep the original authorized session, stream, round, file jobs and
 | Client | `cbc032a74` | Vendored texture plugin and bounded macOS frame handoff. The isolated native plugin build and CoreVideo smoke test passed. |
 | Client HBB | `55b7679` | Selected `PeerConfig` persistence in HBB `src/config.rs`. The pushed file matches the bytes used in the passing integrated build and targeted HBB tests. |
 | Client | `21b00b647` | Guarded Desktop recovery core, native renderer integration, the `55b7679` HBB pin and opt-in CI coverage. Both final Rust profiles passed. |
+| Client | `ac2b64f73` | CocoaPods public forwarding header for the native Desktop renderer. The Debug arm64 Runner built with the vendored plugin. |
+| Client HBB | `cac1141` | Projects Desktop recording and inactivity options and retains builtin direction presence. The sole changed file, `src/config/authority.rs`, matches the final watched-source test input. |
 
 All listed commits are pushed. Production recovery advertisement and both bounded Files activation guards remain disabled. The Files loop integration below is present only behind those guards. No release was published.
 
@@ -55,7 +57,7 @@ The integrated transport suite passed the regression cases for control partition
 
 The final static run kept that exact patch and source hashes stable. `git diff --check` passed. Rust 1.90 `rustfmt --check --edition 2021 --config skip_children=true` returned 1, with no parser errors: ten files passed at both HEAD and current, and four failed at both. There were no current-only failures. The pre-existing formatting differences are in `src/client/io_loop.rs`, `src/hbbs_http/sync.rs`, `src/rendezvous_mediator.rs` and `src/server/connection.rs`. Logs and baseline copies are at `/private/tmp/rustdesk-quic-task8-20261203/static-check-quic-files-attempt3`; final source-manifest SHA-256 is `08d5861843f224369cdc59da8ae3063d7e18de65b95c05896d035bb8e08cb697`. These are source checks, not compilation or tests.
 
-## Desktop recovery in progress
+## Desktop recovery core
 
 Desktop setup now binds the original purpose and the host's permission, direction and incoming recording constraints before dial. Unsupported Desktop routes stay on Base before selection. A selected handoff must match the original purpose. [Concrete Desktop join plan](design-quic-desktop-recovery-join.md)
 
@@ -65,7 +67,7 @@ Desktop setup now binds the original purpose and the host's permission, directio
 | `src/platform/transport_v1/mod.rs`, `src/transport_v1/policy.rs`, `src/transport_v1/viewer.rs` | Check Desktop route support before selecting recovery and scope viewer authority to the negotiated purpose. |
 | `src/ui_session_interface.rs`, `src/server/connection/file_v1.rs` | Carry the purpose through the original round and check it at handoff consumption, including the existing selected Files entry point. |
 
-The credited writer, authenticated Desktop CM, host loop, fenced input, capture, renderer handoff and selected `PeerInfo` credential commit are in `21b00b647`, pushed to `origin/tonycloud/web-policy-rkmpp-20261201`. The final feature-on Rust rerun passed, and targeted Dart analysis reported zero errors. Production authority sources and live GUI qualification remain open. The display barrier design specifies capture-set acknowledgment, retention of the last real pixels and no unsolicited display switch. [Display barriers](design-quic-desktop-display-barriers.md) · [Native render handoff](design-quic-native-render-handoff.md) · [Peer credential commit](design-quic-peer-commit.md)
+The credited writer, authenticated Desktop CM, host loop, fenced input, capture, renderer handoff and selected `PeerInfo` credential commit are in `21b00b647`, pushed to `origin/tonycloud/web-policy-rkmpp-20261201`. The final feature-on Rust rerun passed, and targeted Dart analysis reported zero errors. Live GUI qualification remains open. The display barrier design specifies capture-set acknowledgment, retention of the last real pixels and no unsolicited display switch. [Display barriers](design-quic-desktop-display-barriers.md) · [Native render handoff](design-quic-native-render-handoff.md) · [Peer credential commit](design-quic-peer-commit.md)
 
 ### Core integration regression surface
 
@@ -98,6 +100,47 @@ The Runner build used Flutter 3.44.9 at `6b182d2`, Xcode 27 with Swift 6.4 and C
 The Flutter 3.44 and 3.22 dependency patches both applied to the current vendored-path lockfile, SHA-256 `15500312d40b90560d9d5aaf41371624b3f640a81695b2eed3fb61765d246954`. The standalone plugin log directory contains `lockpatch-current-check.log`, `check_344_current/result.log` and `check_322_current/result.log`.
 
 The first live fixture targets a restricted macOS keyboard and software VP8 configuration. Ordinary Desktop qualification must cover every capability the deployment lets a user enable. The restricted fixture, live UDP impairment, genuine native frame delivery, same-session continuity and bounded terminal behavior all remain pending. Production recovery remains disabled.
+
+## Watched macOS Desktop authority
+
+The restricted Desktop issuer uses ordered Config and a matching explicitly provisioned CA. The host also requires a verified protected-store receipt. Main IPC owns the source workers for its listener lifetime, including when a caller cancels or its runtime exits. The native sources arm primary-console and installed-identity observations before baselining. Console reads and callback cleanup are asynchronous. A source gap retires the dependent latches before asynchronous teardown. [Desktop source design](design-quic-desktop-sources.md)
+
+A possible write against an active store record blocks new grants during verification. Existing leases can submit under the last verified rules until the local latch retires. An equal revision with identical signed content preserves the lease, and a restrictive exact successor retires affected leases. Verification failure, a continuity gap or timeout retires the dependent host leases. The 250 ms budget starts at the first observed event. External commit-to-latch timing remains unmeasured.
+
+The host reserves an existing authority slot before awaiting readiness. At grant, ordered Config and the verified store receipt produce the exact Desktop scope and profile in one step. Startup uses its captured permission ceiling, recording veto, seat and idle limit. Selected input checks the original lease. Main and host readiness probes leave time in the existing deadlines for an IPC reply or Base registration. When `Data::Close` is accepted, the local Desktop issuer latches shutdown before cleanup and refuses late grants.
+
+### Watched-source regression surface
+
+The existing-file inventory is against `ac2b64f73`, with the HBB projection against `55b7679`. Source review accepted the minimized paths. The legacy policy parser and file reader use their existing implementations, and the classic connection timer still uses its original path.
+
+| Existing file | Why its runtime path changes |
+| --- | --- |
+| [`build.rs`](../build.rs) | Compile the macOS source shim and link its frameworks when native Transport V1 is enabled. |
+| [`libs/hbb_common/src/config/authority.rs`](../libs/hbb_common/src/config/authority.rs) and its submodule pin | Publish recording and inactivity from the ordered Config batch and distinguish absent builtin directions from explicit false. |
+| [`src/ipc.rs`](../src/ipc.rs) | Bind workers to the Main listener lifetime and fence selected Desktop on the accepted close path. |
+| [`src/ipc/transport_authority.rs`](../src/ipc/transport_authority.rs) | Await qualified Desktop receipts in local and authenticated Main subscriptions within the existing IPC exchange. |
+| [`src/managed_policy/host.rs`](../src/managed_policy/host.rs) | Resolve Desktop restrictions from supplied verified inputs and project the existing idle policy precedence. |
+| [`src/managed_policy/mod.rs`](../src/managed_policy/mod.rs) | Expose the gated verifier and turn the captured Desktop ceiling into connection denials. |
+| [`src/managed_policy/store.rs`](../src/managed_policy/store.rs) | Register descriptor-relative watches during the new protected Desktop read, including a parent watch for verified absence. |
+| [`src/platform/transport_v1/mod.rs`](../src/platform/transport_v1/mod.rs) | Expose the macOS observers to the Desktop source worker. |
+| [`src/server/connection.rs`](../src/server/connection.rs) | Use the watched restrictions and idle limit at selected startup, and consult the original lease for selected permission checks. |
+| [`src/server/connection/desktop_v1.rs`](../src/server/connection/desktop_v1.rs) | Check the captured seat through CM setup and promotion and fence selected keyboard input on the original lease. |
+| [`src/transport_v1/admission.rs`](../src/transport_v1/admission.rs) | Carry the setup deadline to viewer authority and expose the granted facts to the selected host. |
+| [`src/transport_v1/authority.rs`](../src/transport_v1/authority.rs) | Order the Desktop grant and revocation with Config, slot ownership and original latches. |
+| [`src/transport_v1/host.rs`](../src/transport_v1/host.rs) | Use the private host candidate for advertisement and redemption, and leave time for Base registration when the optional probe fails. |
+| [`src/transport_v1/viewer.rs`](../src/transport_v1/viewer.rs) | Pass the negotiation deadline to the watched authority request before selecting recovery. |
+
+The new modules hold [store verification](../src/managed_policy/desktop_source.rs), [native console observation](../src/platform/transport_v1/macos_sources.c), [installation identity](../src/platform/transport_v1/macos_sources/mod.rs), [vnode observation](../src/platform/transport_v1/macos_sources/vnode.rs), [Desktop issuer state](../src/transport_v1/authority/desktop.rs) and [source workers](../src/transport_v1/authority/macos_sources.rs).
+
+### Watched-source validation
+
+Rust 1.90 compiled the final feature-on root and HBB test binaries on arm64 macOS in 35.41 seconds. The root transport suite passed 69 tests with one intentionally ignored native fixture entry. Root IPC passed 26 tests and managed host passed six. HBB passed one authority test and 14 transport tests. The frozen 60-path source manifest and `watched-desktop-feature-on-final-report-20261204.txt` are in `/private/tmp/rustdesk-quic-task8-20261203/project/logs`.
+
+The owned temporary-directory vnode test exercises real kernel event delivery. Its first native run exposed `EINVAL` from the default Tokio `AsyncFd` read-and-write interest. A shared read-only registration fixed it, and the exact test and full suite passed. The installed policy path, actual SystemConfiguration console transition and installed-app startup still need live qualification. The console predicate and latch test covers modeled transitions.
+
+The exact Darwin route-observer test returned `ObserverUnavailable` in the exec sandbox on the baseline and candidate binaries. Both passed with authorized native execution outside the sandbox. This isolates the failure to the execution permissions for that check. The watcher change uses the existing Darwin route observer.
+
+The final feature-off `cargo check --offline --locked -j1 -p rustdesk --lib --features flutter` on arm64 macOS passed in 17.57 seconds with 95 warnings and zero errors. The frozen app paths and HBB projection matched the feature-on test inputs. Across pre-run and post-run sampling, free disk ranged from 92.86 to 92.89 GiB, memory availability from 65% to 66%, and swapouts and target size stayed stable. All assigned processes exited. The sandbox denied RSS sampling. Logs are `watched-desktop-feature-off-cargo-check-20261204.log` and `watched-desktop-feature-off-resource-monitor-20261204.tsv` in the same directory.
 
 ## Integrated Rust validation
 
@@ -160,16 +203,12 @@ Earlier inspection found the fork's GitHub Actions page disabled due to usage, w
 
 ## Production activation prerequisites
 
-`PRODUCTION_RECOVERY` remains disabled with no qualified purposes. Ordinary host registration can advertise both Desktop and Files, so a Files-only fixture does not qualify that registration. The authority issuer also rejects host managed-policy and viewer system-route/trust scopes before granting a lease. Main IPC reaches that same issuer.
+`PRODUCTION_RECOVERY` has an empty qualified-purpose set. The host and viewer Desktop I/O gates and both Files activation guards are false. Ordinary host registration can advertise both Desktop and Files, so qualifying just one fixture does not qualify that registration.
 
-The settings publisher already covers Config, Config2, custom settings and local identity. Further work must bind the protected managed store, the supported route/trust configuration, selected seat and CM lifetime, and administrative stop to the original attachment. Linux and macOS have route observers; Windows remains unsupported. The [managed-policy source design](design-quic-managed-policy-source.md) specifies installed-macOS Files qualification, watch-before-baseline ordering, signed revision continuity and the existing explicit-false override precedence. It is not implemented.
+The watched sources cover the restricted macOS Desktop scope. Files still needs its own installed-host source integration and impairment qualification. Linux and macOS have route observers. Windows remains unsupported. [Files managed-policy source design](design-quic-managed-policy-source.md)
 
-The restricted macOS Desktop source design calls for direct Config and PEM trust inputs, managed-policy watching, and console, installation and service-stop fencing on the original attachment. While the watcher verifies an active managed record's possible replacement, it blocks new grants. Existing leases retain the last verified rules and their submission guard until a verified restriction or observation gap retires them. Other terminal sources, including seat loss and CM close, remain effective during verification. The watcher has a 250 ms budget from the first observed event to a verified decision or declared gap. External commit-to-notification time precedes that budget, so an external restriction can precede local enforcement. The design requires every protected submission after the receiving latch to fail. [Desktop authority sources](design-quic-desktop-sources.md)
+Live Desktop qualification still requires an installed candidate and authenticated Main, actual Flutter raster and on-screen presentation, controlled UDP impairment, and retention of the original session and last real image. Actual console transitions, external commit-to-latch timing and physical path rebind need separate verdicts. [Live Desktop qualification plan](plan-quic-desktop-live-qualification.md)
 
-The first watched-source build stopped at four syntax and lifetime errors before running tests. Fixes and review are underway with `quic_watched_desktop_sources`. Production gates remain disabled.
-
-Live qualification still requires the full native app, actual Flutter raster presentation, controlled UDP impairment, and observed retention of the original session and last real image. [Live Desktop qualification plan](plan-quic-desktop-live-qualification.md)
-
-Main IPC now has a reviewed bounded `Unqualified` response for an authenticated subscription that already owns a watch slot. It carries the exact scope and a finite missing-source reason. The viewer rejects malformed replies, scope mismatches, observable extra bytes and EOF, and uses the existing policy refresh before an allowed Base fallback. Main keeps the existing permit through the response and its bounded wait for viewer close. Main saturation still fails closed; no extra pool was added to make overload fallback succeed. Existing viewer-local `Busy` behavior is unchanged. Production qualification still requires the missing sources and validation, not an enable flag.
+Main IPC sends a bounded `Unqualified` response for an authenticated subscription that already owns a watch slot. The response carries the exact scope and a finite missing-source reason. The viewer rejects malformed replies, scope mismatches, observable extra bytes and EOF, and refreshes policy before an allowed Base fallback. Main keeps the permit through the response and the bounded wait for viewer close. Main saturation fails closed.
 
 Durable evidence remains in `/private/tmp/rustdesk-quic-files-live-qualification-20261203`, `/private/tmp/rustdesk-quic-recovery-profile-qualification-20261203.tar.gz` and `/private/tmp/rustdesk-quic-server-negotiation-qualification-20261204.tar.gz`. Exact obsolete-artifact cleanup ledgers are preserved with the Files evidence. No backups, snapshots, user source or retained VM data were removed.

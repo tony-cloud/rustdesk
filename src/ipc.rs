@@ -741,6 +741,10 @@ pub async fn start(postfix: &str) -> ResultType<()> {
 pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
     #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
     let main_lifetime = postfix.is_empty().then(|| tokio::sync::watch::channel(()));
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    if let Some((_, lifetime)) = &main_lifetime {
+        crate::transport_v1::authority::bind_desktop_main_owner(lifetime.clone());
+    }
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -1031,6 +1035,8 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::Close => {
             log::info!("Receive close message");
             if EXIT_RECV_CLOSE.load(Ordering::SeqCst) {
+                #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+                crate::transport_v1::authority::shutdown_desktop();
                 #[cfg(not(target_os = "android"))]
                 crate::server::input_service::fix_key_down_timeout_at_exit();
                 if is_server() {

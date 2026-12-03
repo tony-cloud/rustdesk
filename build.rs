@@ -38,6 +38,15 @@ fn build_mac_route_observer() {
     println!("cargo:rerun-if-changed={file}");
 }
 
+#[cfg(target_os = "macos")]
+fn build_mac_desktop_sources() {
+    let file = "src/platform/transport_v1/macos_sources.c";
+    cc::Build::new().flag("-fblocks").file(file).compile("macos_desktop_sources");
+    println!("cargo:rustc-link-lib=framework=SystemConfiguration");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rerun-if-changed={file}");
+}
+
 #[cfg(all(windows, feature = "inline"))]
 fn build_manifest() {
     use std::io::Write;
@@ -135,6 +144,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         if std::env::var_os("CARGO_FEATURE_TRANSPORT_V1").is_some() {
             build_mac_route_observer();
+            build_mac_desktop_sources();
         }
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
     }

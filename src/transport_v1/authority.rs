@@ -23,6 +23,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
+#[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(target_os = "macos")]
+mod macos_sources;
+
 const SUBSCRIPTION_LIMIT: usize = 32;
 const BASELINE_ATTEMPTS: usize = 3;
 
@@ -194,6 +199,18 @@ pub(crate) struct AuthorityScope {
 }
 
 impl AuthorityScope {
+    pub(crate) fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn desktop_host_profile(&self) -> Option<super::host::DesktopHostProfile> {
+        Some(super::host::DesktopHostProfile::from_authority(
+            self.host.as_ref()?.clone(),
+            self.desktop_incoming_recording_veto?,
+        ))
+    }
+
     pub(crate) fn viewer(
         target: String,
         purpose: Purpose,
@@ -437,8 +454,8 @@ impl<'a> HostEffective<'a> {
                 .any(|entry| !entry.trim().is_empty()),
             id_whitelist: option(keys::OPTION_ID_WHITELIST)?,
             permissions,
-            one_way_clipboard: snapshot.custom.one_way_clipboard,
-            one_way_file: snapshot.custom.one_way_file,
+            one_way_clipboard: snapshot.custom.one_way_clipboard == Some(true),
+            one_way_file: snapshot.custom.one_way_file == Some(true),
         })
     }
 
@@ -579,6 +596,20 @@ pub(crate) struct AuthorityLease {
     scope: Arc<AuthorityScope>,
     check: AuthorityCheck,
     _slot: Arc<OwnedSemaphorePermit>,
+    desktop: Option<DesktopLease>,
+}
+
+#[derive(Clone, Copy)]
+enum DesktopLease {
+    Viewer,
+    Host(DesktopHostFacts),
+    BorrowedMain,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DesktopHostFacts {
+    pub(crate) seat: u32,
+    pub(crate) idle_minutes: Option<u64>,
 }
 
 pub(crate) struct AuthorityTerminalGuard(AuthorityCheck);
@@ -621,6 +652,7 @@ impl AuthorityLease {
                 revoked: Notify::new(),
             })),
             _slot: slot,
+            desktop: None,
         })
     }
 
@@ -643,6 +675,13 @@ impl AuthorityLease {
         self.check.clone()
     }
 
+    pub(crate) fn desktop_host_facts(&self) -> Option<DesktopHostFacts> {
+        match self.desktop {
+            Some(DesktopLease::Host(facts)) => Some(facts),
+            _ => None,
+        }
+    }
+
     pub(crate) fn retire(&self) {
         self.check.retire();
     }
@@ -657,17 +696,22 @@ impl Drop for AuthorityLease {
 struct Subscriber {
     scope: Arc<AuthorityScope>,
     latch: Weak<Latch>,
+    desktop: Option<DesktopLease>,
 }
 
 struct Issuer {
     baseline: Option<Snapshot>,
     subscriptions: Vec<Subscriber>,
     next: u64,
+    #[cfg(target_os = "macos")]
+    desktop: desktop::Sources,
 }
 
 impl Issuer {
     fn publish(&mut self, change: Change) -> Option<Box<dyn FnOnce() + Send>> {
         let snapshot = self.baseline.as_mut()?;
+        #[cfg(target_os = "macos")]
+        let masking = desktop::Masking::changed(snapshot, &change);
         match change {
             Change::Stored(stored) => snapshot.stored = stored,
             Change::Custom(custom) => snapshot.custom = custom,
@@ -676,19 +720,40 @@ impl Issuer {
             Change::Gap => self.baseline = None,
         }
         let effective = self.baseline.as_ref().map(Effective::read);
-        Self::latch_ineligible(&mut self.subscriptions, effective.as_ref())
+        Self::latch_ineligible_where(&mut self.subscriptions, |sub| {
+            if matches!(sub.desktop, Some(DesktopLease::BorrowedMain)) {
+                return true;
+            }
+            if !effective.as_ref().is_some_and(|policy| policy.allows(&sub.scope)) {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if sub.desktop.is_some() {
+                return self.desktop.settings_current(sub, self.baseline.as_ref(), &masking);
+            }
+            true
+        })
     }
 
     fn latch_ineligible(
         subscriptions: &mut Vec<Subscriber>,
         effective: Option<&Effective<'_>>,
     ) -> Option<Box<dyn FnOnce() + Send>> {
+        Self::latch_ineligible_where(subscriptions, |sub| {
+            effective.is_some_and(|effective| effective.allows(&sub.scope))
+        })
+    }
+
+    fn latch_ineligible_where(
+        subscriptions: &mut Vec<Subscriber>,
+        current: impl Fn(&Subscriber) -> bool,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         let mut wake = Vec::new();
         subscriptions.retain(|sub| {
             let Some(latch) = sub.latch.upgrade() else {
                 return false;
             };
-            if effective.is_some_and(|effective| effective.allows(&sub.scope)) {
+            if current(sub) {
                 return latch.current.lock().unwrap().current;
             }
             if let Some(action) = latch.retire() {
@@ -728,9 +793,24 @@ impl Issuer {
         scope: AuthorityScope,
         slot: Arc<OwnedSemaphorePermit>,
     ) -> Result<AuthorityLease, AuthorityError> {
+        self.issue_with_desktop(scope, slot, None)
+    }
+
+    fn issue_with_desktop(
+        &mut self,
+        scope: AuthorityScope,
+        slot: Arc<OwnedSemaphorePermit>,
+        desktop: Option<DesktopLease>,
+    ) -> Result<AuthorityLease, AuthorityError> {
         let generation = NonZeroU64::new(self.next).ok_or(AuthorityError::Exhausted)?;
-        let lease = AuthorityLease::new(scope, generation, slot)?;
+        let mut lease = AuthorityLease::new(scope, generation, slot)?;
+        lease.desktop = desktop;
         self.next = generation.get().checked_add(2).unwrap_or(0);
+        self.track(&lease);
+        Ok(lease)
+    }
+
+    fn track(&mut self, lease: &AuthorityLease) {
         self.subscriptions.retain(|sub| {
             sub.latch
                 .upgrade()
@@ -739,8 +819,8 @@ impl Issuer {
         self.subscriptions.push(Subscriber {
             scope: lease.scope.clone(),
             latch: Arc::downgrade(&lease.check.0),
+            desktop: lease.desktop,
         });
-        Ok(lease)
     }
 }
 
@@ -751,6 +831,37 @@ struct LocalPublisher {
 
 static LOCAL: OnceLock<LocalPublisher> = OnceLock::new();
 static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+fn local_publisher() -> &'static LocalPublisher {
+    LOCAL.get_or_init(|| LocalPublisher {
+        issuer: Mutex::new(Issuer {
+            baseline: None,
+            subscriptions: Vec::new(),
+            next: 1,
+            #[cfg(target_os = "macos")]
+            desktop: desktop::Sources::default(),
+        }),
+        slots: Arc::new(Semaphore::new(SUBSCRIPTION_LIMIT)),
+    })
+}
+
+fn settings_issuer() -> Result<&'static Mutex<Issuer>, AuthorityError> {
+    let issuer = &local_publisher().issuer;
+    if !*REGISTERED.get_or_init(|| settings::register(on_source)) {
+        return Err(AuthorityError::Unavailable);
+    }
+    let needs_baseline = issuer.lock().unwrap().baseline.is_none();
+    if needs_baseline {
+        (0..BASELINE_ATTEMPTS)
+            .find_map(|_| {
+                settings::capture().and_then(|baseline| {
+                    baseline.install(|snapshot| issuer.lock().unwrap().baseline = Some(snapshot))
+                })
+            })
+            .ok_or(AuthorityError::Unavailable)?;
+    }
+    Ok(issuer)
+}
 
 fn on_source(change: Change) -> Option<Box<dyn FnOnce() + Send>> {
     LOCAL.get()?.issuer.lock().unwrap().publish(change)
@@ -769,20 +880,23 @@ impl AuthorityReservation {
         grant: crate::ipc::transport_authority::VerifiedMainGrant,
     ) -> Result<AuthorityLease, AuthorityError> {
         let (scope, generation) = grant.into_parts();
+        #[cfg(target_os = "macos")]
+        if scope.purpose == Purpose::Desktop {
+            let mut issuer = local_publisher().issuer.lock().unwrap();
+            if issuer.desktop.stopped() {
+                return Err(AuthorityError::Denied);
+            }
+            let mut lease = AuthorityLease::new(scope, generation, self.0)?;
+            lease.desktop = Some(DesktopLease::BorrowedMain);
+            issuer.track(&lease);
+            return Ok(lease);
+        }
         AuthorityLease::new(scope, generation, self.0)
     }
 
     /// Keep the reserved slot through the initial request and the lifetime of its lease.
     pub(crate) fn local() -> Result<Self, AuthorityError> {
-        let local = LOCAL.get_or_init(|| LocalPublisher {
-            issuer: Mutex::new(Issuer {
-                baseline: None,
-                subscriptions: Vec::new(),
-                next: 1,
-            }),
-            slots: Arc::new(Semaphore::new(SUBSCRIPTION_LIMIT)),
-        });
-        Self::reserve(&local.slots)
+        Self::reserve(&local_publisher().slots)
     }
 
     fn reserve(slots: &Arc<Semaphore>) -> Result<Self, AuthorityError> {
@@ -797,24 +911,59 @@ impl AuthorityReservation {
         if let Some(missing) = missing_publisher(&scope) {
             return Err(AuthorityError::Unqualified(missing));
         }
-        let issuer = &LOCAL.get().ok_or(AuthorityError::Unavailable)?.issuer;
-        if !*REGISTERED.get_or_init(|| settings::register(on_source)) {
-            return Err(AuthorityError::Unavailable);
-        }
-        let needs_baseline = issuer.lock().unwrap().baseline.is_none();
-        if needs_baseline {
-            (0..BASELINE_ATTEMPTS)
-                .find_map(|_| {
-                    settings::capture().and_then(|baseline| {
-                        baseline
-                            .install(|snapshot| issuer.lock().unwrap().baseline = Some(snapshot))
-                    })
-                })
-                .ok_or(AuthorityError::Unavailable)?;
-        }
+        let issuer = settings_issuer()?;
         settings::with_source_order(|| issuer.lock().unwrap().grant(scope, self.0))
             .ok_or(AuthorityError::Unavailable)?
     }
+}
+
+pub(crate) async fn subscribe_desktop(
+    reservation: AuthorityReservation,
+    scope: AuthorityScope,
+    deadline: hbb_common::tokio::time::Instant,
+) -> Result<AuthorityLease, AuthorityError> {
+    if scope.purpose != Purpose::Desktop {
+        return Err(AuthorityError::InvalidScope);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_sources::subscribe(reservation, desktop::Request::Scoped(&scope), deadline).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = deadline;
+        reservation.subscribe(scope)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct DesktopHostCandidate {
+    pub(super) target: String,
+    pub(super) relay: SocketAddr,
+    pub(super) profile: ProfileFingerprint,
+    pub(super) device_key: [u8; 32],
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn subscribe_desktop_host(
+    reservation: AuthorityReservation,
+    candidate: DesktopHostCandidate,
+    deadline: hbb_common::tokio::time::Instant,
+) -> Result<AuthorityLease, AuthorityError> {
+    macos_sources::subscribe(reservation, desktop::Request::Host(&candidate), deadline).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn shutdown_desktop() {
+    let wake = local_publisher().issuer.lock().unwrap().shutdown_desktop();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn bind_desktop_main_owner(lifetime: hbb_common::tokio::sync::watch::Receiver<()>) {
+    macos_sources::bind_main_owner(lifetime);
 }
 
 pub(crate) fn missing_publisher(scope: &AuthorityScope) -> Option<MissingPublisher> {
@@ -853,6 +1002,8 @@ mod tests {
             baseline: None,
             subscriptions: Vec::new(),
             next: 1,
+            #[cfg(target_os = "macos")]
+            desktop: desktop::Sources::default(),
         }
     }
 

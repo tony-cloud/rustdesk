@@ -635,6 +635,7 @@ impl RecoveryAuthority {
         purpose: Purpose,
         relay: SocketAddr,
         profile: &Profile,
+        deadline: Instant,
     ) -> ResultType<Self> {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
@@ -644,13 +645,14 @@ impl RecoveryAuthority {
                     purpose,
                     relay,
                     ProfileFingerprint::of(profile),
+                    deadline,
                 )
                 .await?,
             ))
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
-            let _ = (target, purpose, relay, profile);
+            let _ = (target, purpose, relay, profile, deadline);
             Err(anyhow!(
                 "Recovery requires a native route observer and settings owner"
             ))
@@ -700,6 +702,14 @@ impl RecoveryAuthority {
         match self {
             Self::Host(_, host) => host.desktop(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn desktop_host_facts(&self) -> Option<super::authority::DesktopHostFacts> {
+        match self {
+            Self::Host(lease, _) => lease.desktop_host_facts(),
             Self::Viewer(_) => None,
         }
     }

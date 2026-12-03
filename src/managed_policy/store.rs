@@ -2,6 +2,9 @@ use hbb_common::{bail, config, sodiumoxide::crypto::sign, ResultType};
 
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 
+#[cfg(all(feature = "transport-v1", target_os = "macos"))]
+pub(super) use machine::watched_state;
+
 pub(super) fn installed() -> bool {
     if crate::get_app_name() != config::DEFAULT_APP_NAME {
         return false;
@@ -762,6 +765,44 @@ mod machine {
             bail!("Managed policy state is too large");
         }
         Ok(Some(bytes))
+    }
+
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    pub(in crate::managed_policy) fn watched_state()
+        -> ResultType<(crate::platform::transport_v1::macos_sources::vnode::Vnodes, Option<Vec<u8>>)>
+    {
+        use crate::platform::transport_v1::macos_sources::vnode::{Kind, Vnodes};
+
+        let mut watch = Vnodes::new()?;
+        let root = name(b"/\0");
+        let file = open_at(None, root, DIRECTORY_FLAGS, 0)?;
+        watch.pin(root, file, Kind::Directory)?;
+        verify_protected(watch.last()?, &watch.last()?.metadata()?)?;
+        for (index, &component) in DIRECTORIES.iter().enumerate() {
+            let file = match open_at(Some(watch.last()?), component, DIRECTORY_FLAGS, 0) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound && index + 1 == DIRECTORIES.len() => {
+                    watch.watch_policy_parent(Some(component))?;
+                    return Ok((watch, None));
+                }
+                result => result?,
+            };
+            watch.pin(component, file, Kind::Directory)?;
+            verify_protected(watch.last()?, &watch.last()?.metadata()?)?;
+        }
+        if let Some(file) = open_state(watch.last()?)? {
+            watch.watch_policy_parent(None)?;
+            watch.pin(STATE, file, Kind::Policy)?;
+            verify_file(watch.last()?, &watch.last()?.metadata()?)?;
+            let mut bytes = Vec::new();
+            watch.last()?.take((MAX_STATE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_STATE_BYTES {
+                bail!("Managed policy state is too large");
+            }
+            Ok((watch, Some(bytes)))
+        } else {
+            watch.watch_policy_parent(Some(STATE))?;
+            Ok((watch, None))
+        }
     }
 
     fn read_identity(directory: &File) -> ResultType<sign::SecretKey> {

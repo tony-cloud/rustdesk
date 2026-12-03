@@ -311,7 +311,7 @@ async fn negotiate(
     let authority = if viewer_profile == PeerProfile::Recovery {
         match time::timeout_at(
             first_deadline,
-            RecoveryAuthority::viewer(target, purpose, relay_address, profile),
+            RecoveryAuthority::viewer(target, purpose, relay_address, profile, first_deadline),
         )
         .await
         {

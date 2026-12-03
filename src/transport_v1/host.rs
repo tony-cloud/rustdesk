@@ -82,12 +82,35 @@ pub(crate) struct DesktopHostProfile {
 }
 
 impl DesktopHostProfile {
+    #[cfg(target_os = "macos")]
+    pub(super) fn from_authority(requirements: HostRequirements, incoming_recording_veto: bool) -> Self {
+        Self { requirements, incoming_recording_veto }
+    }
+
     pub(crate) fn requirements(&self) -> &HostRequirements {
         &self.requirements
     }
 
     pub(crate) fn incoming_recording_veto(&self) -> bool {
         self.incoming_recording_veto
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn session_restrictions(
+        &self,
+    ) -> (crate::managed_policy::Denials, crate::managed_policy::host::SessionRestrictions) {
+        use crate::managed_policy::{host::SessionRestrictions, Denials};
+
+        let denials = Denials::desktop_ceiling(|key| {
+            HostPermission::ALL.into_iter().any(|permission| {
+                permission.key() == key && self.requirements.permits(permission)
+            })
+        });
+        (denials, SessionRestrictions {
+            one_way_clipboard: !self.requirements.host_to_viewer_clipboard(),
+            one_way_file_transfer: !self.requirements.host_to_viewer_files(),
+            incoming_recording_veto: self.incoming_recording_veto,
+        })
     }
 }
 
@@ -162,11 +185,12 @@ impl HostSettings {
         Self::read().is_ok_and(|current| current.as_ref() == Some(self))
     }
 
-    fn recovery_authority(
+    async fn recovery_authority(
         &self,
         purpose: Purpose,
         relay: SocketAddr,
         profile: &Profile,
+        deadline: Instant,
     ) -> ResultType<RecoveryAuthority> {
         let device_key = self
             .device_pk
@@ -179,13 +203,35 @@ impl HostSettings {
                 false,
                 true,
             )?),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
+            Purpose::Desktop => {
+                use super::authority::{subscribe_desktop_host, AuthorityReservation, DesktopHostCandidate};
+                let lease = subscribe_desktop_host(
+                    AuthorityReservation::local()?,
+                    DesktopHostCandidate {
+                        target: self.target.clone(),
+                        relay,
+                        profile: ProfileFingerprint::of(profile),
+                        device_key: device_key.0,
+                    },
+                    deadline,
+                )
+                .await?;
+                let desktop = lease.scope().desktop_host_profile().context("Missing Desktop host profile")?;
+                return Ok(RecoveryAuthority::Host(lease, RecoveryHostProfile {
+                    device_key,
+                    ceiling: RecoveryHostCeiling::Desktop(desktop),
+                }));
+            }
+            #[cfg(target_os = "linux")]
             Purpose::Desktop => {
                 RecoveryHostCeiling::Desktop(DesktopHostProfile::read(&device_key)?)
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Purpose::Desktop => bail!("Desktop recovery requires a native route observer"),
         };
+        #[cfg(not(target_os = "macos"))]
+        let _ = deadline;
         RecoveryAuthority::host(
             &self.target,
             relay,
@@ -204,7 +250,7 @@ impl HostSettings {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl DesktopHostProfile {
     fn read(device_key: &sign::PublicKey) -> ResultType<Self> {
         let (denials, directions) = crate::managed_policy::host::SessionRestrictions::admit();
@@ -384,6 +430,7 @@ async fn register(
 ) -> Result<(ControlClient, OfferedRelay, PeerProfile), RegistrationError> {
     let mut control =
         ControlClient::connect(&profile.control_url, &profile.trust, CONNECT_DEADLINE).await?;
+    let registration_deadline = Instant::now() + REGISTRATION_DEADLINE;
     let operation = async {
         let mut discover = [0; 16];
         randombytes_into(&mut discover);
@@ -416,15 +463,21 @@ async fn register(
         };
         let mut advertised_profile =
             PRODUCTION_RECOVERY.offer(relay.selects_peer_features, purposes);
-        if advertised_profile == PeerProfile::Recovery
-            && !purposes.iter().all(|&purpose| {
-                purpose.recovery_relay_supported(relay.address())
-                    && settings
-                        .recovery_authority(purpose, relay.address(), profile)
-                        .is_ok()
-            })
-        {
-            advertised_profile = PeerProfile::Base;
+        if advertised_profile == PeerProfile::Recovery {
+            // Keep time for Base registration if the optional recovery probe fails.
+            let now = Instant::now();
+            let probe_deadline = now + registration_deadline.saturating_duration_since(now) / 2;
+            for &purpose in purposes {
+                if !purpose.recovery_relay_supported(relay.address())
+                    || settings
+                        .recovery_authority(purpose, relay.address(), profile, probe_deadline)
+                        .await
+                        .is_err()
+                {
+                    advertised_profile = PeerProfile::Base;
+                    break;
+                }
+            }
         }
         let caps = PeerCapabilities::encode(
             purposes,
@@ -479,7 +532,7 @@ async fn register(
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))?
     };
-    let (relay, advertised_profile) = time::timeout(REGISTRATION_DEADLINE, operation)
+    let (relay, advertised_profile) = time::timeout_at(registration_deadline, operation)
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))??;
     Ok((control, relay, advertised_profile))
@@ -715,12 +768,12 @@ async fn redeem_invitation(
             Some(RecoveryHandoff::Pending(handshake)) => handshake,
             _ => bail!("Missing original Transport V1 recovery selection"),
         };
-        let authority =
-            admission
-                .settings
-                .recovery_authority(admission.purpose, relay.address(), &profile)?;
         let expires = ticket.expires();
         let redeem = async {
+            let authority = admission
+                .settings
+                .recovery_authority(admission.purpose, relay.address(), &profile, deadline)
+                .await?;
             let (stream, selected) =
                 admission::redeem_recovery(&profile, &relay, ticket, authority, deadline).await?;
             let installed = selected.inspect().await?;

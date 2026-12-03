@@ -64,7 +64,7 @@ impl SessionRestrictions {
         (denials, restrictions)
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         snapshot: Option<&Snapshot>,
         unreadable: bool,
         builtin: impl Fn(&str) -> Option<bool>,
@@ -267,6 +267,54 @@ pub(crate) fn policy_idle_minutes() -> Option<Option<u64>> {
         return None;
     }
     Some(idle_minutes(&s, &Config::get_explicit_option, &fixed))
+}
+
+#[cfg(all(feature = "transport-v1", target_os = "macos"))]
+pub(crate) fn desktop_idle_minutes(
+    snapshot: Option<&Snapshot>,
+    read: impl Fn(&str) -> Option<String>,
+    fixed: impl Fn(&str) -> Option<String>,
+    shipped: impl Fn(&str) -> String,
+) -> Option<u64> {
+    let allow = OPTION_ALLOW_AUTO_DISCONNECT;
+    let period = OPTION_AUTO_DISCONNECT_TIMEOUT;
+    let fixed_allow = fixed(allow);
+    let local_allow = read(allow);
+    let shipped_allow = shipped(allow);
+    let local_enabled = fixed_allow.as_deref().or(local_allow.as_deref())
+        .unwrap_or(&shipped_allow) == "Y";
+    let Some(policy) = snapshot.filter(|policy| {
+        policy.enforced.contains_key(allow)
+            || policy.enforced.contains_key(period)
+            || policy.defaults.contains_key(period)
+    }) else {
+        return local_enabled.then(|| {
+            fixed(period).or_else(|| read(period)).unwrap_or_else(|| shipped(period))
+                .parse::<u64>().ok().filter(|minutes| *minutes != 0).unwrap_or(10)
+        });
+    };
+    let enabled = fixed_allow.map(|value| value == "Y")
+        .or_else(|| policy.enforced.get(allow).map(|rule| rule.value.as_bool().unwrap_or_default()))
+        .or_else(|| local_allow.map(|value| value == "Y"))
+        .or_else(|| policy.defaults.get(allow).map(|rule| rule.value.as_bool().unwrap_or_default()))
+        .unwrap_or(shipped_allow == "Y");
+    if !enabled {
+        return None;
+    }
+
+    let fixed_period = fixed(period);
+    let local = fixed_period.clone().or_else(|| read(period)).as_deref().map(minutes);
+    let shipped = minutes(&shipped(period));
+    if let Some(maximum) = policy.enforced.get(period).and_then(|rule| rule.value.as_u64()) {
+        let baseline = local.unwrap_or(shipped);
+        return Some(if (fixed_period.is_some() || local_enabled) && baseline <= maximum {
+            baseline
+        } else {
+            maximum
+        });
+    }
+    Some(local.or_else(|| policy.defaults.get(period).and_then(|rule| rule.value.as_u64()))
+        .unwrap_or(shipped))
 }
 
 pub(crate) fn bool_option(key: &str) -> bool {

@@ -3,7 +3,7 @@
 use super::{Connection, ConnectionTmpl, Data};
 use crate::transport_v1::{
     authority::{
-        AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
+        subscribe_desktop, AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
         AuthorityTerminalGuard, MissingPublisher, ProfileFingerprint,
     },
     policy::Purpose,
@@ -18,7 +18,7 @@ use hbb_common::{
         self,
         io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf},
         sync::{oneshot, watch, OwnedSemaphorePermit},
-        time::timeout,
+        time::{timeout, Instant},
     },
     tokio_util::codec::{Framed, FramedParts, FramedWrite},
     ResultType,
@@ -227,8 +227,12 @@ pub(super) async fn serve(pipe: Connection, mut lifetime: watch::Receiver<()>) {
         _ = lifetime.changed() => return,
         result = async {
             let slot = AuthorityReservation::local()?;
+            #[cfg(target_os = "macos")]
+            let peer_uid = pipe.peer_uid();
+            #[cfg(not(target_os = "macos"))]
+            let peer_uid = None;
             let pipe = subscriber_pipe(pipe, &slot)?;
-            serve_subscription(pipe, slot).await
+            serve_subscription(pipe, slot, peer_uid).await
         } => result,
     };
     if let Err(error) = result {
@@ -239,12 +243,31 @@ pub(super) async fn serve(pipe: Connection, mut lifetime: watch::Receiver<()>) {
 async fn serve_subscription<T: AsyncRead + AsyncWrite + Unpin>(
     mut pipe: WatchPipe<T>,
     slot: AuthorityReservation,
+    peer_uid: Option<u32>,
 ) -> ResultType<()> {
     let scope = timeout(RESPONSE, read_record(&mut pipe.reader))
         .await??
         .into_scope()?;
     let scope_fingerprint = scope.fingerprint();
-    match slot.subscribe(scope) {
+    let admission = if scope.purpose() == Purpose::Desktop {
+        #[cfg(target_os = "macos")]
+        {
+            let own_uid = unsafe { hbb_common::libc::geteuid() };
+            ensure!(own_uid != 0 && peer_uid == Some(own_uid), "Unexpected Desktop subscriber UID");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = peer_uid;
+        // Leave time to send an authenticated refusal within the viewer's response window.
+        let source_deadline = Instant::now() + RESPONSE / 2;
+        tokio::select! {
+            biased;
+            _ = unexpected_input(&mut pipe.reader) => return Ok(()),
+            result = subscribe_desktop(slot, scope, source_deadline) => result,
+        }
+    } else {
+        slot.subscribe(scope)
+    };
+    match admission {
         Ok(lease) => serve_lease(pipe, lease).await,
         Err(AuthorityError::Unqualified(missing)) => {
             let refusal = Record::RefusedV1 {
@@ -406,11 +429,21 @@ pub(crate) async fn subscribe(
     purpose: Purpose,
     relay: SocketAddr,
     profile: ProfileFingerprint,
+    deadline: Instant,
 ) -> ResultType<ViewerAuthority> {
     let slot = AuthorityReservation::local()?;
     let scope = AuthorityScope::viewer(target.clone(), purpose, relay, profile)?;
+    #[cfg(target_os = "macos")]
+    if purpose == Purpose::Desktop {
+        ensure!(unsafe { hbb_common::libc::geteuid() } != 0, "Desktop viewer requires the primary user");
+    }
     if crate::is_server_running() {
-        return Ok(ViewerAuthority(Owner::Local(slot.subscribe(scope)?)));
+        let lease = if purpose == Purpose::Desktop {
+            subscribe_desktop(slot, scope, deadline.min(Instant::now() + RESPONSE)).await?
+        } else {
+            slot.subscribe(scope)?
+        };
+        return Ok(ViewerAuthority(Owner::Local(lease)));
     }
     let pipe = timeout(RESPONSE, connect_main()).await??;
     let mut pipe = WatchPipe::new(pipe, &slot)?;
@@ -427,7 +460,12 @@ pub(crate) async fn subscribe(
         },
         profile_fingerprint: profile.0,
     };
-    timeout(RESPONSE, async {
+    let response = if purpose == Purpose::Desktop {
+        RESPONSE.min(deadline.saturating_duration_since(Instant::now()))
+    } else {
+        RESPONSE
+    };
+    timeout(response, async {
         pipe.send_subscription(request).await?;
         accept_grant(pipe, scope, slot).await
     })
@@ -583,7 +621,7 @@ mod tests {
         ));
         let main = WatchPipe::new(main, &main_slot).unwrap();
         let (served, result) = tokio::join!(
-            serve_subscription(main, main_slot),
+            serve_subscription(main, main_slot, None),
             accept_grant(viewer, scope(), viewer_slot),
         );
         served.unwrap();
