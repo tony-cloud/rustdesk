@@ -26,6 +26,7 @@ use hbb_common::{
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
+pub const FILE_BLOCK_SIZE: usize = 128 * 1024;
 
 #[cfg(any(target_os = "android", test))]
 pub mod android;
@@ -1060,8 +1061,7 @@ impl TransferJob {
             }
             DataSource::MemoryCursor(..) => "",
         };
-        const BUF_SIZE: usize = 128 * 1024;
-        let mut buf: Vec<u8> = vec![0; BUF_SIZE];
+        let mut buf: Vec<u8> = vec![0; FILE_BLOCK_SIZE];
         let mut compressed = false;
         let mut offset: usize = 0;
         loop {
@@ -1085,7 +1085,7 @@ impl TransferJob {
                 }
                 Ok(n) => {
                     offset += n;
-                    if n == 0 || offset == BUF_SIZE {
+                    if n == 0 || offset == FILE_BLOCK_SIZE {
                         break;
                     }
                 }

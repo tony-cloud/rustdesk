@@ -115,6 +115,8 @@ pub struct ConnectionRoundState {
     transport_v1_closed: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "transport-v1")]
     transport_v1_round_blocked: bool,
+    #[cfg(feature = "transport-v1")]
+    transport_v1_files_leg: Option<usize>,
 }
 
 impl ConnectionRoundState {
@@ -124,6 +126,7 @@ impl ConnectionRoundState {
             // Flutter can close the session before its first I/O thread starts.
             let closed_before_first_round = self.round == 0 && *self.transport_v1_closed.borrow();
             self.transport_v1_closed = tokio::sync::watch::channel(closed_before_first_round).0;
+            self.transport_v1_files_leg = None;
         }
         self.round += 1;
         self.state = ConnectionState::Connecting;
@@ -173,6 +176,27 @@ impl ConnectionRoundState {
     }
 
     #[cfg(feature = "transport-v1")]
+    pub(crate) fn bind_transport_v1_files_leg(&mut self, round: u32, leg: usize) -> bool {
+        if self.round != round
+            || !self.transport_v1_round_blocked
+            || self.transport_v1_files_leg.is_some()
+            || *self.transport_v1_closed.borrow()
+        {
+            return false;
+        }
+        self.transport_v1_files_leg = Some(leg);
+        true
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn matches_transport_v1_files_leg(&self, round: u32, leg: usize) -> bool {
+        self.round == round
+            && self.transport_v1_files_leg == Some(leg)
+            && !matches!(self.state, ConnectionState::Disconnected)
+            && !*self.transport_v1_closed.borrow()
+    }
+
+    #[cfg(feature = "transport-v1")]
     pub(crate) fn try_begin_transport_v1_commit(&mut self, round: u32) -> bool {
         if self.round != round
             || self.transport_v1_round_blocked
@@ -204,6 +228,8 @@ impl Default for ConnectionRoundState {
             transport_v1_closed: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "transport-v1")]
             transport_v1_round_blocked: false,
+            #[cfg(feature = "transport-v1")]
+            transport_v1_files_leg: None,
         }
     }
 }
@@ -270,12 +296,17 @@ mod transport_v1 {
         let _close = state.transport_v1_close_for(replacement).unwrap();
         assert!(old_close.has_changed().is_err());
         assert!(!state.try_begin_transport_v1_commit(first));
+        assert!(!state.bind_transport_v1_files_leg(first, 1));
         assert!(state.try_begin_transport_v1_commit(replacement));
+        assert!(state.bind_transport_v1_files_leg(replacement, 7));
         state.set_connected();
         assert!(!state.transport_v1_round_blocked());
+        assert!(state.matches_transport_v1_files_leg(replacement, 7));
+        assert!(!state.matches_transport_v1_files_leg(replacement, 1));
 
         let closing = state.new_round();
         let _close = state.transport_v1_close_for(closing).unwrap();
+        assert!(!state.matches_transport_v1_files_leg(closing, 7));
         state.transport_v1_closed.send_replace(true);
         assert!(!state.try_begin_transport_v1_commit(closing));
     }

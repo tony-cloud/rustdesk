@@ -1,5 +1,6 @@
 pub(crate) mod admission;
 pub(crate) mod config;
+pub(crate) mod file_pump;
 pub(crate) mod host;
 pub(crate) mod policy;
 pub(crate) mod session;

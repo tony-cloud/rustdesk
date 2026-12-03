@@ -63,6 +63,26 @@ pub(crate) struct RecordPermit {
 }
 
 impl RecordBudget {
+    pub(crate) fn for_stream(stream: &Stream) -> ResultType<Self> {
+        let leg = stream
+            .quic_control()
+            .filter(|leg| !leg.is_closed() && stream.is_secured())
+            .ok_or_else(|| anyhow::anyhow!("QUIC record budget needs a live encrypted leg"))?;
+        Ok(Self(Arc::new(Budget {
+            ordinary: Credit::new(64, 8 * 1024 * 1024),
+            control: Credit::new(8, 32 * 1024),
+            leg: leg.clone(),
+        })))
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), ReserveError> {
+        if self.0.leg.is_closed() {
+            Err(ReserveError::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Reserve before retaining `retained_bytes` of work or serializing up to `plaintext_bound`.
     pub(crate) fn try_reserve(
         &self,
@@ -70,9 +90,7 @@ impl RecordBudget {
         retained_bytes: usize,
         plaintext_bound: usize,
     ) -> Result<RecordPermit, ReserveError> {
-        if self.0.leg.is_closed() {
-            return Err(ReserveError::Closed);
-        }
+        self.check_open()?;
         let credit = match class {
             RecordClass::Ordinary => &self.0.ordinary,
             RecordClass::Control => &self.0.control,
@@ -165,18 +183,21 @@ pub(crate) struct RecordWriter {
 
 impl<W, F> SessionWriter<W, F> {
     pub(crate) fn start(stream: &mut Stream) -> ResultType<(Self, RecordWriter)> {
-        let leg = stream
-            .quic_control()
-            .filter(|leg| !leg.is_closed())
-            .ok_or_else(|| anyhow::anyhow!("QUIC record writer needs a live leg"))?
-            .clone();
+        let budget = RecordBudget::for_stream(stream)?;
+        Self::start_with_budget(stream, budget)
+    }
+
+    pub(crate) fn start_with_budget(
+        stream: &mut Stream,
+        budget: RecordBudget,
+    ) -> ResultType<(Self, RecordWriter)> {
+        budget.check_open()?;
+        let leg = budget.0.leg.clone();
+        if stream.quic_control().map(LegControl::stable_id) != Some(leg.stable_id()) {
+            anyhow::bail!("QUIC record budget belongs to another leg");
+        }
         let sink = stream.begin_quic_session_writer()?;
         let (handoff, inbox) = oneshot::channel();
-        let budget = RecordBudget(Arc::new(Budget {
-            ordinary: Credit::new(64, 8 * 1024 * 1024),
-            control: Credit::new(8, 32 * 1024),
-            leg: leg.clone(),
-        }));
         Ok((
             Self {
                 budget,
@@ -481,8 +502,17 @@ mod tests {
                 mut peer,
                 ..
             } = pair().await;
+            assert!(RecordBudget::for_stream(&client).is_err());
             assert!(client.begin_quic_session_writer().is_err());
             secure(&mut client, &mut peer);
+            let budget = RecordBudget::for_stream(&client).unwrap();
+            let prelogin = b"client after login".to_vec();
+            let permit = budget
+                .try_reserve(RecordClass::Ordinary, prelogin.capacity(), prelogin.len())
+                .unwrap();
+            let mut other = pair().await;
+            secure(&mut other.client, &mut other.peer);
+            assert!(SessionWriter::<Vec<u8>, u64>::start_with_budget(&mut other.client, budget.clone()).is_err());
             client.send_raw(b"client login".to_vec()).await.unwrap();
             assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"client login");
 
@@ -499,7 +529,7 @@ mod tests {
             assert_eq!(&client.next().await.unwrap().unwrap()[..], b"peer login");
             assert!(timeout(BLOCKED, client.next()).await.is_err());
 
-            let (mut session, writer) = SessionWriter::start(&mut client).unwrap();
+            let (mut session, writer) = SessionWriter::start_with_budget(&mut client, budget).unwrap();
             let network = tokio::spawn(writer.run());
             assert!(client.begin_quic_session_writer().is_err());
             peer.get_mut()
@@ -510,7 +540,7 @@ mod tests {
             assert_eq!(&client.next().await.unwrap().unwrap()[..], b"read ahead");
 
             offer(&mut session, b"discard before commit".to_vec(), 1);
-            offer(&mut session, b"client after login".to_vec(), 2);
+            session.offer(permit, prelogin, 2).unwrap();
             assert_eq!(
                 session
                     .commit_next(&mut client, |fence| *fence == 2, Ok)
@@ -690,6 +720,110 @@ mod tests {
             assert_eq!(error.downcast_ref(), Some(&ReserveError::Closed));
             assert_eq!(budget.0.ordinary.slots.available_permits(), 64);
             assert_eq!(budget.0.ordinary.bytes.available_permits(), 8 * 1024 * 1024);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_pump_waits_for_credit_confirmation_and_final_flush() {
+        use crate::transport_v1::file_pump::{FilePump, FileReceipt};
+        use base::{
+            fs::{DataSource, JobType, TransferJob, FILE_BLOCK_SIZE},
+            message_proto::{
+                file_transfer_send_confirm_request, message, FileTransferSendConfirmRequest,
+                Message,
+            },
+        };
+        use hbb_common::protobuf::Message as _;
+
+        struct Source(std::path::PathBuf);
+        impl Drop for Source {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        timeout(DEADLINE, async {
+            let Pair { _listener, mut client, mut peer, .. } = pair().await;
+            secure(&mut client, &mut peer);
+            let (mut session, writer) = SessionWriter::<Message, FileReceipt>::start(&mut client).unwrap();
+            let network = tokio::spawn(writer.run());
+            let budget = session.budget();
+            let mut pump = FilePump::default();
+            let path = Source(std::env::temp_dir().join(format!("rustdesk-{}.zip", uuid::Uuid::new_v4())));
+            std::fs::write(&path.0, []).unwrap();
+            let job = |id| TransferJob::new_read(id, JobType::Generic, String::new(),
+                DataSource::FilePath(path.0.clone()), 0, false, true, true).unwrap();
+            let mut jobs = vec![job(7), job(8)];
+            let all = budget.try_reserve(RecordClass::Ordinary, 8 * 1024 * 1024, 1).unwrap();
+            assert!(pump.next(&mut jobs, &budget).await.unwrap().is_none());
+            let data = vec![19; FILE_BLOCK_SIZE + 17];
+            std::fs::write(&path.0, &data).unwrap();
+            drop(all);
+            for expected in [7, 8] {
+                let record = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+                let message::Union::FileResponse(response) = record.message.union.as_ref().unwrap() else { panic!("expected file response") };
+                assert_eq!((response.digest().id, response.digest().file_size), (expected, data.len() as u64));
+                session.offer(record.permit, record.message, record.receipt).unwrap();
+                session.commit_next(&mut client, |r| pump.current(r), |m| Ok(m.write_to_bytes()?)).unwrap();
+                let wire = peer.next().await.unwrap().unwrap();
+                assert!(matches!(Message::parse_from_bytes(&wire).unwrap().union, Some(message::Union::FileResponse(_))));
+                let receipt = session.write_done().await.unwrap();
+                assert!(pump.flushed(&receipt, &mut jobs).is_none());
+            }
+            assert!(pump.next(&mut jobs, &budget).await.unwrap().is_none());
+            jobs[1].confirm(&FileTransferSendConfirmRequest {
+                id: 8,
+                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(FILE_BLOCK_SIZE as u32)),
+                ..Default::default()
+            }).await;
+            // Only the 17-byte tail, EOF and completion should follow this resume.
+            for index in 0..3 {
+                let record = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+                session.offer(record.permit, record.message, record.receipt).unwrap();
+                session.commit_next(&mut client, |r| pump.current(r), |m| Ok(m.write_to_bytes()?)).unwrap();
+                let incoming = Message::parse_from_bytes(&peer.next().await.unwrap().unwrap()).unwrap();
+                let Some(message::Union::FileResponse(response)) = incoming.union else { panic!("expected file response") };
+                match index {
+                    0 => assert_eq!(response.block().data.as_ref(), &data[FILE_BLOCK_SIZE..]),
+                    1 => assert!(response.has_block() && response.block().data.is_empty()),
+                    _ => assert!(response.has_done() && response.done().id == 8),
+                }
+                assert!(pump.next(&mut jobs, &budget).await.unwrap().is_none());
+                assert_eq!(jobs.len(), 2);
+                let receipt = session.write_done().await.unwrap();
+                assert_eq!(pump.flushed(&receipt, &mut jobs).is_some(), index == 2);
+            }
+            assert_eq!(jobs.len(), 1);
+            jobs[0].set_file_skipped();
+            let stale = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+            assert!(matches!(stale.message.union.as_ref(), Some(message::Union::FileResponse(r)) if r.error().error == "skipped"));
+            pump.cancel(7);
+            jobs[0] = job(7);
+            let fresh = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+            assert!(pump.flushed(&stale.receipt, &mut jobs).is_none());
+            assert!(pump.current(&fresh.receipt));
+            assert_eq!(jobs.len(), 1);
+            #[cfg(unix)]
+            {
+                pump.cancel(7);
+                jobs = vec![job(9), job(10)];
+                let file = std::fs::OpenOptions::new().write(true).open(&path.0).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH - Duration::from_secs(60)).unwrap();
+                let failed = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+                session.offer(failed.permit, failed.message, failed.receipt).unwrap();
+                session.commit_next(&mut client, |r| pump.current(r), |m| Ok(m.write_to_bytes()?)).unwrap();
+                let error = Message::parse_from_bytes(&peer.next().await.unwrap().unwrap()).unwrap();
+                assert!(matches!(error.union, Some(message::Union::FileResponse(r)) if r.has_error() && r.error().id == 9));
+                let receipt = session.write_done().await.unwrap();
+                assert!(pump.flushed(&receipt, &mut jobs).is_some());
+                file.set_modified(std::time::SystemTime::now()).unwrap();
+                let next = pump.next(&mut jobs, &budget).await.unwrap().unwrap();
+                assert!(matches!(next.message.union, Some(message::Union::FileResponse(r)) if r.has_digest() && r.digest().id == 10));
+            }
+            session.close();
+            network.await.unwrap();
         })
         .await
         .unwrap();

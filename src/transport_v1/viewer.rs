@@ -379,6 +379,20 @@ async fn negotiate(
     .await
     .map_err(|error| StartFailure::Peer(error.into()))?
     .map_err(StartFailure::Peer)?;
+    if purpose == Purpose::Files {
+        let leg = stream
+            .quic_control()
+            .filter(|leg| !leg.is_closed())
+            .ok_or(StartFailure::Cancelled)?;
+        if !setup
+            .round_state
+            .lock()
+            .unwrap()
+            .bind_transport_v1_files_leg(setup.round, leg.stable_id())
+        {
+            return Err(StartFailure::Cancelled);
+        }
+    }
     Ok((stream, device_key.0))
 }
 

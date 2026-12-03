@@ -43,6 +43,14 @@ Three real-QUIC loopback tests passed: encrypted partial-frame promotion, revers
 
 The existing runtime change is confined to the QUIC arm in client HBB `src/stream.rs`; its pre-promotion state delegates to the original framed stream. TCP, WebSocket and WebRTC paths are unchanged. The root adds only the new module and its export. A 192 KiB fixture retained 196,608 work bytes, 196,608 plaintext bytes and 196,624 ciphertext bytes. Codec and Quinn buffer retention, production producer admission, native side-effect fencing and roaming remain unqualified. This foundation is not evidence of silent recovery in an authorized native app session.
 
+## Inert ordinary-file producer
+
+The file pump reserves credit before initialization, digest work or reads. A waiting job does not prevent another eligible digest. Completion and job retirement wait for the corresponding writer receipt. An initialization failure that does not advance the file becomes terminal after its error flushes, preventing starvation. Callers must invalidate pending receipts before every job removal or replacement, including peer errors; arbitrary external mutation of the job vector is not safe.
+
+The same-leg budget can now reserve prelogin commands and survive later writer promotion. Promotion rejects a budget for a different leg. The viewer records signed Files purpose only after peer identity and encryption succeed, bound to the exact open round and live leg. These helpers remain unactivated. The ordinary file reader's 128 KiB size is unchanged and now exposed as a shared constant. Signed Files setup rejects an already closed or stale handoff; the public start result and non-Files paths are unchanged.
+
+The root transport test run passed 20 tests; its native observer test initially failed inside the sandbox. That exact test executable then passed the single failing test with the required PF_ROUTE access, completing all 21 nonignored checks. One fixture subprocess is intentionally ignored. The final `transport-v1,flutter` library check passed against the exact six producer, budget and binding files plus the native observer sources. Logs include `native-v1-file-pump-focused-rerun-20261203.log`, `native-v1-flutter-profile-final.log` and its provenance under the prepared profile, plus `/private/tmp/native-v1-route-observer-exact-rerun-20261203.log`. File-purpose classifiers, bounded live ingress, CM credit and activation remain separate work.
+
 ## Remaining acceptance
 
 1. Qualify desktop login and actual decoded frames on a host with an available display. Initial native file transfer and WSS-only loss passed; pending authorization, MFA and silent control-blackhole cases retain their separate acceptance gates. [Native implementation brief](design-quic-native-handoff.md)
