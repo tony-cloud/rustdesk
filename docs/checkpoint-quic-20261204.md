@@ -21,6 +21,7 @@ Recovery must keep the original authorized session, stream, round, file jobs and
 | Client | `1dbcfd227` | Purpose-bound Desktop admission with immutable permission, direction and recording constraints and static route eligibility. Included in the final integrated Rust build. |
 | Client | `cbc032a74` | Vendored texture plugin and bounded macOS frame handoff. The isolated native plugin build and CoreVideo smoke test passed. |
 | Client HBB | `55b7679` | Selected `PeerConfig` persistence in HBB `src/config.rs`. The pushed file matches the bytes used in the passing integrated build and targeted HBB tests. |
+| Client | `21b00b647` | Guarded Desktop recovery core, native renderer integration, the `55b7679` HBB pin and opt-in CI coverage. Both final Rust profiles passed. |
 
 All listed commits are pushed. Production recovery advertisement and both bounded Files activation guards remain disabled. The Files loop integration below is present only behind those guards. No release was published.
 
@@ -64,7 +65,7 @@ Desktop setup now binds the original purpose and the host's permission, directio
 | `src/platform/transport_v1/mod.rs`, `src/transport_v1/policy.rs`, `src/transport_v1/viewer.rs` | Check Desktop route support before selecting recovery and scope viewer authority to the negotiated purpose. |
 | `src/ui_session_interface.rs`, `src/server/connection/file_v1.rs` | Carry the purpose through the original round and check it at handoff consumption, including the existing selected Files entry point. |
 
-Core implementation and source review are complete for the credited writer, authenticated Desktop CM, host loop, fenced input, capture, renderer handoff and selected `PeerInfo` credential commit. The final feature-on Rust rerun passed, and targeted Dart analysis reported zero errors. Production authority sources and live GUI qualification remain open. The display barrier design specifies capture-set acknowledgment, retention of the last real pixels and no unsolicited display switch. [Display barriers](design-quic-desktop-display-barriers.md) · [Native render handoff](design-quic-native-render-handoff.md) · [Peer credential commit](design-quic-peer-commit.md)
+The credited writer, authenticated Desktop CM, host loop, fenced input, capture, renderer handoff and selected `PeerInfo` credential commit are in `21b00b647`, pushed to `origin/tonycloud/web-policy-rkmpp-20261201`. The final feature-on Rust rerun passed, and targeted Dart analysis reported zero errors. Production authority sources and live GUI qualification remain open. The display barrier design specifies capture-set acknowledgment, retention of the last real pixels and no unsolicited display switch. [Display barriers](design-quic-desktop-display-barriers.md) · [Native render handoff](design-quic-native-render-handoff.md) · [Peer credential commit](design-quic-peer-commit.md)
 
 ### Core integration regression surface
 
@@ -90,7 +91,11 @@ In the exec sandbox, direct and pooled CoreVideo allocation both returned `-6662
 
 The standalone arm64 ABI check and CoreVideo smoke test also passed against the pinned Flutter 3.44.9 SDK at `6b182d2c7585eba26d4edce0f97630effd256c33`. The plugin source hashes match `cbc032a74`. Temporary disk usage peaked at approximately 119 MiB, and no check processes remained. The logs are `build.log` and `native-smoke.log` under `/private/tmp/texture_rgba_validation.3.44.9`.
 
-The standalone build used the actual C header through its Swift bridge. The CocoaPods target build and header exposure, the actual Flutter raster callback and on-screen presentation remain unverified. The Flutter 3.44 and 3.22 dependency patches both applied to the current vendored-path lockfile, SHA-256 `15500312d40b90560d9d5aaf41371624b3f640a81695b2eed3fb61765d246954`. The plugin log directory contains `lockpatch-current-check.log`, `check_344_current/result.log` and `check_322_current/result.log`.
+The first CocoaPods Runner build exited 65 because the framework module header was missing. The plugin fix adds `flutter/vendor/texture_rgba_renderer/macos/Classes/texture_rgba_renderer.h` to forward CocoaPods imports to the existing public ABI header. CocoaPods copied the forwarding header into the public headers, and the existing `Classes` sources matched their prior bytes. After `pod install`, the Debug arm64 Runner `xcodebuild` exited zero and compiled the plugin's Swift and Objective-C sources. The Runner debug dylib links the plugin and FlutterMacOS. The app embeds the FlutterMacOS, App and plugin frameworks. The plugin exports `_FlutterRgbaRendererPluginOnRgba` and `_rd_rgba_desktop_get_v1`.
+
+The Runner build used Flutter 3.44.9 at `6b182d2`, Xcode 27 with Swift 6.4 and Clang 21, and CocoaPods 1.16.2. The disposable harness used macOS 12.0 to meet Xcode 27's minimum and widened the plugin SDK constraint for Dart 3.12. The build stayed within its resource budget with 643,104,768 bytes peak RSS, 68% memory availability and no swap activity. The log is `/private/tmp/texture_rgba_cocoapods/xcodebuild-cocoapods-header-fix.log`, with `DerivedData-cocoapods-header-fix` alongside it. The Runner was used for build and artifact inspection with signing settings untouched. Actual Flutter raster callbacks, on-screen presentation and live UDP recovery remain unverified.
+
+The Flutter 3.44 and 3.22 dependency patches both applied to the current vendored-path lockfile, SHA-256 `15500312d40b90560d9d5aaf41371624b3f640a81695b2eed3fb61765d246954`. The standalone plugin log directory contains `lockpatch-current-check.log`, `check_344_current/result.log` and `check_322_current/result.log`.
 
 The first live fixture targets a restricted macOS keyboard and software VP8 configuration. Ordinary Desktop qualification must cover every capability the deployment lets a user enable. The restricted fixture, live UDP impairment, genuine native frame delivery, same-session continuity and bounded terminal behavior all remain pending. Production recovery remains disabled.
 
@@ -106,9 +111,9 @@ The feature-off Flutter Rust check passed on the final `io_loop.rs` and `desktop
 
 The integration fixes addressed feature-gating syntax, the Files generic, access to the existing auto-login credential, a mutable borrow, rejection of unknown login variants and test arguments. Two test fixture fixes corrected HBB and VP8 inputs. The real Unix CM test had a bind/listen startup race. Its test-only fix retries within the existing deadline and observes child exit. The exact CM test and the full transport filter passed afterward.
 
-The arm64 macOS native profile is opt-in through manual workflow dispatch. It requires the named root regression tests. The existing native QUIC CI job adds a separate exact-name HBB peer-file test. The workflow changes passed source review and static checks. The root commit must include the `55b7679` HBB pin. Hosted execution is pending.
+The arm64 macOS native profile is opt-in through manual workflow dispatch. It requires the named root regression tests. The existing native QUIC CI job adds a separate exact-name HBB peer-file test. The workflow changes passed source review and static checks. The pushed core pins HBB `55b7679`. Hosted execution is pending.
 
-The final report and evidence are under `/private/tmp/rustdesk-quic-task8-20261203/project/logs`. The report is `final-native-quic-desktop-check-20261204.txt`. The freeze in `root-integrated-full-source-freeze-20261204.tsv` records `cbc032a74` plus the core worktree delta. The artifact inventory is `root-integrated-test-artifacts-20261204.tsv`. Logs for the earlier integrated runs are `root-feature-off-flutter-check-20261204.log` and `final-feature-on-post-run-monitor-20261204.tsv`.
+The final report and evidence are under `/private/tmp/rustdesk-quic-task8-20261203/project/logs`. The report is `final-native-quic-desktop-check-20261204.txt`. The freeze in `root-integrated-full-source-freeze-20261204.tsv` records `cbc032a74` plus the tested core changes in `21b00b647`. The artifact inventory is `root-integrated-test-artifacts-20261204.tsv`. Logs for the earlier integrated runs are `root-feature-off-flutter-check-20261204.log` and `final-feature-on-post-run-monitor-20261204.tsv`.
 
 ## Dart and Flutter checks
 
@@ -117,6 +122,12 @@ The isolated candidate used arm64 Flutter 3.44.9 at `6b182d2c7585eba26d4edce0f97
 Both canvas suites passed, with 11 tests total. The focused cursor size, floating mouse cursor offset and shortcut model batch passed 22 tests and failed one. `shortcut_model_test` also failed at HEAD in “following the cursor preserves a managed cursor default” after restoring all four Dart files to their baseline bytes. `_ChatBinding.sessionGetCommonSync` throws `UnimplementedError` through `setting_widgets` when `_peerDisplayFlag` reads `toolbarCursor`. The candidate files were restored afterward and matched the source hashes. The existing failure remains open.
 
 The logs are `/private/tmp/rustdesk-quic-dart-candidate-analysis.log`, `/private/tmp/rustdesk-quic-dart-candidate-focused-tests.log`, `/private/tmp/rustdesk-quic-dart-candidate-canvas-tests.log`, `/private/tmp/rustdesk-quic-dart-candidate-baseline-test.log`, `/private/tmp/rustdesk-quic-dart-candidate-pubget.log` and `/private/tmp/rustdesk-quic-dart-candidate-build-runner.log`.
+
+## Apple Developer registration
+
+With user authorization, the explicit App ID `org.tonycloud.tcdesk` (`TcDesk`) was registered and verified in Apple Developer team `43FN6K7B4C`. The registration form includes macOS and iOS. The registration kept the default capabilities and created no certificates or provisioning profiles. [Apple Developer identifiers](https://developer.apple.com/account/resources/identifiers/list)
+
+The repository already uses `org.tonycloud.tcdesk` for the macOS and iOS bundle IDs. Supply `TONYCLOUD_DEVELOPMENT_TEAM=43FN6K7B4C` when configuring signing for the team. The repository leaves that build setting unset.
 
 ## Active build resources
 
@@ -153,7 +164,9 @@ Earlier inspection found the fork's GitHub Actions page disabled due to usage, w
 
 The settings publisher already covers Config, Config2, custom settings and local identity. Further work must bind the protected managed store, the supported route/trust configuration, selected seat and CM lifetime, and administrative stop to the original attachment. Linux and macOS have route observers; Windows remains unsupported. The [managed-policy source design](design-quic-managed-policy-source.md) specifies installed-macOS Files qualification, watch-before-baseline ordering, signed revision continuity and the existing explicit-false override precedence. It is not implemented.
 
-The restricted macOS Desktop source design calls for direct Config and PEM trust inputs, managed-policy watching, and console, installation and service-stop fencing on the original attachment. While the watcher verifies an active managed record's possible replacement, it blocks new grants. Existing leases retain the last verified rules and their submission guard until a verified restriction or observation gap retires them. Other terminal sources, including seat loss and CM close, remain effective during verification. The watcher has a 250 ms budget from the first observed event to a verified decision or declared gap. External commit-to-notification time precedes that budget, so an external restriction can precede local enforcement. The design requires every protected submission after the receiving latch to fail. Watcher implementation remains pending. [Desktop authority sources](design-quic-desktop-sources.md)
+The restricted macOS Desktop source design calls for direct Config and PEM trust inputs, managed-policy watching, and console, installation and service-stop fencing on the original attachment. While the watcher verifies an active managed record's possible replacement, it blocks new grants. Existing leases retain the last verified rules and their submission guard until a verified restriction or observation gap retires them. Other terminal sources, including seat loss and CM close, remain effective during verification. The watcher has a 250 ms budget from the first observed event to a verified decision or declared gap. External commit-to-notification time precedes that budget, so an external restriction can precede local enforcement. The design requires every protected submission after the receiving latch to fail. [Desktop authority sources](design-quic-desktop-sources.md)
+
+The first watched-source build stopped at four syntax and lifetime errors before running tests. Fixes and review are underway with `quic_watched_desktop_sources`. Production gates remain disabled.
 
 Live qualification still requires the full native app, actual Flutter raster presentation, controlled UDP impairment, and observed retention of the original session and last real image. [Live Desktop qualification plan](plan-quic-desktop-live-qualification.md)
 
