@@ -4,7 +4,7 @@ The goal is silent UDP recovery of an existing authorized RustDesk session. A re
 
 ## Current state
 
-Native initial login and its fixtures are committed and pushed as `63fca3245`; WSS-loss verification is `9ead6a0aa`. The framed-writer foundation is implemented below. Its activation still waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor described in the [session I/O handoff](design-quic-session-io.md).
+Native initial login and its fixtures are committed and pushed as `63fca3245`; WSS-loss verification is `9ead6a0aa`; the unactivated framed writer is `623ba14f6`. Activation still waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor described in the [session I/O handoff](design-quic-session-io.md). The [route-observer design](design-quic-route-observer.md) defines the native worker, route selection and sleep-inclusive deadline. The first implementation targets macOS without changing this laptop's routes or power state.
 
 | Component | Revision and status |
 | --- | --- |
