@@ -4,7 +4,7 @@ use super::{Connection, ConnectionTmpl, Data};
 use crate::transport_v1::{
     authority::{
         AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
-        AuthorityTerminalGuard, ProfileFingerprint,
+        AuthorityTerminalGuard, MissingPublisher, ProfileFingerprint,
     },
     policy::Purpose,
 };
@@ -37,6 +37,30 @@ const RESPONSE: Duration = Duration::from_secs(1);
 const FRAME_BYTES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
+enum RefusalReason {
+    SystemRouteAndTrust,
+    ManagedPolicy,
+}
+
+impl From<MissingPublisher> for RefusalReason {
+    fn from(missing: MissingPublisher) -> Self {
+        match missing {
+            MissingPublisher::SystemRouteAndTrust => Self::SystemRouteAndTrust,
+            MissingPublisher::ManagedPolicy => Self::ManagedPolicy,
+        }
+    }
+}
+
+impl From<RefusalReason> for MissingPublisher {
+    fn from(reason: RefusalReason) -> Self {
+        match reason {
+            RefusalReason::SystemRouteAndTrust => Self::SystemRouteAndTrust,
+            RefusalReason::ManagedPolicy => Self::ManagedPolicy,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "record", deny_unknown_fields)]
 enum Record {
     SubscribeV1 {
@@ -50,6 +74,10 @@ enum Record {
     GrantedV1 {
         scope_fingerprint: [u8; 32],
         generation: NonZeroU64,
+    },
+    RefusedV1 {
+        scope_fingerprint: [u8; 32],
+        reason: RefusalReason,
     },
     ConfirmV1 {
         generation: NonZeroU64,
@@ -199,14 +227,40 @@ pub(super) async fn serve(pipe: Connection, mut lifetime: watch::Receiver<()>) {
         _ = lifetime.changed() => return,
         result = async {
             let slot = AuthorityReservation::local()?;
-            let mut pipe = subscriber_pipe(pipe, &slot)?;
-            let scope = timeout(RESPONSE, read_record(&mut pipe.reader)).await??.into_scope()?;
-            let lease = slot.subscribe(scope)?;
-            serve_lease(pipe, lease).await
+            let pipe = subscriber_pipe(pipe, &slot)?;
+            serve_subscription(pipe, slot).await
         } => result,
     };
     if let Err(error) = result {
         hbb_common::log::trace!("Transport authority subscription closed: {error}");
+    }
+}
+
+async fn serve_subscription<T: AsyncRead + AsyncWrite + Unpin>(
+    mut pipe: WatchPipe<T>,
+    slot: AuthorityReservation,
+) -> ResultType<()> {
+    let scope = timeout(RESPONSE, read_record(&mut pipe.reader))
+        .await??
+        .into_scope()?;
+    let scope_fingerprint = scope.fingerprint();
+    match slot.subscribe(scope) {
+        Ok(lease) => serve_lease(pipe, lease).await,
+        Err(AuthorityError::Unqualified(missing)) => {
+            let refusal = Record::RefusedV1 {
+                scope_fingerprint,
+                reason: missing.into(),
+            };
+            timeout(RESPONSE, async {
+                pipe.require_quiet().await?;
+                pipe.writer.send(refusal.bytes()?).await?;
+                // The viewer checks for read-ahead before it accepts the refusal and closes.
+                unexpected_input(&mut pipe.reader).await;
+                Ok(())
+            })
+            .await?
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -388,12 +442,23 @@ async fn accept_grant<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Record::GrantedV1 {
-        scope_fingerprint,
-        generation,
-    } = read_record(&mut pipe.reader).await?
-    else {
-        bail!("Expected an authority grant");
+    let (scope_fingerprint, generation) = match read_record(&mut pipe.reader).await? {
+        Record::GrantedV1 {
+            scope_fingerprint,
+            generation,
+        } => (scope_fingerprint, generation),
+        Record::RefusedV1 {
+            scope_fingerprint,
+            reason,
+        } => {
+            ensure!(
+                scope_fingerprint == scope.fingerprint(),
+                "Main refused a different authority scope"
+            );
+            pipe.require_quiet().await?;
+            return Err(AuthorityError::Unqualified(reason.into()).into());
+        }
+        _ => bail!("Expected an authority grant"),
     };
     ensure!(
         scope_fingerprint == scope.fingerprint(),
@@ -501,6 +566,78 @@ mod tests {
     ) -> ResultType<ViewerAuthority> {
         let slot = isolated_reservation(slots);
         accept_grant(WatchPipe::new(viewer, &slot)?, scope(), slot).await
+    }
+
+    #[tokio::test]
+    async fn main_refusal_returns_the_missing_publisher() {
+        let slots = Arc::new(Semaphore::new(2));
+        let (main, viewer) = tokio::io::duplex(FRAME_BYTES);
+        let main_slot = isolated_reservation(&slots);
+        let viewer_slot = isolated_reservation(&slots);
+        let mut main = ConnectionTmpl::new(main);
+        let mut viewer = WatchPipe::new(ConnectionTmpl::new(viewer), &viewer_slot).unwrap();
+        viewer.send_subscription(request()).await.unwrap();
+        assert!(matches!(
+            main.next().await.unwrap(),
+            Some(Data::WatchTransportV1Authority)
+        ));
+        let main = WatchPipe::new(main, &main_slot).unwrap();
+        let (served, result) = tokio::join!(
+            serve_subscription(main, main_slot),
+            accept_grant(viewer, scope(), viewer_slot),
+        );
+        served.unwrap();
+        assert!(matches!(
+            result,
+            Err(error) if matches!(
+                error.downcast_ref::<AuthorityError>(),
+                Some(AuthorityError::Unqualified(MissingPublisher::SystemRouteAndTrust))
+            )
+        ));
+        assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_refusals_remain_settings_errors() {
+        let refusal = |scope_fingerprint| Record::RefusedV1 {
+            scope_fingerprint,
+            reason: RefusalReason::SystemRouteAndTrust,
+        };
+        let valid = refusal(scope().fingerprint()).bytes().unwrap();
+        let mut invalid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        invalid["reason"] = "Denied".into();
+        let unknown_reason = serde_json::to_vec(&invalid).unwrap().into();
+        invalid["reason"] = "SystemRouteAndTrust".into();
+        invalid["extra"] = true.into();
+        let extra_field = serde_json::to_vec(&invalid).unwrap().into();
+        let cases: [(Option<Bytes>, Option<&[u8]>); 6] = [
+            (None, None),
+            (Some(valid.clone()), None),
+            (Some(valid), Some(&[0x01])),
+            (Some(refusal([0; 32]).bytes().unwrap()), Some(&[])),
+            (Some(unknown_reason), Some(&[])),
+            (Some(extra_field), Some(&[])),
+        ];
+        for (response, tail) in cases {
+            let slots = Arc::new(Semaphore::new(1));
+            let (main, viewer) = tokio::io::duplex(FRAME_BYTES);
+            let mut main = ConnectionTmpl::new(main);
+            if let Some(response) = response {
+                main.send_raw(response).await.unwrap();
+            }
+            if let Some(tail) = tail {
+                main.inner.get_mut().write_all(tail).await.unwrap();
+            } else {
+                drop(main);
+            }
+            let result = timeout(RESPONSE, accept_client(ConnectionTmpl::new(viewer), &slots))
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(error) if error.downcast_ref::<AuthorityError>().is_none())
+            );
+            assert_eq!(slots.available_permits(), 1);
+        }
     }
 
     #[tokio::test]
