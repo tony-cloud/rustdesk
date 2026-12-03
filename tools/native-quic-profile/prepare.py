@@ -99,10 +99,11 @@ def check_graph(repo):
     version = cargo(repo, "-vV").decode().splitlines()
     host = next(line.split()[1] for line in version if line.startswith("host: "))
     for enabled in (False, True):
-        args = ["metadata", "--locked", "--format-version", "1", "--filter-platform", host]
-        if enabled:
-            args.extend(["--features", FEATURE])
-        metadata = json.loads(cargo(repo, *args))
+        features = ["--features", FEATURE] if enabled else []
+        metadata = json.loads(cargo(
+            repo, "metadata", "--locked", "--format-version", "1", "--filter-platform",
+            host, *features,
+        ))
         packages = {package["id"]: package for package in metadata["packages"]}
         nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
         workspace = {
@@ -124,18 +125,26 @@ def check_graph(repo):
             raise ProfileError(f"unexpected app or hbb_common feature selection ({enabled=})")
 
         hbb_deps = {packages[edge["pkg"]]["name"] for edge in hbb["deps"]} & set(HBB_DEPS)
-        selected_quinn = {packages[node]["name"] for node in nodes} & QUINN
         if hbb_deps != (set(HBB_DEPS) if enabled else set()):
             raise ProfileError(f"unexpected hbb_common profile dependency edges ({enabled=})")
-        if selected_quinn != (QUINN if enabled else set()):
+
+        # Workspace metadata can list reqwest's optional Quinn edge with HTTP/3 off.
+        tree = cargo(
+            repo, "tree", "--locked", "--target", host, "--package", packages[app_id]["name"],
+            "--edges", "normal,build", "--prefix", "none", "--format", "{p}",
+            "--color", "never", *features,
+        ).decode()
+        selected = set()
+        for line in tree.splitlines():
+            name, _, version = line.partition(" v")
+            if name in QUINN:
+                selected.add((name, version.split(" ", 1)[0]))
+        if {name for name, _ in selected} != (QUINN if enabled else set()):
             raise ProfileError(f"unexpected selected Quinn packages ({enabled=})")
-        selected = sorted(
-            f"{packages[node]['name']}={packages[node]['version']}"
-            for node in nodes if packages[node]["name"] in QUINN
-        )
+        versions = ",".join(f"{name}={version}" for name, version in sorted(selected))
         print(
-            f"locked metadata {FEATURE}={'on' if enabled else 'off'} "
-            f"target={host} quinn={','.join(selected) or 'absent'}",
+            f"locked metadata and app tree {FEATURE}={'on' if enabled else 'off'} "
+            f"target={host} quinn={versions or 'absent'}",
             flush=True,
         )
 
