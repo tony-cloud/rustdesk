@@ -70,6 +70,10 @@ jobs:
         echo 'cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib transport_v1::' | tee -a "$profile_log"
         cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib transport_v1:: 2>&1 | tee -a "$profile_log" "$test_log"
         grep -Eq '^running [1-9][0-9]* tests?$' "$test_log"
+        authority_test_log="$RUNNER_TEMP/native-quic-authority-tests.log"
+        echo 'cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib config::authority::' | tee -a "$profile_log"
+        cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib config::authority:: 2>&1 | tee -a "$profile_log" "$authority_test_log"
+        grep -Eq '^running [1-9][0-9]* tests?$' "$authority_test_log"
 
     - name: Upload profile evidence
       if: always()

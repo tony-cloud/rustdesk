@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+pub(crate) mod authority;
 pub(crate) mod config;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod file_cm;

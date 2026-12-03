@@ -1,0 +1,852 @@
+#![allow(dead_code)]
+
+use super::{
+    config::Profile,
+    policy::{Purpose, RoutePolicy},
+    valid_identity,
+};
+use base::config::{keys, transport::WireSet};
+use hbb_common::{
+    base64::{engine::general_purpose::STANDARD, Engine as _},
+    config::{
+        authority::{self as settings, Change, Snapshot},
+        option2bool,
+    },
+    thiserror,
+    tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    transport_v1::control::Trust,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+const SUBSCRIPTION_LIMIT: usize = 32;
+const BASELINE_ATTEMPTS: usize = 3;
+
+fn field(hash: &mut Sha256, tag: u8, bytes: &[u8]) {
+    hash.update([tag]);
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProfileFingerprint(pub(crate) [u8; 32]);
+
+impl ProfileFingerprint {
+    pub(crate) fn of(profile: &Profile) -> Self {
+        let ca = match &profile.trust {
+            Trust::Platform => None,
+            Trust::ProvisionedPem(pem) => Some(pem.as_slice()),
+        };
+        Self::from_parts(
+            profile.control_url.as_str(),
+            &profile.authority_id,
+            &profile.issuer_key.0,
+            ca,
+        )
+    }
+
+    fn read(snapshot: &Snapshot) -> Option<Self> {
+        let control_url = value(snapshot, keys::OPTION_TRANSPORT_V1_CONTROL_URL).ok()??;
+        let authority = value(snapshot, keys::OPTION_TRANSPORT_V1_AUTHORITY_ID).ok()??;
+        let key = value(snapshot, keys::OPTION_KEY).ok()??;
+        let ca = value(snapshot, keys::OPTION_TRANSPORT_V1_CA_PEM).ok()?;
+        if !valid_identity(authority)
+            || control_url.len() + authority.len() + key.len() + ca.map_or(0, str::len)
+                > settings::MAX_PUBLIC_VALUE_BYTES
+        {
+            return None;
+        }
+        let url = settings::public_control_url(control_url)?;
+        let key: [u8; 32] = STANDARD.decode(key).ok()?.try_into().ok()?;
+        Some(Self::from_parts(
+            url.as_str(),
+            authority,
+            &key,
+            ca.map(str::as_bytes),
+        ))
+    }
+
+    fn from_parts(url: &str, authority_id: &str, issuer_key: &[u8; 32], ca: Option<&[u8]>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"RustDesk Transport V1 recovery profile\0");
+        field(&mut hash, 1, url.as_bytes());
+        field(&mut hash, 2, authority_id.as_bytes());
+        field(&mut hash, 3, issuer_key);
+        match ca {
+            None => field(&mut hash, 4, &[]),
+            Some(pem) => field(&mut hash, 5, pem),
+        }
+        Self(hash.finalize().into())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HostPermission {
+    Keyboard,
+    Clipboard,
+    Files,
+    Audio,
+    Camera,
+    Terminal,
+    Tunnel,
+    Printer,
+    Restart,
+    Record,
+    BlockInput,
+    Privacy,
+}
+
+impl HostPermission {
+    const ALL: [Self; 12] = [
+        Self::Keyboard,
+        Self::Clipboard,
+        Self::Files,
+        Self::Audio,
+        Self::Camera,
+        Self::Terminal,
+        Self::Tunnel,
+        Self::Printer,
+        Self::Restart,
+        Self::Record,
+        Self::BlockInput,
+        Self::Privacy,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Keyboard => keys::OPTION_ENABLE_KEYBOARD,
+            Self::Clipboard => keys::OPTION_ENABLE_CLIPBOARD,
+            Self::Files => keys::OPTION_ENABLE_FILE_TRANSFER,
+            Self::Audio => keys::OPTION_ENABLE_AUDIO,
+            Self::Camera => keys::OPTION_ENABLE_CAMERA,
+            Self::Terminal => keys::OPTION_ENABLE_TERMINAL,
+            Self::Tunnel => keys::OPTION_ENABLE_TUNNEL,
+            Self::Printer => keys::OPTION_ENABLE_REMOTE_PRINTER,
+            Self::Restart => keys::OPTION_ENABLE_REMOTE_RESTART,
+            Self::Record => keys::OPTION_ENABLE_RECORD_SESSION,
+            Self::BlockInput => keys::OPTION_ENABLE_BLOCK_INPUT,
+            Self::Privacy => keys::OPTION_ENABLE_PRIVACY_MODE,
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostRequirements {
+    device_key: [u8; 32],
+    login_id: Option<String>,
+    permissions: u16,
+    host_to_viewer_clipboard: bool,
+    host_to_viewer_files: bool,
+}
+
+impl HostRequirements {
+    pub(crate) fn new(
+        device_key: [u8; 32],
+        login_id: Option<String>,
+        permissions: &[HostPermission],
+        host_to_viewer_clipboard: bool,
+        host_to_viewer_files: bool,
+    ) -> Result<Self, AuthorityError> {
+        if login_id
+            .as_deref()
+            .is_some_and(|id| id.len() > 256 || !valid_identity(id.trim()))
+        {
+            return Err(AuthorityError::InvalidScope);
+        }
+        Ok(Self {
+            device_key,
+            login_id: login_id.map(|id| id.trim().to_owned()),
+            permissions: permissions.iter().fold(0, |mask, req| mask | req.bit()),
+            host_to_viewer_clipboard,
+            host_to_viewer_files,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AuthorityScope {
+    target: String,
+    purpose: Purpose,
+    relay: SocketAddr,
+    profile: ProfileFingerprint,
+    host: Option<HostRequirements>,
+}
+
+impl AuthorityScope {
+    pub(crate) fn viewer(
+        target: String,
+        purpose: Purpose,
+        relay: SocketAddr,
+        profile: ProfileFingerprint,
+    ) -> Result<Self, AuthorityError> {
+        Self::new(target, purpose, relay, profile, None)
+    }
+
+    pub(crate) fn host(
+        target: String,
+        purpose: Purpose,
+        relay: SocketAddr,
+        profile: ProfileFingerprint,
+        requirements: HostRequirements,
+    ) -> Result<Self, AuthorityError> {
+        Self::new(target, purpose, relay, profile, Some(requirements))
+    }
+
+    fn new(
+        target: String,
+        purpose: Purpose,
+        relay: SocketAddr,
+        profile: ProfileFingerprint,
+        host: Option<HostRequirements>,
+    ) -> Result<Self, AuthorityError> {
+        if !valid_identity(&target)
+            || relay.port() == 0
+            || relay.ip().is_unspecified()
+            || relay.ip().is_multicast()
+        {
+            return Err(AuthorityError::InvalidScope);
+        }
+        Ok(Self {
+            target,
+            purpose,
+            relay,
+            profile,
+            host,
+        })
+    }
+
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"RustDesk Transport V1 recovery scope\0");
+        field(&mut hash, 1, &[u8::from(self.host.is_some())]);
+        field(&mut hash, 2, self.target.as_bytes());
+        field(
+            &mut hash,
+            3,
+            &[match self.purpose {
+                Purpose::Desktop => 1,
+                Purpose::Files => 2,
+            }],
+        );
+        match self.relay {
+            SocketAddr::V4(addr) => field(&mut hash, 4, &addr.ip().octets()),
+            SocketAddr::V6(addr) => {
+                field(&mut hash, 5, &addr.ip().octets());
+                field(&mut hash, 6, &addr.scope_id().to_be_bytes());
+                field(&mut hash, 7, &addr.flowinfo().to_be_bytes());
+            }
+        }
+        field(&mut hash, 8, &self.relay.port().to_be_bytes());
+        field(&mut hash, 9, &self.profile.0);
+        if let Some(host) = &self.host {
+            field(&mut hash, 10, &host.device_key);
+            if let Some(id) = &host.login_id {
+                field(&mut hash, 11, id.as_bytes());
+            }
+            field(&mut hash, 12, &host.permissions.to_be_bytes());
+            field(
+                &mut hash,
+                13,
+                &[
+                    u8::from(host.host_to_viewer_clipboard),
+                    u8::from(host.host_to_viewer_files),
+                ],
+            );
+        }
+        hash.finalize().into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MissingPublisher {
+    SystemRouteAndTrust,
+    ManagedPolicy,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthorityError {
+    #[error("Invalid QUIC authority scope")]
+    InvalidScope,
+    #[error("QUIC authority settings are unavailable")]
+    Unavailable,
+    #[error("QUIC authority source is unqualified ({0:?})")]
+    Unqualified(MissingPublisher),
+    #[error("QUIC authority denied this scope")]
+    Denied,
+    #[error("QUIC authority subscriber limit reached")]
+    Busy,
+    #[error("QUIC authority generation exhausted")]
+    Exhausted,
+}
+
+struct Effective<'a> {
+    profile: Option<ProfileFingerprint>,
+    proxy_required: bool,
+    websocket_required: bool,
+    viewer_allowed: bool,
+    host: Option<HostEffective<'a>>,
+}
+
+struct HostEffective<'a> {
+    id: &'a str,
+    key: [u8; 32],
+    ip_restricted: bool,
+    id_whitelist: &'a str,
+    permissions: u16,
+    one_way_clipboard: bool,
+    one_way_file: bool,
+}
+
+fn value<'a>(snapshot: &'a Snapshot, key: &str) -> Result<Option<&'a str>, ()> {
+    let chosen = [
+        &snapshot.custom.overwrites,
+        &snapshot.stored,
+        &snapshot.custom.defaults,
+    ]
+    .into_iter()
+    .find_map(|options| options.get(key));
+    match chosen {
+        Some(None) => Err(()),
+        Some(Some(value)) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+impl<'a> Effective<'a> {
+    fn read(snapshot: &'a Snapshot) -> Self {
+        Self {
+            profile: ProfileFingerprint::read(snapshot),
+            proxy_required: snapshot.stored.proxy_required
+                || snapshot.custom.defaults.proxy_required
+                || snapshot.custom.overwrites.proxy_required,
+            websocket_required: value(snapshot, keys::OPTION_ALLOW_WEBSOCKET)
+                .map_or(true, |value| {
+                    option2bool(keys::OPTION_ALLOW_WEBSOCKET, value.unwrap_or_default())
+                }),
+            viewer_allowed: !snapshot.custom.incoming_only,
+            host: HostEffective::read(snapshot),
+        }
+    }
+
+    fn allows(&self, scope: &AuthorityScope) -> bool {
+        if self.profile != Some(scope.profile) {
+            return false;
+        }
+        let host = match &scope.host {
+            None if self.viewer_allowed => None,
+            Some(requirements) => match &self.host {
+                Some(host) if host.allows(scope, requirements) => Some(host),
+                _ => return false,
+            },
+            None => return false,
+        };
+        RoutePolicy {
+            deployment_wires: WireSet::Both,
+            local_wires: WireSet::Udp,
+            relay_only: true,
+            proxy_required: self.proxy_required,
+            websocket_only: self.websocket_required,
+            masking_required: false,
+            data_origin_required: host.is_some_and(|host| host.ip_restricted),
+            unimplemented_mandatory_rule: false,
+            ipv4: true,
+            ipv6: true,
+        }
+        .quic_eligible(scope.purpose, None, Some(scope.relay))
+    }
+}
+
+impl<'a> HostEffective<'a> {
+    fn read(snapshot: &'a Snapshot) -> Option<Self> {
+        let option = |key| value(snapshot, key).ok().map(Option::unwrap_or_default);
+        if snapshot.custom.outgoing_only
+            || option2bool("stop-service", option("stop-service")?)
+            || option(keys::OPTION_ALLOW_ONLY_CONN_WINDOW_OPEN)? == "Y"
+        {
+            return None;
+        }
+        let key = snapshot.host.key?;
+        if snapshot.cached_key != Some(key) {
+            return None;
+        }
+        let access = if cfg!(all(
+            feature = "flutter",
+            not(any(target_os = "android", target_os = "ios"))
+        )) {
+            option(keys::OPTION_ACCESS_MODE)?
+        } else {
+            ""
+        };
+        let mut permissions = 0;
+        for permission in HostPermission::ALL {
+            let name = permission.key();
+            let enabled = match access {
+                "full" => true,
+                "view" => false,
+                _ => option(name).is_some_and(|value| option2bool(name, value)),
+            };
+            if enabled {
+                permissions |= permission.bit();
+            }
+        }
+        Some(Self {
+            id: snapshot.host.id.as_deref()?,
+            key,
+            ip_restricted: option(keys::OPTION_WHITELIST)?
+                .split(',')
+                .any(|entry| !entry.trim().is_empty()),
+            id_whitelist: option(keys::OPTION_ID_WHITELIST)?,
+            permissions,
+            one_way_clipboard: snapshot.custom.one_way_clipboard,
+            one_way_file: snapshot.custom.one_way_file,
+        })
+    }
+
+    fn allows(&self, scope: &AuthorityScope, required: &HostRequirements) -> bool {
+        let mut permissions = required.permissions;
+        if scope.purpose == Purpose::Files || required.host_to_viewer_files {
+            permissions |= HostPermission::Files.bit();
+        }
+        if required.host_to_viewer_clipboard {
+            permissions |= HostPermission::Clipboard.bit();
+        }
+        self.id == scope.target
+            && self.key == required.device_key
+            && self.permissions & permissions == permissions
+            && !(self.one_way_clipboard && required.host_to_viewer_clipboard)
+            && !(self.one_way_file && required.host_to_viewer_files)
+            && permits_login(self.id_whitelist, required.login_id.as_deref())
+    }
+}
+
+fn permits_login(whitelist: &str, login: Option<&str>) -> bool {
+    let entries = whitelist
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut entries = entries.peekable();
+    if entries.peek().is_none() {
+        return true;
+    }
+    let Some(login) = login else {
+        return false;
+    };
+    let bare = login.split('@').next().unwrap_or(login);
+    entries.any(|entry| wildcard_match(entry, login) || wildcard_match(entry, bare))
+}
+
+// The login whitelist matches the original ID and its bare cross-server form.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    let t: Vec<char> = text.trim().to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi + 1, ti));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|ch| *ch == '*')
+}
+
+struct Latch {
+    generation: NonZeroU64,
+    denied: NonZeroU64,
+    current: Mutex<bool>,
+    revoked: Notify,
+}
+
+impl Latch {
+    fn retire(&self) -> bool {
+        let mut current = self.current.lock().unwrap();
+        std::mem::replace(&mut *current, false)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AuthorityCheck(Arc<Latch>);
+
+impl AuthorityCheck {
+    pub(crate) fn current(&self) -> Option<NonZeroU64> {
+        self.with_current(|current| current)
+    }
+
+    /// The synchronous handoff must not acquire authority source locks or await completion.
+    pub(crate) fn with_current<T>(&self, submit: impl FnOnce(NonZeroU64) -> T) -> Option<T> {
+        let current = self.0.current.lock().unwrap();
+        current.then(|| submit(self.0.generation))
+    }
+
+    pub(crate) async fn revoked(&self) -> NonZeroU64 {
+        let notified = self.0.revoked.notified();
+        if self.current().is_some() {
+            notified.await;
+        }
+        self.0.denied
+    }
+}
+
+pub(crate) struct AuthorityLease {
+    scope: Arc<AuthorityScope>,
+    check: AuthorityCheck,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AuthorityLease {
+    pub(crate) fn scope(&self) -> &AuthorityScope {
+        &self.scope
+    }
+
+    pub(crate) fn check(&self) -> AuthorityCheck {
+        self.check.clone()
+    }
+
+    pub(crate) fn retire(&self) {
+        if self.check.0.retire() {
+            self.check.0.revoked.notify_waiters();
+        }
+    }
+}
+
+impl Drop for AuthorityLease {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+struct Subscriber {
+    scope: Arc<AuthorityScope>,
+    latch: Weak<Latch>,
+}
+
+struct Issuer {
+    baseline: Option<Snapshot>,
+    subscriptions: Vec<Subscriber>,
+    next: u64,
+}
+
+impl Issuer {
+    fn publish(&mut self, change: Change) -> Option<Box<dyn FnOnce() + Send>> {
+        let snapshot = self.baseline.as_mut()?;
+        match change {
+            Change::Stored(stored) => snapshot.stored = stored,
+            Change::Custom(custom) => snapshot.custom = custom,
+            Change::Host(host) => snapshot.host = host,
+            Change::CachedKey(cached_key) => snapshot.cached_key = cached_key,
+            Change::Gap => self.baseline = None,
+        }
+        let effective = self.baseline.as_ref().map(Effective::read);
+        Self::latch_ineligible(&mut self.subscriptions, effective.as_ref())
+    }
+
+    fn latch_ineligible(
+        subscriptions: &mut Vec<Subscriber>,
+        effective: Option<&Effective<'_>>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut wake = Vec::new();
+        subscriptions.retain(|sub| {
+            let Some(latch) = sub.latch.upgrade() else {
+                return false;
+            };
+            if effective.is_some_and(|effective| effective.allows(&sub.scope)) {
+                return *latch.current.lock().unwrap();
+            }
+            if latch.retire() {
+                wake.push(latch);
+            }
+            false
+        });
+        if wake.is_empty() {
+            None
+        } else {
+            Some(Box::new(move || {
+                for latch in wake {
+                    latch.revoked.notify_waiters();
+                }
+            }))
+        }
+    }
+
+    fn grant(
+        &mut self,
+        scope: AuthorityScope,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<AuthorityLease, AuthorityError> {
+        let effective = self
+            .baseline
+            .as_ref()
+            .map(Effective::read)
+            .ok_or(AuthorityError::Unavailable)?;
+        if !effective.allows(&scope) {
+            return Err(AuthorityError::Denied);
+        }
+        self.issue(scope, slot)
+    }
+
+    fn issue(
+        &mut self,
+        scope: AuthorityScope,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<AuthorityLease, AuthorityError> {
+        let generation = NonZeroU64::new(self.next).ok_or(AuthorityError::Exhausted)?;
+        let denied = generation.checked_add(1).ok_or(AuthorityError::Exhausted)?;
+        self.next = denied.get().checked_add(1).unwrap_or(0);
+        self.subscriptions.retain(|sub| {
+            sub.latch
+                .upgrade()
+                .is_some_and(|latch| *latch.current.lock().unwrap())
+        });
+        let scope = Arc::new(scope);
+        let latch = Arc::new(Latch {
+            generation,
+            denied,
+            current: Mutex::new(true),
+            revoked: Notify::new(),
+        });
+        self.subscriptions.push(Subscriber {
+            scope: scope.clone(),
+            latch: Arc::downgrade(&latch),
+        });
+        Ok(AuthorityLease {
+            scope,
+            check: AuthorityCheck(latch),
+            _slot: slot,
+        })
+    }
+}
+
+struct LocalPublisher {
+    issuer: Mutex<Issuer>,
+    slots: Arc<Semaphore>,
+}
+
+static LOCAL: OnceLock<LocalPublisher> = OnceLock::new();
+static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+fn on_source(change: Change) -> Option<Box<dyn FnOnce() + Send>> {
+    LOCAL.get()?.issuer.lock().unwrap().publish(change)
+}
+
+pub(crate) struct AuthorityReservation(OwnedSemaphorePermit);
+
+impl AuthorityReservation {
+    /// Keep the reserved slot through the initial request and the lifetime of its lease.
+    pub(crate) fn local() -> Result<Self, AuthorityError> {
+        let local = LOCAL.get_or_init(|| LocalPublisher {
+            issuer: Mutex::new(Issuer {
+                baseline: None,
+                subscriptions: Vec::new(),
+                next: 1,
+            }),
+            slots: Arc::new(Semaphore::new(SUBSCRIPTION_LIMIT)),
+        });
+        local
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map(Self)
+            .map_err(|_| AuthorityError::Busy)
+    }
+
+    pub(crate) fn subscribe(self, scope: AuthorityScope) -> Result<AuthorityLease, AuthorityError> {
+        if let Some(missing) = missing_publisher(&scope) {
+            return Err(AuthorityError::Unqualified(missing));
+        }
+        let issuer = &LOCAL.get().ok_or(AuthorityError::Unavailable)?.issuer;
+        if !*REGISTERED.get_or_init(|| settings::register(on_source)) {
+            return Err(AuthorityError::Unavailable);
+        }
+        let needs_baseline = issuer.lock().unwrap().baseline.is_none();
+        if needs_baseline {
+            (0..BASELINE_ATTEMPTS)
+                .find_map(|_| {
+                    settings::capture().and_then(|baseline| {
+                        baseline
+                            .install(|snapshot| issuer.lock().unwrap().baseline = Some(snapshot))
+                    })
+                })
+                .ok_or(AuthorityError::Unavailable)?;
+        }
+        settings::with_source_order(|| issuer.lock().unwrap().grant(scope, self.0))
+            .ok_or(AuthorityError::Unavailable)?
+    }
+}
+
+pub(crate) fn missing_publisher(scope: &AuthorityScope) -> Option<MissingPublisher> {
+    if scope.host.is_some() {
+        Some(MissingPublisher::ManagedPolicy)
+    } else {
+        Some(MissingPublisher::SystemRouteAndTrust)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> ProfileFingerprint {
+        ProfileFingerprint([7; 32])
+    }
+
+    fn viewer() -> AuthorityScope {
+        AuthorityScope::viewer(
+            "target".into(),
+            Purpose::Desktop,
+            "127.0.0.1:21117".parse().unwrap(),
+            profile(),
+        )
+        .unwrap()
+    }
+
+    fn issuer() -> Issuer {
+        Issuer {
+            baseline: None,
+            subscriptions: Vec::new(),
+            next: 1,
+        }
+    }
+
+    fn slot(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+        limit.clone().try_acquire_owned().unwrap()
+    }
+
+    fn effective() -> Effective<'static> {
+        Effective {
+            profile: Some(profile()),
+            proxy_required: false,
+            websocket_required: false,
+            viewer_allowed: true,
+            host: Some(HostEffective {
+                id: "target",
+                key: [1; 32],
+                ip_restricted: false,
+                id_whitelist: "Client-*",
+                permissions: HostPermission::Keyboard.bit() | HostPermission::Files.bit(),
+                one_way_clipboard: false,
+                one_way_file: false,
+            }),
+        }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn denial_is_sticky_even_when_settings_relax_before_wake() {
+        let limit = Arc::new(Semaphore::new(2));
+        let mut issuer = issuer();
+        let lease = issuer.issue(viewer(), slot(&limit)).unwrap();
+        let check = lease.check();
+        let permitted = check.current().unwrap();
+        let wait = check.revoked();
+        hbb_common::tokio::pin!(wait);
+        assert!(hbb_common::futures::poll!(&mut wait).is_pending());
+        let mut policy = effective();
+        policy.proxy_required = true;
+        let wake = Issuer::latch_ineligible(&mut issuer.subscriptions, Some(&policy)).unwrap();
+        assert!(check
+            .with_current(|_| panic!("retired handoff ran"))
+            .is_none());
+
+        policy.proxy_required = false;
+        assert!(Issuer::latch_ineligible(&mut issuer.subscriptions, Some(&policy)).is_none());
+        assert!(hbb_common::futures::poll!(&mut wait).is_pending());
+        wake();
+        assert_eq!(wait.await.get(), permitted.get() + 1);
+        let newer = issuer.issue(viewer(), slot(&limit)).unwrap();
+        assert!(newer.check().current().unwrap() > check.revoked().await);
+        assert!(check.current().is_none());
+    }
+
+    #[test]
+    fn local_file_denial_retires_only_file_scope() {
+        let limit = Arc::new(Semaphore::new(3));
+        let mut issuer = issuer();
+        let viewer = issuer.issue(viewer(), slot(&limit)).unwrap();
+        let host = |purpose, permission| {
+            AuthorityScope::host(
+                "target".into(),
+                purpose,
+                "[fe80::1%4]:21117".parse().unwrap(),
+                profile(),
+                HostRequirements::new(
+                    [1; 32],
+                    Some(" CLIENT-9 @example ".into()),
+                    &[permission],
+                    false,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let desktop = issuer
+            .issue(
+                host(Purpose::Desktop, HostPermission::Keyboard),
+                slot(&limit),
+            )
+            .unwrap();
+        let files = issuer
+            .issue(host(Purpose::Files, HostPermission::Files), slot(&limit))
+            .unwrap();
+        let mut policy = effective();
+        assert!(policy.allows(files.scope()));
+        policy.host.as_mut().unwrap().permissions = HostPermission::Keyboard.bit();
+        Issuer::latch_ineligible(&mut issuer.subscriptions, Some(&policy)).unwrap()();
+        assert!(files.check().current().is_none());
+        assert!(desktop.check().current().is_some());
+        assert!(viewer.check().current().is_some());
+
+        let mut new_scope = desktop.scope().clone();
+        let mut other_relay = match new_scope.relay {
+            SocketAddr::V6(addr) => addr,
+            _ => unreachable!(),
+        };
+        other_relay.set_scope_id(5);
+        new_scope.relay = other_relay.into();
+        assert_ne!(new_scope.fingerprint(), desktop.scope().fingerprint());
+    }
+
+    #[test]
+    fn pending_slots_share_the_limit_and_generation_never_wraps() {
+        let held: Vec<_> = (0..SUBSCRIPTION_LIMIT)
+            .map(|_| AuthorityReservation::local().unwrap())
+            .collect();
+        assert!(matches!(
+            AuthorityReservation::local(),
+            Err(AuthorityError::Busy)
+        ));
+        drop(held);
+        assert!(matches!(
+            AuthorityReservation::local().unwrap().subscribe(viewer()),
+            Err(AuthorityError::Unqualified(
+                MissingPublisher::SystemRouteAndTrust
+            ))
+        ));
+
+        let mut issuer = issuer();
+        issuer.next = u64::MAX - 1;
+        let limit = Arc::new(Semaphore::new(2));
+        let last = issuer.issue(viewer(), slot(&limit)).unwrap();
+        assert_eq!(last.check().current().unwrap().get(), u64::MAX - 1);
+        assert!(matches!(
+            issuer.issue(viewer(), slot(&limit)),
+            Err(AuthorityError::Exhausted)
+        ));
+    }
+}

@@ -2597,6 +2597,8 @@ pub fn read_custom_client(config: &str) {
         return;
     };
 
+    #[cfg(feature = "transport-v1")]
+    let authority = config::authority::Mutation::custom();
     if let Some(app_name) = data.remove("app-name") {
         if let Some(app_name) = app_name.as_str() {
             *config::APP_NAME.write().unwrap() = app_name.to_owned();
@@ -2647,6 +2649,8 @@ pub fn read_custom_client(config: &str) {
                 .insert(k, v.to_owned());
         };
     }
+    #[cfg(feature = "transport-v1")]
+    let _authority_wake = authority.finish_custom();
 }
 
 #[inline]
