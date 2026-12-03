@@ -8,13 +8,34 @@ use crate::{
         QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
-    ui_session_interface::{InvokeUiSession, Session},
+    ui_session_interface::{InvokeUiSession, Session, SessionDataSender},
 };
 
 // Empirical no-data window before exposing the restart reconnect state to the UI.
 // Restart msgbox text is kept as a legacy UI fallback; Flutter handles the type as a control event.
 const RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT: Duration = Duration::from_secs(5);
 const KCP_CLOSE_REASON_FLUSH_DELAY: Duration = Duration::from_millis(30);
+
+#[cfg(feature = "transport-v1")]
+#[path = "../transport_v1/viewer_file_loop.rs"]
+mod file_loop;
+
+macro_rules! send_file_record {
+    ($remote:expr, $peer:expr, $record:expr) => {{
+        let record = $record;
+        #[cfg(feature = "transport-v1")]
+        if let Some(files) = $remote.file_io.as_mut().filter(|files| files.authorized()) {
+            if let Err(error) = files.offer(record) {
+                files.fail(error);
+                return false;
+            }
+        } else {
+            allow_err!($peer.send(&record).await);
+        }
+        #[cfg(not(feature = "transport-v1"))]
+        allow_err!($peer.send(&record).await);
+    }};
+}
 // Deadline for the parting close-reason send once the peer is presumed gone; KCP waits for send
 // capacity with no deadline of its own.
 const KCP_CLOSE_REASON_GONE_DEADLINE: Duration = Duration::from_millis(500);
@@ -78,7 +99,9 @@ pub struct Remote<T: InvokeUiSession> {
     kvm_native: Option<Arc<super::hardware_kvm::native::NativeRound>>,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
-    sender: mpsc::UnboundedSender<Data>,
+    sender: SessionDataSender,
+    #[cfg(feature = "transport-v1")]
+    file_io: Option<crate::transport_v1::viewer_file_io::ViewerFiles>,
     // Stop sending local audio to remote client.
     stop_voice_call_sender: Option<std::sync::mpsc::Sender<()>>,
     voice_call_request_timestamp: Option<NonZeroI64>,
@@ -130,7 +153,7 @@ impl<T: InvokeUiSession> Remote<T> {
     pub fn new(
         handler: Session<T>,
         receiver: mpsc::UnboundedReceiver<Data>,
-        sender: mpsc::UnboundedSender<Data>,
+        sender: SessionDataSender,
     ) -> Self {
         let kvm = super::hardware_kvm::Round::new(handler.lc.read().unwrap().request_kvm_input());
         Self {
@@ -165,6 +188,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(feature = "transport-v1")]
+            file_io: None,
         }
     }
 
@@ -324,6 +349,15 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut fps_instant = Instant::now();
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
+                #[cfg(feature = "transport-v1")]
+                if self.requires_file_admission(&peer) {
+                    if let Err(error) = self.run_file_loop(round, &mut peer).await {
+                        self.handler.show_transport_v1_start_error(round, &error.to_string());
+                    }
+                    if let Some(files) = self.file_io.as_mut() { files.retire(); }
+                    self.handle_disconnected(round);
+                    return;
+                }
                 let mut last_recv_time = Instant::now();
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
@@ -1098,9 +1132,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                send_file_record!(self, peer, msg);
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                let r#type = fs::JobType::from(r#type);
                 log::info!("send files, is remote {}", is_remote);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
@@ -1130,10 +1165,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         is_remote,
                         od,
                     ));
-                    allow_err!(
-                        peer.send(&fs::new_send(id, r#type, path, file_num, include_hidden))
-                            .await
-                    );
+                    send_file_record!(self, peer, fs::new_send(id, r#type, path, file_num, include_hidden));
                 } else {
                     #[cfg(target_os = "android")]
                     let result = {
@@ -1160,8 +1192,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             read()
                         }
                     };
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let bounded = self.file_io.as_mut().map(|files| files.scanned_job());
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
+                    let bounded = None;
                     #[cfg(not(target_os = "android"))]
-                    let result = fs::TransferJob::new_read(
+                    let result = bounded.unwrap_or_else(|| fs::TransferJob::new_read(
                         id,
                         r#type,
                         to.clone(),
@@ -1170,7 +1206,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    );
+                    ));
                     match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
@@ -1202,15 +1238,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             let total_size = job.total_size();
                             self.read_jobs.push(job);
                             self.timer = crate::rustdesk_interval(time::interval(MILLI1));
-                            allow_err!(
-                                peer.send(&fs::new_receive(id, to, file_num, files, total_size))
-                                    .await
-                            );
+                            send_file_record!(self, peer, fs::new_receive(id, to, file_num, files, total_size));
                         }
                     }
                 }
             }
             Data::AddJob((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                let r#type = fs::JobType::from(r#type);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
                     log::debug!(
@@ -1257,8 +1291,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             read()
                         }
                     };
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let bounded = self.file_io.as_mut().map(|files| files.scanned_job());
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
+                    let bounded = None;
                     #[cfg(not(target_os = "android"))]
-                    let result = fs::TransferJob::new_read(
+                    let result = bounded.unwrap_or_else(|| fs::TransferJob::new_read(
                         id,
                         r#type,
                         to.clone(),
@@ -1267,7 +1305,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         is_remote,
                         od,
-                    );
+                    ));
                     match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
@@ -1299,15 +1337,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     if let Some(job) = get_job(id, &mut self.write_jobs) {
                         job.is_last_job = false;
                         job.is_resume = true;
-                        allow_err!(
-                            peer.send(&fs::new_send(
-                                id,
-                                fs::JobType::Generic,
-                                job.remote.clone(),
-                                job.file_num,
-                                job.show_hidden
-                            ))
-                            .await
+                        send_file_record!(
+                            self, peer,
+                            fs::new_send(id, fs::JobType::Generic, job.remote.clone(), job.file_num, job.show_hidden)
                         );
                     }
                 } else {
@@ -1326,15 +1358,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                     // peer is not windows, need transform \ to /
                                     fs::transform_windows_path(&mut files);
                                 }
-                                allow_err!(
-                                    peer.send(&fs::new_receive(
-                                        id,
-                                        job.remote.clone(),
-                                        job.file_num,
-                                        files,
-                                        job.total_size(),
-                                    ))
-                                    .await
+                                send_file_record!(
+                                    self, peer,
+                                    fs::new_receive(id, job.remote.clone(), job.file_num, files, job.total_size())
                                 );
                             }
                             fs::DataSource::MemoryCursor(_) => {
@@ -1400,7 +1426,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         job.confirm(&req).await;
                         file_action.set_send_confirm(req);
                         msg.set_file_action(file_action);
-                        allow_err!(peer.send(&msg).await);
+                        send_file_record!(self, peer, msg);
                     }
                 }
             }
@@ -1416,7 +1442,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..Default::default()
                     });
                     msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    send_file_record!(self, peer, msg_out);
                     self.remove_jobs
                         .insert(id, RemoveJob::new(Vec::new(), path, sep, is_remote));
                 } else {
@@ -1432,8 +1458,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         fs::get_recursive_files(&path, include_hidden)
                     };
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let bounded = self.file_io.as_mut().map(|files| files.scanned_files());
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
+                    let bounded = None;
                     #[cfg(not(target_os = "android"))]
-                    let result = fs::get_recursive_files(&path, include_hidden);
+                    let result = bounded.unwrap_or_else(|| fs::get_recursive_files(&path, include_hidden));
                     match result {
                         Ok(entries) => {
                             self.handler.update_folder_files(
@@ -1465,7 +1495,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     ..Default::default()
                 });
                 msg_out.set_file_action(file_action);
-                allow_err!(peer.send(&msg_out).await);
+                send_file_record!(self, peer, msg_out);
             }
             Data::RemoveFile((id, path, file_num, is_remote)) => {
                 if is_remote {
@@ -1478,7 +1508,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..Default::default()
                     });
                     msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    send_file_record!(self, peer, msg_out);
                 } else {
                     #[cfg(target_os = "android")]
                     let result = if fs::android::is_path(path.as_ref()) {
@@ -1511,7 +1541,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..Default::default()
                     });
                     msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    send_file_record!(self, peer, msg_out);
                 } else {
                     #[cfg(target_os = "android")]
                     let result = if fs::android::is_path(path.as_ref()) {
@@ -1545,7 +1575,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..Default::default()
                     });
                     msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    send_file_record!(self, peer, msg_out);
                 } else {
                     #[cfg(target_os = "android")]
                     let err = if fs::android::is_path(path.as_ref()) {
@@ -1600,6 +1630,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.elevation_requested = true;
             }
             Data::NewVoiceCall => {
+                #[cfg(all(feature = "transport-v1", target_os = "linux"))]
+                if self.sender.defer_voice_setup() {
+                    std::thread::spawn(crate::ipc::start_pa);
+                }
                 let msg = new_voice_call_request(true);
                 // Save the voice call request timestamp for the further validation.
                 self.voice_call_request_timestamp = Some(
@@ -1697,6 +1731,13 @@ impl<T: InvokeUiSession> Remote<T> {
             ..Default::default()
         });
         msg_out.set_file_action(file_action);
+        #[cfg(feature = "transport-v1")]
+        if let Some(files) = self.file_io.as_mut() {
+            files.cancel(id, true);
+        } else {
+            allow_err!(peer.send(&msg_out).await);
+        }
+        #[cfg(not(feature = "transport-v1"))]
         allow_err!(peer.send(&msg_out).await);
         if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
             #[cfg(target_os = "android")]
@@ -1709,6 +1750,12 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
         self.remove_jobs.remove(&id);
+        #[cfg(feature = "transport-v1")]
+        if let Some(files) = self.file_io.as_mut() {
+            if let Err(error) = files.offer(msg_out) {
+                files.fail(error);
+            }
+        }
     }
 
     pub async fn sync_jobs_status_to_local(&mut self) -> bool {
@@ -1724,6 +1771,13 @@ impl<T: InvokeUiSession> Remote<T> {
         for job in self.write_jobs.iter() {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
             transfer_metas.write_jobs.push(json_str);
+        }
+        #[cfg(feature = "transport-v1")]
+        if let Some((index, meta)) = self.file_io.as_ref().and_then(|files| files.producing.as_ref())
+            .filter(|work| work.current()).and_then(|work| work.saved.as_ref()) {
+            let json = serde_json::to_string(meta).unwrap_or_default();
+            let jobs = if meta.is_remote { &mut transfer_metas.write_jobs } else { &mut transfer_metas.read_jobs };
+            jobs.insert((*index).min(jobs.len()), json);
         }
         log::info!("meta: {:?}", transfer_metas);
         if config.transfer != transfer_metas {
@@ -1962,9 +2016,13 @@ impl<T: InvokeUiSession> Remote<T> {
             return true;
         }
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
-            if self.kvm.requested() && !super::hardware_kvm::Round::allow_incoming(&msg_in) {
-                return true;
-            }
+            return self.handle_peer_message(msg_in, peer).await;
+        }
+        true
+    }
+
+    async fn handle_peer_message(&mut self, msg_in: Message, peer: &mut Stream) -> bool {
+        if !self.kvm.requested() || super::hardware_kvm::Round::allow_incoming(&msg_in) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if self.kvm.requested() && (!self.kvm.is_live() || vf.display != 0) {
@@ -2029,6 +2087,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        #[cfg(feature = "transport-v1")]
+                        if let Some(files) = &mut self.file_io {
+                            if pi.username.is_empty() && pi.windows_sessions.sessions.is_empty() {
+                                files.fail(hbb_common::anyhow::anyhow!("No active console user logged on"));
+                                return false;
+                            }
+                            if let Err(error) = files.promote(peer) {
+                                files.fail(error);
+                                return false;
+                            }
+                        }
                         if self.kvm.requested() {
                             let Some(status) = self.kvm.acknowledge(&pi).cloned() else {
                                 self.handler.on_error("Hardware KVM is unavailable");
@@ -2102,7 +2171,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             let rx = Client::try_start_clipboard(Some(
                                 crate::client::ClientClipboardContext {
                                     cfg: self.handler.get_permission_config(),
+                                    #[cfg(not(feature = "transport-v1"))]
                                     tx: self.sender.clone(),
+                                    #[cfg(feature = "transport-v1")]
+                                    tx: match self.sender.desktop_sender() {
+                                        Some(sender) => sender,
+                                        None => return false,
+                                    },
                                     #[cfg(feature = "unix-file-copy-paste")]
                                     is_file_supported: crate::is_support_file_copy_paste(
                                         &peer_version,
@@ -2261,10 +2336,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.update_empty_dirs(res);
                         }
                         Some(file_response::Union::Dir(fd)) => {
-                            #[cfg(windows)]
+                            #[cfg(feature = "transport-v1")]
+                            let entries = if self.file_io.is_some() { fd.entries } else { fd.entries.to_vec() };
+                            #[cfg(not(feature = "transport-v1"))]
                             let entries = fd.entries.to_vec();
                             #[cfg(not(windows))]
-                            let mut entries = fd.entries.to_vec();
+                            let mut entries = entries;
                             #[cfg(not(windows))]
                             {
                                 if self.handler.peer_platform() == "Windows" {
@@ -2350,7 +2427,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 };
                                                 job.confirm(&req).await;
                                                 let msg = new_send_confirm(req);
-                                                allow_err!(peer.send(&msg).await);
+                                                send_file_record!(self, peer, msg);
                                             } else {
                                                 self.handler.override_file_confirm(
                                                     digest.id,
@@ -2405,7 +2482,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                         };
                                                         job.confirm(&req).await;
                                                         let msg = new_send_confirm(req);
-                                                        allow_err!(peer.send(&msg).await);
+                                                        send_file_record!(self, peer, msg);
                                                     }
                                                     DigestCheckResult::NeedConfirm(digest) => {
                                                         let mut overwrite_strategy =
@@ -2433,7 +2510,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                                 };
                                                             job.confirm(&req).await;
                                                             let msg = new_send_confirm(req);
-                                                            allow_err!(peer.send(&msg).await);
+                                                            send_file_record!(self, peer, msg);
                                                         } else {
                                                             self.handler.override_file_confirm(
                                                                 digest.id,
@@ -2453,7 +2530,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                     };
                                                         // This did not approve replacing an existing local file.
                                                         let msg = new_send_confirm(req);
-                                                        allow_err!(peer.send(&msg).await);
+                                                        send_file_record!(self, peer, msg);
                                                     }
                                                 },
                                                 Err(err) => {
@@ -2549,6 +2626,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
+                            #[cfg(feature = "transport-v1")]
+                            if let Some(files) = self.file_io.as_mut() {
+                                files.cancel(e.id, false);
+                            }
                             #[cfg(target_os = "android")]
                             if let Some(job) = fs::get_job(e.id, &mut self.write_jobs) {
                                 if let Err(error) = job.cancel_document().await {
@@ -3566,7 +3647,7 @@ mod tests {
         let (accepted, far_addr) = accepted.unwrap();
         let far = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, far_addr));
         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-        let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender);
+        let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender.into());
         (remote, peer.unwrap(), far)
     }
 
@@ -3810,7 +3891,7 @@ mod tests {
             .unwrap()
             .new_round();
         let (replacement_sender, mut replacement_receiver) = mpsc::unbounded_channel();
-        *remote.handler.sender.write().unwrap() = Some(replacement_sender);
+        *remote.handler.sender.write().unwrap() = Some(replacement_sender.into());
         delayed_input.send(Data::Message(key));
         let queued_input = remote.receiver.try_recv().unwrap();
         assert!(replacement_receiver.try_recv().is_err());

@@ -158,6 +158,105 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
     Ok(())
 }
 
+#[cfg(feature = "transport-v1")]
+fn file_peer_user(pid: u32) -> ResultType<String> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::{
+        Security::TOKEN_QUERY,
+        System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if pid == 0 || pid == std::process::id() {
+        bail!("File IPC requires a separate peer process");
+    }
+    // Keep the process object live through both identity checks so the PID cannot be reused.
+    let process = unsafe {
+        OwnedHandle::from_raw_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?.0)
+    };
+    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_cm")?;
+    let mut raw_token = HANDLE::default();
+    unsafe { OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &mut raw_token) }?;
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token.0) };
+    file_token_user(HANDLE(token.as_raw_handle()))
+}
+
+#[cfg(feature = "transport-v1")]
+fn file_token_user(token: HANDLE) -> ResultType<String> {
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+    // TOKEN_USER and one SID (at most SECURITY_MAX_SID_SIZE bytes).
+    let mut storage = [0usize; 32];
+    let mut written = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(storage.as_mut_ptr().cast()),
+            std::mem::size_of_val(&storage) as u32,
+            &mut written,
+        )?;
+        if (written as usize) < std::mem::size_of::<TOKEN_USER>() {
+            bail!("Invalid CM file process token");
+        }
+        sid_string((*(storage.as_ptr().cast::<TOKEN_USER>())).User.Sid)
+    }
+}
+
+#[cfg(feature = "transport-v1")]
+pub(super) fn verify_file_cm(pipe: &ConnectionClient, selected_session: u32) -> ResultType<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let handle = HANDLE(pipe.as_raw_handle());
+    let mut pid = 0;
+    let mut session = 0;
+    unsafe {
+        GetNamedPipeServerProcessId(handle, &mut pid)?;
+        GetNamedPipeServerSessionId(handle, &mut session)?;
+    }
+    if pid == 0 || session != selected_session || selected_session == u32::MAX {
+        bail!("File CM is outside the selected Windows session");
+    }
+    let expected = if platform::is_root() {
+        #[link(name = "wtsapi32")]
+        extern "system" {
+            fn WTSQueryUserToken(session: u32, token: *mut HANDLE) -> i32;
+        }
+        let mut raw = HANDLE::default();
+        if unsafe { WTSQueryUserToken(selected_session, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error())
+                .context("No user token for selected CM session");
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        file_token_user(HANDLE(token.as_raw_handle()))?
+    } else {
+        if platform::get_current_process_session_id() != Some(session) {
+            bail!("File host is outside the selected Windows session");
+        }
+        platform::current_process_user_sid_string()?
+    };
+    if file_peer_user(pid)? != expected {
+        bail!("File CM belongs to a different Windows user");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport-v1")]
+pub(super) fn verify_file_host(pipe: &parity_tokio_ipc::Connection) -> ResultType<()> {
+    use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId};
+    let handle = HANDLE(pipe.as_raw_handle());
+    let mut pid = 0;
+    let mut session = 0;
+    unsafe {
+        GetNamedPipeClientProcessId(handle, &mut pid)?;
+        GetNamedPipeClientSessionId(handle, &mut session)?;
+    }
+    let user = file_peer_user(pid)?;
+    if user != SYSTEM_SID
+        && (platform::get_current_process_session_id() != Some(session)
+            || platform::current_process_user_sid_string()? != user)
+    {
+        bail!("File host belongs to a different Windows session or user");
+    }
+    Ok(())
+}
+
 fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> {
     let mut owner = PSID::default();
     let mut dacl = std::ptr::null_mut();

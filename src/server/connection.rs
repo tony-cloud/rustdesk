@@ -78,6 +78,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 mod hardware_kvm;
 mod trusted_devices;
 mod windowed_read;
+#[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+mod file_v1;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -383,6 +385,8 @@ pub struct Connection {
     authorized: bool,
     #[cfg(feature = "transport-v1")]
     transport_v1: Option<crate::transport_v1::host::HostAdmission>,
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    file_v1: Option<file_v1::FileIo>,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -567,7 +571,7 @@ fn drm_can_serve_login_screen() -> bool {
 impl Connection {
     pub async fn start(
         addr: SocketAddr,
-        stream: super::Stream,
+        #[allow(unused_mut)] mut stream: super::Stream,
         id: i32,
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
@@ -579,6 +583,14 @@ impl Connection {
             #[cfg(feature = "transport-v1")]
             transport_v1,
         } = meta;
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        let file_v1 = match file_v1::FileIo::prepare(&mut stream, transport_v1.as_ref()) {
+            Ok(file) => file,
+            Err(error) => {
+                log::warn!("Could not prepare QUIC file session: {error}");
+                return;
+            }
+        };
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -642,6 +654,8 @@ impl Connection {
             authorized: false,
             #[cfg(feature = "transport-v1")]
             transport_v1,
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            file_v1,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -765,13 +779,19 @@ impl Connection {
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
         let started = Instant::now();
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = conn.file_v1.as_mut() {
+            file.set_login_deadline(started + LOGIN_GRACE);
+        }
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        if !conn.uses_file_v1() {
+            std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        }
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -780,7 +800,7 @@ impl Connection {
         let _tx_clip: mpsc::UnboundedSender<i32>;
         #[cfg(feature = "unix-file-copy-paste")]
         {
-            rx_clip_holder = (
+            rx_clip_holder = (!conn.uses_file_v1()).then(|| (
                 clipboard::get_rx_cliprdr_server(id),
                 crate::SimpleCallOnReturn {
                     b: true,
@@ -788,8 +808,11 @@ impl Connection {
                         clipboard::remove_channel_by_conn_id(id);
                     }),
                 },
-            );
-            rx_clip = rx_clip_holder.0.lock().await;
+            ));
+            rx_clip = match rx_clip_holder.as_ref() {
+                Some((receiver, _)) => Some(receiver.lock().await),
+                None => None,
+            };
         }
         #[cfg(not(feature = "unix-file-copy-paste"))]
         {
@@ -797,6 +820,11 @@ impl Connection {
         }
 
         loop {
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            if let Err(error) = conn.advance_file_v1() {
+                conn.on_close(&error.to_string(), false).await;
+                break;
+            }
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -810,6 +838,22 @@ impl Connection {
                 _ = login_deadline(conn.authorized, started) => {
                     conn.on_close("Timeout", true).await;
                     break;
+                }
+                _event = async {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    return file_v1::next_event(&mut conn.file_v1).await;
+                    #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+                    std::future::pending::<()>().await
+                } => {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    match conn.handle_file_v1_event(_event).await {
+                        Ok(true) => {},
+                        Ok(false) => break,
+                        Err(error) => {
+                            conn.on_close(&error.to_string(), false).await;
+                            break;
+                        }
+                    }
                 }
                 _ = async {
                     #[cfg(feature = "transport-v1")]
@@ -830,6 +874,9 @@ impl Connection {
                     }
                 }
                 Some(data) = rx_from_cm.recv() => {
+                    if conn.uses_file_v1() {
+                        continue;
+                    }
                     #[cfg(target_os = "linux")]
                     if conn.kvm.requested() && !matches!(&data,
                         ipc::Data::Authorize | ipc::Data::Close | ipc::Data::CmWindowClosed
@@ -1200,6 +1247,11 @@ impl Connection {
                                 break;
                             },
                             Ok(bytes) => {
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                if conn.file_v1.as_ref().is_some_and(file_v1::FileIo::closed) {
+                                    conn.on_close("QUIC file transport closed", false).await;
+                                    break;
+                                }
                                 #[cfg(feature = "transport-v1")]
                                 if !conn.authorized {
                                     if let Some(admission) = conn.transport_v1.as_ref() {
@@ -1209,9 +1261,27 @@ impl Connection {
                                         }
                                     }
                                 }
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                if conn.uses_file_v1() && conn.authorized {
+                                    match file_v1::validate_record(&bytes, bytes.capacity()) {
+                                        Ok(true) => {},
+                                        Ok(false) => continue,
+                                        Err(error) => {
+                                            if !conn.handle_authorized_scope_violation("file record").await {
+                                                break;
+                                            }
+                                            log::trace!("Discarded file record: {error}");
+                                            continue;
+                                        }
+                                    }
+                                }
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
-                                if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                let parsed = Message::parse_from_bytes(&bytes);
+                                if conn.uses_file_v1() && conn.authorized {
+                                    drop(bytes);
+                                }
+                                if let Ok(msg_in) = parsed {
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -1222,6 +1292,10 @@ impl Connection {
                                             break;
                                         }
                                     }
+                                } else if conn.uses_file_v1() && conn.authorized {
+                                    if !conn.handle_authorized_scope_violation("file record").await {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1231,6 +1305,9 @@ impl Connection {
                     }
                 },
                 _ = conn.file_timer.tick() => {
+                    if conn.uses_file_v1() {
+                        continue;
+                    }
                     if conn.read_jobs.iter().any(fs::TransferJob::read_eligible) {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
                         match fs::handle_read_jobs(&mut conn.read_jobs, &mut conn.stream).await {
@@ -1256,6 +1333,9 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    if conn.uses_file_v1() {
+                        continue;
+                    }
                     if conn.kvm.requested() && !conn.kvm.frame_ready() {
                         continue;
                     }
@@ -1274,6 +1354,16 @@ impl Connection {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
+                    if conn.uses_file_v1() {
+                        if matches!(value.union.as_ref(), Some(message::Union::Misc(m))
+                            if matches!(m.union, Some(misc::Union::StopService(_))))
+                        {
+                            conn.send_close_reason_no_retry("").await;
+                            conn.on_close("stop service", false).await;
+                            break;
+                        }
+                        continue;
+                    }
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1337,6 +1427,10 @@ impl Connection {
                 Some(data) = rx_from_authed.recv() => {
                     match data {
                         ipc::Data::Close => {
+                            if conn.uses_file_v1() {
+                                conn.on_close("privacy mode", false).await;
+                                break;
+                            }
                             conn.send(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
                                 String::new(),
@@ -1346,6 +1440,9 @@ impl Connection {
                         }
                         #[cfg(windows)]
                         ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
+                            if conn.uses_file_v1() {
+                                continue;
+                            }
                             if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
                                 conn.privacy_preparation = None;
                                 conn.send(crate::common::make_privacy_mode_msg(
@@ -1356,6 +1453,9 @@ impl Connection {
                         }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
+                            if conn.uses_file_v1() {
+                                continue;
+                            }
                             if Self::permission(keys::OPTION_ENABLE_REMOTE_PRINTER, &conn.control_permissions) {
                                 conn.send_printer_request(data).await;
                             } else {
@@ -1367,7 +1467,9 @@ impl Connection {
                 }
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
-                    conn.portable_check();
+                    if !conn.uses_file_v1() {
+                        conn.portable_check();
+                    }
                     #[cfg(windows)]
                     if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
                         let impl_key = impl_key.clone();
@@ -1385,10 +1487,12 @@ impl Connection {
                     }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
                     #[cfg(feature = "hwcodec")]
-                    conn.update_supported_encoding();
+                    if !conn.uses_file_v1() {
+                        conn.update_supported_encoding();
+                    }
                 }
                 _ = test_delay_timer.tick() => {
-                    if last_recv_time.elapsed() >= SEC30 {
+                    if last_recv_time.elapsed() >= SEC30 && !(conn.authorized && conn.uses_file_v1()) {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
@@ -1409,7 +1513,15 @@ impl Connection {
                         }
                     }
                 }
-                clip_file = rx_clip.recv() => match clip_file {
+                clip_file = async {
+                    #[cfg(feature = "unix-file-copy-paste")]
+                    return match rx_clip.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    };
+                    #[cfg(not(feature = "unix-file-copy-paste"))]
+                    rx_clip.recv().await
+                } => match clip_file {
                     Some(_clip) => {
                         #[cfg(feature = "unix-file-copy-paste")]
                         if !conn.kvm.requested() && crate::is_support_file_copy_paste(&conn.lr.version)
@@ -1425,7 +1537,7 @@ impl Connection {
         }
 
         #[cfg(feature = "unix-file-copy-paste")]
-        if !matches!(conn.lr.union.as_ref(), Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some()) {
+        if !conn.uses_file_v1() && !matches!(conn.lr.union.as_ref(), Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some()) {
             conn.try_empty_file_clipboard();
         }
 
@@ -2123,6 +2235,16 @@ impl Connection {
             return true;
         }
         self.awaiting_2fa = false;
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = self.file_v1.as_mut() {
+            if file.defer_authorization() {
+                return true;
+            }
+            if !self.file {
+                self.send_login_error("No permission of file transfer").await;
+                return false;
+            }
+        }
         // The later check also covers revocation while connection setup awaits.
         if !self.check_trusted_device().await {
             return false;
@@ -2137,7 +2259,9 @@ impl Connection {
         // Lifted here rather than below with the rest of authorization: a multiplexed tunnel
         // narrows it again for its own framing (`port_forward_mux::cap_packet_size`), so that
         // call has to come after this one, not before.
-        self.stream.set_max_packet_length(usize::MAX);
+        if !self.uses_file_v1() {
+            self.stream.set_max_packet_length(usize::MAX);
+        }
         if !self.connect_port_forward_if_needed().await {
             return false;
         }
@@ -2154,6 +2278,13 @@ impl Connection {
         #[cfg(feature = "transport-v1")]
         if !self.transport_v1_login_ready() {
             return false;
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = self.file_v1.as_mut() {
+            if let Err(error) = file.promote(&mut self.stream) {
+                log::warn!("Could not activate QUIC file session: {error}");
+                return false;
+            }
         }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
@@ -2479,6 +2610,17 @@ impl Connection {
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            if let Some(file) = self.file_v1.as_mut() {
+                if let Err(error) = file.initial_listing(dir, show_hidden) {
+                    log::warn!("Could not stage the initial QUIC file listing: {error}");
+                    return false;
+                }
+                if wait_session_id_confirm {
+                    self.delayed_read_dir = Some((String::new(), false));
+                }
+                return true;
+            }
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
             #[cfg(target_os = "android")]
             let is_existing_dir = is_existing_dir || fs::android::is_path(std::path::Path::new(&dir));
@@ -2670,11 +2812,15 @@ impl Connection {
         if !self.transport_v1_login_ready() {
             return;
         }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.file_v1.as_ref().is_some_and(file_v1::FileIo::authorization_pending) {
+            return;
+        }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
             #[cfg(windows)]
-            probe_windowed_read: (self.file_transfer.is_some()
+            probe_windowed_read: (!self.uses_file_v1() && self.file_transfer.is_some()
                 && crate::common::need_fs_cm_send_files())
             .then_some(true),
             is_view_camera: self.view_camera,
@@ -2703,6 +2849,11 @@ impl Connection {
 
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = self.file_v1.as_mut() {
+            file.send_ui(data);
+            return;
+        }
         self.tx_to_cm.send(data).ok();
     }
 
@@ -3255,6 +3406,11 @@ impl Connection {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.uses_file_v1() {
+            self.begin_file_v1_cm();
+            return;
+        }
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
                 #[cfg(windows)]
@@ -3299,9 +3455,23 @@ impl Connection {
             if let Some(message) = self.authorized_scope_violation(&msg) {
                 return self.handle_authorized_scope_violation(message).await;
             }
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            if self.uses_file_v1() {
+                match self.route_file_v1_message(msg).await {
+                    Ok(keep_alive) => return keep_alive,
+                    Err(error) => {
+                        self.on_close(&error.to_string(), false).await;
+                        return false;
+                    }
+                }
+            }
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            if self.file_v1.as_ref().is_some_and(file_v1::FileIo::authorization_pending) {
+                return true;
+            }
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -3555,6 +3725,10 @@ impl Connection {
             if t.from_client {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
+                if self.uses_file_v1() {
+                    self.send(msg_out).await;
+                    return true;
+                }
                 self.inner.send(msg_out.into());
             } else {
                 if let Some(tm) = self.last_test_delay {
@@ -5852,6 +6026,11 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.uses_file_v1() {
+            self.close_file_v1(reason);
+            return;
+        }
         if self.kvm.requested() {
             self.kvm.end();
             self.tx_to_cm.send(ipc::Data::Close).ok();
@@ -5907,6 +6086,13 @@ impl Connection {
         }
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = self.file_v1.as_mut() {
+            file.send_close(&mut self.stream, msg_out).await;
+        } else {
+            self.send(msg_out).await;
+        }
+        #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
         self.send(msg_out).await;
         if !self.kvm.requested() {
             raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
@@ -6221,7 +6407,21 @@ impl Connection {
 
     #[inline]
     async fn send(&mut self, msg: Message) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(file) = self.file_v1.as_mut() {
+            if file.promoted() {
+                file.send_control(msg);
+                return;
+            }
+        }
         allow_err!(self.stream.send(&msg).await);
+    }
+
+    fn uses_file_v1(&self) -> bool {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        return self.file_v1.is_some();
+        #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+        false
     }
 
     pub fn alive_conns() -> Vec<i32> {

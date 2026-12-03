@@ -78,7 +78,6 @@ use hbb_common::{
 };
 use base::{
     config::keys,
-    fs::JobType,
     message_proto::{option_message::BoolOption, *},
 };
 pub use helper::*;
@@ -5553,7 +5552,7 @@ pub enum Data {
     Message(Message),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     InitialClipboard(usize, Option<Message>),
-    SendFiles((i32, JobType, String, String, i32, bool, bool)),
+    SendFiles((i32, i32, String, String, i32, bool, bool)),
     RemoveDirAll((i32, String, bool, bool)),
     ConfirmDeleteFiles((i32, i32)),
     SetNoConfirm(i32),
@@ -5567,7 +5566,7 @@ pub enum Data {
     ToggleClipboardFile,
     NewRDP,
     SetConfirmOverrideFile((i32, i32, bool, bool, bool)),
-    AddJob((i32, JobType, String, String, i32, bool, bool)),
+    AddJob((i32, i32, String, String, i32, bool, bool)),
     ResumeJob((i32, bool)),
     RecordScreen(bool),
     ElevateDirect,

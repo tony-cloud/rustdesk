@@ -126,7 +126,7 @@ pub trait FileManager: Interface {
     ) {
         self.send(Data::SendFiles((
             id,
-            r#type.into(),
+            r#type,
             path,
             to,
             file_num,
@@ -147,7 +147,7 @@ pub trait FileManager: Interface {
     ) {
         self.send(Data::AddJob((
             id,
-            r#type.into(),
+            r#type,
             path,
             to,
             file_num,

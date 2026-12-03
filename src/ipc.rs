@@ -429,6 +429,17 @@ pub enum Data {
     GetTransportV1Profile,
     #[cfg(feature = "transport-v1")]
     TransportV1Profile(Option<Box<ServiceSnapshot>>),
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    FileIoProbe {
+        version: u32,
+        connection: i32,
+        generation: u64,
+        metadata: u32,
+        block: u32,
+    },
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ManagedHostOption(String, Option<String>),
     NatType(Option<i32>),
@@ -1817,10 +1828,95 @@ pub struct ConnectionTmpl<T> {
 
 pub type Connection = ConnectionTmpl<Conn>;
 
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl ConnectionTmpl<ConnClient> {
+    /// Consumed at a frame boundary before the host starts the file probe.
+    pub(crate) fn into_file_client(
+        self,
+        selected_user_session: u32,
+    ) -> ResultType<(ConnClient, bytes::BytesMut)> {
+        #[cfg(unix)]
+        {
+            if self.peer_uid() != Some(selected_user_session)
+                || self.peer_pid() == Some(std::process::id())
+            {
+                bail!("File CM process belongs to a different user");
+            }
+            // The packaged macOS service and GUI are different bundle executables.
+            ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(
+                self.peer_pid(),
+                crate::POSTFIX_SERVICE,
+            )?;
+        }
+        #[cfg(windows)]
+        ipc_windows::verify_file_cm(self.inner.get_ref(), selected_user_session)?;
+        self.into_file_parts()
+    }
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl ConnectionTmpl<Conn> {
+    /// Called immediately after reading the complete probe on the accepted pipe.
+    pub(crate) fn into_file_server(self) -> ResultType<(Conn, bytes::BytesMut)> {
+        #[cfg(target_os = "linux")]
+        {
+            let uid = unsafe { hbb_common::libc::geteuid() };
+            let Some(peer_pid) = self.peer_pid().filter(|&pid| pid > 0 && pid != std::process::id()) else {
+                bail!("Missing or local file host PID");
+            };
+            match self.peer_uid() {
+                Some(peer) if peer == uid => {
+                    ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(
+                        Some(peer_pid),
+                        crate::POSTFIX_SERVICE,
+                    )?;
+                }
+                // SO_PEERCRED identifies root as system authority over this user's CM and keys.
+                Some(0) => {}
+                _ => bail!("File host process belongs to a different user"),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let uid = unsafe { hbb_common::libc::geteuid() };
+            if !self.peer_uid().is_some_and(|peer| peer == 0 || peer == uid)
+                || self.peer_pid() == Some(std::process::id())
+            {
+                bail!("File host process belongs to a different user");
+            }
+            ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(
+                self.peer_pid(),
+                crate::POSTFIX_SERVICE,
+            )?;
+        }
+        #[cfg(windows)]
+        ipc_windows::verify_file_host(self.inner.get_ref())?;
+        self.into_file_parts()
+    }
+}
+
 impl<T> ConnectionTmpl<T>
 where
     T: AsyncRead + AsyncWrite + std::marker::Unpin,
 {
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    fn into_file_parts(self) -> ResultType<(T, bytes::BytesMut)> {
+        let parts = self.inner.into_parts();
+        if !parts.write_buf.is_empty() || parts.read_buf.capacity() > 32 * 1024 {
+            bail!("CM file negotiation needs a fresh IPC frame boundary");
+        }
+        Ok((parts.io, parts.read_buf))
+    }
+
     pub fn new(conn: T) -> Self {
         Self {
             inner: Framed::new(conn, BytesCodec::new()),

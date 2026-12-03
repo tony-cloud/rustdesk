@@ -2,6 +2,11 @@
 use crate::ipc::Connection;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc::{self, Data};
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+use crate::transport_v1::{file_cm, file_ipc::Control as FileControl};
 #[cfg(target_os = "windows")]
 use crate::{clipboard::ClipboardSide, ipc::ClipboardNonFile};
 #[cfg(target_os = "windows")]
@@ -157,7 +162,55 @@ pub struct Client {
     pub incoming_voice_call: bool,
     #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
-    tx: UnboundedSender<Data>,
+    tx: ClientSender,
+}
+
+#[cfg(all(
+    not(target_os = "ios"),
+    not(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))
+))]
+type ClientSender = UnboundedSender<Data>;
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[derive(Clone)]
+enum ClientSender {
+    Legacy(UnboundedSender<Data>),
+    File(FileControl),
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl From<UnboundedSender<Data>> for ClientSender {
+    fn from(sender: UnboundedSender<Data>) -> Self {
+        Self::Legacy(sender)
+    }
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl ClientSender {
+    fn send(&self, data: Data) -> ResultType<()> {
+        match self {
+            Self::Legacy(sender) => sender.send(data).map_err(Into::into),
+            Self::File(control) => match data {
+                Data::Authorize | Data::ClickTime(_) | Data::Close => control.cm_ui(&data),
+                #[cfg(target_os = "linux")]
+                Data::CmWindowClosed => control.cm_ui(&data),
+                Data::SwitchPermission { ref name, .. } if name == "file" => control.cm_ui(&data),
+                _ => Ok(()),
+            },
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -175,6 +228,11 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     file_transfer_enabled_peer: bool,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    file_probe: Option<file_cm::Probe>,
 }
 
 lazy_static::lazy_static! {
@@ -243,7 +301,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         privacy_mode: bool,
         from_switch: bool,
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))] managed_denials: Vec<String>,
-        #[cfg(not(any(target_os = "ios")))] tx: mpsc::UnboundedSender<Data>,
+        #[cfg(not(any(target_os = "ios")))] tx: impl Into<ClientSender>,
     ) {
         let client = Client {
             id,
@@ -270,7 +328,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             managed_denials,
             #[cfg(not(any(target_os = "ios")))]
-            tx,
+            tx: tx.into(),
             in_voice_call: false,
             incoming_voice_call: false,
         };
@@ -280,6 +338,86 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             .retain(|_, c| !(c.disconnected && c.peer_id == client.peer_id));
         CLIENTS.write().unwrap().insert(id, client.clone());
         self.ui_handler.add_connection(&client);
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn file_login(&self, login: Data, control: FileControl) -> ResultType<i32> {
+        let Data::Login {
+            id,
+            is_file_transfer,
+            is_view_camera,
+            #[cfg(target_os = "linux")]
+            hardware_kvm,
+            is_terminal,
+            port_forward,
+            peer_id,
+            name,
+            avatar,
+            authorized,
+            keyboard,
+            clipboard,
+            audio,
+            file,
+            restart,
+            recording,
+            block_input,
+            privacy_mode,
+            from_switch,
+            managed_denials,
+            ..
+        } = login
+        else {
+            bail!("Expected a file connection manager login");
+        };
+        self.add_connection(
+            id,
+            is_file_transfer,
+            is_view_camera,
+            #[cfg(target_os = "linux")]
+            hardware_kvm,
+            is_terminal,
+            port_forward,
+            peer_id,
+            name,
+            avatar,
+            authorized,
+            keyboard,
+            clipboard,
+            audio,
+            file,
+            restart,
+            recording,
+            block_input,
+            privacy_mode,
+            from_switch,
+            managed_denials,
+            ClientSender::File(control),
+        );
+        Ok(id)
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn remove_file_connection(&self, id: i32, control: &FileControl, close: bool) {
+        let mut clients = CLIENTS.write().unwrap();
+        let Some(client) = clients.get_mut(&id) else {
+            return;
+        };
+        if !matches!(&client.tx, ClientSender::File(sender) if sender.same_attachment(control)) {
+            return;
+        }
+        if close {
+            clients.remove(&id);
+        } else {
+            client.disconnected = true;
+        }
+        drop(clients);
+        self.ui_handler.remove_connection(id, close);
     }
 
     #[inline]
@@ -372,6 +510,14 @@ pub fn check_click_time(id: i32) {
 #[inline]
 pub fn get_click_time() -> i64 {
     CLICK_TIME.load(Ordering::SeqCst)
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub(crate) fn set_file_click_time(ms: i64) {
+    CLICK_TIME.store(ms, Ordering::SeqCst);
 }
 
 #[inline]
@@ -555,10 +701,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         }
         let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
 
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        let mut first_message = self.conn_id == 0;
+
         self.running = false;
         loop {
             tokio::select! {
                 res = self.stream.next() => {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    let first = std::mem::take(&mut first_message);
                     match res {
                         Err(err) => {
                             log::info!("cm ipc connection closed: {}", err);
@@ -566,6 +720,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         Ok(Some(data)) => {
                             match data {
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                Data::FileIoProbe { version, connection, generation, metadata, block } if first => {
+                                    self.file_probe = Some(file_cm::Probe { version, connection, generation, metadata, block });
+                                    break;
+                                }
                                 Data::Login{id, is_file_transfer, #[cfg(windows)] probe_windowed_read, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
                                     log::debug!("conn_id: {}", id);
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
@@ -866,10 +1025,23 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             #[cfg(target_os = "windows")]
             file_transfer_enabled_peer: false,
             read_jobs: Vec::new(),
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            file_probe: None,
         };
 
         while task_runner.running {
             task_runner.run().await;
+        }
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if let Some(probe) = task_runner.file_probe {
+            file_cm::run(task_runner.stream, task_runner.cm, probe).await;
+            return;
         }
         if task_runner.conn_id > 0 {
             task_runner

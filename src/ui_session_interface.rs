@@ -60,12 +60,17 @@ mod mobile_wheel;
 
 const CHANGE_RESOLUTION_VALID_TIMEOUT_SECS: u64 = 15;
 
+#[cfg(feature = "transport-v1")]
+pub use crate::transport_v1::file_ingress::SessionDataSender;
+#[cfg(not(feature = "transport-v1"))]
+pub type SessionDataSender = mpsc::UnboundedSender<Data>;
+
 #[derive(Clone, Default)]
 pub struct Session<T: InvokeUiSession> {
     pub password: String,
     pub args: Vec<String>,
     pub lc: Arc<RwLock<LoginConfigHandler>>,
-    pub sender: Arc<RwLock<Option<mpsc::UnboundedSender<Data>>>>,
+    pub sender: Arc<RwLock<Option<SessionDataSender>>>,
     pub thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     pub ui_handler: T,
     pub server_keyboard_enabled: Arc<RwLock<bool>>,
@@ -988,7 +993,7 @@ impl<T: InvokeUiSession> Session<T> {
         feature = "flutter",
         any(windows, target_os = "linux", target_os = "macos")
     ))]
-    pub(crate) fn with_os_input_sender(&self, sender: Option<mpsc::UnboundedSender<Data>>) -> Self {
+    pub(crate) fn with_os_input_sender(&self, sender: Option<SessionDataSender>) -> Self {
         let mut session = self.clone();
         session.sender = Arc::new(RwLock::new(sender));
         session
@@ -1994,6 +1999,11 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[inline]
     pub fn request_voice_call(&self) {
+        #[cfg(all(feature = "transport-v1", target_os = "linux"))]
+        if self.sender.read().unwrap().as_ref().is_some_and(SessionDataSender::defer_voice_setup) {
+            self.send(Data::NewVoiceCall);
+            return;
+        }
         #[cfg(target_os = "linux")]
         std::thread::spawn(crate::ipc::start_pa);
         self.send(Data::NewVoiceCall);
@@ -2069,7 +2079,7 @@ impl<T: InvokeUiSession> Session<T> {
         let to = std::env::temp_dir().join(format!("rustdesk_printer_{id}"));
         self.send(Data::SendFiles((
             id,
-            base::fs::JobType::Printer,
+            base::fs::JobType::Printer.into(),
             path,
             to.to_string_lossy().to_string(),
             0,
@@ -2192,6 +2202,14 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn send(&self, data: Data) {
+        #[cfg(feature = "transport-v1")]
+        {
+            let result = self.sender.read().unwrap().as_ref().map(|sender| sender.send(data));
+            if let Some(Err(error @ crate::transport_v1::file_ingress::SendFailure::UnsupportedJob { id, file_num })) = result {
+                self.ui_handler.job_error(id, error.to_string(), file_num);
+            }
+        }
+        #[cfg(not(feature = "transport-v1"))]
         if let Some(sender) = self.sender.read().unwrap().as_ref() {
             sender.send(data).ok();
         }
@@ -2379,12 +2397,20 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+    #[cfg(feature = "transport-v1")]
+    let ui_sender = if SessionDataSender::FILE_WRITER_ENABLED && handler.is_file_transfer() {
+        SessionDataSender::candidate(sender.clone())
+    } else {
+        sender.clone().into()
+    };
+    #[cfg(not(feature = "transport-v1"))]
+    let ui_sender = sender.clone();
     {
         let state = handler.connection_round_state.lock().unwrap();
         if state.is_round_gt(round) {
             return;
         }
-        *handler.sender.write().unwrap() = Some(sender.clone());
+        *handler.sender.write().unwrap() = Some(ui_sender.clone());
     }
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;
@@ -2483,7 +2509,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         crate::port_forward::wait_for_tunnel_close_reasons().await;
         return;
     }
-    let mut remote = Remote::new(handler, receiver, sender);
+    let mut remote = Remote::new(handler, receiver, ui_sender);
     remote.io_loop(&key, &token, round).await;
     let _ = remote.sync_jobs_status_to_local().await;
 }

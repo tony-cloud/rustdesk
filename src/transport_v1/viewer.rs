@@ -681,7 +681,7 @@ mod tests {
     async fn ui_close_cancels_pending_setup_before_it_can_commit() {
         let session = Session::<TestHandler>::default();
         let (sender, mut data) = mpsc::unbounded_channel();
-        *session.sender.write().unwrap() = Some(sender);
+        *session.sender.write().unwrap() = Some(sender.into());
         let cancellation = {
             let mut state = session.connection_round_state.lock().unwrap();
             let round = state.new_round();

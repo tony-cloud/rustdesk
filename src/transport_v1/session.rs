@@ -54,6 +54,7 @@ pub(crate) struct RecordBudget(Arc<Budget>);
 
 pub(crate) struct RecordPermit {
     budget: Arc<Budget>,
+    class: RecordClass,
     _slot: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
     plaintext_bound: usize,
@@ -81,6 +82,16 @@ impl RecordBudget {
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn check_stream(&self, stream: &Stream) -> ResultType<()> {
+        self.check_open()?;
+        if !stream.is_secured()
+            || stream.quic_control().map(LegControl::stable_id) != Some(self.0.leg.stable_id())
+        {
+            anyhow::bail!("QUIC record budget belongs to another leg");
+        }
+        Ok(())
     }
 
     /// Reserve before retaining `retained_bytes` of work or serializing up to `plaintext_bound`.
@@ -114,6 +125,7 @@ impl RecordBudget {
             .map_err(reserve_error)?;
         Ok(RecordPermit {
             budget: Arc::clone(&self.0),
+            class,
             _slot: slot,
             _bytes: bytes,
             plaintext_bound,
@@ -121,6 +133,46 @@ impl RecordBudget {
             #[cfg(test)]
             retained_bytes,
         })
+    }
+}
+
+impl RecordPermit {
+    pub(crate) fn expand_ordinary(
+        &mut self,
+        retained: usize,
+        plaintext: usize,
+    ) -> Result<(), ReserveError> {
+        if self.budget.leg.is_closed() {
+            return Err(ReserveError::Closed);
+        }
+        let credit = &self.budget.ordinary;
+        if !matches!(self.class, RecordClass::Ordinary) {
+            return Err(ReserveError::TooLarge);
+        }
+        let plaintext = self.plaintext_bound.max(plaintext);
+        let ciphertext = plaintext
+            .checked_add(MACBYTES)
+            .filter(|&n| n <= MAX_FRAME_LENGTH)
+            .ok_or(ReserveError::TooLarge)?;
+        let charged = retained.max(ciphertext.checked_add(4).ok_or(ReserveError::TooLarge)?);
+        if charged > credit.max_bytes {
+            return Err(ReserveError::TooLarge);
+        }
+        if charged > self.charged_bytes {
+            let additional =
+                u32::try_from(charged - self.charged_bytes).map_err(|_| ReserveError::TooLarge)?;
+            let extra = Arc::clone(&credit.bytes)
+                .try_acquire_many_owned(additional)
+                .map_err(reserve_error)?;
+            self._bytes.merge(extra);
+            self.charged_bytes = charged;
+        }
+        #[cfg(test)]
+        {
+            self.retained_bytes = self.retained_bytes.max(retained);
+        }
+        self.plaintext_bound = plaintext;
+        Ok(())
     }
 }
 
@@ -191,11 +243,8 @@ impl<W, F> SessionWriter<W, F> {
         stream: &mut Stream,
         budget: RecordBudget,
     ) -> ResultType<(Self, RecordWriter)> {
-        budget.check_open()?;
+        budget.check_stream(stream)?;
         let leg = budget.0.leg.clone();
-        if stream.quic_control().map(LegControl::stable_id) != Some(leg.stable_id()) {
-            anyhow::bail!("QUIC record budget belongs to another leg");
-        }
         let sink = stream.begin_quic_session_writer()?;
         let (handoff, inbox) = oneshot::channel();
         Ok((
@@ -252,14 +301,20 @@ impl<W, F> SessionWriter<W, F> {
         if self.in_flight.is_some() {
             return Ok(Commit::Busy);
         }
-        while self.queue.front().is_some_and(|item| !current(&item.fence)) {
-            self.queue.pop_front();
-        }
+        self.queue.retain(|item| current(&item.fence));
+        let next = match self
+            .queue
+            .iter()
+            .position(|item| matches!(item.permit.class, RecordClass::Control))
+        {
+            Some(index) => self.queue.remove(index),
+            None => self.queue.pop_front(),
+        };
         let Some(Pending {
             permit,
             work,
             fence,
-        }) = self.queue.pop_front()
+        }) = next
         else {
             return Ok(Commit::Idle);
         };
@@ -386,7 +441,7 @@ fn closed() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hbb_common::{
         base64::{engine::general_purpose::STANDARD, Engine as _},
@@ -412,10 +467,10 @@ mod tests {
     const CLOSE_DEADLINE: Duration = Duration::from_millis(250);
     const LARGE: usize = 3 * 64 * 1024;
 
-    struct Pair {
+    pub(crate) struct Pair {
         _listener: QuicListener,
-        client: Stream,
-        peer: FramedStream,
+        pub(crate) client: Stream,
+        pub(crate) peer: FramedStream,
         peer_leg: LegControl,
     }
 
@@ -480,6 +535,12 @@ mod tests {
         peer.set_key_split(Key([3; 32]), false, &t).unwrap();
     }
 
+    pub(crate) async fn secured_pair() -> Pair {
+        let mut pair = pair().await;
+        secure(&mut pair.client, &mut pair.peer);
+        pair
+    }
+
     fn append_peer_record(peer: &mut FramedStream, record: &[u8], wire: &mut BytesMut) {
         let ciphertext = peer.2.as_mut().unwrap().enc(record);
         BytesCodec::new().encode(ciphertext.into(), wire).unwrap();
@@ -512,7 +573,11 @@ mod tests {
                 .unwrap();
             let mut other = pair().await;
             secure(&mut other.client, &mut other.peer);
-            assert!(SessionWriter::<Vec<u8>, u64>::start_with_budget(&mut other.client, budget.clone()).is_err());
+            assert!(SessionWriter::<Vec<u8>, u64>::start_with_budget(
+                &mut other.client,
+                budget.clone()
+            )
+            .is_err());
             client.send_raw(b"client login".to_vec()).await.unwrap();
             assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"client login");
 
@@ -529,7 +594,8 @@ mod tests {
             assert_eq!(&client.next().await.unwrap().unwrap()[..], b"peer login");
             assert!(timeout(BLOCKED, client.next()).await.is_err());
 
-            let (mut session, writer) = SessionWriter::start_with_budget(&mut client, budget).unwrap();
+            let (mut session, writer) =
+                SessionWriter::start_with_budget(&mut client, budget).unwrap();
             let network = tokio::spawn(writer.run());
             assert!(client.begin_quic_session_writer().is_err());
             peer.get_mut()
@@ -587,7 +653,7 @@ mod tests {
                 budget.try_reserve(RecordClass::Ordinary, 8 * 1024 * 1024, 1),
                 Err(ReserveError::Full)
             ));
-            let held: Vec<_> = (0..63)
+            let mut held: Vec<_> = (0..63)
                 .map(|_| budget.try_reserve(RecordClass::Ordinary, 1, 1).unwrap())
                 .collect();
             assert!(matches!(
@@ -598,6 +664,7 @@ mod tests {
                 budget.try_reserve(RecordClass::Ordinary, 0, usize::MAX),
                 Err(ReserveError::TooLarge)
             ));
+            session.offer(held.pop().unwrap(), vec![7], 3).unwrap();
             let control = budget.try_reserve(RecordClass::Control, 12, 12).unwrap();
             session.offer(control, b"next record".to_vec(), 2).unwrap();
             assert_eq!(
@@ -633,6 +700,12 @@ mod tests {
             );
             assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"next record");
             assert_eq!(session.write_done().await.unwrap(), 2);
+            assert_eq!(
+                session.commit_next(&mut client, |_| true, Ok).unwrap(),
+                Commit::Started
+            );
+            assert_eq!(&peer.next().await.unwrap().unwrap()[..], &[7]);
+            assert_eq!(session.write_done().await.unwrap(), 3);
             assert!(timeout(BLOCKED, peer.next()).await.is_err());
             assert_eq!(client_leg.stable_id(), client_id);
             assert_eq!(peer_leg.stable_id(), peer_id);

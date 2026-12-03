@@ -43,23 +43,57 @@ impl FilePump {
         jobs: &mut [TransferJob],
         budget: &RecordBudget,
     ) -> ResultType<Option<FileRecord>> {
+        let Some((index, permit)) = self.reserve(jobs, budget, |_| true, false)? else {
+            return Ok(None);
+        };
+        let record = Self::read_reserved(&mut jobs[index], permit, budget).await?;
+        self.track(&record);
+        Ok(Some(record))
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        jobs: &[TransferJob],
+        budget: &RecordBudget,
+        current: impl Fn(i32) -> bool,
+        save_meta: bool,
+    ) -> ResultType<Option<(usize, RecordPermit)>> {
         if self.pending.is_some() {
             return Ok(None);
         }
-        let Some(job) = jobs.iter_mut().find(|job| {
-            !job.is_last_job
+        let Some(index) = jobs.iter().position(|job| {
+            current(job.id())
+                && !job.is_last_job
                 && job.read_eligible()
                 && (!job.file_is_waiting() || job.file_confirmed())
         }) else {
             return Ok(None);
         };
-        // read() can hold its source and zstd's destination allocation at the same time.
-        let retained = FILE_BLOCK_SIZE + zstd::zstd_safe::compress_bound(FILE_BLOCK_SIZE) + 64;
-        let permit = match budget.try_reserve(RecordClass::Ordinary, retained, PLAINTEXT_BOUND) {
-            Ok(permit) => permit,
-            Err(ReserveError::Full) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let mut retained = FILE_BLOCK_SIZE + zstd::zstd_safe::compress_bound(FILE_BLOCK_SIZE) + 64;
+        if save_meta {
+            let job = &jobs[index];
+            let path = match &job.data_source {
+                fs::DataSource::FilePath(path) => path.as_os_str().len(),
+                fs::DataSource::MemoryCursor(_) => 0,
+            };
+            retained = retained
+                .saturating_add(job.remote.len())
+                .saturating_add(path)
+                .saturating_add(std::mem::size_of::<fs::TransferJobMeta>());
+        }
+        match budget.try_reserve(RecordClass::Ordinary, retained, PLAINTEXT_BOUND) {
+            Ok(permit) => Ok(Some((index, permit))),
+            Err(ReserveError::Full) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) async fn read_reserved(
+        job: &mut TransferJob,
+        permit: RecordPermit,
+        budget: &RecordBudget,
+    ) -> ResultType<FileRecord> {
+        budget.check_open()?;
         let (message, terminal) = read_one(job).await?;
         budget.check_open()?;
         if message.compute_size() > PLAINTEXT_BOUND as u64 {
@@ -69,12 +103,15 @@ impl FilePump {
             job_id: job.id(),
             terminal,
         }));
-        self.pending = Some(receipt.clone());
-        Ok(Some(FileRecord {
+        Ok(FileRecord {
             permit,
             message,
             receipt,
-        }))
+        })
+    }
+
+    pub(crate) fn track(&mut self, record: &FileRecord) {
+        self.pending = Some(record.receipt.clone());
     }
 
     pub(crate) fn current(&self, receipt: &FileReceipt) -> bool {

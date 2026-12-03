@@ -593,6 +593,10 @@ pub(crate) struct HostAdmission {
 }
 
 impl HostAdmission {
+    pub(crate) fn is_files(&self) -> bool {
+        self.purpose == Purpose::Files
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.active.has_changed().is_ok() && self.settings.current()
     }
