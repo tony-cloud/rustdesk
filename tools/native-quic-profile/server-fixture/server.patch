@@ -1,0 +1,158 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,3 +8,7 @@
+ 
+ #[cfg(feature = "transport-v1")]
+ pub mod transport_v1;
++
++#[cfg(all(unix, feature = "transport-v1"))]
++#[doc(hidden)]
++pub mod strict_fixture_events;
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -4,6 +4,10 @@
+ #[cfg(feature = "transport-v1")]
+ #[path = "transport_v1/rendezvous.rs"]
+ mod transport_v1;
++
++#[cfg(all(unix, feature = "transport-v1"))]
++#[doc(hidden)]
++pub use transport_v1::bind_fixture_control;
+ 
+ use crate::common::*;
+ use crate::peer::*;
+--- a/src/transport_v1/rendezvous.rs
++++ b/src/transport_v1/rendezvous.rs
+@@ -217,6 +217,22 @@
+     Ok((licence, Some(signing_key)))
+ }
+ 
++#[cfg(unix)]
++pub async fn bind_fixture_control(
++    encoded_issuer: &str,
++) -> ResultType<(SocketAddr, impl std::future::Future<Output = ResultType<()>>)> {
++    let config = HbbsConfig::load_from_env()?.context("Missing strict fixture HBBS profile")?;
++    ensure!(
++        config.listen.ip().is_loopback() && config.relay.address.ip().is_loopback(),
++        "Strict fixture addresses must use loopback"
++    );
++    let (licence, issuer) = existing_issuer(encoded_issuer, Path::new("id_ed25519"))?;
++    let issuer = issuer.context("Missing strict fixture signing key")?;
++    let listener = Listener::bind(config, issuer, licence).await?;
++    let address = listener.listener.local_addr()?;
++    Ok((address, listener.run()))
++}
++
+ impl Listener {
+     pub(super) async fn from_profile(
+         config: Option<HbbsConfig>,
+@@ -699,6 +715,8 @@
+         if let Some(old) = registry.hosts.insert(host.clone(), registration) {
+             registry.invalidate(old.generation);
+         }
++        #[cfg(unix)]
++        crate::strict_fixture_events::registered(&host);
+     }
+     let _proven = ProvenHost {
+         state: control,
+@@ -772,6 +790,8 @@
+         else {
+             return Err(anyhow!("Expected Commit"));
+         };
++        #[cfg(unix)]
++        crate::strict_fixture_events::pairing("commit", &commit.attempt_id, &pairing_id);
+         if !matches_attempt
+             || pairing_id.as_ref() != attempt.pairing
+             || selected_leg.enum_value() != Ok(TransportLegKind::TRANSPORT_LEG_KIND_QUIC)
+@@ -783,11 +803,19 @@
+             Some(reply) => reply,
+             None => {
+                 let reply = control.commit(slot.owner).await.err().unwrap_or(ACCEPTED);
++                #[cfg(unix)]
++                if reply == ACCEPTED {
++                    crate::strict_fixture_events::pairing("invitation", &attempt.id, &attempt.pairing);
++                }
+                 result = Some(reply);
+                 reply
+             }
+         };
+         send_control(&mut socket, outcome(attempt.id, reply)).await?;
++        #[cfg(unix)]
++        if reply == ACCEPTED {
++            crate::strict_fixture_events::pairing("accepted", &attempt.id, &attempt.pairing);
++        }
+     }
+     Ok(())
+ }
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -114,6 +114,35 @@
+         res = main_task => res,
+         res = listen_signal => res,
+     )
++}
++
++#[cfg(all(unix, feature = "transport-v1"))]
++pub struct FixtureRelay(transport_v1::Listener);
++
++#[cfg(all(unix, feature = "transport-v1"))]
++pub async fn bind_fixture_relay(key: &str) -> ResultType<(SocketAddr, FixtureRelay)> {
++    use hbb_common::anyhow::{ensure, Context};
++    let config = hbbs::transport_v1::HbbrConfig::load_from_env()?
++        .context("Missing strict fixture HBBr profile")?;
++    ensure!(config.listen.ip().is_loopback(), "Strict fixture relay must use loopback");
++    let relay = transport_v1::Listener::from_env(key)
++        .await?
++        .context("Missing strict fixture HBBr listener")?;
++    Ok((relay.fixture_address()?, FixtureRelay(relay)))
++}
++
++#[cfg(all(unix, feature = "transport-v1"))]
++impl FixtureRelay {
++    pub async fn wait_until_ready(&self) -> ResultType<()> {
++        self.0.fixture_wait_until_ready().await
++    }
++
++    pub async fn run(
++        self,
++        control: impl std::future::Future<Output = ResultType<()>>,
++    ) -> ResultType<()> {
++        self.0.run(control, crate::common::listen_signal()).await
++    }
+ }
+ 
+ fn check_params() {
+--- a/src/transport_v1/relay.rs
++++ b/src/transport_v1/relay.rs
+@@ -264,6 +264,22 @@
+                 total_limiter: Limiter::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _),
+             }),
+         }))
++    }
++
++    #[cfg(unix)]
++    pub(super) fn fixture_address(&self) -> ResultType<SocketAddr> {
++        Ok(self.listener.local_addr()?)
++    }
++
++    #[cfg(unix)]
++    pub(super) async fn fixture_wait_until_ready(&self) -> ResultType<()> {
++        let deadline = self.state.registry.lock().unwrap().clock.ready_at;
++        sleep_until(deadline).await;
++        ensure!(
++            self.state.registry.lock().unwrap().clock.ready(wall_time()?, Instant::now()),
++            "Strict fixture relay admission clock did not settle"
++        );
++        Ok(())
+     }
+ 
+     pub(super) fn total_limiter(&self) -> Limiter {
+@@ -709,6 +725,8 @@
+                 result = watch_pending_stream(&mut viewer.receive, &mut viewer.read_ahead) => return result.map_err(Into::into),
+                 result = host => result.context("HBBr host did not attach")?,
+             };
++            #[cfg(unix)]
++            hbbs::strict_fixture_events::pairing("relay_pair", &attempt, &pairing);
+             drop(reservation);
+             let total = quota.state.total_limiter.clone();
+             drop(quota);

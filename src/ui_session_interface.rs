@@ -111,10 +111,20 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    #[cfg(feature = "transport-v1")]
+    transport_v1_closed: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "transport-v1")]
+    transport_v1_round_blocked: bool,
 }
 
 impl ConnectionRoundState {
     pub fn new_round(&mut self) -> u32 {
+        #[cfg(feature = "transport-v1")]
+        {
+            // Flutter can close the session before its first I/O thread starts.
+            let closed_before_first_round = self.round == 0 && *self.transport_v1_closed.borrow();
+            self.transport_v1_closed = tokio::sync::watch::channel(closed_before_first_round).0;
+        }
         self.round += 1;
         self.state = ConnectionState::Connecting;
         self.round
@@ -122,6 +132,10 @@ impl ConnectionRoundState {
 
     pub fn set_connected(&mut self) {
         self.state = ConnectionState::Connected;
+        #[cfg(feature = "transport-v1")]
+        if !*self.transport_v1_closed.borrow() {
+            self.transport_v1_round_blocked = false;
+        }
     }
 
     pub fn is_round_gt(&self, round: u32) -> bool {
@@ -144,6 +158,41 @@ impl ConnectionRoundState {
     pub fn is_connected(&self) -> bool {
         matches!(self.state, ConnectionState::Connected)
     }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn transport_v1_close_for(
+        &self,
+        round: u32,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        (!self.is_round_gt(round)).then(|| self.transport_v1_closed.subscribe())
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn transport_v1_round_blocked(&self) -> bool {
+        self.transport_v1_round_blocked
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn try_begin_transport_v1_commit(&mut self, round: u32) -> bool {
+        if self.round != round
+            || self.transport_v1_round_blocked
+            || self.transport_v1_closed.is_closed()
+            || *self.transport_v1_closed.borrow()
+        {
+            return false;
+        }
+        self.transport_v1_round_blocked = true;
+        true
+    }
+
+    #[cfg(feature = "transport-v1")]
+    fn latch_transport_v1_failure(&mut self, round: u32) -> bool {
+        if self.round != round {
+            return false;
+        }
+        self.transport_v1_round_blocked = true;
+        true
+    }
 }
 
 impl Default for ConnectionRoundState {
@@ -151,7 +200,100 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            #[cfg(feature = "transport-v1")]
+            transport_v1_closed: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "transport-v1")]
+            transport_v1_round_blocked: false,
         }
+    }
+}
+
+#[cfg(all(test, feature = "transport-v1"))]
+mod transport_v1 {
+    use super::{ConnType, ConnectionRoundState, Session};
+
+    #[cfg(any(feature = "flutter", target_os = "android", target_os = "ios"))]
+    type TestHandler = crate::flutter::FlutterHandler;
+    #[cfg(not(any(feature = "flutter", target_os = "android", target_os = "ios")))]
+    type TestHandler = crate::ui::remote::SciterHandler;
+
+    #[test]
+    fn a_commit_claim_blocks_reconnect_through_a_terminal_setup_failure() {
+        let session = Session::<TestHandler>::default();
+        session.lc.write().unwrap().initialize(
+            "127.0.0.1:1".into(),
+            ConnType::DEFAULT_CONN,
+            None,
+            false,
+            None,
+            None,
+            None,
+            "",
+        );
+        let (round, close) = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            let close = state.transport_v1_close_for(round).unwrap();
+            assert!(state.try_begin_transport_v1_commit(round));
+            assert!(state.transport_v1_round_blocked());
+            (round, close)
+        };
+        session.reconnect(false);
+        assert!(matches!(close.has_changed(), Ok(false)));
+        {
+            let mut state = session.connection_round_state.lock().unwrap();
+            assert!(!state.is_round_gt(round));
+            assert!(!state.try_begin_transport_v1_commit(round));
+            assert!(state.latch_transport_v1_failure(round));
+            assert!(state.set_disconnected(round));
+        }
+        session.reconnect(false);
+        assert!(!session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .is_round_gt(round));
+
+        let reopened = Session::<TestHandler>::default();
+        assert_eq!(
+            reopened.connection_round_state.lock().unwrap().new_round(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_a_current_open_round_can_claim_commit() {
+        let mut state = ConnectionRoundState::default();
+        let first = state.new_round();
+        let old_close = state.transport_v1_close_for(first).unwrap();
+        let replacement = state.new_round();
+        let _close = state.transport_v1_close_for(replacement).unwrap();
+        assert!(old_close.has_changed().is_err());
+        assert!(!state.try_begin_transport_v1_commit(first));
+        assert!(state.try_begin_transport_v1_commit(replacement));
+        state.set_connected();
+        assert!(!state.transport_v1_round_blocked());
+
+        let closing = state.new_round();
+        let _close = state.transport_v1_close_for(closing).unwrap();
+        state.transport_v1_closed.send_replace(true);
+        assert!(!state.try_begin_transport_v1_commit(closing));
+    }
+
+    #[test]
+    fn a_close_during_handoff_keeps_the_claim_blocked() {
+        let session = Session::<TestHandler>::default();
+        let _close = {
+            let mut state = session.connection_round_state.lock().unwrap();
+            let round = state.new_round();
+            let close = state.transport_v1_close_for(round).unwrap();
+            assert!(state.try_begin_transport_v1_commit(round));
+            close
+        };
+        session.close();
+        let mut state = session.connection_round_state.lock().unwrap();
+        state.set_connected();
+        assert!(state.transport_v1_round_blocked());
     }
 }
 
@@ -1461,6 +1603,10 @@ impl<T: InvokeUiSession> Session<T> {
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
         let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        #[cfg(feature = "transport-v1")]
+        if connection_round_state_lock.transport_v1_round_blocked() {
+            return;
+        }
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
@@ -1598,10 +1744,36 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        #[cfg(feature = "transport-v1")]
+        self.cancel_transport_v1_setup();
         if self.hardware_kvm.as_ref().and_then(|kvm| kvm.close()).is_some() {
             return;
         }
         self.send(Data::Close);
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn cancel_transport_v1_setup(&self) {
+        self.connection_round_state
+            .lock()
+            .unwrap()
+            .transport_v1_closed
+            .send_replace(true);
+    }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn show_transport_v1_start_error(&self, round: u32, text: &str) {
+        // A queued UI reconnect can arrive before the terminal message is handled.
+        let latched = self
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .latch_transport_v1_failure(round);
+        if !latched {
+            return;
+        }
+        self.ui_handler
+            .msgbox("transport-v1-terminal-error", "Error", text, "", false);
     }
 
     pub fn continue_insecure_connection(&self, continue_insecure: bool) {

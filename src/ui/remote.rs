@@ -444,6 +444,8 @@ impl sciter::EventHandler for SciterSession {
     }
 
     fn detached(&mut self, _root: HELEMENT) {
+        #[cfg(feature = "transport-v1")]
+        self.cancel_transport_v1_setup();
         *self.element.lock().unwrap() = None;
         self.sender.write().unwrap().take().map(|sender| {
             sender.send(Data::Close).ok();

@@ -1602,7 +1602,14 @@ pub fn session_start_(
             );
             let session = (*session).clone();
             std::thread::spawn(move || {
-                let round = session.connection_round_state.lock().unwrap().new_round();
+                let round = {
+                    let mut state = session.connection_round_state.lock().unwrap();
+                    #[cfg(feature = "transport-v1")]
+                    if state.transport_v1_round_blocked() {
+                        return;
+                    }
+                    state.new_round()
+                };
                 io_loop(session, round);
             });
         }

@@ -1,6 +1,11 @@
 pub(crate) mod admission;
 pub(crate) mod config;
+pub(crate) mod host;
 pub(crate) mod policy;
+pub(crate) mod viewer;
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod integration_tests;
 
 const VERSION: u32 = 1;
 const QUIC_FEATURE: u64 = 1;

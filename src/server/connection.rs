@@ -381,6 +381,8 @@ pub struct Connection {
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
+    #[cfg(feature = "transport-v1")]
+    transport_v1: Option<crate::transport_v1::host::HostAdmission>,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -574,6 +576,8 @@ impl Connection {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            #[cfg(feature = "transport-v1")]
+            transport_v1,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -636,6 +640,8 @@ impl Connection {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(feature = "transport-v1")]
+            transport_v1,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -805,6 +811,19 @@ impl Connection {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
+                _ = async {
+                    #[cfg(feature = "transport-v1")]
+                    if !conn.authorized {
+                        if let Some(admission) = conn.transport_v1.as_ref() {
+                            admission.registration_closed().await;
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                } => {
+                    conn.on_close("Transport V1 registration changed", true).await;
+                    break;
+                }
                 status = conn.kvm.changed() => {
                     if !conn.send_hardware_kvm_status(status).await {
                         break;
@@ -820,6 +839,16 @@ impl Connection {
                     }
                     match data {
                         ipc::Data::Authorize => {
+                            #[cfg(feature = "transport-v1")]
+                            if conn.transport_v1.is_some() {
+                                if conn.authorized || conn.login_scope.is_none() {
+                                    continue;
+                                }
+                                if !conn.transport_v1_login_ready() {
+                                    conn.on_close("Transport V1 host authorization changed", true).await;
+                                    break;
+                                }
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
@@ -1171,6 +1200,15 @@ impl Connection {
                                 break;
                             },
                             Ok(bytes) => {
+                                #[cfg(feature = "transport-v1")]
+                                if !conn.authorized {
+                                    if let Some(admission) = conn.transport_v1.as_ref() {
+                                        if let Err(error) = admission.check_prelogin_record(&bytes, conn.awaiting_2fa) {
+                                            conn.on_close(&error.to_string(), true).await;
+                                            break;
+                                        }
+                                    }
+                                }
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
@@ -1679,7 +1717,16 @@ impl Connection {
 
     async fn on_open(&mut self, addr: SocketAddr) -> bool {
         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
-        if !self.check_whitelist(&addr).await {
+        #[cfg(feature = "transport-v1")]
+        let check_whitelist = match self.transport_v1.as_ref() {
+            // The origin observed by HBBS can key rate limits, but cannot satisfy a data allowlist.
+            Some(admission) if admission.current() => false,
+            Some(_) => return false,
+            None => true,
+        };
+        #[cfg(not(feature = "transport-v1"))]
+        let check_whitelist = true;
+        if check_whitelist && !self.check_whitelist(&addr).await {
             return false;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1740,6 +1787,10 @@ impl Connection {
         v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
         v["conn_id"] = json!(self.inner.id);
         v["session_id"] = json!(self.lr.session_id);
+        #[cfg(feature = "transport-v1")]
+        if self.transport_v1.is_some() {
+            v["ip_source"] = json!("hbbs_control");
+        }
         // Unique per record; the api server dedups retried posts by it.
         v["nonce"] = json!(uuid::Uuid::new_v4().to_string());
         allow_err!(self.tx_post_seq.send((url, v)));
@@ -2027,6 +2078,10 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        #[cfg(feature = "transport-v1")]
+        if !self.transport_v1_login_ready() {
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2040,8 +2095,15 @@ impl Connection {
                 };
                 let code = totp.generate_current();
                 if let Ok(code) = code {
+                    let ip_label = "source IP address";
+                    #[cfg(feature = "transport-v1")]
+                    let ip_label = if self.transport_v1.is_some() {
+                        "HBBS control IP address"
+                    } else {
+                        ip_label
+                    };
                     let text = format!(
-                        "2FA code: {}\n\nA new connection has been established to your device with ID {}. The source IP address is {}.",
+                        "2FA code: {}\n\nA new connection has been established to your device with ID {}. The {ip_label} is {}.",
                         code,
                         Config::get_id(),
                         self.ip,
@@ -2068,6 +2130,10 @@ impl Connection {
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
+        #[cfg(feature = "transport-v1")]
+        if !self.transport_v1_login_ready() {
+            return false;
+        }
         // Lifted here rather than below with the rest of authorization: a multiplexed tunnel
         // narrows it again for its own framing (`port_forward_mux::cap_packet_size`), so that
         // call has to come after this one, not before.
@@ -2083,6 +2149,10 @@ impl Connection {
                 || !self.kvm.profile_unchanged().await)
         {
             self.send_login_error("Hardware KVM is unavailable").await;
+            return false;
+        }
+        #[cfg(feature = "transport-v1")]
+        if !self.transport_v1_login_ready() {
             return false;
         }
         self.lr.trusted_device_v2_token.clear();
@@ -2596,6 +2666,10 @@ impl Connection {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        #[cfg(feature = "transport-v1")]
+        if !self.transport_v1_login_ready() {
+            return;
+        }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -3103,6 +3177,73 @@ impl Connection {
         }
     }
 
+    #[cfg(feature = "transport-v1")]
+    fn transport_v1_login_ready(&self) -> bool {
+        self.transport_v1.as_ref().map_or(true, |admission| {
+            self.authorized
+                || (self.login_scope == Some(Self::login_scope_digest(&self.lr))
+                    && admission.matches_login(
+                        &self.lr,
+                        self.file_transfer.is_some(),
+                        self.is_remote(),
+                    )
+                    && admission.current()
+                    && self.transport_v1_permissions_current())
+        })
+    }
+
+    #[cfg(feature = "transport-v1")]
+    fn transport_v1_permissions_current(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            let (denials, directions) = crate::managed_policy::host::SessionRestrictions::admit();
+            if !Self::transport_v1_managed_caps_current(self.managed_denials, denials)
+                || (directions.one_way_clipboard && !self.one_way_clipboard)
+                || (directions.one_way_file_transfer && !self.one_way_file_transfer)
+                || (directions.incoming_recording_veto && !self.inner.vetoes_incoming_recording())
+            {
+                return false;
+            }
+        }
+        Self::transport_v1_grants_within_caps(
+            &[
+                (keys::OPTION_ENABLE_KEYBOARD, self.keyboard),
+                (keys::OPTION_ENABLE_CLIPBOARD, self.clipboard),
+                (keys::OPTION_ENABLE_AUDIO, self.audio),
+                (keys::OPTION_ENABLE_FILE_TRANSFER, self.file),
+                (keys::OPTION_ENABLE_REMOTE_RESTART, self.restart),
+                (keys::OPTION_ENABLE_RECORD_SESSION, self.recording),
+                (keys::OPTION_ENABLE_BLOCK_INPUT, self.block_input),
+                (keys::OPTION_ENABLE_PRIVACY_MODE, self.privacy_mode),
+            ],
+            &self.control_permissions,
+            Self::is_permission_enabled_locally,
+        )
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    fn transport_v1_managed_caps_current(
+        captured: crate::managed_policy::Denials,
+        live: crate::managed_policy::Denials,
+    ) -> bool {
+        // The startup denials also constrain CM permission switches after approval.
+        live.cm_names().iter().all(|name| captured.blocks_switch(name))
+    }
+
+    #[cfg(feature = "transport-v1")]
+    fn transport_v1_grants_within_caps(
+        grants: &[(&str, bool)],
+        control_permissions: &Option<ControlPermissions>,
+        locally_allowed: impl Fn(&str) -> bool,
+    ) -> bool {
+        grants.iter().all(|(key, enabled)| {
+            !enabled || (locally_allowed(key) && Self::permission(key, control_permissions))
+        })
+    }
+
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -3278,6 +3419,10 @@ impl Connection {
                 return false;
             }
 
+            #[cfg(feature = "transport-v1")]
+            if !self.transport_v1_login_ready() {
+                return false;
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
                 self.try_start_cm_ipc();
@@ -3344,6 +3489,10 @@ impl Connection {
                 if !res {
                     return true;
                 }
+                #[cfg(feature = "transport-v1")]
+                if !self.transport_v1_login_ready() {
+                    return false;
+                }
                 if !self.validate_password(allow_logon_screen_password) {
                     self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
                     self.check_update_temporary_password(false);
@@ -3370,6 +3519,10 @@ impl Connection {
             let (failure, res) = self.check_failure(1).await;
             if !res {
                 return true;
+            }
+            #[cfg(feature = "transport-v1")]
+            if !self.transport_v1_login_ready() {
+                return false;
             }
             if let Some(totp) = self.require_2fa.as_ref() {
                 if let Ok(res) = totp.check_current(&tfa.code) {
@@ -3415,6 +3568,10 @@ impl Connection {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+            #[cfg(feature = "transport-v1")]
+            if self.transport_v1.is_some() {
+                return false;
+            }
             if self.kvm.requested() {
                 self.send_login_error("Connection not allowed").await;
                 return false;
@@ -7671,6 +7828,70 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn transport_v1_pending_click_cannot_keep_a_newly_denied_keyboard_grant() {
+        use crate::managed_policy::Denials;
+        use base::managed_policy::Signed;
+        use hbb_common::rendezvous_proto::control_permissions::Permission as RolePermission;
+
+        let role_grant = Some(ControlPermissions {
+            permissions: 2 << (2 * RolePermission::keyboard as u32),
+            ..Default::default()
+        });
+        let keyboard = keys::OPTION_ENABLE_KEYBOARD;
+        let granted = &[(keyboard, true)];
+        assert!(Connection::transport_v1_grants_within_caps(
+            granted,
+            &role_grant,
+            |_| true
+        ));
+        assert!(!Connection::transport_v1_grants_within_caps(
+            granted,
+            &role_grant,
+            |key| key != keyboard
+        ));
+        assert!(Connection::transport_v1_grants_within_caps(
+            &[(keyboard, false)],
+            &role_grant,
+            |_| false
+        ));
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../libs/base/policy/wire-v1.json")).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let signed: Signed = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let mut snapshot = signed
+            .verify_snapshot(
+                field("policy_public_key"),
+                field("authority"),
+                field("device_guid"),
+                field("enrollment_id"),
+                "linux",
+            )
+            .unwrap();
+        let value = snapshot.enforced.remove(keys::OPTION_ENABLE_CLIPBOARD).unwrap();
+        snapshot.enforced.clear();
+        snapshot.enforced.insert(keyboard.into(), value);
+        let initial_caps = Denials::default();
+        let live_caps = Denials::from_snapshot(Some(&snapshot));
+        assert!(Connection::transport_v1_managed_caps_current(
+            initial_caps,
+            initial_caps
+        ));
+        assert!(!Connection::transport_v1_managed_caps_current(
+            initial_caps,
+            live_caps
+        ));
+        assert!(Connection::transport_v1_managed_caps_current(
+            live_caps,
+            initial_caps
+        ));
+    }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]

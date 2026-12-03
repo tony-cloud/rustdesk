@@ -213,12 +213,28 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
+        #[cfg(feature = "transport-v1")]
+        let Some(cancellation) = self
+            .handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .transport_v1_close_for(round)
+        else {
+            return;
+        };
+        match Client::start_inner(
             &self.handler.get_id(),
             key,
             token,
             conn_type,
             self.handler.clone(),
+            #[cfg(feature = "transport-v1")]
+            Some(crate::transport_v1::viewer::ViewerSetup {
+                round,
+                round_state: &self.handler.connection_round_state,
+                cancellation,
+            }),
         )
         .await
         {
@@ -483,6 +499,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     // KCP does not send messages immediately, so wait to ensure the last message is sent.
                     // 1ms works in my test, but 30ms is more reliable.
                     tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
+                }
+            }
+            #[cfg(feature = "transport-v1")]
+            Err(err) if err.is::<crate::transport_v1::viewer::StartFailure>() => {
+                if !matches!(
+                    err.downcast_ref(),
+                    Some(crate::transport_v1::viewer::StartFailure::Cancelled)
+                ) {
+                    self.handler.show_transport_v1_start_error(round, &err.to_string());
                 }
             }
             Err(err) => {

@@ -93,7 +93,38 @@ fn connection_meta(
     ConnectionMeta {
         control_permissions,
         controlled_context,
+        #[cfg(feature = "transport-v1")]
+        transport_v1: None,
     }
+}
+
+fn classic_has_transport_v1(bytes: &[u8]) -> ResultType<bool> {
+    use hbb_common::protobuf::{rt::WireType, CodedInputStream};
+
+    // A later oneof member can hide an earlier protected field from the protobuf decoder.
+    let mut wire = CodedInputStream::from_bytes(bytes);
+    while let Some(tag) = wire.read_raw_tag_or_eof()? {
+        let wire_type = WireType::new(tag & 7)
+            .ok_or_else(|| anyhow::anyhow!("Invalid rendezvous field type"))?;
+        match tag >> 3 {
+            30 | 31 => return Ok(true),
+            15 | 16 | 18 if wire_type == WireType::LengthDelimited => {
+                let length = wire.read_raw_varint32()?;
+                let previous = wire.push_limit(u64::from(length))?;
+                while let Some(tag) = wire.read_raw_tag_or_eof()? {
+                    if tag >> 3 == 1002 {
+                        return Ok(true);
+                    }
+                    wire.skip_field(WireType::new(tag & 7).ok_or_else(|| {
+                        anyhow::anyhow!("Invalid rendezvous field type")
+                    })?)?;
+                }
+                wire.pop_limit(previous);
+            }
+            _ => wire.skip_field(wire_type)?,
+        }
+    }
+    Ok(false)
 }
 
 // Relays this peer put in its punch replies, from its `relay-server` option or a rendezvous
@@ -370,6 +401,12 @@ impl RendezvousMediator {
         }
         check_zombie();
         let server = new_server();
+        #[cfg(feature = "transport-v1")]
+        let mut _transport_v1_tasks = {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(crate::transport_v1::host::run_registration(server.clone()));
+            tasks
+        };
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
@@ -512,6 +549,9 @@ impl RendezvousMediator {
                 n = socket.next() => {
                     match n {
                         Some(Ok((bytes, _))) => {
+                            if classic_has_transport_v1(&bytes).unwrap_or(true) {
+                                continue;
+                            }
                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
                                 rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;
                             } else {
@@ -715,6 +755,9 @@ impl RendezvousMediator {
                         // https://serverfault.com/questions/1060525/why-is-my-websocket-connection-gets-closed-in-60-seconds
                         conn.send_bytes(bytes::Bytes::new()).await?;
                         continue; // heartbeat
+                    }
+                    if classic_has_transport_v1(&bytes)? {
+                        continue;
                     }
                     let msg = Message::parse_from_bytes(&bytes)?;
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn, protected), &server, &mut update_latency).await?
@@ -1852,6 +1895,24 @@ mod tests {
         WEBRTC_SIGNALING_TICKET_LEN,
     };
     use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn transport_v1_classic_ingress_discards_a_shadowed_invitation() {
+        use super::{classic_has_transport_v1, RequestRelay, TransportHostInvitation};
+        use hbb_common::protobuf::MessageField;
+
+        let mut legacy = RendezvousMessage::new();
+        legacy.set_request_relay(RequestRelay::new());
+        let mut protected = RendezvousMessage::new();
+        protected.set_request_relay(RequestRelay {
+            transport_invitation: MessageField::some(TransportHostInvitation::new()),
+            ..Default::default()
+        });
+        let legacy = legacy.write_to_bytes().unwrap();
+        let protected = protected.write_to_bytes().unwrap();
+        assert!(!classic_has_transport_v1(&legacy).unwrap());
+        assert!(classic_has_transport_v1(&[protected, legacy].concat()).unwrap());
+    }
 
     #[test]
     fn accepts_signaling_tickets_only_for_protected_webrtc_offers() {

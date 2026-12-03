@@ -312,6 +312,10 @@ handler.cancel_msgbox = function(tag) {
 
 var reconnectTimeout = 1000;
 handler.msgbox_retry = function(type, title, text, link, hasRetry) {
+    if (type == "transport-v1-terminal-error") {
+        self.timer(0, retryConnect);
+        type = "error";
+    }
     handler.msgbox(type, title, text, link, hasRetry);
     if (hasRetry) {
         self.timer(0, retryConnect);

@@ -1,5 +1,7 @@
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::clipboard::clipboard_listener::{self, ClipboardEvent};
+#[cfg(feature = "transport-v1")]
+use crate::transport_v1::{policy::viewer_purpose, viewer};
 use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(not(target_os = "linux"))]
@@ -397,9 +399,67 @@ impl Client {
         ),
         (i32, String),
     )> {
+        Self::start_inner(
+            peer,
+            key,
+            token,
+            conn_type,
+            interface,
+            #[cfg(feature = "transport-v1")]
+            None,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        #[cfg(feature = "transport-v1")] setup: Option<viewer::ViewerSetup<'_>>,
+    ) -> ResultType<(
+        (
+            Stream,
+            bool,
+            Option<Vec<u8>>,
+            Option<KcpStream>,
+            &'static str,
+        ),
+        (i32, String),
+    )> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
+        #[cfg(feature = "transport-v1")]
+        let transport_login = interface.get_lch();
+        #[cfg(feature = "transport-v1")]
+        if let Some((stream, device_key)) = viewer::start(peer, token, setup, move || {
+            let login = transport_login.read().unwrap();
+            if config::is_incoming_only() || login.id != peer {
+                return None;
+            }
+            let purpose = viewer_purpose(
+                peer,
+                conn_type,
+                login.conn_type,
+                login.other_server.is_some(),
+                login.switch_uuid.is_some(),
+                login.request_kvm_input().is_some(),
+            )?;
+            Some(viewer::ViewerIntent {
+                purpose,
+                saved_preference: login.get_option(keys::OPTION_TRANSPORT_PREFERENCE),
+                relay_only: login.peer_relay,
+            })
+        })
+        .await?
+        {
+            return Ok((
+                (stream, false, Some(device_key.to_vec()), None, "QUIC"),
+                (0, String::new()),
+            ));
+        }
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
             Err(err) => {
                 let err_str = err.to_string();

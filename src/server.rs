@@ -92,6 +92,8 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
+    #[cfg(feature = "transport-v1")]
+    pub(crate) transport_v1: Option<crate::transport_v1::host::HostAdmission>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -230,8 +232,15 @@ pub async fn create_tcp_connection(
     };
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+    let handshake = async {
+        #[cfg(feature = "transport-v1")]
+        if let Some(admission) = meta.transport_v1.as_ref() {
+            return admission.identity_handshake(&mut stream, secure).await;
+        }
+        identity_handshake(&mut stream, secure).await
+    };
     tokio::select! {
-        handshake = identity_handshake(&mut stream, secure) => handshake?,
+        result = handshake => result?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }

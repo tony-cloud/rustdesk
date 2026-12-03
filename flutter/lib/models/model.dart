@@ -1036,11 +1036,19 @@ class FfiModel with ChangeNotifier {
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
-    final type = evt['type'];
+    final terminalStartError = evt['type'] == 'transport-v1-terminal-error';
+    final type = terminalStartError ? 'error' : evt['type'];
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
     final allowLinks = !isWeb || evt['allowLinks'] != 'false';
+
+    if (terminalStartError) {
+      resetRestartReconnectState();
+      _timer?.cancel();
+      _timer = null;
+      _androidDocumentPickerInterruptedConnection = false;
+    }
 
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
@@ -1120,8 +1128,8 @@ class FfiModel with ChangeNotifier {
           sessionId, type, title, text, link, hasRetry, dialogManager,
           allowLinks: allowLinks);
     } else {
-      var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
+      var hasRetry = !terminalStartError && evt['hasRetry'] == 'true';
+      if (!terminalStartError && !hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager,

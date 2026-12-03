@@ -2512,12 +2512,35 @@ pub fn get_proxy_status() -> bool {
 }
 
 #[cfg(all(feature = "transport-v1", not(target_os = "android")))]
-pub(crate) async fn get_transport_v1_snapshot() -> ResultType<ServiceSnapshot> {
+pub(crate) async fn get_transport_v1_snapshot() -> ResultType<Option<ServiceSnapshot>> {
     use crate::transport_v1::config::MAX_IPC_REPLY_BYTES;
 
     const TIMEOUT_MS: u64 = 1_000;
     timeout(TIMEOUT_MS, async {
-        let mut connection = connect(TIMEOUT_MS, "").await?;
+        #[cfg(windows)]
+        let mut connection = {
+            let Some(client) =
+                ipc_windows::connect_transport_v1_if_present(&Config::ipc_path("")).await?
+            else {
+                return Ok(None);
+            };
+            ConnectionTmpl::new(client)
+        };
+        #[cfg(not(windows))]
+        let mut connection = match connect(TIMEOUT_MS, "").await {
+            Ok(connection) => connection,
+            Err(error) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if !USE_USER_MAIN_IPC.with(|scope| scope.get())
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let uid = unsafe { hbb_common::libc::geteuid() };
@@ -2538,7 +2561,7 @@ pub(crate) async fn get_transport_v1_snapshot() -> ResultType<ServiceSnapshot> {
             .set_max_packet_length(MAX_IPC_REPLY_BYTES);
         connection.send(&Data::GetTransportV1Profile).await?;
         match connection.next().await? {
-            Some(Data::TransportV1Profile(Some(snapshot))) => Ok(*snapshot),
+            Some(Data::TransportV1Profile(Some(snapshot))) => Ok(Some(*snapshot)),
             Some(Data::TransportV1Profile(None)) => bail!("Invalid Transport V1 service settings"),
             _ => bail!("Transport V1 service settings are unavailable"),
         }

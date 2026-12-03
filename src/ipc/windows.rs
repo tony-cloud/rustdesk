@@ -3,7 +3,7 @@ use hbb_common::{anyhow::Context, bail, config, tokio::time::sleep, ResultType};
 use parity_tokio_ipc::{ConnectionClient, SecurityAttributes};
 use std::{
     ffi::c_void,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io,
     os::windows::{
         fs::OpenOptionsExt,
@@ -69,13 +69,17 @@ pub(super) fn listener_security_attributes() -> io::Result<SecurityAttributes> {
     SecurityAttributes::from_sddl(&sddl)
 }
 
-fn open_pipe(path: &str) -> io::Result<ConnectionClient> {
-    let file = OpenOptions::new()
+fn open_pipe_file(path: &str) -> io::Result<File> {
+    OpenOptions::new()
         .access_mode(CLIENT_ACCESS)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OVERLAPPED.0)
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(path)?;
+        .open(path)
+}
+
+fn open_pipe(path: &str) -> io::Result<ConnectionClient> {
+    let file = open_pipe_file(path)?;
     // Tokio takes ownership of the handle, including when registration fails.
     unsafe { ConnectionClient::from_raw_handle(file.into_raw_handle()) }
 }
@@ -107,6 +111,27 @@ pub(super) async fn connect(path: &str, postfix: &str) -> ResultType<ConnectionC
         return Err(error);
     }
     Ok(client)
+}
+
+#[cfg(feature = "transport-v1")]
+pub(super) async fn connect_transport_v1_if_present(
+    path: &str,
+) -> ResultType<Option<ConnectionClient>> {
+    let mut pipe_seen = false;
+    let file = loop {
+        match open_pipe_file(path) {
+            Ok(file) => break file,
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
+                pipe_seen = true;
+                sleep(PIPE_BUSY_RETRY).await;
+            }
+            Err(error) if !pipe_seen && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let client = unsafe { ConnectionClient::from_raw_handle(file.into_raw_handle()) }?;
+    ensure_server(&client, false)?;
+    Ok(Some(client))
 }
 
 fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<()> {
