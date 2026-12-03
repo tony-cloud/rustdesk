@@ -2,6 +2,8 @@
 
 An authorized viewer or host that changes networks can keep its desktop window, login, permissions and file jobs while its QUIC connection to a stable relay survives. If the connection dies, preserving those resources requires an authenticated replacement attachment at both endpoints. This design covers native desktop control and ordinary file transfer. The milestones below have separate release gates. [Original proposal](reference-quic-plan-20261203.md)
 
+The [native adapter brief](design-quic-native-adapter.md) supersedes this document's Quinn-specific dependency, endpoint, migration-hook and P2 backend instructions. Quinn remains the measured isolated prototype. The production candidate is unmodified quiche 0.30.1, pending qualification. The admission, permission, framing and silent-session recovery requirements below still apply independently of the backend.
+
 ## Starting point
 
 | Checkout | Inspected revision | Relevant behavior |
