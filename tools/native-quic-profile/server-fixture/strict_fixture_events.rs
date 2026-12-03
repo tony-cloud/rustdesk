@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{File, OpenOptions},
     io::Write,
+    net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Mutex, OnceLock},
@@ -24,6 +25,10 @@ pub fn open(path: &Path) -> ResultType<()> {
 
 pub fn registered(host_id: &str) {
     record(json!({"event": "registered", "id": host_id}));
+}
+
+pub fn control(event: &str, address: SocketAddr) {
+    record(json!({"event": event, "address": address.to_string()}));
 }
 
 pub fn pairing(event: &str, attempt_id: &[u8], pairing_id: &[u8]) {

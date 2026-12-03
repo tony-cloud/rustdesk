@@ -23,15 +23,19 @@
  use crate::peer::*;
 --- a/src/transport_v1/rendezvous.rs
 +++ b/src/transport_v1/rendezvous.rs
-@@ -217,6 +217,22 @@
+@@ -217,6 +217,26 @@
      Ok((licence, Some(signing_key)))
  }
  
 +#[cfg(unix)]
 +pub async fn bind_fixture_control(
 +    encoded_issuer: &str,
++    listen: Option<SocketAddr>,
 +) -> ResultType<(SocketAddr, impl std::future::Future<Output = ResultType<()>>)> {
-+    let config = HbbsConfig::load_from_env()?.context("Missing strict fixture HBBS profile")?;
++    let mut config = HbbsConfig::load_from_env()?.context("Missing strict fixture HBBS profile")?;
++    if let Some(listen) = listen {
++        config.listen = listen;
++    }
 +    ensure!(
 +        config.listen.ip().is_loopback() && config.relay.address.ip().is_loopback(),
 +        "Strict fixture addresses must use loopback"
@@ -46,7 +50,7 @@
  impl Listener {
      pub(super) async fn from_profile(
          config: Option<HbbsConfig>,
-@@ -699,6 +715,8 @@
+@@ -699,6 +719,8 @@
          if let Some(old) = registry.hosts.insert(host.clone(), registration) {
              registry.invalidate(old.generation);
          }
@@ -55,7 +59,7 @@
      }
      let _proven = ProvenHost {
          state: control,
-@@ -772,6 +790,8 @@
+@@ -772,6 +794,8 @@
          else {
              return Err(anyhow!("Expected Commit"));
          };
@@ -64,7 +68,7 @@
          if !matches_attempt
              || pairing_id.as_ref() != attempt.pairing
              || selected_leg.enum_value() != Ok(TransportLegKind::TRANSPORT_LEG_KIND_QUIC)
-@@ -783,11 +803,19 @@
+@@ -783,11 +807,19 @@
              Some(reply) => reply,
              None => {
                  let reply = control.commit(slot.owner).await.err().unwrap_or(ACCEPTED);

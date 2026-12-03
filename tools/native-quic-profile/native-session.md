@@ -20,6 +20,12 @@ python3 "$SOURCE/tools/native-quic-profile/native_session.py" \
      run --binary "$STRICT_SERVER"
 
 python3 "$SOURCE/tools/native-quic-profile/native_session.py" \
+  --client "$CLIENT_TEST" --purpose files --control-loss \
+  --evidence /private/tmp/v1-control-loss-events \
+  -- python3 "$SOURCE/tools/native-quic-profile/server-fixture/strict_fixture.py" \
+     run --binary "$STRICT_SERVER"
+
+python3 "$SOURCE/tools/native-quic-profile/native_session.py" \
   --client "$CLIENT_TEST" --purpose desktop --evidence /private/tmp/v1-desktop-events \
   -- python3 "$SOURCE/tools/native-quic-profile/server-fixture/strict_fixture.py" \
      run --binary "$STRICT_SERVER"
@@ -29,4 +35,8 @@ Each evidence directory must be new. It receives the public event transcripts an
 
 The isolated build records the actual Ready attempt, pairing and local socket at each endpoint. It records the host connection ID and local socket on allocation, each decoded LoginRequest and the authorization transition. The host starts through `start_server`. The instrumenter excludes its unrelated public STUN probe from this build. Classic rendezvous and API options point to reserved loopback ports, direct IP access is disabled, and the unpackaged test executable passes the host's uninstalled-app check. V1 uses the production registration, handshake, password, authorization and file-transfer paths.
 
-Both runs check the reported encrypted, relayed QUIC route, one viewer round, one Commit and invitation, the matching relay pair, one host LoginRequest, and authorization in the connection manager. File mode downloads a fresh 524307-byte file and requires the completion callback and matching contents. The result reports the receiver SHA-256. Desktop mode also checks the enrolled fingerprint. Add `--require-frame` to the desktop command to require a nonempty decoded video frame. The observer reads frame dimensions and does not save screen pixels.
+All runs check the reported encrypted, relayed QUIC route, one viewer round, one Commit and invitation, the matching relay pair, one host LoginRequest, and authorization in the connection manager. The original login baseline reported the viewer round captured at startup. The current fixture checks the session's live round before requesting the download and again after the viewer thread exits. It also checks that the session's reconnect count is zero. File mode downloads a fresh 524307-byte file and requires the completion callback and matching contents. The result reports the receiver SHA-256. Desktop mode also checks the enrolled fingerprint. Add `--require-frame` to the desktop command to require a nonempty decoded video frame. The observer reads frame dimensions and does not save screen pixels.
+
+`--control-loss` waits for the file session to authenticate and for the connection manager to authorize it. It cancels strict HBBS and checks for TCP connection refusal on its WSS port twice, at least two seconds apart. HBBr stays live. The driver restarts HBBS at the same address and waits for a second proof from the enrolled host before requesting the file on the original session. The verdict requires the initial Ready and pairing IDs, host connection, viewer round, and a single Commit, LoginRequest and authorization across the run. It also requires that the viewer display no message and that the received bytes match. The result includes the listener address and the time between the two refusal checks. This run exercises WSS control loss. UDP interruption and recovery require a separate test.
+
+On 2026-12-03, the macOS arm64 fixture observed refusals 2.052 seconds apart at `127.0.0.1:49925`. HBBS restarted there and host `815001234` registered again. Viewer round 1 and host connection 642 kept their original QUIC pair, with zero reconnects and no viewer message. Job 37 downloaded 524,307 matching bytes with SHA-256 `9d88503348bea6b1254766ed01d1b747358f7412b623a6daf528e5be876b69da`. The result and event transcripts are in `/private/tmp/native-v1-control-loss-evidence-20261203-e2e02`.

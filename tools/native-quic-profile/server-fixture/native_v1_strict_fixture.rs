@@ -13,9 +13,12 @@ use serde_derive::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
+    future::Future,
     io::Write,
+    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[allow(dead_code)]
@@ -98,8 +101,8 @@ async fn run(root: PathBuf, private: PathBuf, enrollment: Enrollment) -> ResultT
             },
         }),
     )?;
-    let (address, control) =
-        hbbs::bind_fixture_control(&STANDARD.encode(issuer_secret.as_ref())).await?;
+    let encoded_issuer = STANDARD.encode(issuer_secret.as_ref());
+    let (address, control) = hbbs::bind_fixture_control(&encoded_issuer, None).await?;
     let profile_tmp = root.join("profile.json.tmp");
     relay.wait_until_ready().await?;
     write_json(
@@ -112,7 +115,36 @@ async fn run(root: PathBuf, private: PathBuf, enrollment: Enrollment) -> ResultT
         }),
     )?;
     fs::rename(profile_tmp, root.join("profile.json"))?;
-    relay.run(control).await
+    relay
+        .run(run_control(&root, &encoded_issuer, address, control))
+        .await
+}
+
+async fn run_control(
+    root: &Path,
+    issuer: &str,
+    address: SocketAddr,
+    control: impl Future<Output = ResultType<()>>,
+) -> ResultType<()> {
+    let stop = root.join("stop-control");
+    tokio::select! {
+        result = control => return result,
+        result = wait_for_marker(&stop) => result?,
+    }
+    // Cancelling Listener::run drops its socket and aborts the WSS tasks it owns.
+    strict_fixture_events::control("control_stopped", address);
+    wait_for_marker(&root.join("restart-control")).await?;
+    let (restarted, control) = hbbs::bind_fixture_control(issuer, Some(address)).await?;
+    ensure!(restarted == address, "Strict control address changed on restart");
+    strict_fixture_events::control("control_restarted", restarted);
+    control.await
+}
+
+async fn wait_for_marker(path: &Path) -> ResultType<()> {
+    while !path.try_exists()? {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 
 fn write_tls_identity(private: &Path) -> ResultType<String> {

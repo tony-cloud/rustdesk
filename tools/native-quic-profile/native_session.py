@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -15,9 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlparse
 
 
 TEST = "transport_v1::integration_tests::subprocess"
+CONTROL_DOWNTIME = 2
 
 
 def require(condition, message):
@@ -107,6 +110,43 @@ class Run:
         require(len(rows) == 1, f"expected one {role} {event}, got {rows}")
         return rows[0]
 
+    def cycle_control(self):
+        profile = json.loads((self.root / "profile.json").read_text())
+        url = urlparse(profile["control_url"])
+        require(url.scheme == "wss" and url.hostname == "localhost" and url.port,
+                "unexpected fixture control URL")
+        address = ("127.0.0.1", url.port)
+        (self.root / "stop-control").touch()
+        self.wait("strict WSS listener to stop", lambda: self.events("server", "control_stopped"))
+        self.require_control_offline(address)
+        first_refusal = time.monotonic()
+        self.wait("WSS downtime", lambda: time.monotonic() - first_refusal >= CONTROL_DOWNTIME)
+        self.require_control_offline(address)
+        downtime = time.monotonic() - first_refusal
+        (self.root / "restart-control").touch()
+        self.wait("strict WSS listener to restart", lambda: self.events("server", "control_restarted"))
+        self.wait("fresh host registration", lambda: len(self.events("server", "registered")) >= 2)
+        return {"address": f"{address[0]}:{address[1]}", "refusal_interval_seconds": downtime}
+
+    def require_control_offline(self, address):
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            error = probe.connect_ex(address)
+        require(error == errno.ECONNREFUSED,
+                f"expected WSS TCP connection refusal at {address}, got {error}")
+
+    def verify_control_cycle(self, address, registered):
+        kinds = ("registered", "control_stopped", "control_restarted")
+        rows = [row for row in self.events("server") if row["event"] in kinds]
+        require(rows == [registered, {"event": "control_stopped", "address": address},
+                         {"event": "control_restarted", "address": address}, registered],
+                f"unexpected control listener and registration events {rows}")
+        require(not self.events("viewer", "message"), "viewer displayed a message during the run")
+
+    def wait_for_authorization(self):
+        self.wait("CM authorization", lambda: any(
+            row["authorized"] for row in self.events("cm", "cm_login")))
+
     def execute(self):
         self.initialize()
         files = self.args.purpose == "files"
@@ -121,17 +161,50 @@ class Run:
         self.wait("proven host", lambda: self.events("server", "registered"))
         self.spawn("viewer")
         self.wait("peer login", lambda: self.events("viewer", "connected"))
+        if self.args.control_loss:
+            self.wait_for_authorization()
+            established = self.verify_session(files)
+            registered = self.one("server", "registered")
+            enrollment = json.loads((self.root / "enrollment.json").read_text())
+            require(registered["id"] == enrollment["id"], "wrong host registration")
+            control = self.cycle_control()
+            self.verify_control_cycle(control["address"], registered)
         (self.root / "continue-session").touch()
         if files:
             self.wait("download completion", lambda: self.events("viewer", "job_done"))
         elif self.args.require_frame:
             self.wait("decoded desktop frame", lambda: self.events("viewer", "frame"))
-        self.wait("CM authorization", lambda: any(
-            row["authorized"] for row in self.events("cm", "cm_login")))
+        self.wait_for_authorization()
         (self.root / "close-session").touch()
         require(self.jobs["viewer"].wait(timeout=15) == 0, "viewer failed to close")
         self.check_errors()
-        self.one("viewer", "closed")
+        result = self.verify_session(files)
+        if self.args.control_loss:
+            require(result == established, "session changed across WSS loss")
+            self.verify_control_cycle(control["address"], registered)
+            result["control_loss"] = control
+        result.update(purpose=self.args.purpose, round=self.one("viewer", "closed")["round"],
+                      decoded_frame=bool(self.events("viewer", "frame")))
+        require(result["round"] == 1, "unexpected viewer round")
+        if files:
+            request = self.one("viewer", "file_request")
+            require(request == {"event": "file_request", "id": 37, "round": result["round"]},
+                    f"unexpected file request {request}")
+            require(self.one("viewer", "job_done")["id"] == request["id"], "wrong completed job")
+            source = (self.root / "source/payload.bin").read_bytes()
+            received = (self.root / "receiver/payload.bin").read_bytes()
+            require(source == received, "receiver content differs from source")
+            result.update(bytes=len(received), sha256=hashlib.sha256(received).hexdigest())
+        else:
+            enrollment = json.loads((self.root / "enrollment.json").read_text())
+            pk = base64.b64decode(enrollment["public_key"], validate=True).hex()
+            fingerprint = " ".join(pk[i:i + 4] for i in range(0, len(pk), 4))
+            require(self.one("viewer", "fingerprint")["value"] == fingerprint,
+                    "viewer did not report the enrolled device fingerprint")
+            result.update(fingerprint=fingerprint)
+        return result
+
+    def verify_session(self, files):
         route = self.one("viewer", "route")
         require(route == {"event": "route", "secure": True, "direct": False, "transport": "QUIC"},
                 f"unexpected route {route}")
@@ -153,24 +226,7 @@ class Run:
         cm = [row for row in self.events("cm", "cm_login") if row["authorized"]]
         require(len(cm) == 1 and cm[0]["connection"] == connection and cm[0]["files"] == files
                 and cm[0]["peer_id"] == "815005678", f"incorrect CM authorization {cm}")
-        result = {"purpose": self.args.purpose, "round": self.one("viewer", "closed")["round"],
-                  "route": route, "commit": commit, "host_connection": connection,
-                  "decoded_frame": bool(self.events("viewer", "frame"))}
-        if files:
-            require(self.one("viewer", "job_done")["id"] == 37, "wrong completed job")
-            source = (self.root / "source/payload.bin").read_bytes()
-            received = (self.root / "receiver/payload.bin").read_bytes()
-            require(source == received, "receiver content differs from source")
-            result.update(bytes=len(received), sha256=hashlib.sha256(received).hexdigest())
-        else:
-            enrollment = json.loads((self.root / "enrollment.json").read_text())
-            pk = base64.b64decode(enrollment["public_key"], validate=True).hex()
-            fingerprint = " ".join(pk[i:i + 4] for i in range(0, len(pk), 4))
-            require(self.one("viewer", "fingerprint")["value"] == fingerprint,
-                    "viewer did not report the enrolled device fingerprint")
-            result.update(fingerprint=fingerprint)
-        require(result["round"] == 1, "unexpected viewer round")
-        return result
+        return {"route": route, "commit": commit, "host_connection": connection}
 
     def stop(self):
         # Children such as the host's short-lived caffeinate inherit our private process groups.
@@ -195,6 +251,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--purpose", required=True, choices=("files", "desktop"))
+    parser.add_argument("--control-loss", action="store_true",
+                        help="stop and restart strict WSS after login, then download in the same session")
     parser.add_argument("--require-frame", action="store_true")
     parser.add_argument("--evidence", type=Path, help="new directory for public event transcripts")
     parser.add_argument("server", nargs=argparse.REMAINDER, help="-- followed by strict server launcher")
@@ -205,6 +263,8 @@ def main():
         parser.error("run the macOS fixture as an ordinary console user")
     if args.require_frame and args.purpose != "desktop":
         parser.error("--require-frame requires --purpose desktop")
+    if args.control_loss and args.purpose != "files":
+        parser.error("--control-loss requires --purpose files")
     if not args.server or "/Applications/" in str(args.client):
         parser.error("supply the fixture test executable and strict-only server launcher")
     if args.evidence:

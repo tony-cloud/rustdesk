@@ -195,6 +195,11 @@ fn viewer() {
     let worker = thread::spawn(move || ui_session_interface::io_loop(active, round));
     wait_file("continue-session");
     if files {
+        {
+            let state = session.connection_round_state.lock().unwrap();
+            assert!(state.is_connected() && !state.is_round_gt(round));
+        }
+        event("file_request", json!({ "id": JOB, "round": round }));
         session.send_files(
             JOB,
             base::fs::JobType::Generic.into(),
@@ -216,6 +221,8 @@ fn viewer() {
     wait_file("close-session");
     session.close();
     worker.join().unwrap();
+    assert!(!session.connection_round_state.lock().unwrap().is_round_gt(round));
+    assert_eq!(session.reconnect_count.load(Ordering::SeqCst), 0);
     event("closed", json!({ "round": round }));
 }
 

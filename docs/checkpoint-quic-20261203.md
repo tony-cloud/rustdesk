@@ -19,15 +19,23 @@ The configured route requires two upgraded native endpoints, a dedicated certifi
 
 ## Live initial file transfer
 
-The final viewer candidate, including the synchronized Commit claim, passed the native file fixture. Its executable SHA-256 is `5086a733b32aedc2a85b518c2be2badcd4c1ae19242a62cbc389c0ac685c640a`. The fixture correlated both Ready records, one Commit, invitation, Accepted, relay pair, CM login and host authorization. It retained viewer round 1, reported encrypted relayed QUIC, and completed job 37 with 524,307 matching bytes and SHA-256 `616e843cf35a3b01aa59d963404549e5f3d931712525964bc0912a55b1ea0f7e`. Evidence is under `/private/tmp/native-v1-final-files-20261203-74263934dd2392a4`, with source and dependency provenance in `/private/tmp/native-v1-fixture-client-final-provenance-20261203.txt`.
+The final viewer candidate, including the synchronized Commit claim, passed the native file fixture. Its executable SHA-256 is `5086a733b32aedc2a85b518c2be2badcd4c1ae19242a62cbc389c0ac685c640a`. The fixture correlated both Ready records, one Commit, invitation, Accepted, relay pair, CM login and host authorization. Its close event reported the captured starting round 1, it reported encrypted relayed QUIC, and it completed job 37 with 524,307 matching bytes and SHA-256 `616e843cf35a3b01aa59d963404549e5f3d931712525964bc0912a55b1ea0f7e`. Evidence is under `/private/tmp/native-v1-final-files-20261203-74263934dd2392a4`, with source and dependency provenance in `/private/tmp/native-v1-fixture-client-final-provenance-20261203.txt`.
+
+The baseline close-event field alone does not prove round continuity. The control-loss follow-up below reads the live Session round before transfer and after close.
 
 The final desktop fixture reached host and CM authorization on connection 902. The viewer reported secure relayed QUIC and a fingerprint, then failed with `No displays` before the driver's enrolled-fingerprint comparison. It produced neither a connected callback nor a decoded frame. Evidence is under `/private/tmp/native-v1-final-desktop-20261203-final_desktop_round`. This does not qualify desktop capture or silent recovery. Both final runs cleaned up their fixture processes and private runtime directories.
 
 An earlier viewer snapshot passed native file login and transfer against real HBBS and HBBr. The fixture recorded one Commit, one invitation, one Accepted, one relay pair, one host login and one host authorization. The viewer reported a secure QUIC relay. It received 524,307 bytes with matching SHA-256 `ed2b2386735dfbf115ad8e3087414c35f71201b1943c19ccd9aa2172e62d9d74`. Evidence is under `/private/tmp/native-v1-files-baseline-20261203-wslqfdn7`. This run qualified initial file transfer for that snapshot.
 
+## WSS loss with an authorized QUIC session
+
+The isolated macOS control-loss fixture passed. It cancelled only the real HBBS listener and accepted WSS tasks, observed TCP refusal twice 2.052 seconds apart, and restarted HBBS on the same address with the same identity. The host completed a fresh registration. The original QUIC pair and host connection 642 remained active, the live viewer round stayed 1 with zero reconnects, and the transcript retained one Commit, login and authorization. Job 37 then transferred 524,307 matching bytes with SHA-256 `9d88503348bea6b1254766ed01d1b747358f7412b623a6daf528e5be876b69da`.
+
+Evidence is in `/private/tmp/native-v1-control-loss-evidence-20261203-e2e02/result.json` and its adjacent transcripts. This check observes native UI callbacks, not a rendered Flutter window. It proves control-registration loss and recovery leave an authorized QUIC file session intact. It does not interrupt UDP, test a silent WSS blackhole, qualify desktop frames, or prove physical network migration.
+
 ## Remaining acceptance
 
-1. Qualify desktop login and actual decoded frames on a host with an available display. Initial native file transfer passed; pending authorization, MFA and control-loss cases retain their separate acceptance gates. [Native implementation brief](design-quic-native-handoff.md)
+1. Qualify desktop login and actual decoded frames on a host with an available display. Initial native file transfer and WSS-only loss passed; pending authorization, MFA and silent control-blackhole cases retain their separate acceptance gates. [Native implementation brief](design-quic-native-handoff.md)
 2. Add the bounded writer and producer credit before serialization or file advancement, and the native route observer and recovery supervisor for the original authorized leg. Prove that reverse traffic, cancellation and revocation still work while a write is blocked. Verify one terminal failure on expiry or loss of the original stream. [Native adapter and recovery](design-quic-native-adapter.md)
 3. Qualify silent recovery under impairment and on physical network changes for the viewer, host and both endpoints. Verify the same stream, viewer round, host connection, permissions, last real frame and file job, with no reconnect prompt. Hosted CI and platform qualification remain open. [Recovery acceptance](design-quic-native-adapter.md)
 
