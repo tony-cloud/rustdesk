@@ -352,10 +352,23 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(feature = "transport-v1")]
                 if self.requires_file_admission(&peer) {
                     if let Err(error) = self.run_file_loop(round, &mut peer).await {
-                        self.handler.show_transport_v1_start_error(round, &error.to_string());
+                        let cancelled = self
+                            .handler
+                            .connection_round_state
+                            .lock()
+                            .unwrap()
+                            .transport_v1_close_for(round)
+                            .is_some_and(|close| *close.borrow());
+                        if !cancelled {
+                            self.handler.show_transport_v1_start_error(round, &error.to_string());
+                        }
                     }
                     if let Some(files) = self.file_io.as_mut() { files.retire(); }
                     self.handle_disconnected(round);
+                    // A reopened Files session can restore these jobs while this leg drains.
+                    let _ = self.sync_jobs_status_to_local().await;
+                    self.is_connected = false;
+                    Self::drain_file_leg(&peer).await;
                     return;
                 }
                 let mut last_recv_time = Instant::now();

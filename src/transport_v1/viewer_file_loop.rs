@@ -41,6 +41,13 @@ impl<T: InvokeUiSession> Remote<T> {
             && peer.quic_control().is_some()
     }
 
+    pub(super) async fn drain_file_leg(peer: &Stream) {
+        if let Some(leg) = peer.quic_control() {
+            // The viewer runtime stops polling Quinn as soon as the I/O thread returns.
+            leg.drain_closed(Duration::from_millis(250)).await;
+        }
+    }
+
     pub(super) async fn run_file_loop(&mut self, round: u32, peer: &mut Stream) -> ResultType<()> {
         let ingress = self
             .sender

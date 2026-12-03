@@ -21,6 +21,10 @@ from urllib.parse import urlparse
 
 TEST = "transport_v1::integration_tests::subprocess"
 CONTROL_DOWNTIME = 2
+DOWNLOAD_BYTES = 512 * 1024 + 19
+UPLOAD_BYTES = 384 * 1024 + 31
+REVOKED = {"event": "message", "kind": "transport-v1-terminal-error", "title": "Error",
+           "text": "File transfer permission was revoked", "retry": False}
 
 
 def require(condition, message):
@@ -29,9 +33,10 @@ def require(condition, message):
 
 
 class Run:
-    def __init__(self, root, args):
+    def __init__(self, root, args, bounded_end):
         self.root = root
         self.args = args
+        self.bounded_end = bounded_end
         self.jobs = {}
         self.ipc = {}
         self.owned_dirs = []
@@ -48,7 +53,11 @@ class Run:
         suffix = secrets.token_hex(8)
         for side in ("host", "viewer"):
             name = "V1Fixture" + side + suffix
-            ipc = Path(f"/tmp/{name}-{os.geteuid()}")
+            if self.args.runtime_parent:
+                ipc = self.root / f"ipc-{side}"
+                require(len(os.fsencode(ipc / "ipc_cm")) < 104, "fixture IPC path is too long")
+            else:
+                ipc = Path(f"/tmp/{name}-{os.geteuid()}")
             ipc.mkdir(mode=0o700)
             self.owned_dirs.append(ipc)
             self.ipc[side] = (name, ipc)
@@ -59,12 +68,16 @@ class Run:
             "api": "http://" + self.reserve_port(),
         }))
         (self.root / "password").write_text(secrets.token_urlsafe(32))
-        (self.root / "source/payload.bin").write_bytes(secrets.token_bytes(512 * 1024 + 19))
+        (self.root / "source/payload.bin").write_bytes(secrets.token_bytes(DOWNLOAD_BYTES))
+        if self.bounded_end:
+            for subdir in ("upload", "uploaded"):
+                (self.root / subdir).mkdir(mode=0o700)
+            (self.root / "upload/upload.bin").write_bytes(secrets.token_bytes(UPLOAD_BYTES))
 
     def spawn(self, role):
         env = dict(os.environ)
         for var in list(env):
-            if "proxy" in var.lower() or var.startswith(("RUSTDESK_", "HBBS_", "HBBR_")):
+            if "proxy" in var.lower() or var.startswith(("RUSTDESK_", "HBBS_", "HBBR_", "NATIVE_V1_")):
                 del env[var]
         home = self.root / role
         env.update(HOME=str(home), TMPDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
@@ -75,6 +88,10 @@ class Run:
         else:
             side = "host" if role in ("host", "cm") else "viewer"
             env["NATIVE_V1_APP"] = self.ipc[side][0]
+            if self.args.runtime_parent:
+                env["NATIVE_V1_IPC_DIR"] = str(self.ipc[side][1])
+            if self.bounded_end:
+                env["NATIVE_V1_BOUNDED_FILES"] = self.bounded_end
             cmd = [self.args.client, "--ignored", "--exact", TEST, "--nocapture", "--test-threads=1"]
         with (self.root / f"{role}.log").open("wb") as log:
             self.jobs[role] = subprocess.Popen(cmd, cwd=self.root, env=env, stdout=log,
@@ -88,20 +105,26 @@ class Run:
         rows = [json.loads(line) for line in lines]
         return [row for row in rows if not name or row["event"] == name]
 
-    def check_errors(self):
+    def check_errors(self, expect_revocation=False):
         errors = self.events("viewer", "error") + [
             row for row in self.events("viewer", "message")
             if row["kind"] in ("error", "custom-error", "re-input-password", "input-password",
                                "transport-v1-terminal-error")
         ]
-        require(not errors, f"viewer reported {errors}")
+        require(not errors or (expect_revocation and errors == [REVOKED]), f"viewer reported {errors}")
+        require(not any(row["error"] or row["cancelled"] for row in self.events("cm", "cm_upload")),
+                "CM reported an upload error or cancellation")
 
-    def wait(self, what, predicate, timeout=40):
+    def wait(self, what, predicate, timeout=40, *, viewer_may_exit=False, expect_revocation=False):
         until = time.monotonic() + timeout
-        while not predicate():
+        while True:
             for role, job in self.jobs.items():
-                require(job.poll() is None, f"{role} exited ({job.returncode}) while waiting for {what}")
-            self.check_errors()
+                status = job.poll()
+                require(status is None or (role == "viewer" and viewer_may_exit and status == 0),
+                        f"{role} exited ({status}) while waiting for {what}")
+            self.check_errors(expect_revocation)
+            if predicate():
+                return
             require(time.monotonic() < until, f"timed out waiting for {what}")
             time.sleep(0.05)
 
@@ -147,6 +170,100 @@ class Run:
         self.wait("CM authorization", lambda: any(
             row["authorized"] for row in self.events("cm", "cm_login")))
 
+    def verify_payload(self, source_path, received_path, expected_size):
+        source = (self.root / source_path).read_bytes()
+        received = (self.root / received_path).read_bytes()
+        source_sha256 = hashlib.sha256(source).hexdigest()
+        received_sha256 = hashlib.sha256(received).hexdigest()
+        require(len(source) == expected_size and source == received and source_sha256 == received_sha256,
+                f"received file differs from {source_path}")
+        return {"bytes": len(received), "source_sha256": source_sha256,
+                "received_sha256": received_sha256}
+
+    def exercise_bounded_files(self):
+        self.wait_for_authorization()
+        self.wait("initial remote listing", lambda: self.events("viewer", "initial_listing"))
+        session = self.verify_session(files=True)
+        conn = session["host_connection"]
+        ready = self.one("host", "file_cm_ready")
+        require(ready["connection"] == conn and ready["local"] == self.one("host", "connection")["local"],
+                "bounded CM Ready belongs to a different host connection")
+        require(self.one("viewer", "bounded_file_loop")["round"] == 1,
+                "bounded viewer loop did not enter round 1")
+        listing = self.one("viewer", "initial_listing")
+        require(listing == {"event": "initial_listing", "id": 0, "source_dir": True, "entries": 1,
+                            "name": "payload.bin", "size": DOWNLOAD_BYTES},
+                f"unexpected initial remote listing {listing}")
+        require(not self.events("viewer", "file_request") and not self.events("viewer", "upload_request"),
+                "an explicit file request preceded the initial listing")
+
+        (self.root / "continue-session").touch()
+        self.wait("download job 37", lambda: any(
+            row["id"] == 37 for row in self.events("viewer", "job_done")))
+        download = self.verify_payload("source/payload.bin", "receiver/payload.bin", DOWNLOAD_BYTES)
+        (self.root / "upload-file").touch()
+        self.wait("settled upload job 38", lambda: any(
+            row["id"] == 38 and row["done"] for row in self.events("cm", "cm_upload")) and any(
+            row["id"] == 38 for row in self.events("viewer", "job_done")))
+        upload = self.verify_payload("upload/upload.bin", "uploaded/upload.bin", UPLOAD_BYTES)
+        require(download["source_sha256"] != upload["source_sha256"], "payloads were not distinct")
+
+        revoke = self.bounded_end == "revoke"
+        require(not self.events("cm", "cm_removed") and not any(
+            not row["enabled"] for row in self.events("viewer", "file_permission")),
+            "file permission or CM connection ended before teardown was requested")
+        before_teardown = time.monotonic()
+        (self.root / ("revoke-file-permission" if revoke else "close-session")).touch()
+        self.wait("viewer to exit", lambda: self.jobs["viewer"].returncode == 0, timeout=15,
+                  viewer_may_exit=True, expect_revocation=revoke)
+        viewer_exit = time.monotonic() - before_teardown
+        self.wait("matching CM row to close or disconnect", lambda: self.events("cm", "cm_removed"),
+                  timeout=15, viewer_may_exit=True, expect_revocation=revoke)
+        cm_removed = time.monotonic() - before_teardown
+
+        require(self.verify_session(files=True) == session, "session changed during file transfers")
+        for event, job in (("file_request", 37), ("upload_request", 38)):
+            require(self.one("viewer", event) == {"event": event, "id": job, "round": 1},
+                    f"wrong session or job for {event}")
+        require([row["id"] for row in self.events("viewer", "job_done")] == [37, 38],
+                "expected one completion each for download 37 and upload 38")
+        cm_upload = self.events("cm", "cm_upload")
+        require(all(row["connection"] == conn and row["id"] == 38 for row in cm_upload) and
+                [row["done"] for row in cm_upload].count(True) == 1 and cm_upload[-1]["done"],
+                "expected one settled CM upload on the authorized connection")
+        removed = self.one("cm", "cm_removed")
+        require(removed["connection"] == conn and type(removed["close"]) is bool,
+                f"unexpected CM row teardown {removed}")
+        require(self.verify_payload("source/payload.bin", "receiver/payload.bin", DOWNLOAD_BYTES) == download,
+                "download changed during teardown")
+        require(self.verify_payload("upload/upload.bin", "uploaded/upload.bin", UPLOAD_BYTES) == upload,
+                "upload changed during teardown")
+        loop_exit = self.one("viewer", "file_loop_exit")
+        require(loop_exit == {"event": "file_loop_exit", "round": 1, "reconnects": 0,
+                              "local_close": not revoke} and self.one("viewer", "closed")["round"] == 1,
+                f"unexpected viewer exit {loop_exit}")
+        viewer_events = self.events("viewer")
+        require(viewer_events.index(listing) < viewer_events.index(self.one("viewer", "file_request")),
+                "viewer did not observe the initial listing before requesting files")
+        denied = [row for row in self.events("viewer", "file_permission") if not row["enabled"]]
+        if revoke:
+            require(self.one("cm", "cm_revoke")["connection"] == conn, "wrong CM connection revoked")
+            require(self.one("viewer", "message") == REVOKED and len(denied) == 1,
+                    "viewer did not report a single non-retryable permission revocation")
+            require(viewer_events.index(denied[0]) < viewer_events.index(REVOKED) < viewer_events.index(loop_exit),
+                    "viewer exited out of order after permission revocation")
+            require(not self.events("viewer", "close_requested"), "viewer requested a local close")
+        else:
+            require(self.one("viewer", "close_requested")["round"] == 1 and not denied and
+                    not self.events("cm", "cm_revoke"), "unexpected permission change during normal close")
+            require(not self.events("viewer", "message"), "viewer displayed a message during normal close")
+        self.check_errors(expect_revocation=revoke)
+        session.update(purpose="files", round=1, reconnects=0, bounded_files=True,
+                       initial_listing=listing, download=download, upload=upload, teardown=self.bounded_end,
+                       cm_row_closed=removed["close"], viewer_exit_observed_seconds=viewer_exit,
+                       cm_teardown_observed_seconds=cm_removed)
+        return session
+
     def execute(self):
         self.initialize()
         files = self.args.purpose == "files"
@@ -161,6 +278,8 @@ class Run:
         self.wait("proven host", lambda: self.events("server", "registered"))
         self.spawn("viewer")
         self.wait("peer login", lambda: self.events("viewer", "connected"))
+        if self.bounded_end:
+            return self.exercise_bounded_files()
         if self.args.control_loss:
             self.wait_for_authorization()
             established = self.verify_session(files)
@@ -247,12 +366,39 @@ class Run:
             shutil.rmtree(ipc)
 
 
+def run_case(args, bounded_end, evidence):
+    if evidence:
+        evidence.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix="native-v1-", dir=args.runtime_parent or "/private/tmp") as tmp:
+        root = Path(tmp)
+        run = Run(root, args, bounded_end)
+        try:
+            result = run.execute()
+            if evidence:
+                (evidence / "result.json").write_text(json.dumps(result, indent=2))
+            return result
+        except Exception:
+            for path in sorted(root.glob("*.log")):
+                last = path.read_text(errors="replace").splitlines()[-10:]
+                print(f"{path.name}: " + "\n".join(last), file=sys.stderr)
+            raise
+        finally:
+            run.stop()
+            if evidence:
+                for path in root.glob("*-events.jsonl"):
+                    shutil.copyfile(path, evidence / path.name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", required=True, type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--purpose", required=True, choices=("files", "desktop"))
     parser.add_argument("--control-loss", action="store_true",
                         help="stop and restart strict WSS after login, then download in the same session")
+    parser.add_argument("--bounded-files", action="store_true",
+                        help="run separate bounded Files sessions for normal close and CM permission revocation")
+    parser.add_argument("--runtime-parent", type=lambda p: Path(p).resolve(strict=True),
+                        help="place temporary run files and IPC sockets under this directory")
     parser.add_argument("--require-frame", action="store_true")
     parser.add_argument("--evidence", type=Path, help="new directory for public event transcripts")
     parser.add_argument("server", nargs=argparse.REMAINDER, help="-- followed by strict server launcher")
@@ -265,28 +411,28 @@ def main():
         parser.error("--require-frame requires --purpose desktop")
     if args.control_loss and args.purpose != "files":
         parser.error("--control-loss requires --purpose files")
+    if args.bounded_files and (args.purpose != "files" or args.control_loss):
+        parser.error("--bounded-files requires --purpose files and a stable control listener")
     if not args.server or "/Applications/" in str(args.client):
         parser.error("supply the fixture test executable and strict-only server launcher")
-    if args.evidence:
-        args.evidence.mkdir(mode=0o700)
-    with tempfile.TemporaryDirectory(prefix="native-v1-", dir="/private/tmp") as tmp:
-        root = Path(tmp)
-        run = Run(root, args)
-        try:
-            result = run.execute()
-            print(json.dumps(result, indent=2))
-            if args.evidence:
-                (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-        except Exception:
-            for path in sorted(root.glob("*.log")):
-                last = path.read_text(errors="replace").splitlines()[-10:]
-                print(f"{path.name}: " + "\n".join(last), file=sys.stderr)
-            raise
-        finally:
-            run.stop()
-            if args.evidence:
-                for path in root.glob("*-events.jsonl"):
-                    shutil.copyfile(path, args.evidence / path.name)
+    if args.bounded_files:
+        if args.evidence:
+            args.evidence.mkdir(mode=0o700)
+        result = {}
+        failures = {}
+        for mode in ("close", "revoke"):
+            try:
+                result[mode] = run_case(args, mode, args.evidence / mode if args.evidence else None)
+            except Exception as error:
+                failures[mode] = error
+        if failures:
+            details = ", ".join(f"{mode} ({error})" for mode, error in failures.items())
+            raise RuntimeError(f"bounded Files cases failed: {details}") from next(iter(failures.values()))
+        if args.evidence:
+            (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
+    else:
+        result = run_case(args, None, args.evidence)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

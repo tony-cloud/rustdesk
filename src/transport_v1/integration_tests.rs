@@ -25,7 +25,16 @@ use std::{
 const HOST_ID: &str = "815001234";
 const VIEWER_ID: &str = "815005678";
 const JOB: i32 = 37;
+const UPLOAD_JOB: i32 = 38;
 const FIXTURE_INSTRUMENTED: bool = false;
+
+pub(crate) fn bounded_files() -> bool {
+    env::var_os("NATIVE_V1_BOUNDED_FILES").is_some()
+}
+
+fn revoke_file_permission() -> bool {
+    env::var("NATIVE_V1_BOUNDED_FILES").is_ok_and(|mode| mode == "revoke")
+}
 
 fn root() -> PathBuf {
     PathBuf::from(env::var_os("NATIVE_V1_FIXTURE_ROOT").unwrap())
@@ -75,6 +84,10 @@ pub(crate) fn ready_observation(attempt: &[u8], pairing: &[u8], local: std::net:
             "attempt_id": hex(attempt), "pairing_id": hex(pairing), "local": local.to_string(),
         }),
     );
+}
+
+pub(crate) fn bounded_viewer_observation(round: u32) {
+    event("bounded_file_loop", json!({ "round": round }));
 }
 
 fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -133,6 +146,11 @@ fn subprocess() {
         Config::path("").starts_with(&home),
         "configuration escaped fixture HOME"
     );
+    if let Some(ipc_dir) = env::var_os("NATIVE_V1_IPC_DIR") {
+        let ipc_dir = PathBuf::from(ipc_dir);
+        assert!(ipc_dir.starts_with(root()));
+        assert!(PathBuf::from(Config::ipc_path("_cm")).starts_with(ipc_dir));
+    }
     hbb_common::sodiumoxide::init().unwrap();
     hbb_common::env_logger::init();
     match role.as_str() {
@@ -171,6 +189,8 @@ fn subprocess() {
 fn viewer() {
     Config::set_id(VIEWER_ID);
     let files = env::var("NATIVE_V1_PURPOSE").unwrap() == "files";
+    let bounded = bounded_files();
+    assert!(!bounded || files);
     let kind = if files {
         ConnType::FILE_TRANSFER
     } else {
@@ -181,6 +201,13 @@ fn viewer() {
     peer_config.disable_audio.v = true;
     peer_config.sync_init_clipboard.v = false;
     peer_config.view_only.v = true;
+    if bounded {
+        assert!(peer_config.info.username.is_empty());
+        peer_config.options.insert(
+            "remote_dir".to_owned(),
+            json!({ "": root().join("source") }).to_string(),
+        );
+    }
     peer_config.store(HOST_ID);
     let session = Session::<Observer> {
         password: fs::read_to_string(root().join("password")).unwrap(),
@@ -195,10 +222,7 @@ fn viewer() {
     let worker = thread::spawn(move || ui_session_interface::io_loop(active, round));
     wait_file("continue-session");
     if files {
-        {
-            let state = session.connection_round_state.lock().unwrap();
-            assert!(state.is_connected() && !state.is_round_gt(round));
-        }
+        check_file_round(&session, round, true);
         event("file_request", json!({ "id": JOB, "round": round }));
         session.send_files(
             JOB,
@@ -218,12 +242,50 @@ fn viewer() {
             true,
         );
     }
-    wait_file("close-session");
-    session.close();
+    if bounded {
+        wait_file("upload-file");
+        check_file_round(&session, round, true);
+        event("upload_request", json!({ "id": UPLOAD_JOB, "round": round }));
+        session.send_files(
+            UPLOAD_JOB,
+            base::fs::JobType::Generic.into(),
+            root().join("upload/upload.bin").to_str().unwrap().to_owned(),
+            root().join("uploaded/upload.bin").to_str().unwrap().to_owned(),
+            0,
+            false,
+            false,
+        );
+    }
+    let revoke = revoke_file_permission();
+    if !revoke {
+        wait_file("close-session");
+        if bounded {
+            check_file_round(&session, round, true);
+            event("close_requested", json!({ "round": round }));
+        }
+        session.close();
+    }
     worker.join().unwrap();
-    assert!(!session.connection_round_state.lock().unwrap().is_round_gt(round));
-    assert_eq!(session.reconnect_count.load(Ordering::SeqCst), 0);
+    let reconnects = session.reconnect_count.load(Ordering::SeqCst);
+    assert_eq!(reconnects, 0);
+    if bounded {
+        check_file_round(&session, round, false);
+        event(
+            "file_loop_exit",
+            json!({ "round": round, "reconnects": reconnects, "local_close": !revoke }),
+        );
+    } else {
+        assert!(!session.connection_round_state.lock().unwrap().is_round_gt(round));
+    }
     event("closed", json!({ "round": round }));
+}
+
+fn check_file_round(session: &Session<Observer>, round: u32, connected: bool) {
+    assert_eq!(round, 1);
+    let state = session.connection_round_state.lock().unwrap();
+    assert!(state.is_round_gt(0) && !state.is_round_gt(round));
+    assert_eq!(state.is_connected(), connected);
+    assert_eq!(session.reconnect_count.load(Ordering::SeqCst), 0);
 }
 
 #[derive(Clone, Default)]
@@ -236,14 +298,49 @@ impl InvokeUiCM for Observer {
             json!({ "connection": client.id, "authorized": client.authorized,
             "files": client.is_file_transfer, "peer_id": client.peer_id }),
         );
+        if client.authorized && client.is_file_transfer && revoke_file_permission() {
+            let connection = client.id;
+            thread::spawn(move || {
+                wait_file("revoke-file-permission");
+                event("cm_revoke", json!({ "connection": connection }));
+                crate::ui_cm_interface::switch_permission(connection, "file".into(), false);
+            });
+        }
     }
-    fn remove_connection(&self, _: i32, _: bool) {}
+    fn remove_connection(&self, id: i32, close: bool) {
+        if bounded_files() {
+            event("cm_removed", json!({ "connection": id, "close": close }));
+        }
+    }
     fn new_message(&self, _: i32, _: String) {}
     fn change_theme(&self, _: String) {}
     fn change_language(&self) {}
     fn show_elevation(&self, _: bool) {}
     fn update_voice_call_state(&self, _: &Client) {}
-    fn file_transfer_log(&self, _: &str, _: &str) {}
+    fn file_transfer_log(&self, action: &str, log: &str) {
+        if !bounded_files() || action != "transfer" {
+            return;
+        }
+        let Ok(log) = serde_json::from_str::<Value>(log) else {
+            return;
+        };
+        let (Some(connection), Some(id), Some(done), Some(cancelled), Some(error)) = (
+            log["connId"].as_i64(),
+            log["id"].as_i64(),
+            log["done"].as_bool(),
+            log["cancel"].as_bool(),
+            log["error"].as_str(),
+        ) else {
+            return;
+        };
+        if id == i64::from(UPLOAD_JOB) {
+            event(
+                "cm_upload",
+                json!({ "connection": connection, "id": id, "done": done,
+                    "cancelled": cancelled, "error": !error.is_empty() }),
+            );
+        }
+    }
 }
 
 impl InvokeUiSession for Observer {
@@ -292,14 +389,35 @@ impl InvokeUiSession for Observer {
     fn set_displays(&self, _: &Vec<DisplayInfo>) {}
     fn set_platform_additions(&self, _: &str) {}
     fn update_privacy_mode(&self) {}
-    fn set_permission(&self, _: &str, _: bool) {}
+    fn set_permission(&self, name: &str, enabled: bool) {
+        if bounded_files() && name == "file" {
+            event("file_permission", json!({ "enabled": enabled }));
+        }
+    }
     fn close_success(&self) {}
     fn update_quality_status(&self, _: QualityStatus) {}
     fn clear_all_jobs(&self) {}
     fn new_message(&self, _: String) {}
     fn update_transfer_list(&self) {}
     fn load_last_job(&self, _: i32, _: &str, _: bool) {}
-    fn update_folder_files(&self, _: i32, _: &Vec<FileEntry>, _: String, _: bool, _: bool) {}
+    fn update_folder_files(
+        &self,
+        id: i32,
+        entries: &Vec<FileEntry>,
+        path: String,
+        is_local: bool,
+        is_upload: bool,
+    ) {
+        if bounded_files() && id == 0 && !is_local && !is_upload {
+            let payload = entries.iter().find(|entry| entry.name == "payload.bin");
+            event(
+                "initial_listing",
+                json!({ "id": id, "source_dir": root().join("source") == PathBuf::from(path),
+                    "entries": entries.len(), "name": payload.map(|entry| &entry.name),
+                    "size": payload.map(|entry| entry.size) }),
+            );
+        }
+    }
     fn confirm_delete_files(&self, _: i32, _: i32, _: String) {}
     fn override_file_confirm(&self, _: i32, _: i32, _: String, _: bool, _: bool) {}
     fn update_block_input_state(&self, _: bool) {}
