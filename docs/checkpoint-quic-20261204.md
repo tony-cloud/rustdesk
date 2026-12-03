@@ -24,8 +24,9 @@ Recovery must keep the original authorized session, stream, round, file jobs and
 | Client | `21b00b647` | Guarded Desktop recovery core, native renderer integration, the `55b7679` HBB pin and opt-in CI coverage. Both final Rust profiles passed. |
 | Client | `ac2b64f73` | CocoaPods public forwarding header for the native Desktop renderer. The Debug arm64 Runner built with the vendored plugin. |
 | Client HBB | `cac1141` | Projects Desktop recording and inactivity options and retains builtin direction presence. The sole changed file, `src/config/authority.rs`, matches the final watched-source test input. |
+| Client | `1c26874fe` | Watched macOS Desktop authority, bounded native observations, original-profile grants and shutdown fences. Feature-on tests and feature-off compilation passed. |
 
-All listed commits are pushed. Production recovery advertisement and both bounded Files activation guards remain disabled. The Files loop integration below is present only behind those guards. No release was published.
+All listed commits are pushed. Production recovery advertisement and the Desktop and Files activation guards remain disabled. The Files loop integration below is present only behind those guards. No release was published.
 
 ## Validation and unfinished code
 
