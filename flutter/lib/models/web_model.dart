@@ -133,6 +133,12 @@ class PlatformFFI {
   void registerPixelbufferTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterPixelbufferTexture(
           sessionId: sessionId, display: display, ptr: ptr);
+  int beginSelectedDesktopView(SessionID sessionId, int display) => 0;
+  void selectedDesktopViewReady(int view, int ptr) {}
+  void selectedDesktopViewSize(int view, int width, int height) {}
+  void endSelectedDesktopView(int view) {}
+  bool selectedDesktopViewReceipt(int view, int receipt, {bool claim = false}) =>
+      false;
   void registerGpuTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterGpuTexture(
           sessionId: sessionId, display: display, ptr: ptr);

@@ -114,6 +114,12 @@ mod rkmpp;
 mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
+#[cfg(feature = "transport-v1")]
+pub mod desktop_decode;
+#[cfg(feature = "transport-v1")]
+pub(crate) mod desktop_peer_commit;
+#[cfg(feature = "transport-v1")]
+pub mod desktop_publication;
 pub mod io_loop;
 pub mod screenshot;
 
@@ -379,6 +385,26 @@ fn tcp_punch_allowed() -> bool {
 }
 
 impl Client {
+    #[cfg(feature = "transport-v1")]
+    pub(crate) fn may_select_desktop_recovery(login: &LoginConfigHandler) -> bool {
+        viewer::may_offer_desktop_recovery()
+            && !config::is_incoming_only()
+            && login.get_toggle_option("disable-clipboard")
+            && login.get_toggle_option("disable-audio")
+            && !login.get_toggle_option(keys::OPTION_ENABLE_FILE_COPY_PASTE)
+            && !login.privacy_requested()
+            && login.should_auto_login().is_empty()
+            && login.get_option("virtual-display").is_empty()
+            && viewer_purpose(
+                &login.id,
+                ConnType::DEFAULT_CONN,
+                login.conn_type,
+                login.other_server.is_some(),
+                login.switch_uuid.is_some(),
+                login.request_kvm_input().is_some(),
+            ) == Some(crate::transport_v1::policy::Purpose::Desktop)
+    }
+
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
     /// Start a new connection.
@@ -4476,6 +4502,8 @@ impl LoginConfigHandler {
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
+    #[cfg(feature = "transport-v1")]
+    DesktopReady(desktop_decode::DesktopReady),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4515,13 +4543,40 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        #[cfg(feature = "transport-v1")]
+        let mut desktop_epoch = None;
         loop {
             if let Ok(data) = video_receiver.recv() {
+                #[cfg(feature = "transport-v1")]
+                let (data, desktop) = match data {
+                    MediaData::DesktopReady(ready) => {
+                        let Some((work, frame)) = ready.take() else {
+                            continue;
+                        };
+                        let Some(reset) = work.reset_at_boundary(&frame) else {
+                            continue;
+                        };
+                        if reset || desktop_epoch != Some(work.epoch()) {
+                            if let Some(handler) = video_handler.as_mut() {
+                                VideoHandler::reset(handler, None);
+                            }
+                        }
+                        desktop_epoch = Some(work.epoch());
+                        (MediaData::VideoFrame(Box::new(frame)), Some(work))
+                    }
+                    data => (data, None),
+                };
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
+                                #[cfg(feature = "transport-v1")]
+                                let classic = desktop.is_none();
+                                #[cfg(not(feature = "transport-v1"))]
+                                let classic = true;
+                                if classic {
+                                    *discard_queue.write().unwrap() = false;
+                                }
                                 *vf
                             }
                             MediaData::VideoQueue => {
@@ -4563,12 +4618,28 @@ pub fn start_video_thread<F, T>(
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
+                                    #[cfg(feature = "transport-v1")]
+                                    let selected = if let Some(work) = desktop {
+                                        #[cfg(all(feature = "flutter", target_os = "macos"))]
+                                        if let Some(owner) = session.ui_handler.desktop_render_owner() {
+                                            owner.present(work, pixelbuffer.then_some(&handler.rgb));
+                                        }
+                                        #[cfg(not(all(feature = "flutter", target_os = "macos")))]
+                                        drop(work);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    #[cfg(not(feature = "transport-v1"))]
+                                    let selected = false;
+                                    if !selected {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4599,6 +4670,13 @@ pub fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
+                                    #[cfg(feature = "transport-v1")]
+                                    if let Some(work) = &desktop {
+                                        if !work.current() {
+                                            continue;
+                                        }
+                                        work.request_reset();
+                                    }
                                     session.refresh_video(display as _);
                                 }
                                 _ => {}

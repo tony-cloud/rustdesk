@@ -18,6 +18,11 @@ pub struct Session {
     legacy: bool,
 }
 
+#[cfg(feature = "transport-v1")]
+pub(crate) struct SelectedResponse {
+    pub(crate) warning: Option<String>,
+}
+
 impl Session {
     pub async fn respond(
         &mut self,
@@ -138,6 +143,64 @@ impl Session {
         }
         Ok(self.supported)
     }
+
+    #[cfg(feature = "transport-v1")]
+    pub(crate) async fn respond_selected(
+        &mut self,
+        response: &LoginResponse,
+        lc: std::sync::Arc<std::sync::RwLock<crate::client::LoginConfigHandler>>,
+        authority: crate::transport_v1::authority::AuthorityCheck,
+    ) -> ResultType<Option<SelectedResponse>> {
+        self.supported = response.trusted_device_v2_supported && self.credentials.is_some();
+        let supported = self.supported;
+        let consent = self.requested || (self.legacy && response.trusted_device_v2_supported);
+        let requested = self.requested;
+        let pending = match (&self.credentials, response.union.as_ref()) {
+            (Some(credentials), Some(login_response::Union::PeerInfo(info))) => Some((
+                credentials.clone(),
+                response.trusted_device_v2_token.clone(),
+                PeerInfoSerde {
+                    username: info.username.clone(),
+                    hostname: info.hostname.clone(),
+                    platform: info.platform.clone(),
+                },
+            )),
+            _ => None,
+        };
+        Ok(tokio::task::spawn_blocking(move || {
+            authority.current()?;
+            let result = match pending {
+                Some((_, token, _)) if requested && token.is_empty() => {
+                    Err(anyhow!("Login succeeded, but the host did not remember this device"))
+                }
+                Some((_, token, _)) if !consent && !token.is_empty() => {
+                    Err(anyhow!("Host returned an unsolicited trusted-device credential"))
+                }
+                Some((credentials, token, info)) if !token.is_empty() => {
+                    credentials.save_selected(&token, info, &authority)
+                }
+                _ => Ok(true),
+            };
+            let error = match result {
+                Ok(true) => None,
+                Ok(false) => return None,
+                Err(error) => Some(error),
+            };
+            {
+                let mut lc = lc.write().unwrap();
+                authority.with_current(|_| lc.enable_trusted_devices = supported && error.is_none())?;
+            }
+            let warning = error.map(|error| {
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(30),
+                    error,
+                    "Trusted-device storage: {error}"
+                );
+                format!("Trusted-device storage: {error}")
+            });
+            Some(SelectedResponse { warning })
+        }).await?)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,5 +300,29 @@ impl Credentials {
             }
         }
         PeerConfig::set_trusted_device_v2(&self.peer_id, value, info)
+    }
+
+    #[cfg(feature = "transport-v1")]
+    fn save_selected(
+        &self,
+        token: &[u8],
+        info: PeerInfoSerde,
+        authority: &crate::transport_v1::authority::AuthorityCheck,
+    ) -> ResultType<bool> {
+        if token.len() != TOKEN_BYTES {
+            bail!("Invalid issued trusted-device credential");
+        }
+        let ciphertext = symmetric_crypt(token, true)
+            .map_err(|_| anyhow!("Could not encrypt trusted-device credential"))?;
+        let value = serde_json::to_string(&SavedToken {
+            issuer: self.issuer.clone(),
+            ciphertext,
+        })?;
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+        let seeds = crate::managed_policy::display::Rules::current().explicit_seed_options();
+        #[cfg(not(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos"))))]
+        let seeds = [];
+        let prepared = PeerConfig::prepare_trusted_device(&self.peer_id, value, info, &seeds)?;
+        crate::client::desktop_peer_commit::finish_replace(authority, prepared)
     }
 }

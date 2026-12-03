@@ -387,8 +387,15 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
     if privacy_mode_lock.as_ref().map(|mode| mode.pre_conn_id()) != Some(owner_id) {
         return;
     }
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    let mut selected = Vec::new();
     for connection in AUTHED_CONNS.lock().unwrap().iter() {
         if connection.conn_type != AuthConnType::Remote || connection.conn_id == owner_id {
+            continue;
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(stop) = &connection.desktop_stop {
+            selected.push((stop.clone(), connection.sender.clone()));
             continue;
         }
         if let Err(err) = connection.sender.send(crate::ipc::Data::Close) {
@@ -397,6 +404,16 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
                 connection.conn_id,
                 err
             );
+        }
+    }
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        drop(privacy_mode_lock);
+        for (stop, sender) in selected {
+            stop.retire();
+            if let Err(error) = sender.send(crate::ipc::Data::Close) {
+                hbb_common::log::trace!("Selected desktop closed before privacy notification: {error}");
+            }
         }
     }
 }

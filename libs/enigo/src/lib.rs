@@ -66,6 +66,8 @@ pub use win::Enigo;
 #[cfg(target_os = "windows")]
 pub use win::ENIGO_INPUT_EXTRA_VALUE;
 
+#[cfg(all(target_os = "macos", feature = "fenced-input"))]
+pub mod fenced_macos;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

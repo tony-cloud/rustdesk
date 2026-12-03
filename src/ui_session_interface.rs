@@ -2318,6 +2318,30 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    #[cfg(feature = "transport-v1")]
+    fn desktop_renderer_ready(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "transport-v1")]
+    fn post_desktop_notice(
+        &self,
+        _notice: crate::client::desktop_publication::DesktopNotice<'_>,
+        _publication: &crate::client::desktop_publication::DesktopPublication,
+    ) -> bool {
+        false
+    }
+    #[cfg(all(feature = "transport-v1", feature = "flutter", target_os = "macos"))]
+    fn desktop_render_owner(&self) -> Option<&Arc<crate::flutter::desktop_render::Owner>> {
+        None
+    }
+    #[cfg(all(feature = "transport-v1", feature = "flutter", target_os = "macos"))]
+    fn start_desktop_render(
+        &self,
+        _publication: Arc<crate::client::desktop_publication::DesktopPublication>,
+        _egress: crate::transport_v1::desktop_io::DesktopEgress,
+    ) -> Option<crate::flutter::desktop_render::Round> {
+        None
+    }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
@@ -2564,6 +2588,10 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(feature = "transport-v1")]
     let ui_sender = if SessionDataSender::FILE_WRITER_ENABLED && handler.is_file_transfer() {
         SessionDataSender::candidate(sender.clone())
+    } else if crate::client::Client::may_select_desktop_recovery(&handler.lc.read().unwrap())
+        && handler.ui_handler.desktop_renderer_ready()
+    {
+        SessionDataSender::desktop_candidate(sender.clone())
     } else {
         sender.clone().into()
     };

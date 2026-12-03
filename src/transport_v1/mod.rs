@@ -2,6 +2,11 @@ pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod config;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) mod desktop_cm;
+pub(crate) mod desktop_ingress;
+pub(crate) mod desktop_io;
+pub(crate) mod desktop_sender;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod file_cm;
 pub(crate) mod file_ingress;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

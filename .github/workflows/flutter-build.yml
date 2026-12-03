@@ -6,6 +6,9 @@ on:
       upload-artifact:
         type: boolean
         default: false
+      native_quic:
+        type: boolean
+        default: false
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
@@ -1063,6 +1066,38 @@ jobs:
           cargo test --locked --release --lib --features "$FEATURES"
           # Opt-in, and its macOS tests run nowhere else.
           cargo test --locked --release -p clipboard --features unix-file-copy-paste
+
+      - name: Test native QUIC client profile on macOS
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_quic && !inputs.upload-artifact && matrix.job.arch == 'aarch64' }}
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rustdesk-native-quic-macos-target
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          checkout="$RUNNER_TEMP/rustdesk-native-quic-macos"
+          rustup toolchain install 1.90.0 --profile minimal --no-self-update
+          rustc +1.90.0 -vV
+          python3 tools/native-quic-profile/prepare.py --rev "$GITHUB_SHA" --dest "$checkout"
+          cp src/bridge_generated.rs src/bridge_generated.io.rs "$checkout/src/"
+          cd "$checkout"
+
+          required_tests=(
+            transport_v1::authority::tests::retired_desktop_peer_commit_cannot_replace_new_login
+            flutter::desktop_render::tests::first_image_receipt_requires_the_original_ticket_and_one_claim
+            server::input_service::desktop_v1::macos::tests::timeout_and_teardown_release_only_outstanding_native_keys
+            server::video_service::desktop_v1::tests::an_excluded_or_stale_receipt_does_not_fetch_the_current_frame
+            client::io_loop::tests::desktop_candidate_reaches_the_classic_receiver_before_insecure_confirmation
+            client::io_loop::tests::managed_auto_record_veto_preserves_manual_start_before_first_video
+          )
+          test_log="$RUNNER_TEMP/native-quic-macos-tests.log"
+          cargo +1.90.0 test --locked --lib --jobs 1 --target aarch64-apple-darwin --features flutter,transport-v1 -- \
+            transport_v1:: ipc::transport_authority:: server::video_service::static_refresh::tests:: \
+            server::connection::test::selected_ server::connection::file_v1:: "${required_tests[@]}" \
+            2>&1 | tee "$test_log"
+          for test in "${required_tests[@]}"; do
+            grep -Fx "test $test ... ok" "$test_log"
+          done
 
       - name: create unsigned dmg
         if: env.UPLOAD_ARTIFACT == 'true'

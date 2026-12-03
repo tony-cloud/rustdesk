@@ -19,6 +19,8 @@ const KCP_CLOSE_REASON_FLUSH_DELAY: Duration = Duration::from_millis(30);
 #[cfg(feature = "transport-v1")]
 #[path = "../transport_v1/viewer_file_loop.rs"]
 mod file_loop;
+#[cfg(feature = "transport-v1")]
+mod desktop_loop;
 
 macro_rules! send_file_record {
     ($remote:expr, $peer:expr, $record:expr) => {{
@@ -273,6 +275,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 round,
                 round_state: &self.handler.connection_round_state,
                 cancellation: cancellation.clone(),
+                desktop_sender_ready: self.sender.desktop_gate().is_some(),
             }),
         )
         .await
@@ -289,6 +292,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     state.set_connected();
                 }
                 let is_secured = peer.is_secured();
+                #[cfg(feature = "transport-v1")]
+                let desktop_recovery = match self.select_desktop_path(&peer, &cancellation) {
+                    Ok(recovery) => recovery,
+                    Err(error) => {
+                        self.end_desktop_path(&peer, &cancellation, Err(error)).await;
+                        return;
+                    }
+                };
                 let trust = crate::trusted_devices::client::Session::new(
                     &self.handler.lc.read().unwrap(),
                     is_secured,
@@ -297,9 +308,25 @@ impl<T: InvokeUiSession> Remote<T> {
                 match trust {
                     Ok(trust) => {
                         self.trusted_device = trust;
-                        self.handler.lc.write().unwrap().enable_trusted_devices = false;
+                        let mut lc = self.handler.lc.write().unwrap();
+                        #[cfg(feature = "transport-v1")]
+                        if let Some(recovery) = desktop_recovery.as_ref() {
+                            let _ = recovery.setup.authority.check()
+                                .with_current(|_| lc.enable_trusted_devices = false);
+                        } else {
+                            lc.enable_trusted_devices = false;
+                        }
+                        #[cfg(not(feature = "transport-v1"))]
+                        {
+                            lc.enable_trusted_devices = false;
+                        }
                     }
                     Err(error) => {
+                        #[cfg(feature = "transport-v1")]
+                        if desktop_recovery.is_some() {
+                            self.end_desktop_path(&peer, &cancellation, Err(error)).await;
+                            return;
+                        }
                         self.handler.on_error(&error.to_string());
                         self.handle_disconnected(round);
                         return;
@@ -330,6 +357,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
+                }
+                #[cfg(feature = "transport-v1")]
+                if let Some(recovery) = desktop_recovery {
+                    let result = self
+                        .run_desktop_loop(&mut peer, cancellation.clone(), recovery, direct)
+                        .await;
+                    self.end_desktop_path(&peer, &cancellation, result).await;
+                    return;
                 }
 
                 // just build for now
@@ -586,6 +621,9 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             #[cfg(feature = "transport-v1")]
             Err(err) if err.is::<crate::transport_v1::viewer::StartFailure>() => {
+                if let Some(sender) = self.sender.desktop_gate() {
+                    sender.retire();
+                }
                 if !matches!(
                     err.downcast_ref(),
                     Some(crate::transport_v1::viewer::StartFailure::Cancelled)
@@ -594,6 +632,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
+                #[cfg(feature = "transport-v1")]
+                if let Some(sender) = self.sender.desktop_gate() {
+                    sender.retire();
+                }
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
@@ -3809,6 +3851,31 @@ mod tests {
             ..Default::default()
         });
         Data::Message(msg)
+    }
+
+    #[cfg(feature = "transport-v1")]
+    #[tokio::test]
+    async fn desktop_candidate_reaches_the_classic_receiver_before_insecure_confirmation() {
+        let (mut remote, peer, _far) = remote_and_peer().await;
+        let (direct, receiver) = mpsc::unbounded_channel();
+        remote.receiver = receiver;
+        remote.sender = SessionDataSender::desktop_candidate(direct);
+        let close = {
+            let mut round = remote.handler.connection_round_state.lock().unwrap();
+            remote.round = round.new_round();
+            round.set_connected();
+            round.transport_v1_close_for(remote.round).unwrap()
+        };
+        remote.sender.send(auth_2fa()).unwrap();
+        assert!(remote.select_desktop_path(&peer, &close).unwrap().is_none());
+        remote.sender.send(Data::ContinueInsecureConnection).unwrap();
+        assert!(matches!(
+            remote.receiver.try_recv(),
+            Ok(Data::Message(message)) if message.has_auth_2fa()
+        ));
+        assert!(hbb_common::timeout(300, remote.confirm_insecure_connection())
+            .await
+            .unwrap());
     }
 
     // A clipboard queued before this round's login stays here; what the login itself sends

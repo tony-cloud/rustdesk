@@ -556,6 +556,10 @@ impl AuthorityCheck {
         self.with_current(|current| current)
     }
 
+    pub(super) fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The synchronous handoff must not acquire authority source locks or await completion.
     pub(crate) fn with_current<T>(&self, submit: impl FnOnce(NonZeroU64) -> T) -> Option<T> {
         let current = self.0.current.lock().unwrap();
@@ -899,6 +903,136 @@ mod tests {
         let newer = issuer.issue(viewer(), slot(&limit)).unwrap();
         assert!(newer.check().current().unwrap() > check.revoked().await);
         assert!(check.current().is_none());
+    }
+
+    #[hbb_common::tokio::test]
+    async fn retired_desktop_peer_commit_cannot_replace_new_login() {
+        use crate::{client::{desktop_peer_commit, LoginConfigHandler}, trusted_devices};
+        use base::message_proto::{Auth2FA, LoginResponse, Message, PeerInfo};
+        use hbb_common::{
+            config::{self, Config, PeerConfig, PeerInfoSerde},
+            rendezvous_proto::ConnType,
+        };
+        use std::{fs, path::PathBuf, sync::RwLock};
+
+        const CHILD: &str = "RUSTDESK_TEST_DESKTOP_PEER_COMMIT_CHILD";
+        const TEST: &str =
+            "transport_v1::authority::tests::retired_desktop_peer_commit_cannot_replace_new_login";
+        if std::env::var_os(CHILD).is_none() {
+            let output = hbb_common::tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                if let Err(error) = fs::remove_dir_all(&self.0) {
+                    eprintln!("Could not remove test directory: {error}");
+                }
+            }
+        }
+        let root = std::env::temp_dir().join(format!("rustdesk-peer-commit-{}", uuid::Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).unwrap();
+        let root = TestDir(root);
+        let profile_path = root.0.join("profile");
+        #[cfg(target_os = "macos")]
+        {
+            config::ORG.write().unwrap().clear();
+        }
+        *config::APP_NAME.write().unwrap() = profile_path.to_str().unwrap().to_owned();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            *config::APP_DIR.write().unwrap() = profile_path.to_str().unwrap().to_owned();
+        }
+        assert!(Config::file().starts_with(&root.0));
+
+        let id = format!("Peer-{}", uuid::Uuid::new_v4().simple());
+        let path = Config::path(format!("peers/{id}.toml"));
+        assert!(path.starts_with(&root.0));
+        let mut config = PeerConfig::default();
+        config.password = vec![1; 32];
+        config.options.insert("color".into(), "current".into());
+        config.store(&id);
+        let mut login = LoginConfigHandler::default();
+        login.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, None, "");
+        let mut old_trust = trusted_devices::client::Session::new(&login, true, Some(&[7; 32])).unwrap();
+        let mut new_trust = trusted_devices::client::Session::new(&login, true, Some(&[7; 32])).unwrap();
+        let login = Arc::new(RwLock::new(login));
+
+        let limit = Arc::new(Semaphore::new(2));
+        let mut issuer = issuer();
+        let scope = AuthorityScope::viewer(
+            id.clone(), Purpose::Desktop, "127.0.0.1:21117".parse().unwrap(), profile(),
+        ).unwrap();
+        let old = issuer.issue(scope.clone(), slot(&limit)).unwrap();
+        let mut prompt = LoginResponse::new();
+        prompt.set_error(crate::client::REQUIRE_2FA.into());
+        prompt.trusted_device_v2_supported = true;
+        old_trust.respond_selected(&prompt, login.clone(), old.check()).await.unwrap().unwrap();
+        let mut auth = Message::new();
+        auth.set_auth_2fa(Auth2FA { trust_this_device: true, ..Default::default() });
+        assert!(old_trust.outgoing(auth.clone()).auth_2fa().trust_this_device);
+
+        let before = fs::read(&path).unwrap();
+        let old_stage = PeerConfig::prepare_trusted_device(
+            &id,
+            "retired".into(),
+            PeerInfoSerde { username: "retired".into(), ..Default::default() },
+            &[],
+        ).unwrap();
+        drop(old.terminal_guard());
+        assert!(!desktop_peer_commit::finish_replace(&old.check(), old_stage).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let new = issuer.issue(scope, slot(&limit)).unwrap();
+        new_trust.respond_selected(&prompt, login.clone(), new.check()).await.unwrap().unwrap();
+        assert!(new_trust.outgoing(auth).auth_2fa().trust_this_device);
+        let mut success = LoginResponse::new();
+        success.trusted_device_v2_supported = true;
+        let info = PeerInfo { username: "current".into(), hostname: "new host".into(), platform: "Linux".into(), ..Default::default() };
+        success.set_peer_info(info.clone());
+        success.trusted_device_v2_token = vec![9; trusted_devices::TOKEN_BYTES].into();
+        let trust = new_trust.respond_selected(&success, login.clone(), new.check()).await.unwrap().unwrap();
+        assert!(trust.warning.is_none());
+        let credential = PeerConfig::get_trusted_device_v2(&id).unwrap();
+        assert!(!credential.is_empty());
+        let current = desktop_peer_commit::save_recent(login.clone(), info.clone(), new.check()).await.unwrap().unwrap();
+        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+        if !crate::managed_policy::local_ui::automatic_ab_sync_denied() {
+            assert!(current.ab_event.is_some());
+        }
+        #[cfg(not(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos"))))]
+        let _ = current;
+        assert!(login.read().unwrap().trusted_device_v2.is_empty());
+
+        let old_info = PeerInfo { username: "retired".into(), ..info.clone() };
+        success.set_peer_info(old_info.clone());
+        success.trusted_device_v2_supported = false;
+        success.trusted_device_v2_token = vec![2; trusted_devices::TOKEN_BYTES].into();
+        assert!(old_trust.respond_selected(&success, login.clone(), old.check()).await.unwrap().is_none());
+        assert!(desktop_peer_commit::save_recent(login.clone(), old_info, old.check()).await.unwrap().is_none());
+        assert!(login.read().unwrap().enable_trusted_devices);
+        assert_eq!(login.read().unwrap().peer_info.as_ref(), Some(&info));
+        assert_eq!(PeerConfig::load(&id).info.username, "current");
+        assert_eq!(PeerConfig::load(&id).options["color"], "current");
+        assert_eq!(PeerConfig::get_trusted_device_v2(&id).unwrap(), credential);
     }
 
     #[test]

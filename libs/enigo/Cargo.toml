@@ -28,6 +28,7 @@ hbb_common = { path = "../hbb_common" }
 base = { path = "../base" }
 
 [features]
+fenced-input = []
 with_serde = ["serde", "serde_derive"]
 
 [target.'cfg(target_os = "windows")'.dependencies]

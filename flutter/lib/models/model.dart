@@ -944,11 +944,14 @@ class FfiModel with ChangeNotifier {
             updateCursorPos: updateCursorPos);
       }
       _rect = newRect;
+      final publishSelectedSizes = parent.target?.textureModel
+          .captureSelectedSizes(_pi.currentDisplay, _pi.getCurDisplays());
       // Await updateViewStyle to ensure view geometry is fully updated before
       // updating pointer lock center. This prevents stale center calculations.
       await parent.target?.canvasModel
           .updateViewStyle(refreshMousePos: updateCursorPos);
       _updateSessionWidthHeight(sessionId);
+      publishSelectedSizes?.call();
 
       // Keep pointer lock center in sync when using relative mouse mode.
       // Note: updatePointerLockCenter is async-safe (handles errors internally),
@@ -2597,9 +2600,10 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
+  updateViewStyle(
+      {refreshMousePos = true, notify = true, bool Function()? isCurrent}) async {
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null) {
+    if (style == null || isCurrent?.call() == false) {
       return;
     }
 
@@ -2633,8 +2637,11 @@ class CanvasModel with ChangeNotifier {
     // Apply custom scale percent when in Custom mode
     if (style == kRemoteViewStyleCustom) {
       try {
-        _scale = await getSessionCustomScale(sessionId);
+        final scale = await getSessionCustomScale(sessionId);
+        if (isCurrent?.call() == false) return;
+        _scale = scale;
       } catch (e, stack) {
+        if (isCurrent?.call() == false) return;
         debugPrint('Error in getSessionCustomScale: $e');
         debugPrintStack(stackTrace: stack);
         _scale = 1.0;
@@ -2660,7 +2667,7 @@ class CanvasModel with ChangeNotifier {
     if (!isMobile && refreshMousePos) {
       parent.target?.inputModel.refreshMousePos();
     }
-    tryUpdateScrollStyle(Duration.zero, style);
+    tryUpdateScrollStyle(Duration.zero, style, isCurrent: isCurrent);
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
@@ -2671,9 +2678,11 @@ class CanvasModel with ChangeNotifier {
     }
   }
 
-  tryUpdateScrollStyle(Duration duration, String? style) async {
+  tryUpdateScrollStyle(Duration duration, String? style,
+      {bool Function()? isCurrent}) async {
     if (_scrollStyle == ScrollStyle.scrollauto) return;
     style ??= await bind.sessionGetViewStyle(sessionId: sessionId);
+    if (isCurrent?.call() == false) return;
     if (style != kRemoteViewStyleOriginal && style != kRemoteViewStyleCustom) {
       return;
     }
@@ -2683,12 +2692,14 @@ class CanvasModel with ChangeNotifier {
     Future.delayed(duration, () async {
       // Layout updates scroll extents and detaches scrollbars no longer needed.
       await SchedulerBinding.instance.endOfFrame;
+      if (isCurrent?.call() == false) return;
       updateScrollPercent();
     });
   }
 
-  Future<void> updateScrollStyle() async {
+  Future<void> updateScrollStyle({bool Function()? isCurrent}) async {
     final style = await bind.sessionGetScrollStyle(sessionId: sessionId);
+    if (isCurrent?.call() == false) return;
 
     _scrollStyle =
         style != null ? ScrollStyle.fromString(style) : ScrollStyle.scrollauto;
@@ -2701,9 +2712,11 @@ class CanvasModel with ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> initializeEdgeScrollEdgeThickness() async {
+  Future<void> initializeEdgeScrollEdgeThickness(
+      {bool Function()? isCurrent}) async {
     final savedValue =
         await bind.sessionGetEdgeScrollEdgeThickness(sessionId: sessionId);
+    if (isCurrent?.call() == false) return;
 
     if (savedValue != null) {
       _edgeScrollEdgeThickness = savedValue;
@@ -4534,6 +4547,7 @@ class FFI {
           if (message.field0 == "close") {
             if (kvmSession) ffiModel._resetHardwareKvmImage();
             closed = true;
+            textureModel.retireSelectedViews();
             debugPrint('Exit session event loop');
             return;
           }
@@ -4545,6 +4559,19 @@ class FFI {
             debugPrint('json.decode fail1(): $e, ${message.field0}');
           }
           if (event != null) {
+            if (event['name'] == 'selected_desktop_first_image') {
+              final view = int.tryParse(event['view']?.toString() ?? '');
+              final receipt = int.tryParse(event['receipt']?.toString() ?? '');
+              final display = event['display'];
+              if (view != null && receipt != null && display is int &&
+                  textureModel.selectedFirstImage(display, view, receipt,
+                      claim: true)) {
+                bool current() => !closed &&
+                    textureModel.selectedFirstImage(display, view, receipt);
+                await onEvent2UIRgba(isCurrent: current);
+              }
+              return;
+            }
             await cb(event);
           }
         } else if (message is EventToUI_HardwareKvmRgba) {
@@ -4572,6 +4599,7 @@ class FFI {
           if (kvmSession) return;
           final display = message.field0;
           final gpuTexture = message.field1;
+          if (textureModel.hasSelectedDesktopTexture) return;
           debugPrint(
               "EventToUI_Texture display:$display, gpuTexture:$gpuTexture");
           if (gpuTexture && !hasGpuTextureRender) {
@@ -4619,7 +4647,8 @@ class FFI {
     }
   }
 
-  Future<void> onEvent2UIRgba() async {
+  Future<void> onEvent2UIRgba({bool Function()? isCurrent}) async {
+    if (isCurrent?.call() == false) return;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
@@ -4631,14 +4660,17 @@ class FFI {
       ffiModel.resetRestartReconnectState();
       dialogManager.dismissAll();
       try {
-        await canvasModel.updateViewStyle();
-        await canvasModel.updateScrollStyle();
-        await canvasModel.initializeEdgeScrollEdgeThickness();
+        await canvasModel.updateViewStyle(isCurrent: isCurrent);
+        if (isCurrent?.call() == false) return;
+        await canvasModel.updateScrollStyle(isCurrent: isCurrent);
+        if (isCurrent?.call() == false) return;
+        await canvasModel.initializeEdgeScrollEdgeThickness(isCurrent: isCurrent);
         for (final cb in imageModel.callbacksOnFirstImage) {
+          if (isCurrent?.call() == false) return;
           cb(id);
         }
       } finally {
-        _applyPendingMonitorRestore();
+        if (isCurrent?.call() != false) _applyPendingMonitorRestore();
       }
     }
   }
@@ -4675,6 +4707,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    textureModel.retireSelectedViews();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_gpu_texture_renderer/flutter_gpu_texture_renderer.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -12,20 +13,36 @@ import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
     if (dart.library.html) 'package:flutter_hbb/web/texture_rgba_renderer.dart';
 
 class _PixelbufferTexture {
+  static const _channel = MethodChannel('texture_rgba_renderer');
   int _textureKey = -1;
   int _display = 0;
   SessionID? _sessionId;
   bool _destroying = false;
   int? _id;
+  int _view = 0;
 
   final textureRenderer = TextureRgbaRenderer();
 
   int get display => _display;
 
+  bool owns(int view, FFI ffi) =>
+      view != 0 &&
+      _view == view &&
+      !_destroying &&
+      !ffi.closed &&
+      identical(ffi.textureModel._pixelbufferRenderTextures[display], this);
+
   create(int d, SessionID sessionId, FFI ffi) {
     _display = d;
     _textureKey = bind.getNextTextureKey();
     _sessionId = sessionId;
+    if (ffi.connType == ConnType.defaultConn) {
+      _view = platformFFI.beginSelectedDesktopView(sessionId, d);
+      if (_view != 0) {
+        _createSelected(_textureKey, _view, ffi);
+        return;
+      }
+    }
 
     textureRenderer.createTexture(_textureKey).then((id) async {
       _id = id;
@@ -39,9 +56,63 @@ class _PixelbufferTexture {
     });
   }
 
-  destroy(bool unregisterTexture, FFI ffi) async {
+  Future<void> _closeSelected(int key, int view) async {
+    try {
+      await _channel.invokeMethod<bool>('closeTextureV1', {
+        'key': key,
+        'view': view,
+      });
+    } catch (error) {
+      debugPrint('Failed to close selected desktop texture: $error');
+    }
+  }
+
+  Future<void> _createSelected(int key, int view, FFI ffi) async {
+    try {
+      final id = await _channel.invokeMethod<int>('createTextureV1', {
+        'key': key,
+        'view': view,
+      });
+      if (!owns(view, ffi)) {
+        if (id != null && id >= 0) await _closeSelected(key, view);
+        return;
+      }
+      if (id == null || id < 0) {
+        platformFFI.selectedDesktopViewReady(view, 0);
+        return;
+      }
+      final ptr = await textureRenderer.getTexturePtr(key);
+      if (!owns(view, ffi)) {
+        await _closeSelected(key, view);
+        return;
+      }
+      if (ptr == 0) {
+        platformFFI.selectedDesktopViewReady(view, 0);
+        await _closeSelected(key, view);
+        return;
+      }
+      _id = id;
+      ffi.textureModel.setRgbaTextureId(display: display, id: id);
+      if (owns(view, ffi)) platformFFI.selectedDesktopViewReady(view, ptr);
+    } catch (error) {
+      if (owns(view, ffi)) platformFFI.selectedDesktopViewReady(view, 0);
+      debugPrint('Failed to create selected desktop texture: $error');
+      await _closeSelected(key, view);
+    }
+  }
+
+  Future<void> destroy(bool unregisterTexture, FFI ffi) async {
     if (!_destroying && _textureKey != -1 && _sessionId != null) {
       _destroying = true;
+      final view = _view;
+      if (view != 0) {
+        _view = 0;
+        final key = _textureKey;
+        _textureKey = -1;
+        platformFFI.endSelectedDesktopView(view);
+        await _closeSelected(key, view);
+        return;
+      }
       if (unregisterTexture) {
         platformFFI.registerPixelbufferTexture(_sessionId!, display, 0);
         // sleep for a while to avoid the texture is used after it's unregistered.
@@ -147,6 +218,69 @@ class TextureModel {
 
   TextureModel(this.parent);
 
+  VoidCallback captureSelectedSizes(int display, List<Display> displays) {
+    final updates = <VoidCallback>[];
+    final ffi = parent.target;
+    if (ffi != null) {
+      for (int i = 0; i < displays.length; i++) {
+        final index = display == kAllDisplayValue ? i : display;
+        final texture = _pixelbufferRenderTextures[index];
+        final view = texture?._view ?? 0;
+        final width = displays[i].width;
+        final height = displays[i].height;
+        if (texture != null && view != 0) {
+          updates.add(() {
+            if (texture.owns(view, ffi)) {
+              platformFFI.selectedDesktopViewSize(view, width, height);
+            }
+          });
+        }
+      }
+    }
+    return () {
+      for (final update in updates) {
+        update();
+      }
+    };
+  }
+
+  bool isSelectedDesktopTexture(int display) {
+    final view = _pixelbufferRenderTextures[display]?._view ?? 0;
+    return view != 0 && platformFFI.selectedDesktopViewReceipt(view, 0);
+  }
+
+  bool get hasSelectedDesktopTexture =>
+      _pixelbufferRenderTextures.keys.any(isSelectedDesktopTexture);
+
+  void retireSelectedViews() {
+    final ffi = parent.target;
+    if (ffi == null) return;
+    for (final texture in _pixelbufferRenderTextures.values) {
+      if (texture._view != 0) texture.destroy(false, ffi);
+    }
+  }
+
+  bool selectedFirstImage(int display, int view, int receipt,
+      {bool claim = false}) {
+    final ffi = parent.target;
+    return ffi != null &&
+        receipt != 0 &&
+        (_pixelbufferRenderTextures[display]?.owns(view, ffi) ?? false) &&
+        platformFFI.selectedDesktopViewReceipt(view, receipt, claim: claim);
+  }
+
+  void _createPixelbuffer(int display, FFI ffi) {
+    final texture = _PixelbufferTexture();
+    _pixelbufferRenderTextures[display] = texture;
+    texture.create(display, ffi.sessionId, ffi);
+    final view = texture._view;
+    final displays = ffi.ffiModel.pi.displays;
+    if (view != 0 && display < displays.length && ffi.ffiModel.pi.isSet.value) {
+      platformFFI.selectedDesktopViewSize(
+          view, displays[display].width, displays[display].height);
+    }
+  }
+
   setTextureType({required int display, required bool gpuTexture}) {
     debugPrint("setTextureType: display=$display, isGpuTexture=$gpuTexture");
     ensureControl(display);
@@ -186,9 +320,7 @@ class TextureModel {
     if (ffi == null) return;
     tryCreateTexture(int idx) {
       if (!_pixelbufferRenderTextures.containsKey(idx)) {
-        final renderTexture = _PixelbufferTexture();
-        _pixelbufferRenderTextures[idx] = renderTexture;
-        renderTexture.create(idx, ffi.sessionId, ffi);
+        _createPixelbuffer(idx, ffi);
       }
       if (!_gpuRenderTextures.containsKey(idx)) {
         final renderTexture = _GpuTexture();
@@ -227,9 +359,14 @@ class TextureModel {
   onRemotePageDispose(bool closeSession) async {
     final ffi = parent.target;
     if (ffi == null) return;
+    final selected = <Future<void>>[];
+    for (final texture in _pixelbufferRenderTextures.values) {
+      if (texture._view != 0) selected.add(texture.destroy(closeSession, ffi));
+    }
     for (final texture in _pixelbufferRenderTextures.values) {
       await texture.destroy(closeSession, ffi);
     }
+    await Future.wait(selected);
     for (final texture in _gpuRenderTextures.values) {
       await texture.destroy(closeSession, ffi);
     }

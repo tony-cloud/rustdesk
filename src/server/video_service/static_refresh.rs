@@ -1,6 +1,9 @@
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::close_vetoed_recorder;
-use super::{write_incoming_recording_frame, GenericService, VideoFrameController, VideoSource};
+use super::{
+    send_baseline_video, write_incoming_recording_frame, GenericService, VideoFrameController,
+    VideoSource,
+};
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -68,9 +71,32 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
     pub(super) vpx_no_output: bool,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(super) desktop_output: bool,
+}
+
+impl FrameEncodeResult {
+    pub(super) fn sent_output(&self) -> bool {
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if self.desktop_output {
+            return true;
+        }
+        !self.send_conn_ids.is_empty()
+    }
 }
 
 pub(super) struct StaticRefresh<'a> {
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(super) desktop_capture: Option<&'a super::desktop_v1::Capture>,
     source: VideoSource,
     codec_format: CodecFormat,
     hardware_backend: HardwareBackend,
@@ -124,6 +150,11 @@ impl<'a> StaticRefresh<'a> {
             _ => HardwareBackend::Other,
         };
         Self {
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            desktop_capture: None,
             source,
             codec_format,
             hardware_backend,
@@ -162,7 +193,7 @@ impl<'a> StaticRefresh<'a> {
         // The latest input is still cached, so allow repeats even without output;
         // otherwise the final update may never be sent once capture becomes idle.
         self.on_encoded(
-            !result.send_conn_ids.is_empty()
+            result.sent_output()
                 || (matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     && result.vpx_no_output),
         );
@@ -190,6 +221,11 @@ impl<'a> StaticRefresh<'a> {
         encoder: &mut Encoder,
         frame_controller: &mut VideoFrameController,
     ) -> ResultType<()> {
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        let capture_period = spf;
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
@@ -244,6 +280,33 @@ impl<'a> StaticRefresh<'a> {
                 Ok(())
             })?;
 
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            let result = if let Some(capture) = self.desktop_capture {
+                match capture.encode(self.sp, self.recorder, frame, ms, capture_period) {
+                    Ok(send_conn_ids) => {
+                        self.last_encode = Instant::now();
+                        #[cfg(test)]
+                        {
+                            self.elapsed_since_encode = Duration::ZERO;
+                        }
+                        self.repeat_output_counter += 1;
+                        self.repeat_failures = 0;
+                        frame_controller.set_send(now, send_conn_ids);
+                        return Ok(());
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                super::desktop_v1::require_setup_for_new_subscribers(self.sp, self.display_idx)?;
+                encoder.encode_to_message(frame, ms)
+            };
+            #[cfg(not(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            )))]
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
@@ -287,7 +350,7 @@ impl<'a> StaticRefresh<'a> {
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             write_incoming_recording_frame(self.sp, self.recorder, &msg, self.width, self.height);
-            let send_conn_ids = self.sp.send_video_frame(msg);
+            let send_conn_ids = send_baseline_video(self.sp, msg);
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
         }

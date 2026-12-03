@@ -64,6 +64,15 @@ pub(crate) struct ViewerSetup<'a> {
     pub(crate) round: u32,
     pub(crate) round_state: &'a Mutex<ConnectionRoundState>,
     pub(crate) cancellation: watch::Receiver<bool>,
+    pub(crate) desktop_sender_ready: bool,
+}
+
+pub(crate) fn may_offer_desktop_recovery() -> bool {
+    const VIEWER_DESKTOP_IO_ENABLED: bool = false;
+    VIEWER_DESKTOP_IO_ENABLED
+        && cfg!(all(feature = "flutter", target_os = "macos"))
+        && crate::ui_interface::use_texture_render()
+        && PRODUCTION_RECOVERY.offer(true, &[Purpose::Desktop]) == PeerProfile::Recovery
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -293,7 +302,10 @@ async fn negotiate(
     let (policy, preference) =
         refresh_policy(profile, purpose, intent, None, relay_address).await?;
     let mut viewer_profile = PRODUCTION_RECOVERY.offer(
-        relay.selects_peer_features && purpose.recovery_relay_supported(relay_address),
+        relay.selects_peer_features
+            && purpose.recovery_relay_supported(relay_address)
+            && (purpose != Purpose::Desktop
+                || (setup.desktop_sender_ready && may_offer_desktop_recovery())),
         &[purpose],
     );
     let authority = if viewer_profile == PeerProfile::Recovery {

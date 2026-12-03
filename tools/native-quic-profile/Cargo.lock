@@ -3711,6 +3711,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "base64 0.22.1",
+ "blocking",
  "bytes",
  "chrono",
  "clap 4.5.53",

@@ -74,6 +74,12 @@ jobs:
         echo 'cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib config::authority::' | tee -a "$profile_log"
         cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib config::authority:: 2>&1 | tee -a "$profile_log" "$authority_test_log"
         grep -Eq '^running [1-9][0-9]* tests?$' "$authority_test_log"
+        peer_test=config::tests::peer_selected_replacement_preserves_later_credentials_and_preferences
+        (
+          set -x
+          cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib "$peer_test" -- --exact
+        ) 2>&1 | tee -a "$profile_log" "$RUNNER_TEMP/native-quic-peer-tests.log"
+        grep -Fx "test $peer_test ... ok" "$RUNNER_TEMP/native-quic-peer-tests.log"
 
     - name: Upload profile evidence
       if: always()

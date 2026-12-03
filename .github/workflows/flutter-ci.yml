@@ -2,6 +2,11 @@ name: Full Flutter CI
 
 on:
   workflow_dispatch:
+    inputs:
+      native_quic:
+        description: Test the opt-in native QUIC client profile on macOS arm64
+        type: boolean
+        default: false
   pull_request:
     paths-ignore:
     - "docs/**"
@@ -22,3 +27,4 @@ jobs:
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
+      native_quic: ${{ github.event_name == 'workflow_dispatch' && inputs.native_quic }}

@@ -1,27 +1,37 @@
 use base::message_proto::{EncodedVideoFrame, Message, VideoFrame};
 use hbb_common::{
-    bytes::Bytes, protobuf::Message as _, sodiumoxide::crypto::secretbox::MACBYTES, thiserror,
-    ResultType,
+    anyhow::Context, bytes::Bytes, protobuf::Message as _,
+    sodiumoxide::crypto::secretbox::MACBYTES, thiserror, ResultType,
 };
 use scrap::{
     codec::{EncoderApi, EncoderCfg},
     vpxcodec::{EncodeFrame, VpxEncoder, VpxNoOutput, VpxVideoCodecId},
     EncodeInput, STRIDE_ALIGN,
 };
-use std::{collections::VecDeque, mem::size_of, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    mem::size_of,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
+    time::Duration,
+};
 
 const WIDTH: u16 = 1280;
 const HEIGHT: u16 = 720;
 const MAX_FPS: u32 = 30;
+pub(crate) const MIN_FRAME_PERIOD: Duration =
+    Duration::from_nanos(1_000_000_000u64.div_ceil(MAX_FPS as u64));
 const KEYFRAME_INTERVAL: usize = 4;
-const MAX_RECORD_PICTURES: usize = 4;
-const MAX_RECORD_BYTES: usize = 256 * 1024;
+pub(super) const MAX_RECORD_PICTURES: usize = 4;
+pub(super) const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_GROUP_RECORDS: usize = 4;
 const MAX_GROUP_BYTES: usize = 1024 * 1024;
 const WIRE_OVERHEAD: usize = MACBYTES + 4;
 // Reserve the message, Arc allocation, packet vector and byte-buffer bookkeeping
 // before copying any compressed data. Wire size is checked separately.
-const RECORD_OVERHEAD: usize = size_of::<Message>()
+pub(super) const RECORD_OVERHEAD: usize = size_of::<Message>()
     + 2 * size_of::<usize>()
     + MAX_RECORD_PICTURES * (size_of::<EncodedVideoFrame>() + 32);
 
@@ -47,8 +57,62 @@ pub(crate) enum MediaError {
     GroupLimit,
 }
 
+#[derive(Default)]
+pub(crate) struct SourceWorkspace {
+    in_use: AtomicBool,
+    sequence: AtomicU64,
+}
+
+pub(crate) fn reserve_source(display: i32) -> Result<Arc<SourceWorkspace>, MediaError> {
+    const MAX_DISPLAYS: usize = super::desktop_ingress::MAX_DISPLAYS;
+    // A fixed-size encoder and conversion workspace is shared by all peers on a monitor.
+    static SOURCES: OnceLock<Mutex<[Weak<SourceWorkspace>; MAX_DISPLAYS]>> = OnceLock::new();
+    let mut sources = SOURCES
+        .get_or_init(|| Mutex::new(std::array::from_fn(|_| Weak::new())))
+        .lock()
+        .unwrap();
+    let source = sources
+        .get_mut(usize::try_from(display).map_err(|_| MediaError::WrongDisplay)?)
+        .ok_or(MediaError::WrongDisplay)?;
+    if let Some(reserved) = source.upgrade() {
+        return Ok(reserved);
+    }
+    let reserved = Arc::new(SourceWorkspace::default());
+    *source = Arc::downgrade(&reserved);
+    Ok(reserved)
+}
+
+pub(crate) struct SourceEncoder(Arc<SourceWorkspace>);
+
+impl SourceEncoder {
+    pub(crate) fn claim(display: i32) -> Result<Self, MediaError> {
+        let source = reserve_source(display)?;
+        source
+            .in_use
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| MediaError::Unsupported)?;
+        Ok(Self(source))
+    }
+
+    pub(crate) fn next_sequence(&self) -> Result<u64, MediaError> {
+        self.0
+            .sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| MediaError::OutOfOrder)
+    }
+}
+
+impl Drop for SourceEncoder {
+    fn drop(&mut self) {
+        self.0.in_use.store(false, Ordering::Release);
+    }
+}
+
 /// One concrete encoder for an opted-in monitor, shared by all its recipients.
-pub(crate) struct RecoveryEncoder(VpxEncoder);
+pub(crate) struct RecoveryEncoder(pub(crate) VpxEncoder);
 
 pub(crate) struct EncodeOutput {
     pub(crate) shared: Option<Arc<Message>>,
@@ -72,7 +136,7 @@ impl RecoveryEncoder {
             || vpx.codec != VpxVideoCodecId::VP8
             || vpx.width != u32::from(WIDTH)
             || vpx.height != u32::from(HEIGHT)
-            || frame_period < Duration::from_secs(1) / MAX_FPS
+            || frame_period < MIN_FRAME_PERIOD
         {
             return Err(MediaError::Unsupported.into());
         }
@@ -93,22 +157,14 @@ impl RecoveryEncoder {
         display: i32,
         shared_output: bool,
     ) -> ResultType<EncodeOutput> {
-        if shared_output {
-            let shared = video_message(self.0.encode_to_message(input, pts)?, display);
-            let recovery = MediaRecord::from_shared(&shared);
-            return Ok(EncodeOutput {
-                shared: Some(shared),
-                recovery,
-            });
-        }
-
-        let mut collector = PacketCollector::new();
-        collector.collect(self.0.encode(pts, input.yuv()?, STRIDE_ALIGN)?);
-        collector.collect(self.0.flush()?);
-        Ok(EncodeOutput {
-            shared: None,
-            recovery: collector.finish(display)?,
-        })
+        let mut collector = PacketCollector::new(shared_output);
+        collector.collect(
+            self.0
+                .encode(pts, input.yuv()?, STRIDE_ALIGN)
+                .context("Failed to encode")?,
+        );
+        collector.collect(self.0.flush().context("Failed to flush")?);
+        collector.finish(display)
     }
 }
 
@@ -122,24 +178,27 @@ fn video_message(mut frame: VideoFrame, display: i32) -> Arc<Message> {
 struct PacketCollector {
     check: Result<RecordCheck, MediaError>,
     packets: Vec<EncodedVideoFrame>,
+    shared: bool,
 }
 
 impl PacketCollector {
-    fn new() -> Self {
+    fn new(shared: bool) -> Self {
         Self {
             check: Ok(RecordCheck::default()),
             packets: Vec::with_capacity(MAX_RECORD_PICTURES),
+            shared,
         }
     }
 
     fn collect<'a>(&mut self, packets: impl Iterator<Item = EncodeFrame<'a>>) {
         for packet in packets {
-            let Ok(check) = &mut self.check else {
-                continue;
-            };
-            if let Err(error) = check.push(packet) {
+            if let Ok(check) = &mut self.check {
+                if let Err(error) = check.push(packet) {
+                    self.check = Err(error);
+                }
+            }
+            if self.check.is_err() && !self.shared {
                 self.packets.clear();
-                self.check = Err(error);
                 continue;
             }
             self.packets.push(EncodedVideoFrame {
@@ -151,15 +210,24 @@ impl PacketCollector {
         }
     }
 
-    fn finish(self, display: i32) -> ResultType<Result<MediaRecord, MediaError>> {
-        let check = match self.check {
-            Ok(check) if check.pictures == 0 => return Err(VpxNoOutput.into()),
-            Ok(check) => check,
-            Err(error) => return Ok(Err(error)),
-        };
+    fn finish(self, display: i32) -> ResultType<EncodeOutput> {
+        if self.packets.is_empty() {
+            return match self.check {
+                Ok(_) => Err(VpxNoOutput.into()),
+                Err(error) => Ok(EncodeOutput {
+                    shared: None,
+                    recovery: Err(error),
+                }),
+            };
+        }
         let frame = VpxEncoder::create_video_frame(VpxVideoCodecId::VP8, self.packets);
         let message = video_message(frame, display);
-        Ok(MediaRecord::seal(&message, check))
+        Ok(EncodeOutput {
+            recovery: self
+                .check
+                .and_then(|check| MediaRecord::seal(&message, check)),
+            shared: self.shared.then_some(message),
+        })
     }
 }
 
@@ -200,7 +268,7 @@ impl RecordCheck {
 // RFC 6386 section 9.1. For this profile each libvpx packet is a complete picture
 // (partition output is disabled). The uncompressed header does not prove that
 // an arbitrary coefficient partition can be decoded.
-fn check_picture(data: &[u8], key_flag: bool) -> Result<(), MediaError> {
+pub(super) fn check_picture(data: &[u8], key_flag: bool) -> Result<(), MediaError> {
     let &[a, b, c, ..] = data else {
         return Err(MediaError::InvalidPicture);
     };
@@ -237,7 +305,7 @@ pub(crate) struct MediaRecord {
 
 impl MediaRecord {
     // The concrete VP8 encoder owns the shared output and its backing allocations.
-    fn from_shared(message: &Arc<Message>) -> Result<Self, MediaError> {
+    pub(crate) fn from_shared(message: &Arc<Message>) -> Result<Self, MediaError> {
         let frame = message.video_frame();
         let packets = &frame.vp8s().frames;
         if packets.len() > MAX_RECORD_PICTURES {
@@ -322,7 +390,10 @@ impl DisplayStaging {
             return Err(MediaError::WrongDisplay);
         }
         if let Some(tail) = &self.tail {
-            if sequence <= tail.sequence || record.check.first_pts <= tail.pts {
+            // A normal encoder restart may reset PTS at an independent picture.
+            if sequence <= tail.sequence
+                || (!record.check.starts_with_key && record.check.first_pts <= tail.pts)
+            {
                 return Err(MediaError::OutOfOrder);
             }
         }
@@ -383,7 +454,7 @@ mod tests {
     }
 
     fn collect(packets: &[(bool, i64)], display: i32) -> MediaRecord {
-        let mut collector = PacketCollector::new();
+        let mut collector = PacketCollector::new(false);
         for &(key, pts) in packets {
             collector.collect(std::iter::once(EncodeFrame {
                 data: &picture(key),
@@ -391,7 +462,7 @@ mod tests {
                 pts,
             }));
         }
-        collector.finish(display).unwrap().ok().unwrap()
+        collector.finish(display).unwrap().recovery.unwrap()
     }
 
     #[test]
@@ -457,7 +528,7 @@ mod tests {
             (&key[..], MediaError::InvalidPicture),
             (&oversized[..], MediaError::RecordLimit),
         ] {
-            let mut collector = PacketCollector::new();
+            let mut collector = PacketCollector::new(false);
             collector.collect(std::iter::once(EncodeFrame {
                 data: &key,
                 key: true,
@@ -468,9 +539,25 @@ mod tests {
                 key: false,
                 pts: 3,
             }));
-            assert_eq!(collector.finish(0).unwrap().err(), Some(error));
+            assert_eq!(collector.finish(0).unwrap().recovery.err(), Some(error));
             assert_eq!(staging.front().map(|item| item.0), Some(1));
         }
+        // Without the preceding key picture, the packet fits exactly before this byte.
+        oversized.push(0);
+        let mut shared = PacketCollector::new(true);
+        shared.collect(std::iter::once(EncodeFrame {
+            data: &oversized,
+            key: false,
+            pts: 5,
+        }));
+        let shared = shared.finish(0).unwrap();
+        assert_eq!(shared.recovery.err(), Some(MediaError::RecordLimit));
+        assert_eq!(
+            shared.shared.unwrap().video_frame().vp8s().frames[0]
+                .data
+                .as_ref(),
+            oversized.as_slice(),
+        );
         assert_eq!(
             staging.offer(3, &collect(&[(false, 4)], 0)),
             Err(MediaError::MissingDependency)
@@ -501,7 +588,94 @@ mod tests {
             staging.offer(5, &collect(&[(false, 5)], 2)),
             Err(MediaError::GroupLimit)
         );
-        staging.offer(6, &collect(&[(true, 6)], 2)).unwrap();
+        staging.offer(6, &collect(&[(true, 0)], 2)).unwrap();
         assert_eq!(staging.front().map(|item| item.0), Some(6));
+    }
+
+    #[test]
+    fn real_vp8_suffix_decodes_final_pixels_for_parked_and_live_viewers() {
+        use scrap::{
+            codec::BR_BALANCED,
+            vpxcodec::{VpxDecoder, VpxDecoderConfig, VpxEncoderConfig},
+            GoogleImage,
+        };
+
+        fn decode(decoder: &mut VpxDecoder, record: MediaRecord) -> [u8; 2] {
+            let message = record.into_message();
+            let mut pixels = None;
+            for picture in &message.video_frame().vp8s().frames {
+                for image in decoder.decode(&picture.data).unwrap() {
+                    assert_eq!(
+                        (image.width(), image.height()),
+                        (usize::from(WIDTH), usize::from(HEIGHT))
+                    );
+                    let row = image.height() / 2 * image.stride()[0] as usize;
+                    let y = image.planes()[0];
+                    pixels = Some(unsafe {
+                        [
+                            *y.add(row + image.width() / 4),
+                            *y.add(row + image.width() * 3 / 4),
+                        ]
+                    });
+                }
+            }
+            pixels.unwrap()
+        }
+
+        let mut cfg = EncoderCfg::VPX(VpxEncoderConfig {
+            width: WIDTH.into(),
+            height: HEIGHT.into(),
+            quality: BR_BALANCED,
+            codec: VpxVideoCodecId::VP8,
+            keyframe_interval: None,
+        });
+        let mut encoder =
+            RecoveryEncoder::new(&mut cfg, true, false, Duration::from_millis(100)).unwrap();
+        let format = encoder.0.yuvfmt();
+        let mut yuv = vec![128; format.v + format.stride[2] * usize::from(HEIGHT) / 2];
+        let decoder_config = VpxDecoderConfig {
+            codec: VpxVideoCodecId::VP8,
+        };
+        let mut live_decoder = VpxDecoder::new(decoder_config).unwrap();
+        let mut parked_decoder = VpxDecoder::new(decoder_config).unwrap();
+        let mut live = DisplayStaging::new(0);
+        let mut parked = DisplayStaging::new(0);
+        let mut committed = None;
+        let mut live_pixels = [0; 2];
+        let mut sequence = 0;
+        for frame in 0..16 {
+            for y in 0..usize::from(HEIGHT) {
+                let x = y * format.stride[0];
+                let mid = x + usize::from(WIDTH) / 2;
+                let end = x + usize::from(WIDTH);
+                let (left, right) = if frame < 3 { (48, 192) } else { (192, 48) };
+                yuv[x..mid].fill(left);
+                yuv[mid..end].fill(right);
+            }
+            let output = match encoder.encode(EncodeInput::YUV(&yuv), frame * 100, 0, false) {
+                Ok(output) => output,
+                Err(error) if error.is::<VpxNoOutput>() => continue,
+                Err(error) => panic!("{error}"),
+            };
+            sequence += 1;
+            let record = output.recovery.unwrap();
+            live.offer(sequence, &record).unwrap();
+            live_pixels = decode(&mut live_decoder, live.take_front().unwrap().1);
+            parked.offer(sequence, &record).unwrap();
+            if sequence == 1 {
+                committed = parked.take_front();
+            }
+        }
+        let old = decode(&mut parked_decoder, committed.unwrap().1);
+        assert!(old[0].abs_diff(48) < 12 && old[1].abs_diff(192) < 12);
+        let (boundary, record) = parked.take_front().unwrap();
+        assert!(boundary > 2);
+        assert!(record.check.starts_with_key);
+        let mut parked_pixels = decode(&mut parked_decoder, record);
+        while let Some((_, record)) = parked.take_front() {
+            parked_pixels = decode(&mut parked_decoder, record);
+        }
+        assert!(live_pixels[0].abs_diff(192) < 12 && live_pixels[1].abs_diff(48) < 12);
+        assert!(parked_pixels[0].abs_diff(192) < 12 && parked_pixels[1].abs_diff(48) < 12);
     }
 }

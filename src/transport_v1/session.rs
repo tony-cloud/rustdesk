@@ -109,6 +109,22 @@ impl RecordBudget {
         Ok(())
     }
 
+    pub(super) fn check_application_permit(
+        &self,
+        permit: &RecordPermit,
+        retained: usize,
+        plaintext: usize,
+    ) -> Result<(), ReserveError> {
+        self.check_open()?;
+        if !Arc::ptr_eq(&permit.budget, &self.0) || matches!(permit.class, RecordClass::Recovery) {
+            return Err(ReserveError::Closed);
+        }
+        if plaintext > permit.plaintext_bound || retained > permit.charged_bytes {
+            return Err(ReserveError::TooLarge);
+        }
+        Ok(())
+    }
+
     /// Reserve before retaining `retained_bytes` of work or serializing up to `plaintext_bound`.
     pub(crate) fn try_reserve(
         &self,
@@ -156,6 +172,10 @@ impl RecordBudget {
 }
 
 impl RecordPermit {
+    pub(super) fn is_ordinary(&self) -> bool {
+        matches!(self.class, RecordClass::Ordinary)
+    }
+
     pub(crate) fn expand_ordinary(
         &mut self,
         retained: usize,

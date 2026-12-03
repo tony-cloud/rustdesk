@@ -25,6 +25,26 @@ typedef F3 = Pointer<Uint8> Function(Pointer<Utf8>, int);
 typedef F3Dart = Pointer<Uint8> Function(Pointer<Utf8>, Int32);
 typedef HandleEvent = Future<void> Function(Map<String, dynamic> evt);
 
+class _SelectedDesktopBindings {
+  _SelectedDesktopBindings(DynamicLibrary lib)
+      : begin = lib.lookupFunction<Uint64 Function(Pointer<Utf8>, Uint32),
+            int Function(Pointer<Utf8>, int)>('rd_desktop_begin_view'),
+        ready = lib.lookupFunction<Void Function(Uint64, UintPtr),
+            void Function(int, int)>('rd_desktop_view_ready'),
+        size = lib.lookupFunction<Void Function(Uint64, Uint32, Uint32),
+            void Function(int, int, int)>('rd_desktop_view_size'),
+        end = lib.lookupFunction<Void Function(Uint64), void Function(int)>(
+            'rd_desktop_end_view'),
+        receipt = lib.lookupFunction<Int32 Function(Uint64, Uint64, Int32),
+            int Function(int, int, int)>('rd_desktop_view_receipt');
+
+  final int Function(Pointer<Utf8>, int) begin;
+  final void Function(int, int) ready;
+  final void Function(int, int, int) size;
+  final void Function(int) end;
+  final int Function(int, int, int) receipt;
+}
+
 /// The Linux bundle keeps the core library at lib/librustdesk.so next to the
 /// executable. Prefer that copy, mirroring flutter/linux/main.cc: the plain
 /// name relies on the loader search path, which repackaged installs may not
@@ -63,6 +83,7 @@ class PlatformFFI {
   void setBindingForTesting(RustdeskImpl binding) => _ffiBind = binding;
 
   F3? _session_get_rgba;
+  _SelectedDesktopBindings? _selectedDesktop;
 
   static get localeName => Platform.localeName;
 
@@ -130,6 +151,25 @@ class PlatformFFI {
   void registerPixelbufferTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterPixelbufferTexture(
           sessionId: sessionId, display: display, ptr: ptr);
+  int beginSelectedDesktopView(SessionID sessionId, int display) {
+    final native = _selectedDesktop;
+    if (native == null || display < 0) return 0;
+    final uuid = sessionId.toString().toNativeUtf8();
+    try {
+      return native.begin(uuid, display);
+    } finally {
+      malloc.free(uuid);
+    }
+  }
+
+  void selectedDesktopViewReady(int view, int ptr) =>
+      _selectedDesktop?.ready(view, ptr);
+  void selectedDesktopViewSize(int view, int width, int height) =>
+      _selectedDesktop?.size(view, width, height);
+  void endSelectedDesktopView(int view) => _selectedDesktop?.end(view);
+  bool selectedDesktopViewReceipt(int view, int receipt, {bool claim = false}) =>
+      _selectedDesktop?.receipt(view, receipt, claim ? 1 : 0) == 1;
+
   void registerGpuTexture(SessionID sessionId, int display, int ptr) =>
       _ffiBind.sessionRegisterGpuTexture(
           sessionId: sessionId, display: display, ptr: ptr);
@@ -151,6 +191,13 @@ class PlatformFFI {
                 // isMacOS? DynamicLibrary.open("liblibrustdesk.dylib") :
                 DynamicLibrary.process();
     debugPrint('initializing FFI $_appType');
+    if (isMacOS) {
+      try {
+        _selectedDesktop = _SelectedDesktopBindings(dylib);
+      } on ArgumentError {
+        _selectedDesktop = null;
+      }
+    }
     try {
       _session_get_rgba = dylib.lookupFunction<F3Dart, F3>("session_get_rgba");
       try {

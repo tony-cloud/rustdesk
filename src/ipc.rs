@@ -377,6 +377,22 @@ pub struct HardwareKvmConsent {
     pub input: i32,
 }
 
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopIoProbe {
+    pub(crate) version: u32,
+    pub(crate) connection: i32,
+    pub(crate) selected_user_session: u32,
+    pub(crate) generation: u64,
+    pub(crate) ceilings: u16,
+    pub(crate) frame_bytes: u32,
+    pub(crate) pending_bodies: u8,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -451,6 +467,11 @@ pub enum Data {
         metadata: u32,
         block: u32,
     },
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    DesktopIoProbe(DesktopIoProbe),
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ManagedHostOption(String, Option<String>),
     NatType(Option<i32>),

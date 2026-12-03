@@ -79,6 +79,8 @@ mod hardware_kvm;
 mod trusted_devices;
 mod windowed_read;
 #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+mod desktop_v1;
+#[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
 mod file_v1;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -248,6 +250,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    desktop_egress: Option<desktop_v1::DesktopSubscriber>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     incoming_recording_veto: bool,
 }
@@ -387,6 +391,8 @@ pub struct Connection {
     transport_v1: Option<crate::transport_v1::host::HostAdmission>,
     #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
     file_v1: Option<file_v1::FileIo>,
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    desktop_v1: Option<desktop_v1::HostDesktop>,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -501,6 +507,8 @@ impl ConnInner {
             id,
             tx,
             tx_video,
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            desktop_egress: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             incoming_recording_veto: false,
         }
@@ -526,6 +534,11 @@ impl Subscriber for ConnInner {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(subscriber) = &self.desktop_egress {
+            subscriber.send(msg);
+            return;
+        }
         // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
         let tx_by_video = match &msg.union {
             Some(message::Union::VideoFrame(_)) => true,
@@ -588,6 +601,14 @@ impl Connection {
             Ok(file) => file,
             Err(error) => {
                 log::warn!("Could not prepare QUIC file session: {error}");
+                return;
+            }
+        };
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        let desktop_v1 = match desktop_v1::HostDesktop::prepare(&mut stream, transport_v1.as_ref(), id) {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                log::warn!("Could not prepare QUIC desktop: {error}");
                 return;
             }
         };
@@ -656,6 +677,8 @@ impl Connection {
             transport_v1,
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
             file_v1,
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            desktop_v1,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -783,13 +806,17 @@ impl Connection {
         if let Some(file) = conn.file_v1.as_mut() {
             file.set_login_deadline(started + LOGIN_GRACE);
         }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(desktop) = conn.desktop_v1.as_mut() {
+            desktop.set_login_deadline(started + LOGIN_GRACE);
+        }
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if !conn.uses_file_v1() {
+        if !conn.uses_file_v1() && !conn.uses_desktop_v1() {
             std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
         }
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
@@ -800,7 +827,7 @@ impl Connection {
         let _tx_clip: mpsc::UnboundedSender<i32>;
         #[cfg(feature = "unix-file-copy-paste")]
         {
-            rx_clip_holder = (!conn.uses_file_v1()).then(|| (
+            rx_clip_holder = (!conn.uses_file_v1() && !conn.uses_desktop_v1()).then(|| (
                 clipboard::get_rx_cliprdr_server(id),
                 crate::SimpleCallOnReturn {
                     b: true,
@@ -821,7 +848,7 @@ impl Connection {
 
         loop {
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-            if let Err(error) = conn.advance_file_v1() {
+            if let Err(error) = conn.advance_desktop_v1().and_then(|()| conn.advance_file_v1()) {
                 conn.on_close(&error.to_string(), false).await;
                 break;
             }
@@ -874,7 +901,7 @@ impl Connection {
                     }
                 }
                 Some(data) = rx_from_cm.recv() => {
-                    if conn.uses_file_v1() {
+                    if conn.uses_file_v1() || conn.uses_desktop_v1() {
                         continue;
                     }
                     #[cfg(target_os = "linux")]
@@ -1239,7 +1266,28 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                incoming = async {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    return desktop_v1::next_event(&mut conn.desktop_v1, &mut conn.stream).await;
+                    #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+                    conn.stream.next().await
+                } => {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    let res = match incoming {
+                        desktop_v1::Event::Raw(raw) => raw,
+                        event => {
+                            match conn.handle_desktop_event(event).await {
+                                Ok(true) => continue,
+                                Ok(false) => break,
+                                Err(error) => {
+                                    conn.on_close(&error.to_string(), false).await;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+                    let res = incoming;
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1275,10 +1323,18 @@ impl Connection {
                                         }
                                     }
                                 }
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                if conn.uses_desktop_v1() {
+                                    if let Err(error) = desktop_v1::check_prelogin(&bytes) {
+                                        conn.on_close(&error.to_string(), false).await;
+                                        break;
+                                    }
+                                }
                                 let parsed = Message::parse_from_bytes(&bytes);
                                 #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
                                 if !conn.authorized && parsed.as_ref().is_ok_and(|message| {
                                     conn.file_v1.as_ref().is_some_and(|file| file.absorb_prelogin_delay(message))
+                                    || (conn.uses_desktop_v1() && message.has_test_delay() && message.test_delay().time < 0)
                                 }) {
                                     continue;
                                 }
@@ -1333,7 +1389,7 @@ impl Connection {
                 }
                 Ok(conns) = hbbs_rx.recv() => {
                     #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-                    if conn.file_v1.as_ref().is_some_and(file_v1::FileIo::selected_recovery) {
+                    if conn.uses_desktop_v1() || conn.file_v1.as_ref().is_some_and(file_v1::FileIo::selected_recovery) {
                         continue;
                     }
                     if conns.contains(&id) {
@@ -1343,6 +1399,10 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    if conn.uses_desktop_v1() {
+                        conn.on_close("Unexpected uncredited QUIC desktop video", false).await;
+                        break;
+                    }
                     if conn.uses_file_v1() {
                         continue;
                     }
@@ -1364,6 +1424,10 @@ impl Connection {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
+                    if conn.uses_desktop_v1() && conn.authorized {
+                        conn.on_close("Unexpected uncredited QUIC desktop reply", false).await;
+                        break;
+                    }
                     if conn.uses_file_v1() {
                         if matches!(value.union.as_ref(), Some(message::Union::Misc(m))
                             if matches!(m.union, Some(misc::Union::StopService(_))))
@@ -1496,19 +1560,24 @@ impl Connection {
                         }
                     }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
+                    #[cfg(all(feature = "hwcodec", feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    if conn.desktop_v1.as_ref().is_some_and(desktop_v1::HostDesktop::awaiting_flush) {
+                        continue;
+                    }
                     #[cfg(feature = "hwcodec")]
                     if !conn.uses_file_v1() {
                         conn.update_supported_encoding();
                     }
                 }
                 _ = test_delay_timer.tick() => {
-                    if last_recv_time.elapsed() >= SEC30 && !(conn.authorized && conn.uses_file_v1()) {
+                    if last_recv_time.elapsed() >= SEC30 && !(conn.authorized && (conn.uses_file_v1() || conn.uses_desktop_v1())) {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
                     #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-                    let qos_request_available = conn.file_v1.as_ref().map_or(true, file_v1::FileIo::permits_qos_request);
+                    let qos_request_available = conn.file_v1.as_ref().map_or(true, file_v1::FileIo::permits_qos_request)
+                        && conn.desktop_v1.as_ref().map_or(true, desktop_v1::HostDesktop::permits_qos);
                     #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
                     let qos_request_available = true;
                     if qos_request_available && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
@@ -1551,7 +1620,7 @@ impl Connection {
         }
 
         #[cfg(feature = "unix-file-copy-paste")]
-        if !conn.uses_file_v1() && !matches!(conn.lr.union.as_ref(), Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some()) {
+        if !conn.uses_file_v1() && !conn.uses_desktop_v1() && !matches!(conn.lr.union.as_ref(), Some(login_request::Union::ViewCamera(vc)) if vc.hardware_kvm.is_some()) {
             conn.try_empty_file_clipboard();
         }
 
@@ -2273,7 +2342,7 @@ impl Connection {
         // Lifted here rather than below with the rest of authorization: a multiplexed tunnel
         // narrows it again for its own framing (`port_forward_mux::cap_packet_size`), so that
         // call has to come after this one, not before.
-        if !self.uses_file_v1() {
+        if !self.uses_file_v1() && !self.uses_desktop_v1() {
             self.stream.set_max_packet_length(usize::MAX);
         }
         if !self.connect_port_forward_if_needed().await {
@@ -2298,52 +2367,19 @@ impl Connection {
             log::warn!("Could not activate QUIC file session: {error}");
             return false;
         }
-        self.lr.trusted_device_v2_token.clear();
-        self.authorized = true;
-        self.unauthorized_id = None;
-        // One-time means gone once it has let a peer in, not once that peer
-        // leaves. This session's later logins come in on the password the
-        // session remembers, so they are not affected.
-        password::update_temporary_password();
-        // Releases the budget `check_id_whitelist` charges against this address: only a peer
-        // that got this far proved more than a self-reported id.
-        self.clear_id_whitelist_failures();
-        let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
-            (1, AuthConnType::FileTransfer)
-        } else if self.is_port_forward() {
-            (2, AuthConnType::PortForward)
-        } else if self.kvm.requested() {
-            (5, AuthConnType::HardwareKvm)
-        } else if self.view_camera {
-            (3, AuthConnType::ViewCamera)
-        } else if self.terminal {
-            (4, AuthConnType::Terminal)
-        } else {
-            (0, AuthConnType::Remote)
-        };
-        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
-            self.inner.id(),
-            auth_conn_type,
-            self.session_key(),
-            self.tx_from_authed.clone(),
-            self.lr.clone(),
-        ));
-        if !self.kvm.requested() {
-            self.session_last_recv_time = SESSIONS
-                .lock()
-                .unwrap()
-                .get(&self.session_key())
-                .map(|s| s.last_recv_time.clone());
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(desktop) = self.desktop_v1.as_mut() {
+            if desktop.defer_authorization() {
+                return true;
+            }
+            if let Err(error) = desktop.reserve_login() {
+                self.on_close(&error.to_string(), false).await;
+                return false;
+            }
         }
-        self.normalize_conn_audit_auth_fields();
-        let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});
-        if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
-            audit["primary_auth"] = json!(self.conn_audit_primary_auth.as_i64());
+        if !self.uses_desktop_v1() {
+            self.install_authorized_connection();
         }
-        if self.conn_audit_two_factor != ConnAuditTwoFactor::None {
-            audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
-        }
-        self.post_conn_audit(audit);
         #[cfg(target_os = "linux")]
         if self.kvm.requested() {
             return self.respond_to_kvm_login().await;
@@ -2570,7 +2606,9 @@ impl Connection {
                 self.send(msg_out).await;
             }
 
-            try_activate_screen();
+            if !self.uses_desktop_v1() {
+                try_activate_screen();
+            }
 
             match super::display_service::update_get_sync_displays_on_login().await {
                 Err(err) => {
@@ -2605,13 +2643,28 @@ impl Connection {
                     #[cfg(target_os = "linux")]
                     {
                         // use rdp_input when uinput is not available in wayland. Ex: flatpak
-                        if input_service::wayland_use_rdp_input() {
+                        if !self.uses_desktop_v1() && input_service::wayland_use_rdp_input() {
                             let _ = setup_rdp_input().await;
                         }
                     }
                 }
             }
-            self.on_remote_authorized();
+            if !self.uses_desktop_v1() {
+                self.on_remote_authorized();
+            }
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.uses_desktop_v1() {
+            if !res.has_peer_info() {
+                self.send_login_error(res.error()).await;
+                return false;
+            }
+            if let Err(error) = self.promote_desktop_v1(res, wait_session_id_confirm).await {
+                self.on_close(&error.to_string(), false).await;
+                return false;
+            }
+            self.install_authorized_connection();
+            return true;
         }
         if !self.enroll_trusted_device(&mut res).await {
             return false;
@@ -2673,6 +2726,57 @@ impl Connection {
             }
         }
         true
+    }
+
+    fn install_authorized_connection(&mut self) {
+        self.lr.trusted_device_v2_token.clear();
+        self.authorized = true;
+        self.unauthorized_id = None;
+        // One-time means gone once it has let a peer in, not once that peer
+        // leaves. This session's later logins come in on the password the
+        // session remembers, so they are not affected.
+        password::update_temporary_password();
+        // Releases the budget `check_id_whitelist` charges against this address: only a peer
+        // that got this far proved more than a self-reported id.
+        self.clear_id_whitelist_failures();
+        let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
+            (1, AuthConnType::FileTransfer)
+        } else if self.is_port_forward() {
+            (2, AuthConnType::PortForward)
+        } else if self.kvm.requested() {
+            (5, AuthConnType::HardwareKvm)
+        } else if self.view_camera {
+            (3, AuthConnType::ViewCamera)
+        } else if self.terminal {
+            (4, AuthConnType::Terminal)
+        } else {
+            (0, AuthConnType::Remote)
+        };
+        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
+            self.inner.id(),
+            auth_conn_type,
+            self.session_key(),
+            self.tx_from_authed.clone(),
+            self.lr.clone(),
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            self.desktop_v1.as_ref().map(desktop_v1::HostDesktop::stop_handle),
+        ));
+        if !self.kvm.requested() {
+            self.session_last_recv_time = SESSIONS
+                .lock()
+                .unwrap()
+                .get(&self.session_key())
+                .map(|s| s.last_recv_time.clone());
+        }
+        self.normalize_conn_audit_auth_fields();
+        let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});
+        if self.conn_audit_primary_auth != ConnAuditPrimaryAuth::None {
+            audit["primary_auth"] = json!(self.conn_audit_primary_auth.as_i64());
+        }
+        if self.conn_audit_two_factor != ConnAuditTwoFactor::None {
+            audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
+        }
+        self.post_conn_audit(audit);
     }
 
     fn try_sub_camera_displays(&mut self) {
@@ -2828,6 +2932,10 @@ impl Connection {
         if self.file_v1.as_ref().is_some_and(file_v1::FileIo::authorization_pending) {
             return;
         }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.desktop_v1.as_mut().is_some_and(desktop_v1::HostDesktop::defer_presentation) {
+            return;
+        }
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -2861,6 +2969,11 @@ impl Connection {
 
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(desktop) = &self.desktop_v1 {
+            desktop.send_ui(&data);
+            return;
+        }
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if let Some(file) = self.file_v1.as_mut() {
             file.send_ui(data);
@@ -2954,7 +3067,7 @@ impl Connection {
     // Auto Login: the password and Return the client would otherwise type itself, typed only if a
     // check right before finds the logon or lock screen.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    async fn type_auto_login_password(&self, password: String) {
+    async fn type_auto_login_password(&mut self, password: String) {
         // A peer can send this at any rate, hence the throttled logs.
         let at_logon_screen = tokio::task::spawn_blocking(crate::platform::is_logon_screen)
             .await
@@ -3481,7 +3594,8 @@ impl Connection {
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-            if self.file_v1.as_ref().is_some_and(file_v1::FileIo::authorization_pending) {
+            if self.file_v1.as_ref().is_some_and(file_v1::FileIo::authorization_pending)
+                || self.desktop_v1.as_ref().is_some_and(desktop_v1::HostDesktop::awaiting_authorization) {
                 return true;
             }
             if !self.check_login_scope(&lr).await {
@@ -3607,6 +3721,16 @@ impl Connection {
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                if self.uses_desktop_v1() {
+                    if let Err(error) = self.open_desktop_cm().await {
+                        self.send_login_error(format!("Desktop connection manager unavailable: {error}")).await;
+                        return false;
+                    }
+                } else {
+                    self.try_start_cm_ipc();
+                }
+                #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
                 self.try_start_cm_ipc();
             }
 
@@ -3737,7 +3861,7 @@ impl Connection {
             if t.from_client {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
-                if self.uses_file_v1() {
+                if self.uses_file_v1() || self.uses_desktop_v1() {
                     self.send(msg_out).await;
                     return true;
                 }
@@ -5279,6 +5403,9 @@ impl Connection {
                 }
             }
 
+            if self.uses_desktop_v1() {
+                return;
+            }
             // Send display changed message.
             // 1. For compatibility with old versions ( < 1.2.4 ).
             // 2. Sciter version.
@@ -5328,7 +5455,15 @@ impl Connection {
         let new_service_name = video_service::get_service_name(self.video_source(), display_idx);
         let old_service_name =
             video_service::get_service_name(self.video_source(), self.display_idx);
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        let desktop_snapshot = if self.uses_desktop_v1() {
+            video_service::make_display_changed_msg(display_idx, None, self.video_source())
+        } else { None };
         let mut lock = server.write().unwrap();
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.uses_desktop_v1() && !self.publish_desktop_switch(display_idx, desktop_snapshot) {
+            return false;
+        }
         if !lock.contains(&new_service_name) {
             lock.add_service(Box::new(video_service::new(
                 self.video_source(),
@@ -5406,6 +5541,19 @@ impl Connection {
 
         if let Some(server) = self.server.upgrade() {
             let mut lock = server.write().unwrap();
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            if self.uses_desktop_v1() {
+                let (include, keep) = if !add.is_empty() {
+                    (valid_add.as_slice(), None)
+                } else if !sub.is_empty() {
+                    (&[][..], Some(valid_sub.as_slice()))
+                } else {
+                    (valid_set.as_slice(), Some(valid_set.as_slice()))
+                };
+                if !self.set_desktop_display_subscriptions(include, keep) {
+                    return;
+                }
+            }
             for display in valid_add.iter() {
                 let service_name = video_service::get_service_name(video_source, *display);
                 if !lock.contains(&service_name) {
@@ -6039,6 +6187,12 @@ impl Connection {
         }
         self.closed = true;
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(desktop) = &mut self.desktop_v1 {
+            desktop.close(self.chat_unanswered);
+            log::info!("#{} Desktop connection closed: {}", self.inner.id(), reason);
+            return;
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if self.uses_file_v1() {
             self.close_file_v1(reason);
             return;
@@ -6420,6 +6574,16 @@ impl Connection {
     #[inline]
     async fn send(&mut self, msg: Message) {
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(subscriber) = &self.inner.desktop_egress {
+            subscriber.send(Arc::new(msg));
+            return;
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if let Some(desktop) = &mut self.desktop_v1 {
+            desktop.send_prelogin(&mut self.stream, msg).await;
+            return;
+        }
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if let Some(file) = self.file_v1.as_mut() {
             if file.promoted() {
                 file.send_control(msg);
@@ -6427,6 +6591,13 @@ impl Connection {
             }
         }
         allow_err!(self.stream.send(&msg).await);
+    }
+
+    fn uses_desktop_v1(&self) -> bool {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        return self.desktop_v1.is_some();
+        #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+        false
     }
 
     fn uses_file_v1(&self) -> bool {
@@ -7673,6 +7844,8 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    pub(crate) desktop_stop: Option<crate::transport_v1::recovery::FileStop>,
 }
 
 mod raii {
@@ -7721,16 +7894,22 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            desktop_stop: Option<crate::transport_v1::recovery::FileStop>,
         ) -> Self {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            let printer = printer && desktop_stop.is_none();
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
                 conn_id,
                 conn_type,
                 session_key,
                 sender,
                 printer,
+                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                desktop_stop,
             });
             Self::check_wake_lock();
             use std::sync::Once;
@@ -8811,6 +8990,48 @@ mod test {
         }
     }
 
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn selected_desktop_keeps_keyboard_options_and_rejects_whiteboard_input() {
+        let mut option = OptionMessage::default();
+        option.disable_keyboard = BoolOption::Yes.into();
+        option.show_my_cursor = BoolOption::No.into();
+        desktop_v1::check_desktop_options(&mut option).unwrap();
+        assert_eq!(option.disable_keyboard.enum_value(), Ok(BoolOption::Yes));
+        assert_eq!(option.show_my_cursor.enum_value(), Ok(BoolOption::NotSet));
+
+        option.show_my_cursor = BoolOption::Yes.into();
+        assert!(desktop_v1::check_desktop_options(&mut option).is_err());
+        assert_eq!(option.show_my_cursor.enum_value(), Ok(BoolOption::Yes));
+    }
+
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn selected_desktop_login_reports_unavailable_displays() {
+        let mut message = Message::new();
+        message.mut_login_response().set_peer_info(PeerInfo::new());
+        let error = desktop_v1::validate_desktop_login(&message, true).unwrap_err();
+        assert_eq!(error.to_string(), "No displays");
+
+        message.mut_login_response().mut_peer_info().displays.push(DisplayInfo {
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        });
+        let error = desktop_v1::validate_desktop_login(&message, true).unwrap_err();
+        assert_eq!(error.to_string(), "Unsupported desktop dimensions");
+    }
+
+    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn selected_capture_ack_reports_the_actual_monitor_set() {
+        use super::desktop_v1::updated_desktop_displays as updated;
+        assert_eq!(updated(&[1], &[1, 0], None), vec![0, 1]);
+        assert_eq!(updated(&[0, 1], &[], Some(&[1])), vec![1]);
+        assert!(updated(&[0], &[], Some(&[1])).is_empty());
+        assert!(updated(&[0, 1], &[], Some(&[])).is_empty());
+    }
+
     #[test]
     fn session_scope_login_options_are_limited_to_authenticated_session_type() {
         let mut option = OptionMessage::new();
@@ -8852,6 +9073,8 @@ mod test {
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,
+            #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+            desktop_stop: None,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;

@@ -66,6 +66,11 @@ use std::{
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub(super) mod desktop_v1;
 mod static_refresh;
 #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
 mod rkmpp;
@@ -464,6 +469,8 @@ pub(super) struct CapturerInfo {
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
     pub capturer: Box<dyn TraitCapturer>,
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    desktop_identity: Option<desktop_v1::SourceIdentity>,
 }
 
 impl Deref for CapturerInfo {
@@ -571,6 +578,12 @@ fn get_capturer_monitor(
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
+        #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+        desktop_identity: Some(desktop_v1::SourceIdentity {
+            name,
+            origin,
+            size: (width, height),
+        }),
     })
 }
 
@@ -612,6 +625,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
+        #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+        desktop_identity: None,
     });
 }
 fn get_capturer(
@@ -675,7 +690,18 @@ fn run(
     #[cfg(windows)]
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
-    let mut c = get_capturer(vs.source, vs.idx, last_portable_service_running)?;
+    let capturer = get_capturer(vs.source, vs.idx, last_portable_service_running);
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    if vs.source.is_monitor() && capturer.is_err() {
+        if let Ok(display) = i32::try_from(display_idx) {
+            sp.desktop_video_audience(display, true, None)
+                .retire_wrong_source();
+        }
+    }
+    let mut c = capturer?;
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
     // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
@@ -707,6 +733,11 @@ fn run(
         let requested = Encoder::negotiated_codec();
         rkmpp_failures.selected_codec(&sp, requested) != requested
     };
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    let mut desktop_capture = None;
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         &sp,
@@ -716,10 +747,20 @@ fn run(
         last_portable_service_running,
         vs.source,
         display_idx,
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        (spf, &mut desktop_capture),
         #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
         rkmpp_fallback,
     ) {
         Ok(result) => result,
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        Err(err) if err.is::<desktop_v1::SetupFailed>() => return Err(err),
         Err(err) => {
             log::error!("Failed to create encoder: {err:?}, fallback to VP9");
             let update_global_codec = true;
@@ -752,6 +793,11 @@ fn run(
                 last_portable_service_running,
                 vs.source,
                 display_idx,
+                #[cfg(all(
+                    feature = "transport-v1",
+                    any(windows, target_os = "linux", target_os = "macos")
+                ))]
+                (spf, &mut desktop_capture),
                 #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
                 rkmpp_fallback,
             )?
@@ -812,6 +858,13 @@ fn run(
         capture_width,
         capture_height,
     );
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    {
+        static_refresh.desktop_capture = desktop_capture.as_ref();
+    }
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
 
     while sp.ok() {
@@ -893,6 +946,19 @@ fn run(
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    #[cfg(all(
+                        feature = "transport-v1",
+                        any(windows, target_os = "linux", target_os = "macos")
+                    ))]
+                    if let Some(capture) = desktop_capture.as_ref() {
+                        let size = match &frame {
+                            scrap::Frame::PixelBuffer(pixels) => {
+                                Some((pixels.width(), pixels.height()))
+                            }
+                            _ => None,
+                        };
+                        capture.check_raw_size(&sp, &recorder, size)?;
+                    }
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -942,7 +1008,7 @@ fn run(
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
-                    let result = handle_one_frame(
+                    let result = handle_capture_frame(
                         display_idx,
                         &sp,
                         frame,
@@ -954,6 +1020,11 @@ fn run(
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        #[cfg(all(
+                            feature = "transport-v1",
+                            any(windows, target_os = "linux", target_os = "macos")
+                        ))]
+                        desktop_capture.as_ref().map(|capture| (capture, spf)),
                     );
                     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
                     let result = rkmpp_failures.record_error(&sp, result);
@@ -1011,7 +1082,7 @@ fn run(
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let result = handle_one_frame(
+                        let result = handle_capture_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -1023,12 +1094,17 @@ fn run(
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
+                            #[cfg(all(
+                                feature = "transport-v1",
+                                any(windows, target_os = "linux", target_os = "macos")
+                            ))]
+                            desktop_capture.as_ref().map(|capture| (capture, spf)),
                         );
                         #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
                         let result = rkmpp_failures.record_error(&sp, result);
-                        let send_conn_ids = result?.send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
+                        let result = result?;
+                        static_refresh.on_encoded(result.sent_output());
+                        frame_controller.set_send(now, result.send_conn_ids);
                         send_counter += 1;
                     }
                 }
@@ -1099,6 +1175,17 @@ fn run(
             };
             frame_controller.try_wait_next(&mut fetched_conn_ids, wait_millis);
             // break if all connections have received current frame
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            if let Some(capture) = desktop_capture.as_ref() {
+                capture.account_fetched(&mut fetched_conn_ids);
+                if frame_controller.send_conn_ids.is_subset(&fetched_conn_ids) {
+                    break;
+                }
+                continue;
+            }
             if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
                 break;
             }
@@ -1110,6 +1197,13 @@ fn run(
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
         if elapsed < spf {
             std::thread::sleep(spf - elapsed);
+        }
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if let Some(capture) = desktop_capture.as_ref() {
+            capture.account_fetched(&mut fetched_conn_ids);
         }
     }
 
@@ -1161,6 +1255,11 @@ fn setup_encoder(
     last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    desktop: (Duration, &mut Option<desktop_v1::Capture>),
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
     rkmpp_fallback: bool,
 ) -> ResultType<(
@@ -1180,6 +1279,28 @@ fn setup_encoder(
         #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
         rkmpp_fallback,
     );
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    if source.is_monitor() {
+        #[cfg(target_os = "macos")]
+        let identity = c.desktop_identity.as_ref();
+        #[cfg(not(target_os = "macos"))]
+        let identity = None;
+        if let Some((encoder, cfg, capture)) = desktop_v1::setup(
+            sp,
+            display_idx,
+            identity,
+            &encoder_cfg,
+            desktop.0,
+            record_incoming,
+        )? {
+            *desktop.1 = Some(capture);
+            let recorder = get_recorder(sp, record_incoming, display_idx, false);
+            return Ok((encoder, cfg, CodecFormat::VP8, false, recorder));
+        }
+    }
     let codec_format = None;
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
     let codec_format = if rkmpp_fallback {
@@ -1424,7 +1545,7 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
 }
 
 #[inline]
-fn handle_one_frame(
+fn handle_capture_frame(
     display: usize,
     sp: &GenericService,
     frame: EncodeInput,
@@ -1436,6 +1557,11 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    desktop: Option<(&desktop_v1::Capture, Duration)>,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         let had_subscribers = sps.has_subscribes();
@@ -1456,7 +1582,33 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    let result = if let Some((capture, spf)) = desktop {
+        match capture.encode(sp, &recorder, frame, ms, spf) {
+            Ok(send_conn_ids) => {
+                *encode_fail_counter = 0;
+                *encoder_warmed_up = true;
+                return Ok(static_refresh::FrameEncodeResult {
+                    send_conn_ids,
+                    vpx_no_output: false,
+                    desktop_output: true,
+                });
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        desktop_v1::require_setup_for_new_subscribers(sp, display)?;
+        encoder.encode_to_message(frame, ms)
+    };
+    #[cfg(not(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    )))]
+    let result = encoder.encode_to_message(frame, ms);
+    match result {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
@@ -1464,7 +1616,7 @@ fn handle_one_frame(
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             write_incoming_recording_frame(sp, &recorder, &msg, width, height);
-            send_conn_ids = sp.send_video_frame(msg);
+            send_conn_ids = send_baseline_video(sp, msg);
         }
         Err(e) => {
             #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
@@ -1476,13 +1628,44 @@ fn handle_one_frame(
                 return Ok(static_refresh::FrameEncodeResult {
                     send_conn_ids,
                     vpx_no_output,
+                    #[cfg(all(
+                        feature = "transport-v1",
+                        any(windows, target_os = "linux", target_os = "macos")
+                    ))]
+                    desktop_output: false,
                 });
             }
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            let desktop_encoding = desktop.is_some();
+            #[cfg(not(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            )))]
+            let desktop_encoding = false;
             // Encoding errors are not frequent except on Android
-            if !cfg!(target_os = "android") {
+            if !cfg!(target_os = "android") && !desktop_encoding {
                 log::error!("encode fail: {e:?}, times: {}", *encode_fail_counter,);
+            }
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            if desktop_encoding {
+                if vpx_no_output {
+                    log::trace!("QUIC VP8 encode produced no output");
+                } else {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(1),
+                        error,
+                        "QUIC VP8 encode failed ({})",
+                        e
+                    );
+                }
             }
             let max_fail_times = if cfg!(target_os = "android") && encoder.is_hardware() {
                 9
@@ -1512,7 +1695,57 @@ fn handle_one_frame(
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
         vpx_no_output,
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        desktop_output: false,
     })
+}
+
+#[cfg(test)]
+fn handle_one_frame(
+    display: usize,
+    sp: &GenericService,
+    frame: EncodeInput,
+    ms: i64,
+    encoder: &mut Encoder,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+    encode_fail_counter: &mut usize,
+    first_frame: &mut bool,
+    encoder_warmed_up: &mut bool,
+    width: usize,
+    height: usize,
+) -> ResultType<static_refresh::FrameEncodeResult> {
+    handle_capture_frame(
+        display,
+        sp,
+        frame,
+        ms,
+        encoder,
+        recorder,
+        encode_fail_counter,
+        first_frame,
+        encoder_warmed_up,
+        width,
+        height,
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        None,
+    )
+}
+
+fn send_baseline_video(sp: &GenericService, msg: Message) -> HashSet<i32> {
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    if sp.has_desktop_video_subscriber(None) {
+        return sp.send_ordinary_video(Arc::new(msg));
+    }
+    sp.send_video_frame(msg)
 }
 
 #[inline]

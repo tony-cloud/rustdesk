@@ -5,7 +5,7 @@ diff --git a/Cargo.toml b/Cargo.toml
  use_rubato = ["rubato"]
  use_dasp = ["dasp"]
  flutter = ["flutter_rust_bridge"]
-+transport-v1 = ["hbb_common/transport-v1"]
++transport-v1 = ["hbb_common/transport-v1", "enigo/fenced-input"]
  default = ["use_dasp"]
  hwcodec = ["scrap/hwcodec"]
  rkmpp = ["hwcodec", "scrap/rkmpp"]

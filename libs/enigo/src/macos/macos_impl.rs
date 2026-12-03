@@ -118,6 +118,12 @@ pub struct Enigo {
 }
 
 impl Enigo {
+    /// Whether this emitter can construct Quartz events.
+    #[cfg(feature = "fenced-input")]
+    pub fn event_source_available(&self) -> bool {
+        self.event_source.is_some()
+    }
+
     /// Set if ignore flags when posting events.
     pub fn set_ignore_flags(&mut self, ignore: bool) {
         self.ignore_flags = ignore;
@@ -144,12 +150,12 @@ impl Enigo {
 
     // Just check F11 for minimal changes.
     // Since enigo (legacy mode) is deprecated, it is currently in maintenance only.
-    fn post(&self, event: CGEvent, keycode: Option<u16>) {
-        if keycode == Some(kVK_F11) {
+    fn post(&self, event: CGEvent, key: Option<(u16, bool)>) -> bool {
+        if key.map(|(code, _)| code) == Some(kVK_F11) {
             // Some key events require the flags to work.
             // We can't simply set the flag to `CGEventFlags::CGEventFlagNull`.
             // eg. `F11` requires flags `CGEventFlags::CGEventFlagSecondaryFn | 0x20000000` to work.
-            self.post_event(event, false);
+            self.post_event(event, false, key)
         } else {
             // macOS system may use the previous event flag to generate the next event.
             // Only found this issue when locking the screen.
@@ -157,16 +163,23 @@ impl Enigo {
             // `CGEventFlagControl | CGEventFlagCommand | 0x20000000`.
             // The key event will also have the flag `CGEventFlagControl | CGEventFlagCommand | 0x20000000`.
             // Therefore, we need to set the flag to `event.set_flags(self.flags)` to avoid this.
-            self.post_event(event, true);
+            self.post_event(event, true, key)
         }
     }
 
-    fn post_event(&self, event: CGEvent, force_flags: bool) {
+    fn post_event(&self, event: CGEvent, force_flags: bool, _key: Option<(u16, bool)>) -> bool {
         if !self.ignore_flags && (force_flags || self.flags != CGEventFlags::CGEventFlagNull) {
             event.set_flags(self.flags);
         }
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, ENIGO_INPUT_EXTRA_VALUE);
+        #[cfg(feature = "fenced-input")]
+        if let Some(sent) =
+            crate::fenced_macos::post(Some(&event), _key, || event.post(CGEventTapLocation::HID))
+        {
+            return sent;
+        }
         event.post(CGEventTapLocation::HID);
+        true
     }
 }
 
@@ -262,6 +275,8 @@ impl MouseControllable for Enigo {
     }
 
     fn mouse_down(&mut self, button: MouseButton) -> crate::ResultType {
+        #[cfg(feature = "fenced-input")]
+        let previous_click = (self.last_click_time, self.multiple_click);
         let now = std::time::Instant::now();
         if let Some(t) = self.last_click_time {
             if t.elapsed().as_millis() as u32 <= self.double_click_interval {
@@ -303,7 +318,11 @@ impl MouseControllable for Enigo {
                 if let Some(v) = btn_value {
                     event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, v);
                 }
-                self.post(event, None);
+                let _sent = self.post(event, None);
+                #[cfg(feature = "fenced-input")]
+                if !_sent {
+                    (self.last_click_time, self.multiple_click) = previous_click;
+                }
             }
         }
         Ok(())
@@ -428,7 +447,9 @@ impl KeyboardControllable for Enigo {
             if let Some(src) = self.event_source.as_ref() {
                 if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
                     event.set_string(cluster);
-                    self.post(event, None);
+                    if !self.post(event, None) {
+                        break;
+                    }
                 } else {
                     hbb_common::throttled_log!(
                         KEYBOARD_ERROR_LOG_INTERVAL,
@@ -459,7 +480,7 @@ impl KeyboardControllable for Enigo {
 
         if let Some(src) = self.event_source.as_ref() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), keycode, true) {
-                self.post(event, Some(keycode));
+                self.post(event, Some((keycode, true)));
             } else {
                 hbb_common::throttled_log!(
                     KEYBOARD_ERROR_LOG_INTERVAL,
@@ -469,7 +490,7 @@ impl KeyboardControllable for Enigo {
             }
 
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), keycode, false) {
-                self.post(event, Some(keycode));
+                self.post(event, Some((keycode, false)));
             } else {
                 hbb_common::throttled_log!(
                     KEYBOARD_ERROR_LOG_INTERVAL,
@@ -493,7 +514,7 @@ impl KeyboardControllable for Enigo {
         }
         if let Some(src) = self.event_source.as_ref() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, true) {
-                self.post(event, Some(code));
+                self.post(event, Some((code, true)));
             }
         }
         Ok(())
@@ -510,7 +531,7 @@ impl KeyboardControllable for Enigo {
         }
         if let Some(src) = self.event_source.as_ref() {
             if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, false) {
-                self.post(event, Some(code));
+                self.post(event, Some((code, false)));
             } else {
                 hbb_common::throttled_log!(
                     KEYBOARD_ERROR_LOG_INTERVAL,
@@ -803,6 +824,16 @@ impl Enigo {
                         )
                     };
 
+                    #[cfg(feature = "fenced-input")]
+                    if let Some(sent) = crate::fenced_macos::post(None, None, || {
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev)
+                    }) {
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                        if !sent {
+                            break;
+                        }
+                        continue;
+                    }
                     CGEventPost(CGEventTapLocation::HID, mouse_ev);
                     CFRelease(mouse_ev as *const std::ffi::c_void);
                 }

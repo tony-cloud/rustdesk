@@ -6,7 +6,11 @@ use crate::ipc::{self, Data};
     feature = "transport-v1",
     any(windows, target_os = "linux", target_os = "macos")
 ))]
-use crate::transport_v1::{file_cm, file_ipc::Control as FileControl};
+use crate::transport_v1::{
+    desktop_cm::{self, Control as DesktopControl},
+    file_cm,
+    file_ipc::Control as FileControl,
+};
 #[cfg(target_os = "windows")]
 use crate::{clipboard::ClipboardSide, ipc::ClipboardNonFile};
 #[cfg(target_os = "windows")]
@@ -182,6 +186,7 @@ type ClientSender = UnboundedSender<Data>;
 enum ClientSender {
     Legacy(UnboundedSender<Data>),
     File(FileControl),
+    Desktop(DesktopControl),
 }
 
 #[cfg(all(
@@ -202,6 +207,7 @@ impl ClientSender {
     fn send(&self, data: Data) -> ResultType<()> {
         match self {
             Self::Legacy(sender) => sender.send(data).map_err(Into::into),
+            Self::Desktop(control) => control.cm_ui(&data),
             Self::File(control) => match data {
                 Data::Authorize | Data::ClickTime(_) | Data::Close => control.cm_ui(&data),
                 #[cfg(target_os = "linux")]
@@ -233,6 +239,11 @@ struct IpcTaskRunner<T: InvokeUiCM> {
         any(windows, target_os = "linux", target_os = "macos")
     ))]
     file_probe: Option<file_cm::Probe>,
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    desktop_probe: Option<ipc::DesktopIoProbe>,
 }
 
 lazy_static::lazy_static! {
@@ -246,8 +257,72 @@ pub struct ConnectionManager<T: InvokeUiCM> {
     pub ui_handler: T,
 }
 
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub struct DesktopCmSink {
+    #[cfg(feature = "flutter")]
+    port: flutter_rust_bridge::StreamSink<String>,
+    #[cfg(not(feature = "flutter"))]
+    unavailable: std::convert::Infallible,
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl DesktopCmSink {
+    #[cfg(feature = "flutter")]
+    pub(crate) fn new(port: flutter_rust_bridge::StreamSink<String>) -> Self {
+        Self { port }
+    }
+
+    fn prepare(&self, event: serde_json::Value) -> DesktopCmNotice<'_> {
+        DesktopCmNotice {
+            sink: self,
+            event: event.to_string(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+struct DesktopCmNotice<'a> {
+    sink: &'a DesktopCmSink,
+    event: String,
+}
+
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl DesktopCmNotice<'_> {
+    fn post(self) -> bool {
+        #[cfg(feature = "flutter")]
+        {
+            self.sink.port.add(self.event)
+        }
+        #[cfg(not(feature = "flutter"))]
+        {
+            drop(self.event);
+            match self.sink.unavailable {}
+        }
+    }
+}
+
 pub trait InvokeUiCM: Send + Clone + 'static + Sized {
     fn add_connection(&self, client: &Client);
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    fn desktop_sink(&self) -> Option<DesktopCmSink> {
+        None
+    }
 
     fn remove_connection(&self, id: i32, close: bool);
 
@@ -418,6 +493,170 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         }
         drop(clients);
         self.ui_handler.remove_connection(id, close);
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn desktop_login(
+        &self,
+        sink: &DesktopCmSink,
+        data: Data,
+        control: DesktopControl,
+        update: bool,
+    ) -> ResultType<()> {
+        let Data::Login {
+            id,
+            peer_id,
+            name,
+            avatar,
+            authorized,
+            keyboard,
+            mut managed_denials,
+            ..
+        } = data
+        else {
+            bail!("Expected a Desktop connection manager login");
+        };
+
+        for permission in [
+            "keyboard",
+            "clipboard",
+            "audio",
+            "file",
+            "restart",
+            "recording",
+            "block_input",
+            "privacy_mode",
+        ] {
+            if (permission != "keyboard" || !control.permits_keyboard())
+                && !managed_denials.iter().any(|name| name == permission)
+            {
+                managed_denials.push(permission.to_owned());
+            }
+        }
+        let client = Client {
+            id,
+            authorized,
+            disconnected: false,
+            is_file_transfer: false,
+            is_view_camera: false,
+            #[cfg(target_os = "linux")]
+            hardware_kvm: None,
+            is_terminal: false,
+            port_forward: String::new(),
+            name,
+            avatar,
+            peer_id,
+            keyboard,
+            clipboard: false,
+            audio: false,
+            file: false,
+            restart: false,
+            recording: false,
+            block_input: false,
+            privacy_mode: false,
+            from_switch: false,
+            managed_denials,
+            tx: ClientSender::Desktop(control.clone()),
+            in_voice_call: false,
+            incoming_voice_call: false,
+        };
+        let notice = sink.prepare(serde_json::json!({
+            "name": "add_connection",
+            "client": serde_json::to_string(&client)?,
+        }));
+        let mut clients = CLIENTS.write().unwrap();
+        let belongs = match (update, clients.get(&id)) {
+            (true, Some(previous)) => {
+                matches!(&previous.tx, ClientSender::Desktop(sender) if sender.same_attachment(&control))
+            }
+            (false, previous) => previous.map_or(true, |previous| previous.disconnected),
+            (true, None) => false,
+        };
+        if !belongs {
+            bail!("Desktop CM row belongs to another attachment");
+        }
+        match control.with_open_decision(|| {
+            if !notice.post() {
+                return false;
+            }
+            clients.retain(|_, previous| {
+                !(previous.disconnected && previous.peer_id == client.peer_id)
+            });
+            clients.insert(id, client);
+            true
+        }) {
+            Some(true) => Ok(()),
+            Some(false) => bail!("Desktop CM UI event sink closed"),
+            None => bail!("Desktop CM attachment closed"),
+        }
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn desktop_chat(
+        &self,
+        sink: &DesktopCmSink,
+        id: i32,
+        control: &DesktopControl,
+        text: String,
+    ) -> ResultType<()> {
+        let notice = sink.prepare(serde_json::json!({
+            "name": "chat_server_mode",
+            "id": id.to_string(),
+            "text": text,
+        }));
+        let clients = CLIENTS.read().unwrap();
+        let belongs = clients.get(&id).is_some_and(|client| {
+            matches!(&client.tx, ClientSender::Desktop(sender) if sender.same_attachment(control))
+        });
+        if !belongs {
+            bail!("Desktop CM chat has no live row");
+        }
+        match control.with_open_decision(|| notice.post()) {
+            Some(true) => Ok(()),
+            Some(false) => bail!("Desktop CM UI event sink closed"),
+            None => bail!("Desktop CM attachment closed"),
+        }
+    }
+
+    #[cfg(all(
+        feature = "transport-v1",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn remove_desktop_connection(
+        &self,
+        sink: &DesktopCmSink,
+        id: i32,
+        control: &DesktopControl,
+        close: bool,
+    ) {
+        let notice = sink.prepare(serde_json::json!({
+            "name": "on_client_remove",
+            "id": id.to_string(),
+            "close": close.to_string(),
+        }));
+        let mut clients = CLIENTS.write().unwrap();
+        let Some(client) = clients.get_mut(&id) else {
+            return;
+        };
+        if !matches!(&client.tx, ClientSender::Desktop(sender) if sender.same_attachment(control)) {
+            return;
+        }
+        if close {
+            clients.remove(&id);
+        } else {
+            client.disconnected = true;
+        }
+        let posted = notice.post();
+        drop(clients);
+        if !posted {
+            log::trace!("Desktop CM UI event sink closed before row removal");
+        }
     }
 
     #[inline]
@@ -725,6 +964,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.file_probe = Some(file_cm::Probe { version, connection, generation, metadata, block });
                                     break;
                                 }
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                Data::DesktopIoProbe(probe) if first => {
+                                    self.desktop_probe = Some(probe);
+                                    break;
+                                }
                                 Data::Login{id, is_file_transfer, #[cfg(windows)] probe_windowed_read, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
                                     log::debug!("conn_id: {}", id);
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
@@ -1030,6 +1274,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 any(windows, target_os = "linux", target_os = "macos")
             ))]
             file_probe: None,
+            #[cfg(all(
+                feature = "transport-v1",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            desktop_probe: None,
         };
 
         while task_runner.running {
@@ -1041,6 +1290,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         ))]
         if let Some(probe) = task_runner.file_probe {
             file_cm::run(task_runner.stream, task_runner.cm, probe).await;
+            return;
+        }
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        if let Some(probe) = task_runner.desktop_probe {
+            desktop_cm::run(task_runner.stream, task_runner.cm, probe).await;
             return;
         }
         if task_runner.conn_id > 0 {

@@ -104,11 +104,11 @@ impl<T: InvokeUiSession> Remote<T> {
         })
     }
 
-    pub(super) fn submit_file_effect<T>(
+    pub(super) fn submit_file_effect<R>(
         &self,
         id: i32,
-        submit: impl FnOnce() -> ResultType<T>,
-    ) -> ResultType<T> {
+        submit: impl FnOnce() -> ResultType<R>,
+    ) -> ResultType<R> {
         match self.file_effect() {
             Some(effect) => effect.submit(id, submit),
             None => submit(),

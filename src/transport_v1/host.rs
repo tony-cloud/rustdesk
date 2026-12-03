@@ -805,6 +805,11 @@ enum RecoveryHandoff {
 }
 
 impl HostAdmission {
+    pub(crate) fn is_selected_desktop(&self) -> bool {
+        // The signed selection owns this slot for its lifetime, including after a take.
+        self.purpose == Purpose::Desktop && self.recovery.is_some()
+    }
+
     pub(crate) fn is_files(&self) -> bool {
         self.purpose == Purpose::Files
     }

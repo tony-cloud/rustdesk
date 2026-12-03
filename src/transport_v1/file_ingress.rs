@@ -1,4 +1,6 @@
 use super::{
+    desktop_io::DesktopError,
+    desktop_sender::DesktopSender,
     file_scope::{local_command, LocalCommand, Phase},
     recovery::FileStop,
     session::{RecordBudget, RecordClass, RecordPermit, ReserveError},
@@ -28,11 +30,16 @@ use std::{
 pub struct SessionDataSender {
     direct: mpsc::UnboundedSender<Data>,
     gate: Option<Arc<FileIngress>>,
+    desktop: Option<Arc<DesktopSender>>,
 }
 
 impl From<mpsc::UnboundedSender<Data>> for SessionDataSender {
     fn from(direct: mpsc::UnboundedSender<Data>) -> Self {
-        Self { direct, gate: None }
+        Self {
+            direct,
+            gate: None,
+            desktop: None,
+        }
     }
 }
 
@@ -72,6 +79,8 @@ pub(crate) enum SendFailure {
     Unsupported,
     #[error(transparent)]
     Budget(#[from] ReserveError),
+    #[error(transparent)]
+    Desktop(#[from] DesktopError),
 }
 
 impl SessionDataSender {
@@ -88,7 +97,20 @@ impl SessionDataSender {
                 local_close: AtomicBool::new(false),
                 wake: Notify::new(),
             })),
+            desktop: None,
         }
+    }
+
+    pub(crate) fn desktop_candidate(direct: mpsc::UnboundedSender<Data>) -> Self {
+        Self {
+            desktop: Some(Arc::new(DesktopSender::new(direct.clone()))),
+            direct,
+            gate: None,
+        }
+    }
+
+    pub(crate) fn desktop_gate(&self) -> Option<&Arc<DesktopSender>> {
+        self.desktop.as_ref()
     }
 
     pub(crate) fn file_gate(&self) -> Option<&Arc<FileIngress>> {
@@ -96,19 +118,28 @@ impl SessionDataSender {
     }
 
     pub(crate) fn desktop_sender(&self) -> Option<mpsc::UnboundedSender<Data>> {
+        if let Some(desktop) = &self.desktop {
+            return desktop.base_sender();
+        }
         self.gate.is_none().then(|| self.direct.clone())
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn defer_voice_setup(&self) -> bool {
-        self.gate.is_some()
+        self.gate.is_some() || self.desktop.is_some()
     }
 
     pub(crate) async fn closed(&self) {
+        if let Some(desktop) = &self.desktop {
+            return desktop.closed().await;
+        }
         self.direct.closed().await;
     }
 
     pub(crate) fn send(&self, data: Data) -> Result<(), SendFailure> {
+        if let Some(desktop) = &self.desktop {
+            return desktop.send(data).map_err(Into::into);
+        }
         let Some(gate) = self.gate.as_ref() else {
             return self.direct.send(data).map_err(|_| SendFailure::Closed);
         };

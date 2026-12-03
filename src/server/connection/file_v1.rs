@@ -789,7 +789,7 @@ pub(super) async fn next_event(file: &mut Option<FileIo>) -> Event {
     }
 }
 
-fn selected_user_session() -> ResultType<u32> {
+pub(super) fn selected_user_session() -> ResultType<u32> {
     #[cfg(windows)]
     return crate::platform::get_current_process_session_id()
         .context("Missing QUIC file user session");
@@ -812,7 +812,7 @@ fn selected_user_session() -> ResultType<u32> {
     }
 }
 
-async fn connect_cm(
+pub(super) async fn connect_cm(
     selected: u32,
 ) -> ResultType<ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
     async fn connect(

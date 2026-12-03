@@ -2372,7 +2372,18 @@ pub(in crate::transport_v1) mod tests {
             let client = loop {
                 match Endpoint::connect(&name).await {
                     Ok(pipe) => break pipe,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => time::sleep(Duration::from_millis(10)).await,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        // Unix bind exposes the socket path before listen succeeds.
+                        if let Some(status) = process.try_wait().unwrap() {
+                            panic!("CM fixture exited before accepting connections: {status}");
+                        }
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
                     Err(err) => panic!("failed to connect to CM fixture: {err}"),
                 }
             };

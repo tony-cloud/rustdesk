@@ -174,6 +174,66 @@ impl ServiceTmpl<ConnInner> {
     }
 }
 
+#[cfg(all(
+    feature = "transport-v1",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+impl ServiceTmpl<ConnInner> {
+    pub(super) fn desktop_video_audience(
+        &self,
+        display: i32,
+        include_pending: bool,
+        source: Option<&super::video_service::desktop_v1::SourceIdentity>,
+    ) -> super::video_service::desktop_v1::Audience {
+        let mut audience = super::video_service::desktop_v1::Audience::default();
+        {
+            let service = self.0.read().unwrap();
+            let mut see = |conn: &ConnInner, include: bool| match conn.desktop_egress() {
+                Some(egress) => {
+                    if let Some(epoch) = egress.current_display(display) {
+                        if !source.is_some_and(|source| source.matches(conn, display as usize)) {
+                            audience.wrong_source.push((egress.clone(), epoch));
+                        } else if include {
+                            audience.selected.push((conn.id(), egress.clone(), epoch));
+                        }
+                    }
+                }
+                None => audience.ordinary |= include,
+            };
+            for conn in service.subscribes.values() {
+                see(conn, true);
+            }
+            for conn in service.new_subscribes.values() {
+                see(conn, include_pending);
+            }
+        }
+        audience.selected.retain(|(_, egress, epoch)| {
+            egress.check_current().is_ok() && egress.display_current(*epoch)
+        });
+        audience
+    }
+
+    pub(super) fn send_ordinary_video(&self, msg: Arc<Message>) -> HashSet<i32> {
+        let mut service = self.0.write().unwrap();
+        let mut recipients = HashSet::new();
+        for (id, conn) in service.subscribes.iter_mut() {
+            if conn.desktop_egress().is_none() {
+                conn.send(msg.clone());
+                recipients.insert(*id);
+            }
+        }
+        recipients
+    }
+
+    pub(super) fn has_desktop_video_subscriber(&self, display: Option<i32>) -> bool {
+        self.0.read().unwrap().subscribes.values().any(|conn| {
+            conn.desktop_egress().is_some_and(|egress| {
+                display.map_or(true, |display| egress.current_display(display).is_some())
+            })
+        })
+    }
+}
+
 impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     pub fn new(name: String, need_snapshot: bool) -> Self {
         Self(Arc::new(RwLock::new(ServiceInner::<T> {

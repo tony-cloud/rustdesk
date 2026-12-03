@@ -29,6 +29,9 @@ use std::{
 #[cfg(windows)]
 use winapi::um::winuser::WHEEL_DELTA;
 
+#[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+pub(crate) mod desktop_v1;
+
 const INVALID_CURSOR_POS: i32 = i32::MIN;
 const INVALID_DISPLAY_IDX: i32 = -1;
 
@@ -138,6 +141,11 @@ impl Subscriber for MouseCursorSub {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.inner.desktop_egress().is_some() {
+            self.inner.send(msg);
+            return;
+        }
         if let Some(message::Union::CursorData(cd)) = &msg.union {
             if let Some(msg) = self.cached.get(&cd.id) {
                 self.inner.send(msg.clone());
@@ -741,6 +749,12 @@ impl VirtualInputState {
 
     #[inline]
     fn simulate(&self, event_type: &EventType) -> ResultType<()> {
+        #[cfg(feature = "transport-v1")]
+        if let Some(result) = desktop_v1::submit_virtual(event_type, || {
+            Ok(self.virtual_input.simulate(event_type)?)
+        }) {
+            return result;
+        }
         Ok(self.virtual_input.simulate(&event_type)?)
     }
 }
@@ -2113,6 +2127,10 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
 }
 
 fn record_pressed_key(record_key: KeysDown, down: bool) {
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    if desktop_v1::in_dispatch() {
+        return;
+    }
     let mut key_down = KEYS_DOWN.lock().unwrap();
     if down {
         key_down.insert(record_key, Instant::now());

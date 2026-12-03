@@ -29,6 +29,9 @@ use std::{
     },
 };
 
+#[cfg(all(feature = "transport-v1", target_os = "macos"))]
+pub(crate) mod desktop_render;
+
 /// tag "main" for [Desktop Main Page] and [Mobile (Client and Server)] (the mobile don't need multiple windows, only one global event stream is needed)
 /// tag "cm" only for [Desktop CM Page]
 pub(crate) const APP_TYPE_MAIN: &str = "main";
@@ -236,7 +239,7 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 
 #[derive(Default)]
 struct SessionHandler {
-    event_stream: Option<StreamSink<EventToUI>>,
+    event_stream: Option<Arc<StreamSink<EventToUI>>>,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -257,6 +260,8 @@ pub struct FlutterHandler {
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    desktop_render: Arc<desktop_render::Owner>,
 }
 
 impl Default for FlutterHandler {
@@ -268,6 +273,8 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+            desktop_render: Default::default(),
         }
     }
 }
@@ -704,9 +711,98 @@ impl FlutterHandler {
     }
 
     pub fn update_use_texture_render(&self) {
-        self.use_texture_render
-            .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
+        let enabled = crate::ui_interface::use_texture_render();
+        self.use_texture_render.store(enabled, Ordering::Relaxed);
+        #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+        if !enabled {
+            self.desktop_render.owner_changed();
+        }
         self.display_rgbas.write().unwrap().clear();
+    }
+
+    #[cfg(all(feature = "transport-v1", not(any(target_os = "android", target_os = "ios"))))]
+    fn post_desktop_events(
+        &self,
+        events: Vec<serde_json::Value>,
+        publication: &desktop_publication::DesktopPublication,
+    ) -> bool {
+        let events = events.into_iter().map(|event| event.to_string()).collect::<Vec<_>>();
+        let sinks = self.session_handlers.read().unwrap().values()
+            .filter_map(|session| session.event_stream.clone())
+            .collect::<Vec<_>>();
+        let mut posted = false;
+        for event in events {
+            for sink in &sinks {
+                let event = EventToUI::Event(event.clone());
+                let Some(accepted) = publication.submit(|| sink.add(event)) else {
+                    return posted;
+                };
+                posted |= accepted;
+            }
+        }
+        posted
+    }
+
+    #[cfg(all(feature = "transport-v1", not(any(target_os = "android", target_os = "ios"))))]
+    fn post_desktop_login(
+        &self,
+        pi: &PeerInfo,
+        publication: &desktop_publication::DesktopPublication,
+    ) -> bool {
+        let version = get_version_number(&pi.version);
+        let mut features = HashMap::new();
+        if let Some(feature) = pi.features.as_ref() {
+            features.insert("privacy_mode", feature.privacy_mode);
+        }
+        if version < get_version_number("1.2.0") {
+            features.insert("privacy_mode", false);
+        }
+        let features = json!(features).to_string();
+        let mut events = Vec::with_capacity(4);
+        if version < get_version_number("1.1.10") {
+            events.push(json!({ "name": "permission", "restart": "false" }));
+        }
+        events.push(json!({ "name": "update_privacy_mode" }));
+        events.push(json!({
+            "name": "peer_info",
+            "username": pi.username,
+            "hostname": pi.hostname,
+            "platform": pi.platform,
+            "sas_enabled": pi.sas_enabled.to_string(),
+            "displays": Self::make_displays_msg(&pi.displays),
+            "version": pi.version,
+            "features": features,
+            "current_display": pi.current_display.to_string(),
+            "resolutions": serialize_resolutions(&pi.resolutions.resolutions),
+            "platform_additions": pi.platform_additions,
+        }));
+        events.push(json!({
+            "name": "msgbox",
+            "type": "success",
+            "title": "Successful",
+            "text": "Connected, waiting for image...",
+            "link": "",
+            "hasRetry": "",
+        }));
+        let mut info = pi.clone();
+        {
+            let mut cached = self.peer_info.write().unwrap();
+            if publication.with_authority(|| std::mem::swap(&mut *cached, &mut info)).is_none() {
+                return false;
+            }
+        }
+        {
+            let multi_ui = crate::common::is_support_multi_ui_session(&pi.version);
+            let mut sessions = self.session_handlers.write().unwrap();
+            if publication.with_authority(|| {
+                for session in sessions.values_mut() {
+                    session.renderer.is_support_multi_ui_session = multi_ui;
+                }
+            }).is_none() {
+                return false;
+            }
+        }
+        self.post_desktop_events(events, publication)
     }
 }
 
@@ -950,6 +1046,100 @@ impl InvokeUiSession for FlutterHandler {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         self.on_rgba_soft_render(display, rgba);
+    }
+
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    fn desktop_renderer_ready(&self) -> bool {
+        let handlers = self.session_handlers.read().unwrap();
+        self.use_texture_render.load(Ordering::Relaxed)
+            && handlers.len() == 1
+            && handlers
+                .keys()
+                .any(|id| self.desktop_render.qualifies(*id))
+    }
+
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    fn desktop_render_owner(&self) -> Option<&Arc<desktop_render::Owner>> {
+        Some(&self.desktop_render)
+    }
+
+    #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+    fn start_desktop_render(
+        &self,
+        publication: Arc<crate::client::desktop_publication::DesktopPublication>,
+        egress: crate::transport_v1::desktop_io::DesktopEgress,
+    ) -> Option<desktop_render::Round> {
+        let (id, stream) = {
+            let handlers = self.session_handlers.read().unwrap();
+            if !self.use_texture_render.load(Ordering::Relaxed) || handlers.len() != 1 {
+                return None;
+            }
+            let (id, handler) = handlers.iter().next()?;
+            (*id, handler.event_stream.clone()?)
+        };
+        let round = self
+            .desktop_render
+            .attach(id, stream.clone(), publication, egress)?;
+        let handlers = self.session_handlers.read().unwrap();
+        let same = handlers.len() == 1
+            && handlers
+                .get(&id)
+                .and_then(|handler| handler.event_stream.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, &stream));
+        drop(handlers);
+        same.then_some(round)
+    }
+
+    #[cfg(all(feature = "transport-v1", not(any(target_os = "android", target_os = "ios"))))]
+    fn post_desktop_notice(
+        &self,
+        notice: crate::client::desktop_publication::DesktopNotice<'_>,
+        publication: &crate::client::desktop_publication::DesktopPublication,
+    ) -> bool {
+        use crate::client::desktop_publication::DesktopNotice;
+
+        let mut displays = None;
+        let events = match notice {
+            DesktopNotice::InitialPeerInfo(pi) => return self.post_desktop_login(pi, publication),
+            DesktopNotice::TrustedDeviceError(text) => {
+                return self.post_desktop_events(vec![json!({
+                    "name": "toast", "type": "error", "text": text, "dur_msec": 10_000,
+                })], publication);
+            }
+            DesktopNotice::Chat(text) => vec![json!({ "name": "chat_client_mode", "text": text })],
+            DesktopNotice::Permission(name, enabled) => {
+                vec![json!({ "name": "permission", (name): enabled.to_string() })]
+            }
+            DesktopNotice::PeerInfoUpdate(pi) => {
+                let mut events = Vec::with_capacity(2);
+                if !pi.displays.is_empty() {
+                    displays = Some(pi.displays.clone());
+                    events.push(json!({ "name": "sync_peer_info", "displays": Self::make_displays_msg(&pi.displays) }));
+                }
+                events.push(json!({ "name": "sync_platform_additions", "platform_additions": pi.platform_additions }));
+                events
+            }
+        };
+        let events = events.into_iter().map(|event| event.to_string()).collect::<Vec<_>>();
+        let sinks = self
+            .session_handlers
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|session| session.event_stream.clone())
+            .collect::<Vec<_>>();
+        let messages = sinks.into_iter().flat_map(|sink| {
+            events.iter().map(move |event| (sink.clone(), EventToUI::Event(event.clone())))
+        }).collect::<Vec<_>>();
+        publication
+            .submit(|| {
+                if let Some(displays) = displays {
+                    let Ok(mut peer_info) = self.peer_info.try_write() else { return false };
+                    peer_info.displays = displays;
+                }
+                messages.into_iter().fold(false, |posted, (sink, event)| sink.add(event) || posted)
+            })
+            .unwrap_or_default()
     }
 
     #[inline]
@@ -1579,7 +1769,7 @@ pub fn session_start_(
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
             is_connected = h.event_stream.is_some();
             try_send_close_event(&h.event_stream);
-            h.event_stream = Some(event_stream);
+            h.event_stream = Some(Arc::new(event_stream));
             is_found = true;
             break;
         }
@@ -1594,6 +1784,10 @@ pub fn session_start_(
 
     if let Some(session) = sessions::get_session_by_session_id(session_id) {
         let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
+        #[cfg(all(feature = "transport-v1", target_os = "macos"))]
+        if is_connected || !is_first_ui_session {
+            session.desktop_render.owner_changed();
+        }
         if !is_connected && is_first_ui_session {
             log::info!(
                 "Session {} start, use texture render: {}",
@@ -1620,7 +1814,7 @@ pub fn session_start_(
 }
 
 #[inline]
-fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
+fn try_send_close_event(event_stream: &Option<Arc<StreamSink<EventToUI>>>) {
     if let Some(stream) = &event_stream {
         stream.add(EventToUI::Event("close".to_owned()));
     }
@@ -1727,6 +1921,19 @@ pub mod connection_manager {
             }
             // send to UI, refresh widget
             self.push_event("add_connection", &[("client", &client_json)]);
+        }
+
+        #[cfg(all(
+            feature = "transport-v1",
+            any(windows, target_os = "linux", target_os = "macos")
+        ))]
+        fn desktop_sink(&self) -> Option<crate::ui_cm_interface::DesktopCmSink> {
+            GLOBAL_EVENT_STREAM
+                .read()
+                .unwrap()
+                .get(super::APP_TYPE_CM)
+                .cloned()
+                .map(crate::ui_cm_interface::DesktopCmSink::new)
         }
 
         fn remove_connection(&self, id: i32, close: bool) {
@@ -2038,6 +2245,17 @@ pub fn push_session_event(session_id: &SessionID, name: &str, event: Vec<(&str, 
 #[inline]
 pub fn push_global_event(channel: &str, event: String) -> Option<bool> {
     Some(GLOBAL_EVENT_STREAM.read().unwrap().get(channel)?.add(event))
+}
+
+#[cfg(feature = "transport-v1")]
+pub(crate) fn post_desktop_ab_event(
+    event: String,
+    publication: &desktop_publication::DesktopPublication,
+) {
+    let sink = GLOBAL_EVENT_STREAM.read().unwrap().get(APP_TYPE_MAIN).cloned();
+    if let Some(sink) = sink {
+        let _ = publication.submit(|| sink.add(event));
+    }
 }
 
 #[inline]

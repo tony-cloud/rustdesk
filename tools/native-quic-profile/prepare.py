@@ -18,7 +18,7 @@ HBB = Path("libs/hbb_common")
 TOOLCHAIN = "+1.90.0"
 FEATURE = "transport-v1"
 QUINN = {"quinn", "quinn-proto", "quinn-udp"}
-HBB_DEPS = ("rustls", "rustls-webpki", "quinn", "quinn-proto", "quinn-udp")
+HBB_DEPS = ("rustls", "rustls-webpki", "quinn", "quinn-proto", "quinn-udp", "blocking")
 
 
 class ProfileError(Exception):
@@ -179,7 +179,11 @@ def prepare(source, revision, destination):
     lock_path = destination / "Cargo.lock"
     if lock_path.is_symlink() or not lock_path.is_file():
         raise ProfileError(f"{lock_path} must be a regular file")
-    apply_manifest(destination, profile_file("root.patch"), [f"hbb_common/{FEATURE}"])
+    app_features = [f"hbb_common/{FEATURE}"]
+    enigo = tomllib.loads((destination / "libs/enigo/Cargo.toml").read_text(encoding="utf-8"))
+    if "fenced-input" in enigo["features"]:
+        app_features.append("enigo/fenced-input")
+    apply_manifest(destination, profile_file("root.patch"), app_features)
     apply_manifest(hbb, profile_file("hbb.patch"), [f"dep:{dep}" for dep in HBB_DEPS], HBB_DEPS)
     lock = profile_file("Cargo.lock")
     lock_path.write_bytes(lock)

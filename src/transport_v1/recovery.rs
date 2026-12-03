@@ -13,7 +13,7 @@ use hbb_common::{
     rand::{rngs::OsRng, RngCore},
     thiserror, tokio,
     transport_v1::quic::LegControl,
-    ResultType,
+    ResultType, Stream,
 };
 use std::{
     collections::HashMap,
@@ -293,6 +293,19 @@ impl Recovery {
 
     pub(crate) fn check(&self) -> AuthorityCheck {
         self.owner.check()
+    }
+
+    pub(super) fn matches_attachment(
+        &self,
+        stream: &Stream,
+        authority: &AuthorityCheck,
+        from_client: bool,
+    ) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            stream.quic_control().map(LegControl::stable_id) == Some(active.attachment.leg)
+                && active.from_client == from_client
+                && active.check.same_lease(authority)
+        })
     }
 
     pub(crate) fn arm(&mut self) -> Result<(), Terminal> {
