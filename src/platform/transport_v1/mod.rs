@@ -15,6 +15,22 @@ use std::{
     time::Duration,
 };
 
+pub(crate) fn supports_recovery_relay(relay: SocketAddr) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::supports_relay(relay)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::supports_relay(relay)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = relay;
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct BootInstant(u64);
 

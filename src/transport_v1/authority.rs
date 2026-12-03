@@ -101,7 +101,7 @@ pub(crate) enum HostPermission {
 }
 
 impl HostPermission {
-    const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Keyboard,
         Self::Clipboard,
         Self::Files,
@@ -116,7 +116,7 @@ impl HostPermission {
         Self::Privacy,
     ];
 
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
             Self::Keyboard => keys::OPTION_ENABLE_KEYBOARD,
             Self::Clipboard => keys::OPTION_ENABLE_CLIPBOARD,
@@ -169,6 +169,18 @@ impl HostRequirements {
             host_to_viewer_files,
         })
     }
+
+    pub(crate) fn permits(&self, permission: HostPermission) -> bool {
+        self.permissions & permission.bit() != 0
+    }
+
+    pub(crate) fn host_to_viewer_clipboard(&self) -> bool {
+        self.host_to_viewer_clipboard
+    }
+
+    pub(crate) fn host_to_viewer_files(&self) -> bool {
+        self.host_to_viewer_files
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,6 +190,7 @@ pub(crate) struct AuthorityScope {
     relay: SocketAddr,
     profile: ProfileFingerprint,
     host: Option<HostRequirements>,
+    desktop_incoming_recording_veto: Option<bool>,
 }
 
 impl AuthorityScope {
@@ -197,7 +210,22 @@ impl AuthorityScope {
         profile: ProfileFingerprint,
         requirements: HostRequirements,
     ) -> Result<Self, AuthorityError> {
+        if purpose != Purpose::Files {
+            return Err(AuthorityError::InvalidScope);
+        }
         Self::new(target, purpose, relay, profile, Some(requirements))
+    }
+
+    pub(crate) fn desktop_host(
+        target: String,
+        relay: SocketAddr,
+        profile: ProfileFingerprint,
+        requirements: HostRequirements,
+        incoming_recording_veto: bool,
+    ) -> Result<Self, AuthorityError> {
+        let mut scope = Self::new(target, Purpose::Desktop, relay, profile, Some(requirements))?;
+        scope.desktop_incoming_recording_veto = Some(incoming_recording_veto);
+        Ok(scope)
     }
 
     fn new(
@@ -220,6 +248,7 @@ impl AuthorityScope {
             relay,
             profile,
             host,
+            desktop_incoming_recording_veto: None,
         })
     }
 
@@ -260,6 +289,9 @@ impl AuthorityScope {
                     u8::from(host.host_to_viewer_files),
                 ],
             );
+        }
+        if let Some(veto) = self.desktop_incoming_recording_veto {
+            field(&mut hash, 14, &[u8::from(veto)]);
         }
         hash.finalize().into()
     }
@@ -899,25 +931,68 @@ mod tests {
     }
 
     #[test]
+    fn desktop_recording_veto_binds_only_the_desktop_host_scope() {
+        use hbb_common::base64::Engine as _;
+
+        let relay = "127.0.0.1:21117".parse().unwrap();
+        let desktop = |veto| {
+            AuthorityScope::desktop_host(
+                "target".into(),
+                relay,
+                profile(),
+                HostRequirements::new([1; 32], None, &[HostPermission::Keyboard], false, false)
+                    .unwrap(),
+                veto,
+            )
+            .unwrap()
+        };
+        assert_ne!(desktop(false), desktop(true));
+        assert_ne!(desktop(false).fingerprint(), desktop(true).fingerprint());
+        assert_eq!(
+            STANDARD.encode(viewer().fingerprint()),
+            "zLaDmuYLHAJqC9mCAN77HzZu9UCiF3L/iuyYl0CEevI="
+        );
+        let files = AuthorityScope::host(
+            "target".into(),
+            Purpose::Files,
+            relay,
+            profile(),
+            HostRequirements::new([1; 32], None, &[HostPermission::Files], false, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            STANDARD.encode(files.fingerprint()),
+            "a+jmd/ETkNXcbiV581Vw5LWyqgKxyEVObw3vV8hcknw="
+        );
+    }
+
+    #[test]
     fn local_file_denial_retires_only_file_scope() {
         let limit = Arc::new(Semaphore::new(3));
         let mut issuer = issuer();
         let viewer = issuer.issue(viewer(), slot(&limit)).unwrap();
         let host = |purpose, permission| {
-            AuthorityScope::host(
-                "target".into(),
-                purpose,
-                "[fe80::1%4]:21117".parse().unwrap(),
-                profile(),
-                HostRequirements::new(
-                    [1; 32],
-                    Some(" CLIENT-9 @example ".into()),
-                    &[permission],
-                    false,
-                    false,
-                )
-                .unwrap(),
+            let relay = "[fe80::1%4]:21117".parse().unwrap();
+            let requirements = HostRequirements::new(
+                [1; 32],
+                Some(" CLIENT-9 @example ".into()),
+                &[permission],
+                false,
+                false,
             )
+            .unwrap();
+            match purpose {
+                Purpose::Desktop => AuthorityScope::desktop_host(
+                    "target".into(),
+                    relay,
+                    profile(),
+                    requirements,
+                    false,
+                ),
+                Purpose::Files => {
+                    AuthorityScope::host("target".into(), purpose, relay, profile(), requirements)
+                }
+            }
             .unwrap()
         };
         let desktop = issuer
@@ -955,12 +1030,27 @@ mod tests {
         let first = state.new_round();
         let close = state.transport_v1_close_for(first).unwrap();
         let lease = issuer()
-            .issue(viewer(), slot(&Arc::new(Semaphore::new(1))))
+            .issue(
+                AuthorityScope {
+                    purpose: Purpose::Files,
+                    ..viewer()
+                },
+                slot(&Arc::new(Semaphore::new(1))),
+            )
             .unwrap();
-        assert!(state.select_transport_v1_recovery(first, &close, lease.terminal_guard()));
+        assert!(state.select_transport_v1_recovery(
+            first,
+            &close,
+            Purpose::Files,
+            lease.terminal_guard()
+        ));
         assert!(state.try_begin_transport_v1_commit(first));
         assert!(state.bind_transport_v1_files_leg(first, leg));
         state.set_connected();
+        assert!(matches!(
+            state.take_transport_v1_desktop_recovery(first, &close, &pair.client),
+            Err(error) if error.to_string() == "Mismatched Transport V1 recovery purpose"
+        ));
         assert!(state
             .take_transport_v1_recovery(first, &close, &pair.client)
             .is_err());
@@ -975,6 +1065,35 @@ mod tests {
             .is_err());
         assert!(state
             .take_transport_v1_recovery(next, &fresh, &pair.client)
+            .unwrap()
+            .is_none());
+
+        let desktop = state.new_round();
+        let close = state.transport_v1_close_for(desktop).unwrap();
+        let lease = issuer()
+            .issue(viewer(), slot(&Arc::new(Semaphore::new(1))))
+            .unwrap();
+        assert!(state.select_transport_v1_recovery(
+            desktop,
+            &close,
+            Purpose::Desktop,
+            lease.terminal_guard()
+        ));
+        assert!(state.try_begin_transport_v1_commit(desktop));
+        state.set_connected();
+        assert!(matches!(
+            state.take_transport_v1_desktop_recovery(desktop, &close, &pair.client),
+            Err(error) if error.to_string() == "Missing Transport V1 recovery handoff"
+        ));
+        let next = state.new_round();
+        assert!(lease.check().current().is_none());
+        let fresh = state.transport_v1_close_for(next).unwrap();
+        state.set_connected();
+        assert!(state
+            .take_transport_v1_desktop_recovery(next, &close, &pair.client)
+            .is_err());
+        assert!(state
+            .take_transport_v1_desktop_recovery(next, &fresh, &pair.client)
             .unwrap()
             .is_none());
     }

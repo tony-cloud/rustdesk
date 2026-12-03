@@ -1,9 +1,12 @@
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use super::authority::AuthorityScope;
 use super::{
     authority::{
-        AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
-        AuthorityTerminalGuard, HostPermission, HostRequirements, ProfileFingerprint,
+        AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation,
+        AuthorityTerminalGuard, ProfileFingerprint,
     },
     config::Profile,
+    host::{DesktopHostProfile, RecoveryHostProfile},
     policy::{PeerProfile, Purpose},
     valid_identity, MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
 };
@@ -623,12 +626,13 @@ fn ready_id_matches(wire: &mut CodedInputStream<'_>, expected: &Id) -> ResultTyp
 pub(crate) enum RecoveryAuthority {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Viewer(crate::ipc::transport_authority::ViewerAuthority),
-    Host(AuthorityLease),
+    Host(AuthorityLease, RecoveryHostProfile),
 }
 
 impl RecoveryAuthority {
     pub(super) async fn viewer(
         target: &str,
+        purpose: Purpose,
         relay: SocketAddr,
         profile: &Profile,
     ) -> ResultType<Self> {
@@ -637,7 +641,7 @@ impl RecoveryAuthority {
             Ok(Self::Viewer(
                 crate::ipc::transport_authority::subscribe(
                     target.to_owned(),
-                    Purpose::Files,
+                    purpose,
                     relay,
                     ProfileFingerprint::of(profile),
                 )
@@ -646,7 +650,7 @@ impl RecoveryAuthority {
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
-            let _ = (target, relay, profile);
+            let _ = (target, purpose, relay, profile);
             Err(anyhow!(
                 "Recovery requires a native route observer and settings owner"
             ))
@@ -655,25 +659,48 @@ impl RecoveryAuthority {
 
     pub(super) fn host(
         target: &str,
-        key: &sign::PublicKey,
         relay: SocketAddr,
         profile: &Profile,
+        host_profile: RecoveryHostProfile,
     ) -> ResultType<Self> {
-        let scope = AuthorityScope::host(
-            target.to_owned(),
-            Purpose::Files,
-            relay,
-            ProfileFingerprint::of(profile),
-            HostRequirements::new(key.0, None, &[HostPermission::Files], false, true)?,
-        )?;
-        Ok(Self::Host(AuthorityReservation::local()?.subscribe(scope)?))
+        let scope = host_profile.scope(target, relay, ProfileFingerprint::of(profile))?;
+        let lease = AuthorityReservation::local()?.subscribe(scope)?;
+        Ok(Self::Host(lease, host_profile))
+    }
+
+    fn matches_scope(
+        &self,
+        role: TransportRole,
+        target: &str,
+        purpose: Purpose,
+        relay: SocketAddr,
+        fingerprint: ProfileFingerprint,
+    ) -> ResultType<bool> {
+        match self {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(owner) => Ok(role == TransportRole::TRANSPORT_ROLE_VIEWER
+                && *owner.scope()
+                    == AuthorityScope::viewer(target.to_owned(), purpose, relay, fingerprint)?),
+            Self::Host(lease, host) => Ok(role == TransportRole::TRANSPORT_ROLE_HOST
+                && purpose == host.purpose()
+                && *lease.scope() == host.scope(target, relay, fingerprint)?),
+        }
     }
 
     pub(crate) fn check(&self) -> AuthorityCheck {
         match self {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Viewer(owner) => owner.check(),
-            Self::Host(lease) => lease.check(),
+            Self::Host(lease, _) => lease.check(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn desktop_host_profile(&self) -> Option<&DesktopHostProfile> {
+        match self {
+            Self::Host(_, host) => host.desktop(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Viewer(_) => None,
         }
     }
 
@@ -681,7 +708,7 @@ impl RecoveryAuthority {
         match self {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Viewer(owner) => owner.terminal_guard(),
-            Self::Host(lease) => Ok(lease.terminal_guard()),
+            Self::Host(lease, _) => Ok(lease.terminal_guard()),
         }
     }
 
@@ -692,7 +719,7 @@ impl RecoveryAuthority {
         match self {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Viewer(owner) => owner.attach_terminal(action),
-            Self::Host(lease) => lease.attach_terminal(action),
+            Self::Host(lease, _) => lease.attach_terminal(action),
         }
     }
 
@@ -700,7 +727,7 @@ impl RecoveryAuthority {
         match self {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Viewer(owner) => owner.confirm_current().await,
-            Self::Host(lease) => {
+            Self::Host(lease, _) => {
                 ensure!(lease.check().current().is_some(), "Host authority expired");
                 Ok(())
             }
@@ -744,42 +771,24 @@ impl RecoverySetup {
         verified: VerifiedRecovery,
         stream: &Stream,
     ) -> ResultType<RecoveryHandoff> {
-        let fingerprint = self.profile;
         let (target, key) = verified.host_identity();
-        let matches_scope = match &self.authority {
+        match &self.authority {
+            RecoveryAuthority::Host(_, host) => ensure!(
+                host.device_key == *key,
+                "Mismatched Transport V1 recovery identity"
+            ),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            RecoveryAuthority::Viewer(owner) => {
-                verified.role == TransportRole::TRANSPORT_ROLE_VIEWER
-                    && *owner.scope()
-                        == AuthorityScope::viewer(
-                            target.to_owned(),
-                            Purpose::Files,
-                            self.binding.key.relay,
-                            fingerprint,
-                        )?
-            }
-            RecoveryAuthority::Host(lease) => {
-                verified.role == TransportRole::TRANSPORT_ROLE_HOST
-                    && *lease.scope()
-                        == AuthorityScope::host(
-                            target.to_owned(),
-                            Purpose::Files,
-                            self.binding.key.relay,
-                            fingerprint,
-                            HostRequirements::new(
-                                key.0,
-                                None,
-                                &[HostPermission::Files],
-                                false,
-                                true,
-                            )?,
-                        )?
-            }
-        };
+            RecoveryAuthority::Viewer(_) => (),
+        }
         ensure!(
-            verified.purpose() == Purpose::Files
-                && verified.peer_features() == PeerProfile::Recovery.mask()
-                && matches_scope
+            verified.peer_features() == PeerProfile::Recovery.mask()
+                && self.authority.matches_scope(
+                    verified.role,
+                    target,
+                    verified.purpose(),
+                    self.binding.key.relay,
+                    self.profile,
+                )?
                 && verified.matches_leg(stream)
                 && verified.leg.stable_id() == self.leg_id
                 && stream.local_addr().port() == self.binding.local_port,
@@ -831,6 +840,30 @@ pub(super) async fn redeem_recovery(
     authority: RecoveryAuthority,
     deadline: Instant,
 ) -> ResultType<(Stream, RecoverySetup)> {
+    let fingerprint = ProfileFingerprint::of(profile);
+    let role = ticket
+        .claims
+        .role
+        .enum_value()
+        .map_err(|_| anyhow!("Unknown recovery role"))?;
+    let purpose = ticket
+        .claims
+        .purpose
+        .enum_value()
+        .ok()
+        .and_then(Purpose::from_conn_type)
+        .context("Unsupported recovery purpose")?;
+    ensure!(
+        ticket.peer_profile() == PeerProfile::Recovery
+            && authority.matches_scope(
+                role,
+                &ticket.claims.target,
+                purpose,
+                relay.address(),
+                fingerprint,
+            )?,
+        "Mismatched Transport V1 recovery authority"
+    );
     let check = authority.check();
     let redeem = async {
         let route = Arc::new(routes::subscribe(relay.address()).await?);
@@ -861,7 +894,7 @@ pub(super) async fn redeem_recovery(
                 route,
                 binding,
                 leg_id,
-                profile: ProfileFingerprint::of(profile),
+                profile: fingerprint,
             },
         ))
     };
@@ -1231,11 +1264,14 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(result.unwrap().matches_leg(&pair.client));
+        let verified = result.unwrap();
+        assert_eq!(verified.purpose(), Purpose::Desktop);
+        assert!(verified.matches_leg(&pair.client));
         let bytes = pair.client.next().await.unwrap().unwrap();
         assert_eq!(PeerMessage::parse_from_bytes(&bytes).unwrap(), ordinary);
 
         let mut pair = super::super::session::tests::secured_pair().await;
+        assert!(!verified.matches_leg(&pair.client));
         let (binding, _) = ready_pair(Purpose::Files);
         let result = time::timeout(
             Duration::from_millis(100),

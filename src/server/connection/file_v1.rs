@@ -8,6 +8,7 @@ use crate::transport_v1::{
     },
     file_pump::{FilePump, FileReceipt, FileRecord},
     host::HostAdmission,
+    policy::Purpose,
     recovery::{
         guarded_file, queue_controls, FileStop, HostStop, Recovery, RecoveryControl, Terminal,
     },
@@ -232,7 +233,7 @@ impl FileIo {
         let Some(admission) = admission.filter(|admission| admission.is_files()) else {
             return Ok(None);
         };
-        let pending_recovery = admission.take_verified_recovery(stream)?;
+        let pending_recovery = admission.take_verified_recovery(Purpose::Files, stream)?;
         if !HOST_FILE_IO_ENABLED {
             ensure!(
                 pending_recovery.is_none(),

@@ -214,7 +214,7 @@ impl Denials {
             .collect()
     }
 
-    fn blocks_option(&self, key: &str) -> bool {
+    pub(crate) fn blocks_option(&self, key: &str) -> bool {
         self.0 != 0
             && HOST
                 .iter()

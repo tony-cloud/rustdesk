@@ -71,6 +71,10 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
+    pub(super) fn recovery_relay_supported(self, relay: SocketAddr) -> bool {
+        self != Self::Desktop || crate::platform::transport_v1::supports_recovery_relay(relay)
+    }
+
     pub(crate) fn from_conn_type(conn_type: ConnType) -> Option<Self> {
         match conn_type {
             ConnType::DEFAULT_CONN => Some(Self::Desktop),
@@ -359,6 +363,18 @@ mod tests {
         assert_eq!(desktop_only.offer(true, &desktop), PeerProfile::Recovery);
         assert_eq!(qualified.offer(true, &files), PeerProfile::Recovery);
         assert_eq!(qualified.offer(true, &both), PeerProfile::Recovery);
+    }
+
+    #[test]
+    fn desktop_recovery_requires_a_relay_supported_by_the_local_observer() {
+        let mapped = "[::ffff:127.0.0.1]:21117".parse().unwrap();
+        assert!(!Purpose::Desktop.recovery_relay_supported(mapped));
+        assert!(Purpose::Files.recovery_relay_supported(mapped));
+        let relay = "127.0.0.1:21117".parse().unwrap();
+        assert_eq!(
+            Purpose::Desktop.recovery_relay_supported(relay),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
     }
 
     #[test]

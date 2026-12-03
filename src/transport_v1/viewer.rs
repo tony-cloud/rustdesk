@@ -292,14 +292,14 @@ async fn negotiate(
     let relay_address = relay.address();
     let (policy, preference) =
         refresh_policy(profile, purpose, intent, None, relay_address).await?;
-    let mut viewer_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, &[purpose]);
+    let mut viewer_profile = PRODUCTION_RECOVERY.offer(
+        relay.selects_peer_features && purpose.recovery_relay_supported(relay_address),
+        &[purpose],
+    );
     let authority = if viewer_profile == PeerProfile::Recovery {
-        if purpose != Purpose::Files {
-            return Err(StartFailure::Policy);
-        }
         match time::timeout_at(
             first_deadline,
-            RecoveryAuthority::viewer(target, relay_address, profile),
+            RecoveryAuthority::viewer(target, purpose, relay_address, profile),
         )
         .await
         {
@@ -383,7 +383,7 @@ async fn negotiate(
             .round_state
             .lock()
             .unwrap()
-            .select_transport_v1_recovery(setup.round, &setup.cancellation, terminal)
+            .select_transport_v1_recovery(setup.round, &setup.cancellation, purpose, terminal)
         {
             return Err(StartFailure::Cancelled);
         }
@@ -426,17 +426,13 @@ async fn negotiate(
                     .await?
                     .context("Missing encrypted recovery Ready")?;
                 let installed = selected.inspect().await?;
-                let leg_id = stream
-                    .quic_control()
-                    .context("Missing original recovery leg")?
-                    .stable_id();
                 let mut handoff = Some(selected.join(verified, &stream)?);
                 let mut state = setup.round_state.lock().unwrap();
                 let stored = installed.submit(|| {
                     state.install_transport_v1_recovery(
                         setup.round,
                         &setup.cancellation,
-                        leg_id,
+                        &stream,
                         &mut handoff,
                     )
                 })?;

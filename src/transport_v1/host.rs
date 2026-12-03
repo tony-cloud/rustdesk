@@ -3,6 +3,9 @@ use super::{
         self, ControlPhase, ControlReceiveError, ControlReply, ExpectedAdmission, Id, OfferedRelay,
         RecoveryAuthority, RecoveryHandshake, RecoverySetup, RelayDial, VerifiedAdmission,
     },
+    authority::{
+        AuthorityError, AuthorityScope, HostPermission, HostRequirements, ProfileFingerprint,
+    },
     config::{Profile, ServiceSnapshot},
     policy::{PeerCapabilities, PeerProfile, Purpose, RoutePolicy, PRODUCTION_RECOVERY},
     valid_identity, VERSION,
@@ -61,6 +64,73 @@ struct HostSettings {
     require_connection_window: bool,
 }
 
+pub(crate) struct RecoveryHostProfile {
+    pub(super) device_key: sign::PublicKey,
+    ceiling: RecoveryHostCeiling,
+}
+
+enum RecoveryHostCeiling {
+    Files(HostRequirements),
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    Desktop(DesktopHostProfile),
+}
+
+#[derive(Clone)]
+pub(crate) struct DesktopHostProfile {
+    requirements: HostRequirements,
+    incoming_recording_veto: bool,
+}
+
+impl DesktopHostProfile {
+    pub(crate) fn requirements(&self) -> &HostRequirements {
+        &self.requirements
+    }
+
+    pub(crate) fn incoming_recording_veto(&self) -> bool {
+        self.incoming_recording_veto
+    }
+}
+
+impl RecoveryHostProfile {
+    pub(super) fn purpose(&self) -> Purpose {
+        match &self.ceiling {
+            RecoveryHostCeiling::Files(_) => Purpose::Files,
+            RecoveryHostCeiling::Desktop(_) => Purpose::Desktop,
+        }
+    }
+
+    pub(super) fn scope(
+        &self,
+        target: &str,
+        relay: SocketAddr,
+        fingerprint: ProfileFingerprint,
+    ) -> Result<AuthorityScope, AuthorityError> {
+        match &self.ceiling {
+            RecoveryHostCeiling::Files(requirements) => AuthorityScope::host(
+                target.to_owned(),
+                Purpose::Files,
+                relay,
+                fingerprint,
+                requirements.clone(),
+            ),
+            RecoveryHostCeiling::Desktop(profile) => AuthorityScope::desktop_host(
+                target.to_owned(),
+                relay,
+                fingerprint,
+                profile.requirements().clone(),
+                profile.incoming_recording_veto(),
+            ),
+        }
+    }
+
+    pub(super) fn desktop(&self) -> Option<&DesktopHostProfile> {
+        match &self.ceiling {
+            RecoveryHostCeiling::Files(_) => None,
+            RecoveryHostCeiling::Desktop(profile) => Some(profile),
+        }
+    }
+}
+
 impl HostSettings {
     fn read() -> ResultType<Option<Self>> {
         if config::is_outgoing_only()
@@ -92,10 +162,81 @@ impl HostSettings {
         Self::read().is_ok_and(|current| current.as_ref() == Some(self))
     }
 
+    fn recovery_authority(
+        &self,
+        purpose: Purpose,
+        relay: SocketAddr,
+        profile: &Profile,
+    ) -> ResultType<RecoveryAuthority> {
+        let device_key = self
+            .device_pk
+            .context("Missing registered device identity")?;
+        let ceiling = match purpose {
+            Purpose::Files => RecoveryHostCeiling::Files(HostRequirements::new(
+                device_key.0,
+                None,
+                &[HostPermission::Files],
+                false,
+                true,
+            )?),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Purpose::Desktop => {
+                RecoveryHostCeiling::Desktop(DesktopHostProfile::read(&device_key)?)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Purpose::Desktop => bail!("Desktop recovery requires a native route observer"),
+        };
+        RecoveryAuthority::host(
+            &self.target,
+            relay,
+            profile,
+            RecoveryHostProfile {
+                device_key,
+                ceiling,
+            },
+        )
+    }
+
     async fn wait_for_change(&self) {
         while self.current() {
             time::sleep(CHECK_INTERVAL).await;
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl DesktopHostProfile {
+    fn read(device_key: &sign::PublicKey) -> ResultType<Self> {
+        let (denials, directions) = crate::managed_policy::host::SessionRestrictions::admit();
+        let permissions: Vec<_> = HostPermission::ALL
+            .into_iter()
+            .filter(|permission| {
+                // Camera, terminal and tunnels require a separate login scope.
+                !matches!(
+                    permission,
+                    HostPermission::Camera | HostPermission::Terminal | HostPermission::Tunnel
+                ) && !denials.blocks_option(permission.key())
+                    && Connection::is_permission_enabled_locally(permission.key())
+            })
+            .collect();
+        let clipboard_export = !directions.one_way_clipboard
+            && permissions
+                .iter()
+                .any(|p| matches!(p, HostPermission::Clipboard));
+        let file_export = !directions.one_way_file_transfer
+            && permissions
+                .iter()
+                .any(|p| matches!(p, HostPermission::Files));
+        Ok(Self {
+            requirements: HostRequirements::new(
+                device_key.0,
+                None,
+                &permissions,
+                clipboard_export,
+                file_export,
+            )?,
+            incoming_recording_veto: directions.incoming_recording_veto,
+        })
     }
 }
 
@@ -273,7 +414,18 @@ async fn register(
         } else {
             &[Purpose::Desktop][..]
         };
-        let advertised_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, purposes);
+        let mut advertised_profile =
+            PRODUCTION_RECOVERY.offer(relay.selects_peer_features, purposes);
+        if advertised_profile == PeerProfile::Recovery
+            && !purposes.iter().all(|&purpose| {
+                purpose.recovery_relay_supported(relay.address())
+                    && settings
+                        .recovery_authority(purpose, relay.address(), profile)
+                        .is_ok()
+            })
+        {
+            advertised_profile = PeerProfile::Base;
+        }
         let caps = PeerCapabilities::encode(
             purposes,
             profile.incoming_preference,
@@ -559,18 +711,14 @@ async fn redeem_invitation(
         .context("Transport V1 host invitation expired")?;
     let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
     if let Some(slot) = &admission.recovery {
-        ensure!(admission.is_files(), "Recovery requires a Files invitation");
         let handshake = match slot.lock().unwrap().take() {
             Some(RecoveryHandoff::Pending(handshake)) => handshake,
             _ => bail!("Missing original Transport V1 recovery selection"),
         };
-        let key = admission
-            .settings
-            .device_pk
-            .as_ref()
-            .context("Missing registered device identity")?;
         let authority =
-            RecoveryAuthority::host(&admission.settings.target, key, relay.address(), &profile)?;
+            admission
+                .settings
+                .recovery_authority(admission.purpose, relay.address(), &profile)?;
         let expires = ticket.expires();
         let redeem = async {
             let (stream, selected) =
@@ -680,19 +828,28 @@ impl HostAdmission {
     #[allow(dead_code)]
     pub(crate) fn take_verified_recovery(
         &self,
+        expected: Purpose,
         stream: &Stream,
     ) -> ResultType<Option<admission::RecoveryHandoff>> {
         ensure!(
-            self.is_files()
+            self.purpose == expected
                 && self.current()
                 && stream.is_secured()
                 && stream.quic_control().is_some_and(|leg| !leg.is_closed()),
-            "Invalid Transport V1 Files admission"
+            "Invalid Transport V1 {expected:?} admission"
         );
         let Some(slot) = &self.recovery else {
             return Ok(None);
         };
-        let Some(RecoveryHandoff::Verified(recovery)) = slot.lock().unwrap().take() else {
+        let handoff = {
+            let mut slot = slot.lock().unwrap();
+            ensure!(
+                !matches!(slot.as_ref(), Some(RecoveryHandoff::Verified(recovery)) if recovery.verified.purpose() != expected),
+                "Mismatched Transport V1 recovery purpose"
+            );
+            slot.take()
+        };
+        let Some(RecoveryHandoff::Verified(recovery)) = handoff else {
             bail!("Missing original Transport V1 recovery handoff");
         };
         ensure!(
