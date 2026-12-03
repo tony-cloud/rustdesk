@@ -313,3 +313,30 @@ jobs:
         cargo test --locked --target=${{ matrix.job.target }} --lib --features drm,drm-wake
         cargo test --locked --target=${{ matrix.job.target }} -p scrap --features drm
         cargo test --locked --target=${{ matrix.job.target }} -p clipboard --features unix-file-copy-paste
+
+    - name: Test native QUIC client core
+      id: native_quic_root
+      if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_quic && matrix.job.target == 'x86_64-unknown-linux-gnu' }}
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: ${{ runner.temp }}/rustdesk-native-quic-root-target
+      run: |
+        profile_log="$RUNNER_TEMP/native-quic-root-profile.log"
+        checkout="$RUNNER_TEMP/rustdesk-native-quic-root"
+        rustup toolchain install 1.90.0 --profile minimal --no-self-update 2>&1 | tee "$profile_log"
+        rustc +1.90.0 -vV | tee -a "$profile_log"
+        python3 tools/native-quic-profile/prepare.py --rev "$GITHUB_SHA" --dest "$checkout" 2>&1 | tee -a "$profile_log"
+        cd "$checkout" || exit
+        test_log="$RUNNER_TEMP/native-quic-root-tests.log"
+        (
+          set -x
+          cargo +1.90.0 test --locked --manifest-path "$checkout/Cargo.toml" --lib --features transport-v1 transport_v1::
+        ) 2>&1 | tee -a "$profile_log" "$test_log"
+        grep -Eq '^running [1-9][0-9]* tests?$' "$test_log"
+
+    - name: Upload native QUIC client core evidence
+      if: ${{ !cancelled() && (steps.native_quic_root.outcome == 'success' || steps.native_quic_root.outcome == 'failure') }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: native-quic-root-profile-evidence
+        path: ${{ runner.temp }}/native-quic-root-profile.log
