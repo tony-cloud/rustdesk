@@ -9,6 +9,11 @@ env:
 
 on:
   workflow_dispatch:
+    inputs:
+      native_quic:
+        description: Test the opt-in native QUIC client profile
+        type: boolean
+        default: false
   pull_request:
     paths-ignore:
       - "docs/**"
@@ -25,6 +30,54 @@ on:
       - "flatpak/**"
 
 jobs:
+  native-quic-profile:
+    name: Native QUIC client profile
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_quic }}
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+
+    - name: Install adapter test prerequisites
+      run: |
+        sudo apt-get -y update
+        sudo apt-get install -y libssl-dev libx11-dev pkg-config
+
+    - name: Install Rust 1.90.0
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+      with:
+        toolchain: 1.90.0
+
+    - name: Prepare pinned client checkout
+      shell: bash
+      run: |
+        profile_log="$RUNNER_TEMP/native-quic-profile.log"
+        rustc +1.90.0 -vV | tee "$profile_log"
+        cargo +1.90.0 -V | tee -a "$profile_log"
+        python3 tools/native-quic-profile/prepare.py --rev "$GITHUB_SHA" --dest "$RUNNER_TEMP/rustdesk-native-quic" 2>&1 | tee -a "$profile_log"
+
+    - name: Test transport adapters
+      shell: bash
+      working-directory: ${{ runner.temp }}/rustdesk-native-quic
+      env:
+        CARGO_TARGET_DIR: ${{ runner.temp }}/rustdesk-native-quic-target
+      run: |
+        profile_log="$RUNNER_TEMP/native-quic-profile.log"
+        cargo +1.90.0 tree --locked --features transport-v1 --invert quinn 2>&1 | tee -a "$profile_log"
+        test_log="$RUNNER_TEMP/native-quic-tests.log"
+        echo 'cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib transport_v1::' | tee -a "$profile_log"
+        cargo +1.90.0 test --locked -p hbb_common --features transport-v1 --lib transport_v1:: 2>&1 | tee -a "$profile_log" "$test_log"
+        grep -Eq '^running [1-9][0-9]* tests?$' "$test_log"
+
+    - name: Upload profile evidence
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: native-quic-profile-evidence
+        path: ${{ runner.temp }}/native-quic-profile.log
+
   # ensure_cargo_fmt:
   #   name: Ensure 'cargo fmt' has been run
   #   runs-on: ubuntu-20.04

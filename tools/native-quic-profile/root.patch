@@ -1,0 +1,11 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,7 @@
+ use_rubato = ["rubato"]
+ use_dasp = ["dasp"]
+ flutter = ["flutter_rust_bridge"]
++transport-v1 = ["hbb_common/transport-v1"]
+ default = ["use_dasp"]
+ hwcodec = ["scrap/hwcodec"]
+ rkmpp = ["hwcodec", "scrap/rkmpp"]
