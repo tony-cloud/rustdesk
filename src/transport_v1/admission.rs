@@ -1,5 +1,7 @@
 use super::{
-    config::Profile, policy::Purpose, valid_identity, MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
+    config::Profile,
+    policy::{PeerProfile, Purpose},
+    valid_identity, MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
 };
 use hbb_common::{
     anyhow::{anyhow, ensure, Context, Error},
@@ -8,14 +10,14 @@ use hbb_common::{
         relay_attachment, RegisterPkResponse, RelayAttachment, RelayReady, RelayRedeem,
         RendezvousMessage, RequestRelay, TransportAdmission, TransportAdmissionClaims,
         TransportGrant, TransportLegKind, TransportOffer, TransportRelayEndpoint, TransportRole,
-        TransportStatus,
+        TransportSessionReady, TransportStatus,
     },
-    sodiumoxide::crypto::sign,
+    sodiumoxide::crypto::{secretbox, sign},
     thiserror,
     tokio::time::{self, Instant},
     transport_v1::{
         control::{ControlClient, ControlError},
-        quic::{self, QuicError},
+        quic::{self, LegControl, QuicError},
     },
     ResultType, Stream,
 };
@@ -29,6 +31,8 @@ const CLOCK_SKEW_SECS: u64 = 5;
 const MAX_LIFETIME_SECS: u64 = 30;
 const QUIC_LEG: TransportLegKind = TransportLegKind::TRANSPORT_LEG_KIND_QUIC;
 const SERVICE_FEATURES: u64 = 0b11;
+const PEER_SELECTION_SERVICE: u64 = 0x4;
+const SESSION_READY_BYTES: usize = 64;
 const RELAY_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18, 26, 32]);
 const TICKET_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18]);
 const INVITATION_FIELDS: WireFields<'static> = WireFields {
@@ -118,6 +122,7 @@ fn decode_control(raw: &[u8], phase: ControlPhase<'_>) -> ResultType<ControlRepl
                 &[10, 18, 26, 34, 42, 48],
                 &[(18, RELAY_FIELDS), (42, TICKET_FIELDS)],
             )?;
+            check_grant_host_peer_features(&reply)?;
             Ok(ControlReply::Grant(TransportGrant::parse_from_bytes(
                 &reply,
             )?))
@@ -125,6 +130,34 @@ fn decode_control(raw: &[u8], phase: ControlPhase<'_>) -> ResultType<ControlRepl
         66 => Ok(ControlReply::Result(result_status(&reply, true)?)),
         _ => Err(anyhow!("Unexpected Transport V1 control reply")),
     }
+}
+
+fn check_grant_host_peer_features(grant: &[u8]) -> ResultType<()> {
+    let mut wire = CodedInputStream::from_bytes(grant);
+    wire.push_limit(grant.len() as u64)?;
+    while let Some(tag) = wire.read_raw_tag_or_eof()? {
+        if tag == 26 {
+            let length = wire.read_raw_varint32()?;
+            wire.push_limit(u64::from(length))?;
+            let mut seen = false;
+            while let Some(tag) = wire.read_raw_tag_or_eof()? {
+                if tag >> 3 == 1 {
+                    ensure!(
+                        tag == 8 && !seen,
+                        "Invalid Transport V1 host peer features field"
+                    );
+                    seen = true;
+                }
+                wire.skip_field(
+                    WireType::new(tag & 7)
+                        .context("Invalid Transport V1 capabilities field type")?,
+                )?;
+            }
+            return Ok(());
+        }
+        wire.skip_field(WireType::new(tag & 7).context("Invalid Transport V1 grant field type")?)?;
+    }
+    Ok(())
 }
 
 fn result_status(bytes: &[u8], has_reason: bool) -> ResultType<TransportStatus> {
@@ -242,6 +275,7 @@ fn unique_fields_with_children(
 pub(crate) struct OfferedRelay {
     descriptor: TransportRelayEndpoint,
     address: SocketAddr,
+    pub(super) selects_peer_features: bool,
 }
 
 impl OfferedRelay {
@@ -303,6 +337,7 @@ impl OfferedRelay {
         Ok(Some(Self {
             descriptor: endpoint,
             address,
+            selects_peer_features: offer.service_features & PEER_SELECTION_SERVICE != 0,
         }))
     }
 
@@ -338,11 +373,24 @@ pub(crate) struct VerifiedAdmission {
     ticket: TransportAdmission,
     claims: TransportAdmissionClaims,
     issuer_key: sign::PublicKey,
+    recovery_handshake: Option<RecoveryHandshake>,
 }
 
 impl VerifiedAdmission {
     pub(crate) fn expires(&self) -> u64 {
         self.claims.expires
+    }
+
+    pub(super) fn peer_profile(&self) -> PeerProfile {
+        if self.claims.negotiated_peer_features.is_some() {
+            PeerProfile::Recovery
+        } else {
+            PeerProfile::Base
+        }
+    }
+
+    pub(super) fn take_recovery_handshake(&mut self) -> Option<RecoveryHandshake> {
+        self.recovery_handshake.take()
     }
 }
 
@@ -368,9 +416,15 @@ pub(crate) fn verify_ticket(
     );
     unique_fields(
         &ticket.claims,
-        &[8, 18, 26, 34, 42, 48, 58, 64, 72, 80, 88, 98, 106],
+        &[8, 18, 26, 34, 42, 48, 58, 64, 72, 80, 88, 98, 106, 112],
     )?;
     let claims = TransportAdmissionClaims::parse_from_bytes(&ticket.claims)?;
+    if let Some(mask) = claims.negotiated_peer_features {
+        ensure!(
+            PeerProfile::from_mask(mask)? == PeerProfile::Recovery,
+            "Invalid signed Transport V1 peer selection"
+        );
+    }
     ensure!(
         claims.version == VERSION
             && valid_identity(&claims.issuer)
@@ -411,9 +465,146 @@ pub(crate) fn verify_ticket(
     );
     Ok(VerifiedAdmission {
         ticket,
+        recovery_handshake: claims.negotiated_peer_features.map(|_| RecoveryHandshake {
+            attempt: expected.attempt,
+            pairing: expected.pairing,
+            role: expected.role,
+            purpose: expected.purpose,
+        }),
         claims,
         issuer_key: *issuer_key,
     })
+}
+
+pub(super) struct RecoveryHandshake {
+    attempt: Id,
+    pairing: Id,
+    role: TransportRole,
+    purpose: Purpose,
+}
+
+/// The bilateral selection on this encrypted leg. Activation also needs the original login.
+pub(crate) struct VerifiedRecovery {
+    purpose: Purpose,
+    peer_features: u64,
+    host: String,
+    host_key: sign::PublicKey,
+    leg: LegControl,
+}
+
+#[allow(dead_code)]
+impl VerifiedRecovery {
+    pub(crate) fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    pub(crate) fn peer_features(&self) -> u64 {
+        self.peer_features
+    }
+
+    pub(crate) fn host_identity(&self) -> (&str, &sign::PublicKey) {
+        (&self.host, &self.host_key)
+    }
+
+    pub(crate) fn into_leg(self) -> LegControl {
+        self.leg
+    }
+
+    pub(crate) fn matches_leg(&self, stream: &Stream) -> bool {
+        stream.is_secured()
+            && !self.leg.is_closed()
+            && stream.quic_control().map(LegControl::stable_id) == Some(self.leg.stable_id())
+    }
+}
+
+impl RecoveryHandshake {
+    pub(super) async fn exchange(
+        self,
+        stream: &mut Stream,
+        host: &str,
+        host_key: sign::PublicKey,
+    ) -> ResultType<VerifiedRecovery> {
+        let leg = stream
+            .quic_control()
+            .filter(|leg| stream.is_secured() && !leg.is_closed())
+            .context("Transport V1 Ready requires a live encrypted QUIC leg")?
+            .clone();
+        let ready = TransportSessionReady {
+            attempt_id: self.attempt.to_vec().into(),
+            pairing_id: self.pairing.to_vec().into(),
+            role: self.role.into(),
+            negotiated_peer_features: PeerProfile::Recovery.mask(),
+            purpose: self.purpose.conn_type().into(),
+            ..Default::default()
+        };
+        stream.set_max_packet_length(SESSION_READY_BYTES + secretbox::MACBYTES);
+        stream.send(&ready).await?;
+        let bytes = stream
+            .next()
+            .await
+            .context("The peer closed before Transport V1 session Ready")??;
+        self.verify_ready(&bytes)?;
+        ensure!(!leg.is_closed(), "The Transport V1 relay leg closed");
+        Ok(VerifiedRecovery {
+            purpose: self.purpose,
+            peer_features: ready.negotiated_peer_features,
+            host: host.to_owned(),
+            host_key,
+            leg,
+        })
+    }
+
+    fn verify_ready(&self, bytes: &[u8]) -> ResultType<()> {
+        ensure!(
+            bytes.len() <= SESSION_READY_BYTES,
+            "Oversized Transport V1 session Ready"
+        );
+        let peer_role = match self.role {
+            TransportRole::TRANSPORT_ROLE_VIEWER => TransportRole::TRANSPORT_ROLE_HOST,
+            TransportRole::TRANSPORT_ROLE_HOST => TransportRole::TRANSPORT_ROLE_VIEWER,
+            _ => return Err(anyhow!("Invalid local Transport V1 Ready role")),
+        };
+        let mut wire = CodedInputStream::from_bytes(bytes);
+        let mut seen = 0;
+        let expected_fields = if self.purpose == Purpose::Desktop {
+            0b01111
+        } else {
+            0b11111
+        };
+        while let Some(tag) = wire.read_raw_tag_or_eof()? {
+            let matches = match tag {
+                10 => ready_id_matches(&mut wire, &self.attempt)?,
+                18 => ready_id_matches(&mut wire, &self.pairing)?,
+                24 => wire.read_uint64()? == peer_role.value() as u64,
+                32 => wire.read_uint64()? == PeerProfile::Recovery.mask(),
+                40 => {
+                    self.purpose == Purpose::Files
+                        && wire.read_uint64()? == self.purpose.conn_type().value() as u64
+                }
+                _ => false,
+            };
+            ensure!(
+                matches,
+                "Transport V1 session Ready failed its binding checks"
+            );
+            let bit = 1 << ((tag >> 3) - 1);
+            ensure!(seen & bit == 0, "Repeated Transport V1 session Ready field");
+            seen |= bit;
+        }
+        ensure!(
+            seen == expected_fields,
+            "Incomplete Transport V1 session Ready"
+        );
+        Ok(())
+    }
+}
+
+fn ready_id_matches(wire: &mut CodedInputStream<'_>, expected: &Id) -> ResultType<bool> {
+    ensure!(
+        wire.read_uint64()? == expected.len() as u64,
+        "Invalid Transport V1 session Ready ID length"
+    );
+    Ok(wire.read_raw_bytes(expected.len() as u32)?.as_slice() == expected)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -441,7 +632,13 @@ pub(crate) async fn redeem(
         ticket,
         claims,
         issuer_key,
+        recovery_handshake,
     } = verified;
+    if recovery_handshake.is_some() {
+        return Err(RedeemError::Protocol(anyhow!(
+            "Unclaimed Transport V1 recovery handshake"
+        )));
+    }
     if claims.issuer != profile.authority_id
         || claims.relay_audience != offered_relay.authority_id()
         || issuer_key != profile.issuer_key
@@ -560,6 +757,7 @@ mod tests {
             assert_eq!(verified.is_ok(), valid);
             if let Ok(verified) = verified {
                 assert_eq!(verified.expires(), 1030);
+                assert_eq!(verified.peer_profile(), PeerProfile::Base);
                 assert_eq!(verified.ticket, ticket);
             }
         }
@@ -591,6 +789,29 @@ mod tests {
         ] {
             assert!(verify_ticket(ticket.clone(), &key, &wrong, 1000).is_err());
         }
+        for (tail, valid) in [
+            (&[112, 0x11][..], true),
+            (&[112, 0], false),
+            (&[112, 1], false),
+            (&[112, 0x19], false),
+            (&[112, 0x11, 112, 0x11], false),
+            (&[114, 1, 0x11], false),
+        ] {
+            let claims = [ticket.claims.as_ref(), tail].concat();
+            let signature = sign::sign_detached(&[ADMISSION_DOMAIN, &claims].concat(), &secret);
+            let modified = TransportAdmission {
+                claims: claims.into(),
+                signature: signature.to_bytes().to_vec().into(),
+                ..Default::default()
+            };
+            let verified = verify_ticket(modified, &key, &expected, 1000);
+            assert_eq!(verified.is_ok(), valid, "signed suffix {tail:?}");
+            if let Ok(mut verified) = verified {
+                assert_eq!(verified.peer_profile(), PeerProfile::Recovery);
+                assert!(verified.take_recovery_handshake().is_some());
+                assert!(verified.take_recovery_handshake().is_none());
+            }
+        }
         let mut claims = TransportAdmissionClaims::parse_from_bytes(&ticket.claims).unwrap();
         claims.expires += 1;
         let claims = claims.write_to_bytes().unwrap();
@@ -612,6 +833,109 @@ mod tests {
         .is_err());
         modified.signature = ticket.signature;
         assert!(verify_ticket(modified, &key, &expected, 1000).is_err());
+    }
+
+    fn ready_pair(purpose: Purpose) -> (RecoveryHandshake, TransportSessionReady) {
+        (
+            RecoveryHandshake {
+                attempt: [2; 16],
+                pairing: [1; 16],
+                role: TransportRole::TRANSPORT_ROLE_VIEWER,
+                purpose,
+            },
+            TransportSessionReady {
+                attempt_id: vec![2; 16].into(),
+                pairing_id: vec![1; 16].into(),
+                role: TransportRole::TRANSPORT_ROLE_HOST.into(),
+                negotiated_peer_features: PeerProfile::Recovery.mask(),
+                purpose: purpose.conn_type().into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn session_ready_binds_the_opposite_role_exact_ids_mask_and_signed_purpose() {
+        for purpose in [Purpose::Desktop, Purpose::Files] {
+            let (binding, ready) = ready_pair(purpose);
+            let bytes = ready.write_to_bytes().unwrap();
+            assert!(binding.verify_ready(&bytes).is_ok());
+            let mutations: [fn(&mut TransportSessionReady); 5] = [
+                |ready| ready.attempt_id = vec![4; 16].into(),
+                |ready| ready.pairing_id = vec![1; 15].into(),
+                |ready| ready.role = TransportRole::TRANSPORT_ROLE_VIEWER.into(),
+                |ready| ready.negotiated_peer_features = QUIC_FEATURE,
+                |ready| {
+                    ready.purpose =
+                        if ready.purpose.enum_value() == Ok(Purpose::Desktop.conn_type()) {
+                            Purpose::Files.conn_type().into()
+                        } else {
+                            Purpose::Desktop.conn_type().into()
+                        };
+                },
+            ];
+            for mutate in mutations {
+                let mut invalid = ready.clone();
+                mutate(&mut invalid);
+                assert!(binding
+                    .verify_ready(&invalid.write_to_bytes().unwrap())
+                    .is_err());
+            }
+            for tail in [&[24, 2][..], &[34, 1, 0x11], &[40, 0]] {
+                assert!(binding
+                    .verify_ready(&[bytes.as_slice(), tail].concat())
+                    .is_err());
+            }
+            assert!(binding.verify_ready(&[0; SESSION_READY_BYTES + 1]).is_err());
+            for id_tag in [10, 18] {
+                let oversized_id = [id_tag, 0xff, 0xff, 0xff, 0xff, 0x0f];
+                assert_eq!(
+                    binding.verify_ready(&oversized_id).unwrap_err().to_string(),
+                    "Invalid Transport V1 session Ready ID length"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_ready_is_required_before_the_normal_peer_stream_continues() {
+        use base::message_proto::{Message as PeerMessage, TestDelay};
+        use std::time::Duration;
+
+        let mut pair = super::super::session::tests::secured_pair().await;
+        let (binding, ready) = ready_pair(Purpose::Desktop);
+        let host_key = sign::gen_keypair().0;
+        let mut ordinary = PeerMessage::new();
+        ordinary.set_test_delay(TestDelay {
+            time: 1,
+            ..Default::default()
+        });
+        let (result, ()) = time::timeout(Duration::from_secs(5), async {
+            hbb_common::tokio::join!(binding.exchange(&mut pair.client, "100", host_key), async {
+                let bytes = pair.peer.next().await.unwrap().unwrap();
+                let viewer = TransportSessionReady::parse_from_bytes(&bytes).unwrap();
+                assert_eq!(
+                    viewer.role.enum_value(),
+                    Ok(TransportRole::TRANSPORT_ROLE_VIEWER)
+                );
+                pair.peer.send(&ready).await.unwrap();
+                pair.peer.send(&ordinary).await.unwrap();
+            },)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().matches_leg(&pair.client));
+        let bytes = pair.client.next().await.unwrap().unwrap();
+        assert_eq!(PeerMessage::parse_from_bytes(&bytes).unwrap(), ordinary);
+
+        let mut pair = super::super::session::tests::secured_pair().await;
+        let (binding, _) = ready_pair(Purpose::Files);
+        let result = time::timeout(
+            Duration::from_millis(100),
+            binding.exchange(&mut pair.client, "100", host_key),
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[test]
@@ -644,6 +968,35 @@ mod tests {
             );
         }
         assert!(decode_control(&message(&unsupported), ControlPhase::Prepare(&[3; 16])).is_err());
+    }
+
+    #[test]
+    fn grant_rejects_ambiguous_host_peer_features() {
+        let attempt = [2; 16];
+        let decode = |caps: &[u8]| {
+            let reply = [
+                vec![50, (caps.len() + 2) as u8, 26, caps.len() as u8],
+                caps.to_vec(),
+            ];
+            let body = [vec![8, 1, 18, 16], attempt.to_vec(), reply.concat()].concat();
+            let grant = [vec![242, 1, body.len() as u8], body].concat();
+            decode_control(&grant, ControlPhase::Prepare(&attempt))
+        };
+        for mask in [1, 0x11] {
+            assert!(matches!(
+                decode(&[8, mask, 18, 2, 0, 1]),
+                Ok(ControlReply::Grant(_))
+            ));
+        }
+        for invalid in [
+            &[8, 1, 8, 0x11][..],
+            &[8, 0x11, 8, 1],
+            &[8, 0x19, 8, 1],
+            &[10, 1, 1],
+            &[8, 1, 10, 1, 1],
+        ] {
+            assert!(decode(invalid).is_err(), "accepted {invalid:?}");
+        }
     }
 
     #[test]

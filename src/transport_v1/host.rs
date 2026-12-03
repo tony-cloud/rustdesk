@@ -1,10 +1,10 @@
 use super::{
     admission::{
         self, ControlPhase, ControlReceiveError, ControlReply, ExpectedAdmission, Id, OfferedRelay,
-        VerifiedAdmission,
+        RecoveryHandshake, VerifiedAdmission, VerifiedRecovery,
     },
     config::{Profile, ServiceSnapshot},
-    policy::{PeerCapabilities, Purpose, RoutePolicy},
+    policy::{PeerCapabilities, PeerProfile, Purpose, RoutePolicy, PRODUCTION_RECOVERY},
     valid_identity, VERSION,
 };
 use crate::server::{self, Connection, ConnectionMeta, ServerPtr};
@@ -38,7 +38,7 @@ use hbb_common::{
 };
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -204,12 +204,12 @@ pub(crate) async fn run_registration(server: ServerPtr) {
                 setup = register(&profile, &settings, &device_pk) => setup,
             };
             let failure = match setup {
-                Ok((control, relay)) => {
+                Ok((control, relay, advertised_profile)) => {
                     let registered_at = Instant::now();
                     let failure = tokio::select! {
                         biased;
                         _ = settings.wait_for_change() => break,
-                        failure = serve_invitations(&server, &profile, &settings, control, relay) => failure,
+                        failure = serve_invitations(&server, &profile, &settings, control, relay, advertised_profile) => failure,
                     };
                     if registered_at.elapsed() >= MAX_RETRY {
                         delay = CHECK_INTERVAL;
@@ -240,7 +240,7 @@ async fn register(
     profile: &Profile,
     settings: &HostSettings,
     device_pk: &sign::PublicKey,
-) -> Result<(ControlClient, OfferedRelay), RegistrationError> {
+) -> Result<(ControlClient, OfferedRelay, PeerProfile), RegistrationError> {
     let mut control =
         ControlClient::connect(&profile.control_url, &profile.trust, CONNECT_DEADLINE).await?;
     let operation = async {
@@ -273,10 +273,15 @@ async fn register(
         } else {
             &[Purpose::Desktop][..]
         };
-        let caps =
-            PeerCapabilities::encode(purposes, profile.incoming_preference, route.local_wires)
-                .write_to_bytes()
-                .map_err(|error| RegistrationError::Hold(error.into()))?;
+        let advertised_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, purposes);
+        let caps = PeerCapabilities::encode(
+            purposes,
+            profile.incoming_preference,
+            route.local_wires,
+            advertised_profile,
+        )
+        .write_to_bytes()
+        .map_err(|error| RegistrationError::Hold(error.into()))?;
         let mut request = RendezvousMessage::new();
         request.set_register_pk(RegisterPk {
             id: settings.target.clone(),
@@ -317,15 +322,15 @@ async fn register(
                     "Transport V1 host proof was refused"
                 )));
             }
-            Ok(relay)
+            Ok((relay, advertised_profile))
         })
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))?
     };
-    let relay = time::timeout(REGISTRATION_DEADLINE, operation)
+    let (relay, advertised_profile) = time::timeout(REGISTRATION_DEADLINE, operation)
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))??;
-    Ok((control, relay))
+    Ok((control, relay, advertised_profile))
 }
 
 async fn read_registration(
@@ -395,6 +400,7 @@ async fn serve_invitations(
     settings: &Arc<HostSettings>,
     mut control: ControlClient,
     relay: OfferedRelay,
+    advertised_profile: PeerProfile,
 ) -> RegistrationError {
     control.set_receive_idle_timeout(PROVEN_CONTROL_IDLE_TIMEOUT);
     let relay = Arc::new(relay);
@@ -438,7 +444,14 @@ async fn serve_invitations(
         if pending.len() >= MAX_PENDING_INVITATIONS || !settings.current() {
             continue;
         }
-        match admit_invitation(invitation, profile, settings, &relay, active.clone()) {
+        match admit_invitation(
+            invitation,
+            profile,
+            settings,
+            &relay,
+            active.clone(),
+            advertised_profile,
+        ) {
             Ok((admission, ticket)) => {
                 let profile = profile.clone();
                 let relay = relay.clone();
@@ -459,6 +472,7 @@ fn admit_invitation(
     settings: &Arc<HostSettings>,
     relay: &OfferedRelay,
     active: watch::Receiver<()>,
+    advertised_profile: PeerProfile,
 ) -> ResultType<(HostAdmission, VerifiedAdmission)> {
     ensure!(
         invitation.id == settings.target
@@ -491,7 +505,7 @@ fn admit_invitation(
     );
     relay.require_match(details.relay.as_ref())?;
     let control_origin = decode_control_origin(&invitation.socket_addr)?;
-    let ticket = admission::verify_ticket(
+    let mut ticket = admission::verify_ticket(
         details
             .host_ticket
             .take()
@@ -509,12 +523,20 @@ fn admit_invitation(
         },
         unix_time()?,
     )?;
+    ensure!(
+        ticket.peer_profile() == ticket.peer_profile().intersect(advertised_profile),
+        "The signed Transport V1 peer selection exceeds the proven host advertisement"
+    );
+    let recovery = ticket
+        .take_recovery_handshake()
+        .map(|handshake| Arc::new(Mutex::new(Some(RecoveryHandoff::Pending(handshake)))));
     Ok((
         HostAdmission {
             settings: settings.clone(),
             purpose,
             control_origin,
             active,
+            recovery,
         },
         ticket,
     ))
@@ -590,6 +612,12 @@ pub(crate) struct HostAdmission {
     purpose: Purpose,
     control_origin: SocketAddr,
     active: watch::Receiver<()>,
+    recovery: Option<Arc<Mutex<Option<RecoveryHandoff>>>>,
+}
+
+enum RecoveryHandoff {
+    Pending(RecoveryHandshake),
+    Verified(VerifiedRecovery),
 }
 
 impl HostAdmission {
@@ -604,6 +632,18 @@ impl HostAdmission {
     pub(crate) async fn registration_closed(&self) {
         let mut active = self.active.clone();
         let _closed = active.changed().await;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_verified_recovery(&self, stream: &Stream) -> Option<VerifiedRecovery> {
+        let mut handoff = self.recovery.as_ref()?.lock().unwrap();
+        if matches!(&*handoff, Some(RecoveryHandoff::Verified(recovery)) if recovery.matches_leg(stream))
+        {
+            if let Some(RecoveryHandoff::Verified(recovery)) = handoff.take() {
+                return Some(recovery);
+            }
+        }
+        None
     }
 
     pub(crate) fn matches_login(&self, login: &LoginRequest, files: bool, desktop: bool) -> bool {
@@ -655,12 +695,26 @@ impl HostAdmission {
         });
         drop(secret);
         let exchange = async {
-            let deadline = Duration::from_millis(CONNECT_TIMEOUT);
-            time::timeout(deadline, stream.send(&message)).await??;
-            let bytes = time::timeout(deadline, stream.next())
+            let exchange_timeout = Duration::from_millis(CONNECT_TIMEOUT);
+            time::timeout(exchange_timeout, stream.send(&message)).await??;
+            let deadline = Instant::now() + exchange_timeout;
+            let bytes = time::timeout_at(deadline, stream.next())
                 .await?
                 .context("Missing Transport V1 peer exchange")??;
             install_peer_key(stream, &bytes, &ephemeral, &ephemeral_secret)?;
+            if let Some(handoff) = &self.recovery {
+                let Some(RecoveryHandoff::Pending(handshake)) = handoff.lock().unwrap().take()
+                else {
+                    bail!("Missing Transport V1 recovery handshake");
+                };
+                let recovery = time::timeout_at(
+                    deadline,
+                    handshake.exchange(stream, &self.settings.target, current),
+                )
+                .await??;
+                stream.set_max_packet_length(server::MAX_UNAUTHORIZED_MESSAGE);
+                *handoff.lock().unwrap() = Some(RecoveryHandoff::Verified(recovery));
+            }
             ensure!(self.current(), "Transport V1 host registration changed");
             Ok(())
         };

@@ -7,6 +7,63 @@ use hbb_common::{
 };
 use std::net::{IpAddr, SocketAddr};
 
+const RECOVERY_PEER_FEATURES: u64 = QUIC_FEATURE | 0x10;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PeerProfile {
+    Base,
+    Recovery,
+}
+
+impl PeerProfile {
+    pub(super) fn from_mask(mask: u64) -> ResultType<Self> {
+        match mask {
+            QUIC_FEATURE => Ok(Self::Base),
+            RECOVERY_PEER_FEATURES => Ok(Self::Recovery),
+            _ => Err(anyhow!("Unsupported Transport V1 peer features")),
+        }
+    }
+
+    pub(super) fn mask(self) -> u64 {
+        match self {
+            Self::Base => QUIC_FEATURE,
+            Self::Recovery => RECOVERY_PEER_FEATURES,
+        }
+    }
+
+    pub(super) fn intersect(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::Base
+        }
+    }
+}
+
+pub(super) struct RecoveryEligibility {
+    enabled: bool,
+    qualified_purposes: &'static [Purpose],
+}
+
+pub(super) const PRODUCTION_RECOVERY: RecoveryEligibility = RecoveryEligibility {
+    enabled: false,
+    qualified_purposes: &[],
+};
+
+impl RecoveryEligibility {
+    pub(super) fn offer(&self, service_support: bool, purposes: &[Purpose]) -> PeerProfile {
+        if self.enabled
+            && service_support
+            && !purposes.is_empty()
+            && purposes.iter().all(|p| self.qualified_purposes.contains(p))
+        {
+            PeerProfile::Recovery
+        } else {
+            PeerProfile::Base
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Purpose {
     Desktop,
@@ -58,6 +115,7 @@ pub(crate) fn viewer_purpose(
 
 pub(crate) struct PeerCapabilities {
     purposes: Vec<Purpose>,
+    pub(super) profile: PeerProfile,
     pub(crate) preference: Option<Preference>,
     pub(crate) allowed_wires: WireSet,
 }
@@ -66,7 +124,6 @@ impl PeerCapabilities {
     pub(crate) fn parse(caps: &TransportCapabilities) -> ResultType<Self> {
         ensure!(
             caps.special_fields.unknown_fields().iter().next().is_none()
-                && caps.peer_features == QUIC_FEATURE
                 && caps.profile_id.is_empty()
                 && (1..=2).contains(&caps.purposes.len()),
             "Unsupported Transport V1 capabilities"
@@ -93,18 +150,20 @@ impl PeerCapabilities {
         };
         Ok(Self {
             purposes,
+            profile: PeerProfile::from_mask(caps.peer_features)?,
             preference,
             allowed_wires,
         })
     }
 
-    pub(crate) fn encode(
+    pub(super) fn encode(
         purposes: &[Purpose],
         preference: Option<Preference>,
         allowed_wires: WireSet,
+        profile: PeerProfile,
     ) -> TransportCapabilities {
         TransportCapabilities {
-            peer_features: QUIC_FEATURE,
+            peer_features: profile.mask(),
             purposes: purposes
                 .iter()
                 .map(|purpose| purpose.conn_type().into())
@@ -282,6 +341,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_service_and_unqualified_purposes_keep_the_base_offer() {
+        let desktop = [Purpose::Desktop];
+        let files = [Purpose::Files];
+        let both = [Purpose::Desktop, Purpose::Files];
+        let qualified = RecoveryEligibility {
+            enabled: true,
+            qualified_purposes: &[Purpose::Desktop, Purpose::Files],
+        };
+        let desktop_only = RecoveryEligibility {
+            enabled: true,
+            qualified_purposes: &[Purpose::Desktop],
+        };
+        assert_eq!(qualified.offer(false, &both), PeerProfile::Base);
+        assert_eq!(PRODUCTION_RECOVERY.offer(true, &both), PeerProfile::Base);
+        assert_eq!(desktop_only.offer(true, &both), PeerProfile::Base);
+        assert_eq!(desktop_only.offer(true, &desktop), PeerProfile::Recovery);
+        assert_eq!(qualified.offer(true, &files), PeerProfile::Recovery);
+        assert_eq!(qualified.offer(true, &both), PeerProfile::Recovery);
+    }
+
+    #[test]
     fn a_route_decision_excludes_incompatible_probes_before_network_work() {
         let desktop = ConnType::DEFAULT_CONN;
         for (target, requested, other, switch, kvm) in [
@@ -321,6 +401,7 @@ mod tests {
             &[purpose],
             Some(Preference::Auto),
             WireSet::Udp,
+            PeerProfile::Base,
         ))
         .unwrap();
         for (peer, preference, legacy, expected) in [
@@ -374,6 +455,7 @@ mod tests {
             &[purpose],
             None,
             WireSet::Neither,
+            PeerProfile::Base,
         ))
         .unwrap();
         assert_eq!(
@@ -386,9 +468,13 @@ mod tests {
             ),
             None,
         );
-        let tcp_host =
-            PeerCapabilities::parse(&PeerCapabilities::encode(&[purpose], None, WireSet::Tcp))
-                .unwrap();
+        let tcp_host = PeerCapabilities::parse(&PeerCapabilities::encode(
+            &[purpose],
+            None,
+            WireSet::Tcp,
+            PeerProfile::Base,
+        ))
+        .unwrap();
         assert!(!policy.quic_eligible(purpose, Some(&tcp_host), None));
     }
 }

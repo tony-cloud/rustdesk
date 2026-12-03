@@ -1,10 +1,13 @@
 use super::{
     admission::{
         self, ControlPhase, ControlReceiveError, ControlReply, ExpectedAdmission, Id, OfferedRelay,
-        RedeemError,
+        RecoveryHandshake, RedeemError, VerifiedRecovery,
     },
     config::{Profile, ServiceSnapshot},
-    policy::{Choice, PeerCapabilities, Purpose, RoutePolicy, ViewerPreferences},
+    policy::{
+        Choice, PeerCapabilities, PeerProfile, Purpose, RoutePolicy, ViewerPreferences,
+        PRODUCTION_RECOVERY,
+    },
     MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
 };
 use crate::ui_session_interface::ConnectionRoundState;
@@ -288,6 +291,7 @@ async fn negotiate(
     let relay_address = relay.address();
     let (policy, preference) =
         refresh_policy(profile, purpose, intent, None, relay_address).await?;
+    let viewer_profile = PRODUCTION_RECOVERY.offer(relay.selects_peer_features, &[purpose]);
     let prepare = TransportPrepare {
         target: target.to_owned(),
         purpose: purpose.conn_type().into(),
@@ -297,6 +301,7 @@ async fn negotiate(
             &[purpose],
             preference,
             policy.allowed_wires(None),
+            viewer_profile,
         )),
         required_peer_features: QUIC_FEATURE,
         required_leg_features: QUIC_FEATURE,
@@ -317,8 +322,16 @@ async fn negotiate(
             anyhow!("Expected a Grant"),
         ));
     };
-    let (pairing, host, device_key, ticket) =
-        verify_grant(grant, profile, &relay, attempt, target, purpose)?;
+    let (pairing, host, device_key, mut ticket) = verify_grant(
+        grant,
+        profile,
+        &relay,
+        attempt,
+        target,
+        purpose,
+        viewer_profile,
+    )?;
+    let recovery_handshake = ticket.take_recovery_handshake();
     let expires = ticket.expires();
     let deadline = Instant::now() + grant_remaining(expires)?.min(MAX_GRANT_LIFETIME);
     refresh_policy(profile, purpose, intent, Some(&host), relay_address).await?;
@@ -372,9 +385,9 @@ async fn negotiate(
     commit(&mut control, deadline, &attempt, pairing).await?;
     drop(control);
 
-    time::timeout(
+    let recovery = time::timeout(
         PEER_SETUP_TIMEOUT,
-        secure_peer(&mut stream, target, &device_key),
+        secure_peer(&mut stream, target, &device_key, recovery_handshake),
     )
     .await
     .map_err(|error| StartFailure::Peer(error.into()))?
@@ -389,6 +402,16 @@ async fn negotiate(
             .lock()
             .unwrap()
             .bind_transport_v1_files_leg(setup.round, leg.stable_id())
+        {
+            return Err(StartFailure::Cancelled);
+        }
+    }
+    if let Some(recovery) = recovery {
+        if !setup
+            .round_state
+            .lock()
+            .unwrap()
+            .install_transport_v1_recovery(setup.round, &setup.cancellation, &stream, recovery)
         {
             return Err(StartFailure::Cancelled);
         }
@@ -498,6 +521,7 @@ fn verify_grant(
     attempt: Id,
     target: &str,
     purpose: Purpose,
+    viewer_profile: PeerProfile,
 ) -> Result<
     (
         Id,
@@ -520,6 +544,10 @@ fn verify_grant(
                 .as_ref()
                 .context("Missing proven host capabilities")?,
         )?;
+        ensure!(
+            viewer_profile == PeerProfile::Recovery || host.profile == PeerProfile::Base,
+            "Unexpected Transport V1 host capabilities"
+        );
         let (id, key, fingerprint, version) =
             crate::decode_id_pk_dtls(&grant.signed_host_id_pk, &profile.issuer_key)?;
         let device_key = sign::PublicKey(key);
@@ -549,6 +577,10 @@ fn verify_grant(
             },
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         )?;
+        ensure!(
+            verified.peer_profile() == viewer_profile.intersect(host.profile),
+            "Unexpected signed Transport V1 peer selection"
+        );
         Ok((pairing, host, device_key, verified))
     };
     verify().map_err(StartFailure::Grant)
@@ -594,7 +626,8 @@ async fn secure_peer(
     stream: &mut Stream,
     target: &str,
     device_key: &sign::PublicKey,
-) -> ResultType<()> {
+    recovery_handshake: Option<RecoveryHandshake>,
+) -> ResultType<Option<VerifiedRecovery>> {
     stream.set_max_packet_length(MAX_FRAME_BYTES);
     let bytes = stream
         .next()
@@ -629,8 +662,12 @@ async fn secure_peer(
         stream.is_secured(),
         "Could not install Transport V1 peer encryption"
     );
+    let recovery = match recovery_handshake {
+        Some(handshake) => Some(handshake.exchange(stream, target, *device_key).await?),
+        None => None,
+    };
     stream.set_max_packet_length(usize::MAX);
-    Ok(())
+    Ok(recovery)
 }
 
 fn verify_signed_id(

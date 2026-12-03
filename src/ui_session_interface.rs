@@ -53,6 +53,8 @@ use crate::client::{
 use crate::common::GrabState;
 use crate::keyboard;
 use crate::{client::Data, client::Interface};
+#[cfg(feature = "transport-v1")]
+use crate::transport_v1::admission::VerifiedRecovery;
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 #[path = "platform/mobile_wheel.rs"]
@@ -122,6 +124,8 @@ pub struct ConnectionRoundState {
     transport_v1_round_blocked: bool,
     #[cfg(feature = "transport-v1")]
     transport_v1_files_leg: Option<usize>,
+    #[cfg(feature = "transport-v1")]
+    transport_v1_recovery: Option<VerifiedRecovery>,
 }
 
 impl ConnectionRoundState {
@@ -132,6 +136,7 @@ impl ConnectionRoundState {
             let closed_before_first_round = self.round == 0 && *self.transport_v1_closed.borrow();
             self.transport_v1_closed = tokio::sync::watch::channel(closed_before_first_round).0;
             self.transport_v1_files_leg = None;
+            self.transport_v1_recovery = None;
         }
         self.round += 1;
         self.state = ConnectionState::Connecting;
@@ -159,6 +164,10 @@ impl ConnectionRoundState {
             false
         } else {
             self.state = ConnectionState::Disconnected;
+            #[cfg(feature = "transport-v1")]
+            {
+                self.transport_v1_recovery = None;
+            }
             true
         }
     }
@@ -202,6 +211,48 @@ impl ConnectionRoundState {
     }
 
     #[cfg(feature = "transport-v1")]
+    pub(crate) fn install_transport_v1_recovery(
+        &mut self,
+        round: u32,
+        cancellation: &tokio::sync::watch::Receiver<bool>,
+        stream: &Stream,
+        recovery: VerifiedRecovery,
+    ) -> bool {
+        if self.round != round
+            || !self.transport_v1_round_blocked
+            || !matches!(self.state, ConnectionState::Connecting)
+            || self.transport_v1_recovery.is_some()
+            || *self.transport_v1_closed.borrow()
+            || !self
+                .transport_v1_closed
+                .subscribe()
+                .same_channel(cancellation)
+            || !recovery.matches_leg(stream)
+        {
+            return false;
+        }
+        self.transport_v1_recovery = Some(recovery);
+        true
+    }
+
+    #[cfg(feature = "transport-v1")]
+    #[allow(dead_code)]
+    pub(crate) fn take_transport_v1_recovery(
+        &mut self,
+        round: u32,
+        stream: &Stream,
+    ) -> Option<VerifiedRecovery> {
+        if self.round != round
+            || !self.is_connected()
+            || *self.transport_v1_closed.borrow()
+            || !self.transport_v1_recovery.as_ref()?.matches_leg(stream)
+        {
+            return None;
+        }
+        self.transport_v1_recovery.take()
+    }
+
+    #[cfg(feature = "transport-v1")]
     pub(crate) fn try_begin_transport_v1_commit(&mut self, round: u32) -> bool {
         if self.round != round
             || self.transport_v1_round_blocked
@@ -235,6 +286,8 @@ impl Default for ConnectionRoundState {
             transport_v1_round_blocked: false,
             #[cfg(feature = "transport-v1")]
             transport_v1_files_leg: None,
+            #[cfg(feature = "transport-v1")]
+            transport_v1_recovery: None,
         }
     }
 }
