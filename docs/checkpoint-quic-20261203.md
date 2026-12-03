@@ -51,7 +51,31 @@ The same-leg budget can now reserve prelogin commands and survive later writer p
 
 The root transport test run passed 20 tests; its native observer test initially failed inside the sandbox. That exact test executable then passed the single failing test with the required PF_ROUTE access, completing all 21 nonignored checks. One fixture subprocess is intentionally ignored. The final `transport-v1,flutter` library check passed against the exact six producer, budget and binding files plus the native observer sources. Logs include `native-v1-file-pump-focused-rerun-20261203.log`, `native-v1-flutter-profile-final.log` and its provenance under the prepared profile, plus `/private/tmp/native-v1-route-observer-exact-rerun-20261203.log`. File-purpose classifiers, bounded live ingress, CM credit and activation remain separate work.
 
+## Native route observer qualification
+
+The feature-gated macOS and Linux observers select and inspect a UDP candidate through the operating system's route lookup. Their boot clocks include suspend time. The observer API retains the first loss or observation gap until consumed and rejects stale policy, lease and route revisions. A bounded query executor keeps a delayed native route query from blocking event and alarm handling. These observers do not yet drive production session recovery.
+
+The exact macOS source passed three focused tests, including native IPv4/IPv6 loopback lookup, boot alarms, runtime replacement and teardown. The actual root Flutter profile compiled, and its native observer test passed with PF_ROUTE access. Evidence is under `/private/tmp/rustdesk-macos-route-harness-20261203` and `/private/tmp/native-v1-route-observer-exact-rerun-20261203.log`.
+
+The exact Linux source passed three focused tests twice on Ubuntu 24.04.5 arm64, kernel 6.8.0-139 and Rust 1.75. They exercise reply parsing, removal and overrun hints, direct IPv4/IPv6 loopback lookup and candidate inspection, cancellation, wake/drain, the BOOTTIME timerfd alarm and native observer descriptor teardown. An isolated Linux-target compile also passed. The native harness does not exercise the outer RouteLease lifecycle. Full source hashes and commands are in `/private/tmp/rustdesk-quic-linux-route-check-20261203/manifest.txt`; the runtime log is `guest-linux-tests-final.log` beside it.
+
+Subsequent source review found that a local IPv4 address can have different effective egress and FIB interfaces. The narrow fix retains both identities for two direct RTN_LOCAL replies and keeps unicast interface agreement unchanged. Source review passed. All four native tests passed twice on the revised Linux source hash `fbfb3aa02b6cd8c6ea7c713c27f2c1b9946673d0808e9f13e58580d0c0b38a45`. A separate disposable harness probe also queried the guest's own `10.0.2.15` address on `enp0s1` and observed effective loopback index 1 with FIB index 2. That probe changed no production source or routes. It validates local-address lookup, not live route-transition delivery.
+
+Neither platform has qualified actual egress, live route transitions or suspend. Linux application linkage and unsupported policy-routing contexts remain open. QEMU was shut down and its new RAM overlay and copied EFI variables removed; the retained VM disk was left unchanged. The temporary RAM mount remains available for the next coordinated build.
+
+The existing regression surface is limited to the feature-gated platform module export and macOS build hook. The new modules contain route observation, clocks and candidate validation. No existing transport is rebound by these additions.
+
+## Recovery supervisor awaiting integration
+
+The inert supervisor is implemented in `src/transport_v1/recovery.rs`. It owns the original encrypted leg and route lease, uses a sleep-inclusive 30-second recovery grace, and requires a current committed encrypted challenge response before clearing validation. Generic route hints request inspection; they cannot backdate a newly confirmed route change. Explicit loss, observation gaps and missed expected responses retain their earliest deadline. The final source review accepted hash `8bfc0195bab0326d56237554521aa3dea4918af35c4649f804903773ac9daca5`. Its three focused tests have not yet run.
+
+Activation requires bilateral recovery capability negotiation, separate from the QUIC leg-format bit. Older peers must not have negative TestDelay values intercepted as recovery messages. Both application loops must independently poll recovery, close and policy controls, fence protected effects with the current round and policy, and retire the original round once on terminal failure. No production path invokes the supervisor yet.
+
+The writer owner added priority for reserved controls at record boundaries after review found that an ordinary FIFO could strand recovery probes. Already committed bytes remain ordered. The fixed recovery grace must still be qualified against supported maximum record sizes and minimum throughput; moving the only deadline to probe commit would hide a blackhole behind a permanently stalled writer.
+
 ## Remaining acceptance
+
+The file adapter under construction fences each logical file action and every asynchronous boundary it owns. Existing `TransferJob` methods can perform several syscalls inside one admitted operation. An operation already dispatched to those methods may finish that sequence after permission revocation; a late result cannot authorize new work or be published. Per-syscall cancellation is not implemented or claimed. Review and activation checks must retain this distinction.
 
 1. Qualify desktop login and actual decoded frames on a host with an available display. Initial native file transfer and WSS-only loss passed; pending authorization, MFA and silent control-blackhole cases retain their separate acceptance gates. [Native implementation brief](design-quic-native-handoff.md)
 2. Add the bounded writer and producer credit before serialization or file advancement, and the native route observer and recovery supervisor for the original authorized leg. Prove that reverse traffic, cancellation and revocation still work while a write is blocked. Verify one terminal failure on expiry or loss of the original stream. [Native adapter and recovery](design-quic-native-adapter.md)
