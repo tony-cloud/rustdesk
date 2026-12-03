@@ -4,6 +4,8 @@ The goal is silent UDP recovery of an existing authorized RustDesk session. A re
 
 ## Current state
 
+Native initial login and its fixtures are committed and pushed as `63fca3245`. The next implementation is the unactivated framed-writer foundation in the [session I/O handoff](design-quic-session-io.md). Activation waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor.
+
 | Component | Revision and status |
 | --- | --- |
 | Client app core and HBB | The initial core is `3cb83693b`. This milestone pins separately published HBB `163d512`. All eight strict WSS tests passed at that pin, including rejection of a frame ready after the receive-idle deadline. |
