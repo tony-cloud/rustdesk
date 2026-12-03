@@ -37,8 +37,12 @@ mod android_transfer;
 #[cfg(any(target_os = "android", all(test, unix)))]
 mod android_descriptor;
 
+mod bounded;
 pub mod download;
 mod windowed_read;
+pub use bounded::{
+    get_empty_dirs_recursive_bounded, get_recursive_files_bounded, read_dir_bounded, ScanLimits,
+};
 pub use windowed_read::ReadWindow;
 
 #[cfg(test)]
@@ -671,6 +675,46 @@ impl TransferJob {
                 (files, total_size)
             }
             DataSource::MemoryCursor(c) => (Vec::new(), c.get_ref().len() as u64),
+        };
+        Ok(Self {
+            id,
+            r#type,
+            remote,
+            data_source,
+            file_num,
+            show_hidden,
+            is_remote,
+            files,
+            total_size,
+            enable_overwrite_detection,
+            ..Default::default()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_read_bounded(
+        id: i32,
+        r#type: JobType,
+        remote: String,
+        data_source: DataSource,
+        file_num: i32,
+        show_hidden: bool,
+        is_remote: bool,
+        enable_overwrite_detection: bool,
+        limits: ScanLimits<'_>,
+    ) -> ResultType<Self> {
+        log::trace!("new read {}", data_source);
+        let (files, total_size) = match &data_source {
+            DataSource::FilePath(path) => {
+                let path = path.to_str().ok_or_else(|| anyhow!("Invalid path"))?;
+                let files = get_recursive_files_bounded(path, show_hidden, limits)?;
+                let total_size = files.iter().try_fold(0u64, |size, entry| {
+                    size.checked_add(entry.size)
+                        .ok_or_else(|| anyhow!("Total file size exceeds transfer limit"))
+                })?;
+                (files, total_size)
+            }
+            DataSource::MemoryCursor(cursor) => (Vec::new(), cursor.get_ref().len() as u64),
         };
         Ok(Self {
             id,
@@ -1753,6 +1797,175 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), timestamp))
+    }
+
+    #[test]
+    fn bounded_scan_preserves_listing_and_manifest_order() {
+        let root = TestTempDir::new("rustdesk_bounded_scan");
+        std::fs::create_dir_all(root.join("nested/empty")).unwrap();
+        std::fs::write(root.join("nested/file"), b"nested").unwrap();
+        std::fs::write(root.join("sibling"), b"sibling").unwrap();
+        std::fs::write(root.join(".hidden"), b"hidden").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nested", root.join("link")).unwrap();
+
+        let limits = ScanLimits::new(64 * 1024, 4 * 1024 * 1024, None);
+        let path = root.path.to_str().unwrap();
+        for include_hidden in [false, true] {
+            assert_eq!(
+                read_dir_bounded(&root.path, include_hidden, limits).unwrap(),
+                read_dir(&root.path, include_hidden).unwrap()
+            );
+            assert_eq!(
+                get_recursive_files_bounded(path, include_hidden, limits).unwrap(),
+                get_recursive_files(path, include_hidden).unwrap()
+            );
+            assert_eq!(
+                get_empty_dirs_recursive_bounded(path, include_hidden, limits).unwrap(),
+                get_empty_dirs_recursive(path, include_hidden).unwrap()
+            );
+        }
+        let file = root.join("sibling");
+        let file = file.to_str().unwrap();
+        assert_eq!(
+            get_recursive_files_bounded(file, false, limits).unwrap(),
+            get_recursive_files(file, false).unwrap()
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            read_dir_bounded(Path::new("/"), false, limits).unwrap(),
+            read_dir(Path::new("/"), false).unwrap()
+        );
+    }
+
+    #[test]
+    fn bounded_scan_rejects_oversized_metadata_and_incomplete_jobs() {
+        let root = TestTempDir::new("rustdesk_bounded_scan_limits");
+        std::fs::create_dir_all(&root.path).unwrap();
+        std::fs::write(root.join(&"a".repeat(128)), b"first").unwrap();
+        std::fs::write(root.join(&"b".repeat(128)), b"second").unwrap();
+
+        let encoded = ScanLimits::new(root.path.as_os_str().len() + 64, 2 * 1024 * 1024, None);
+        assert_err_contains(
+            read_dir_bounded(&root.path, false, encoded).unwrap_err(),
+            "encoded size limit",
+        );
+        let retained = ScanLimits::new(64 * 1024, root.path.as_os_str().len() * 2, None);
+        assert_err_contains(
+            read_dir_bounded(&root.path, false, retained).unwrap_err(),
+            "retained memory limit",
+        );
+        let count = ScanLimits::new(64 * 1024, 2 * 1024 * 1024, Some(1));
+        assert_err_contains(
+            TransferJob::new_read_bounded(
+                1,
+                JobType::Generic,
+                String::new(),
+                DataSource::FilePath(root.path.clone()),
+                0,
+                false,
+                false,
+                false,
+                count,
+            )
+            .unwrap_err(),
+            "too many files",
+        );
+        let cancelled = || true;
+        assert_err_contains(
+            get_recursive_files_bounded(
+                root.path.to_str().unwrap(),
+                false,
+                count.with_cancel(&cancelled),
+            )
+            .unwrap_err(),
+            "cancelled",
+        );
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let directory_bytes = |path: &Path| {
+                let block_size = std::fs::metadata(path).unwrap().blksize();
+                block_size.clamp(32 * 1024, 1024 * 1024) as usize + 4096
+            };
+            let nested = root.join("nested");
+            let sibling = root.join("sibling");
+            std::fs::create_dir(&nested).unwrap();
+            std::fs::create_dir(&sibling).unwrap();
+            let root_bytes = directory_bytes(&root.path) + 32 * 1024;
+            let one_directory = ScanLimits::new(64 * 1024, root_bytes, None);
+            assert!(read_dir_bounded(&root.path, false, one_directory).is_ok());
+            assert_err_contains(
+                get_empty_dirs_recursive_bounded(root.path.to_str().unwrap(), false, one_directory)
+                    .unwrap_err(),
+                "retained memory limit",
+            );
+            let two_directories = ScanLimits::new(
+                64 * 1024,
+                root_bytes + directory_bytes(&nested).max(directory_bytes(&sibling)),
+                None,
+            );
+            assert_eq!(
+                get_empty_dirs_recursive_bounded(
+                    root.path.to_str().unwrap(),
+                    false,
+                    two_directories
+                )
+                .unwrap()
+                .len(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_write_checks_compressed_blocks_before_opening_destination() {
+        let root = TestTempDir::new("rustdesk_bounded_write");
+        std::fs::create_dir_all(&root.path).unwrap();
+        let destination = root.join("file");
+        let plaintext = vec![b'x'; FILE_BLOCK_SIZE];
+        let compressed = compress(&plaintext);
+        assert!(!compressed.is_empty());
+        let oversized = compress(&vec![b'x'; FILE_BLOCK_SIZE + 1]);
+        let mut concatenated = compress(b"one");
+        concatenated.extend(compress(b"two"));
+        // An ordinary zstd frame with a 256 KiB window and one uncompressed byte.
+        let large_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x40, 0x09, 0, 0, b'x'];
+        assert_eq!(decompress(&large_window), b"x");
+        let legacy_magic = vec![0x27, 0xb5, 0x2f, 0xfd];
+        let skippable = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+
+        let mut job = new_write_job(17, destination, "").unwrap();
+        let block = |data: Vec<u8>, compressed| FileTransferBlock {
+            id: 17,
+            data: data.into(),
+            compressed,
+            ..Default::default()
+        };
+        for invalid in [
+            block(vec![0; FILE_BLOCK_SIZE + 1], false),
+            block(oversized, true),
+            block(concatenated, true),
+            block(large_window, true),
+            block(legacy_magic, true),
+            block(skippable, true),
+            block(vec![0; 10], true),
+        ] {
+            assert!(job.write_bounded(invalid).await.is_err());
+            assert!(!root.join("file.download").exists());
+            assert!(!root.join("file.digest").exists());
+        }
+
+        let wire_size = compressed.len() as u64;
+        job.write_bounded(block(compressed, true)).await.unwrap();
+        assert_eq!(job.finished_size(), FILE_BLOCK_SIZE as u64);
+        assert_eq!(job.transferred(), wire_size);
+        assert_eq!(
+            std::fs::read(root.join("file.download")).unwrap(),
+            plaintext
+        );
     }
 
     #[tokio::test]
