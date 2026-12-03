@@ -2,6 +2,7 @@ pub(crate) mod admission;
 pub(crate) mod config;
 pub(crate) mod host;
 pub(crate) mod policy;
+pub(crate) mod session;
 pub(crate) mod viewer;
 
 #[cfg(all(test, target_os = "macos"))]

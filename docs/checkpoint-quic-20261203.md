@@ -4,11 +4,11 @@ The goal is silent UDP recovery of an existing authorized RustDesk session. A re
 
 ## Current state
 
-Native initial login and its fixtures are committed and pushed as `63fca3245`. The next implementation is the unactivated framed-writer foundation in the [session I/O handoff](design-quic-session-io.md). Activation waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor.
+Native initial login and its fixtures are committed and pushed as `63fca3245`; WSS-loss verification is `9ead6a0aa`. The framed-writer foundation is implemented below. Its activation still waits for bounded producer ingress, independent cancellation and revocation, and the recovery supervisor described in the [session I/O handoff](design-quic-session-io.md).
 
 | Component | Revision and status |
 | --- | --- |
-| Client app core and HBB | The initial core is `3cb83693b`. This milestone pins separately published HBB `163d512`. All eight strict WSS tests passed at that pin, including rejection of a frame ready after the receive-idle deadline. |
+| Client app core and HBB | The initial core is `3cb83693b`. The current pin is published HBB `1bb4d3c` with framed-writer support. The preceding `163d512` passed eight strict WSS tests, including rejection of a frame ready after the receive-idle deadline. |
 | Client host core and CI | The branch includes `4522fae75`, which separates host policy snapshots and verifies host control envelopes, and `b617c0380`, which adds opt-in Linux root-package tests. |
 | Client viewer and host entry points | This milestone contains the reviewed native entry points and final Commit guard. Before the last viewer guard change, the combined host and viewer candidate passed 12 focused tests, a feature-off check and a `transport-v1,flutter` check. The Flutter retry-timer widget test also passed on an earlier snapshot. The host uses a 45-second receive-idle limit for proven WSS registrations. The final viewer guard passed 11 focused tests, a Flutter-profile compile check and the native file fixture described below. |
 | Server | `f34adb8` and its HBB pin `9fc4c24` are pushed. Fresh feature-enabled HBBS and HBBr builds passed with `debug=0`. The strict-only fixture passed loopback TLS, HTTP 101 for WSS and shutdown. |
@@ -32,6 +32,14 @@ An earlier viewer snapshot passed native file login and transfer against real HB
 The isolated macOS control-loss fixture passed. It cancelled only the real HBBS listener and accepted WSS tasks, observed TCP refusal twice 2.052 seconds apart, and restarted HBBS on the same address with the same identity. The host completed a fresh registration. The original QUIC pair and host connection 642 remained active, the live viewer round stayed 1 with zero reconnects, and the transcript retained one Commit, login and authorization. Job 37 then transferred 524,307 matching bytes with SHA-256 `9d88503348bea6b1254766ed01d1b747358f7412b623a6daf528e5be876b69da`.
 
 Evidence is in `/private/tmp/native-v1-control-loss-evidence-20261203-e2e02/result.json` and its adjacent transcripts. This check observes native UI callbacks, not a rendered Flutter window. It proves control-registration loss and recovery leave an authorized QUIC file session intact. It does not interrupt UDP, test a silent WSS blackhole, qualify desktop frames, or prove physical network migration.
+
+## Unactivated framed writer
+
+Client HBB `1bb4d3c` promotes the original QUIC framed stream into a reader and writer while retaining read-ahead, peer keys, both cipher counters and the stream's close guard. The new application `session.rs` reserves bounded slot and byte credit before serialization, checks an authorization fence before encryption, and uses a one-shot handoff to keep one committed record in flight. Closing before publication releases the record and credit. There are no production activation call sites.
+
+Three real-QUIC loopback tests passed: encrypted partial-frame promotion, reverse traffic and exact ordered delivery through rebind while a write was blocked, and terminal close with buffered input plus close before publication. The feature-off harness and the actual RustDesk `transport-v1,flutter` library check passed. Evidence is under `/private/tmp/quic-record-writer-check.9oJgfY` and `native-v1-root-writer-check.log` in the prepared profile checkout.
+
+The existing runtime change is confined to the QUIC arm in client HBB `src/stream.rs`; its pre-promotion state delegates to the original framed stream. TCP, WebSocket and WebRTC paths are unchanged. The root adds only the new module and its export. A 192 KiB fixture retained 196,608 work bytes, 196,608 plaintext bytes and 196,624 ciphertext bytes. Codec and Quinn buffer retention, production producer admission, native side-effect fencing and roaming remain unqualified. This foundation is not evidence of silent recovery in an authorized native app session.
 
 ## Remaining acceptance
 
