@@ -17,8 +17,9 @@ Recovery must keep the original authorized session, stream, round, file jobs and
 | Client | `f48d4b939`, `cb676fbbd` | Source-reviewed local authority and authenticated Main subscriptions. New checks remain unrun. |
 | Client | `02b441529` | Source-reviewed single-use setup handoff, route continuity and terminal ownership. New checks remain unrun. |
 | Client | `5f871d5fb` | Source-reviewed bounded Main qualification refusal. Two new duplex tests remain unrun. |
+| Client | `dfd31e46f` | Source-reviewed Files recovery join. Static checks found no introduced formatting or parser errors; compilation and runtime checks remain unrun. |
 
-All listed commits are pushed. Production recovery advertisement and both bounded Files activation guards remain disabled. The session loops do not yet run recovery. No release was published.
+All listed commits are pushed. Production recovery advertisement and both bounded Files activation guards remain disabled. The Files loop integration below is present only behind those guards. No release was published.
 
 ## Validation and unfinished code
 
@@ -26,9 +27,29 @@ The client Rust 1.90 profile passed 43 transport tests and two host file tests, 
 
 The local authority publisher and authenticated Main subscription passed source review but remain unbuilt. They were committed as disabled source milestones so exact revisions survive the validation blocker; this does not mark their acceptance checks complete. The publisher has a frozen six-file delta at `/private/tmp/rustdesk-quic-task8-20261203/authority-publisher-source-snapshot-20261203`. Its check must run HBB `config::authority::`, the three root authority tests and the feature-off Flutter check. The IPC revision has a separate three-file snapshot at `/private/tmp/rustdesk-quic-ipc-source-20261204-7pyd3jov`, including a hash manifest. Its three original duplex cases and the two later refusal cases are synthetic wire tests; OS peer authentication and cross-process shutdown are unqualified.
 
-The setup owner has implemented the setup portion of the [Files join](design-quic-files-recovery-join.md): acquire authority before UDP submission, inspect the installed route before Commit and promotion, and carry both with the original Ready proof in a single-use handoff. A selected but missing, stale or consumed handoff must fail. Source re-review accepted the live-leg check before viewer Commit and transfer of harmless route hints through both host dequeue and the Ready handoff, with loss and observation gaps still rejected. This owner also has the minimal terminal-action hooks in authority and ViewerAuthority. The nine-file setup delta is frozen at `/private/tmp/rustdesk-quic-task8-20261203/recovery-setup-source-snapshot-20261204`, with a hash manifest. It must overlay the separately qualified publisher and IPC slices, not enter their earlier check inputs. The Files loop owner is now implementing the join against this frozen API; actual impairment tests remain pending.
+The setup owner implemented the setup portion of the [Files join](design-quic-files-recovery-join.md): acquire authority before UDP submission, inspect the installed route before Commit and promotion, and carry both with the original Ready proof in a single-use handoff. A selected but missing, stale or consumed handoff must fail. Source re-review accepted the live-leg check before viewer Commit and transfer of harmless route hints through both host dequeue and the Ready handoff, with loss and observation gaps still rejected. This owner also supplied the minimal terminal-action hooks in authority and ViewerAuthority. The nine-file setup delta is frozen at `/private/tmp/rustdesk-quic-task8-20261203/recovery-setup-source-snapshot-20261204`, with a hash manifest. Keep it separate from the earlier publisher and IPC check inputs when reproducing those slices. The Files join is now committed against that API; actual impairment tests remain pending.
 
 Round retirement invokes its terminal callback while holding the existing round mutex. Review verified that this callback only closes the dedicated Quinn endpoint and denies its route; it cannot reacquire the round or call UI, settings or issuer code. Source, issuer and latch locks are released before callback dispatch. Deferring retirement past round unlock would allow a closed round to submit work, so the current lock contract is retained.
+
+## Files recovery source milestone
+
+The 14-file join passed independent source review after four local fixes: persistent selected-state QoS accounting, a guarded initial host path lookup, one atomic console ID/lifetime snapshot, and late-result cancellation that drops one job's result without closing the session. After formatting only the six files that were clean at HEAD, the final scoped patch against `6d9cba9c2` has Git object hash `2a36ee452d920a80fb444c2f22f0eef7b76c44f1`.
+
+The viewer promotes the original writer on accepted PeerInfo. The host reserves its successful login response before authorization and arms recovery only on its flush receipt. The supervisor retains the original leg, stream, cipher state, jobs and CM pipe. Two proof-control slots fit inside the existing control budget. Only the exact echo of the current committed challenge proves recovery; selected negative TestDelay messages bypass ordinary QoS. Recovery emits no UI event or frame request.
+
+Selected local CM uses Probe version 2 and requires the exact matching Ready echo before authorization. Base keeps version 1 and its existing Narrow acknowledgment/re-enable behavior. An older CM rejects the selected version. Actual compatibility remains untested.
+
+| Existing files changed | Necessary behavior change |
+| --- | --- |
+| `src/client/io_loop.rs`; `src/transport_v1/file_ingress.rs`; `src/transport_v1/viewer_file_io.rs`; `src/transport_v1/viewer_file_loop.rs`; `src/transport_v1/viewer_file_work.rs` | Consume the original viewer handoff, promote once and fence selected file submissions and callbacks. |
+| `src/server/connection.rs`; `src/server/connection/file_v1.rs` | Bind host authorization, CM identity and login flush to the original recovery attachment. |
+| `src/transport_v1/recovery.rs`; `src/transport_v1/session.rs` | Reserve bounded proof controls, track their commit/flush receipts and guard socket rebind and ciphertext submission. |
+| `src/transport_v1/file_ipc.rs`; `src/transport_v1/file_cm/jobs.rs` | Apply selected-profile effect fencing through authenticated local IPC version 2. |
+| `src/hbbs_http/sync.rs`; `src/platform/mod.rs`; `src/rendezvous_mediator.rs` | Retire the exact selected Files lifetime at console disconnect, installation and service-stop sources. |
+
+Added regression cases cover control partitioning, observer-gap termination and CM version matching. They have not run. Compilation, base/old-CM compatibility, active-transfer recovery with a pending encrypted write, blocked-writer QoS and terminal latency remain pending. Blocking filesystem calls under the guard can delay retirement, and the existing best-effort CM close reason can be lost when its pipe closes. This milestone makes no 250 ms timing or live route-movement claim.
+
+The final static run kept that exact patch and source hashes stable. `git diff --check` passed. Rust 1.90 `rustfmt --check --edition 2021 --config skip_children=true` returned 1, with no parser errors: ten files passed at both HEAD and current, and four failed at both. There were no current-only failures. The pre-existing formatting differences are in `src/client/io_loop.rs`, `src/hbbs_http/sync.rs`, `src/rendezvous_mediator.rs` and `src/server/connection.rs`. Logs and baseline copies are at `/private/tmp/rustdesk-quic-task8-20261203/static-check-quic-files-attempt3`; final source-manifest SHA-256 is `08d5861843f224369cdc59da8ae3063d7e18de65b95c05896d035bb8e08cb697`. These are source checks, not compilation or tests.
 
 ## Active build resources
 
@@ -36,7 +57,7 @@ The current task RAM image is **6 GiB on `/dev/disk16`**, mounted at the unchang
 
 The migration owner verified restoration of 79,397 paths, file content, modes, timestamps, symlinks, hardlinks and extended attributes. Client target/source/profile inputs, frozen snapshots and evidence are retained. Only completed server generated cache was excluded; its three final binaries remain at their original paths under `server-negotiation/target/debug`, along with server source and the SQLite build fixture. Migration and exact staging-directory cleanup are complete, and the owner released the volume. Evidence is in `/private/tmp/rustdesk-quic-migration-evidence-20261204`.
 
-Use the existing direct Rust 1.90 binaries, one Cargo job, no incremental compilation or debug information, and the established native flags and FRB inputs. Do not run FRB codegen. Publisher checks precede IPC checks and setup checks. Preserve separate immutable inputs for each slice.
+Use the existing direct Rust 1.90 binaries, one Cargo job, no incremental compilation or debug information, and the established native flags and FRB inputs. Do not run FRB codegen. Preserve separate immutable inputs and commits for slice attribution. Once the resource gate permits the small HBB check, prefer one integrated native build of the final committed source for root authority, IPC, setup and Files filters rather than rebuilding every intermediate root snapshot. The feature-off Flutter check remains separately required. None of these compile or test steps has a current resource grant.
 
 Keep the 15 GiB physical and 1 GiB RAM-volume floors. Establish a fresh two-minute idle baseline with five-second sampling, at least 1.25 GiB physical headroom above the floor and 2 GiB free on the RAM volume. Stop an owned build if swapouts increase or a floor fails; monitor for at least one minute after exit. System swap activity has also occurred while task builds were stopped, so do not attribute it to a particular process without evidence. Record test outcomes separately from resource outcomes.
 
