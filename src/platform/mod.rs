@@ -163,6 +163,8 @@ impl InstallingService {
     #[cfg(target_os = "linux")]
     pub fn new() -> Self {
         *INSTALLING_SERVICE.lock().unwrap() = true;
+        #[cfg(feature = "transport-v1")]
+        crate::transport_v1::recovery::HostStop::retire_all();
         Self
     }
 
@@ -173,6 +175,11 @@ impl InstallingService {
             return None;
         }
         *installing = true;
+        #[cfg(feature = "transport-v1")]
+        {
+            drop(installing);
+            crate::transport_v1::recovery::HostStop::retire_all();
+        }
         Some(Self)
     }
 }

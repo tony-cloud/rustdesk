@@ -36,6 +36,20 @@ macro_rules! send_file_record {
         allow_err!($peer.send(&record).await);
     }};
 }
+macro_rules! confirm_file_job {
+    ($effect:ident, $job:expr, $request:expr) => {{
+        #[cfg(feature = "transport-v1")]
+        if let Some(effect) = &$effect {
+            if !effect.confirm($job, $request).await {
+                return true;
+            }
+        } else {
+            $job.confirm($request).await;
+        }
+        #[cfg(not(feature = "transport-v1"))]
+        $job.confirm($request).await;
+    }};
+}
 // Deadline for the parting close-reason send once the peer is presumed gone; KCP waits for send
 // capacity with no deadline of its own.
 const KCP_CLOSE_REASON_GONE_DEADLINE: Duration = Duration::from_millis(500);
@@ -258,7 +272,7 @@ impl<T: InvokeUiSession> Remote<T> {
             Some(crate::transport_v1::viewer::ViewerSetup {
                 round,
                 round_state: &self.handler.connection_round_state,
-                cancellation,
+                cancellation: cancellation.clone(),
             }),
         )
         .await
@@ -350,20 +364,42 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 #[cfg(feature = "transport-v1")]
-                if self.requires_file_admission(&peer) {
-                    if let Err(error) = self.run_file_loop(round, &mut peer).await {
+                let file_recovery =
+                    if self.handler.is_file_transfer() && peer.quic_control().is_some() {
+                        self.take_file_recovery(round, &cancellation, &peer)
+                    } else {
+                        Ok(None)
+                    };
+                #[cfg(feature = "transport-v1")]
+                if self.requires_file_admission(&peer) || !matches!(&file_recovery, Ok(None)) {
+                    let result = match file_recovery {
+                        Ok(recovery) if self.requires_file_admission(&peer) => {
+                            self.run_file_loop_on(round, &mut peer, cancellation, recovery)
+                                .await
+                        }
+                        Ok(_) => Err(hbb_common::anyhow::anyhow!(
+                            "Transport V1 recovery requires the bounded file writer"
+                        )),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
                         let cancelled = self
                             .handler
                             .connection_round_state
                             .lock()
                             .unwrap()
                             .transport_v1_close_for(round)
-                            .is_some_and(|close| *close.borrow());
+                            .is_some_and(|close| *close.borrow())
+                            || self
+                                .sender
+                                .file_gate()
+                                .is_some_and(|gate| gate.explicitly_closed());
                         if !cancelled {
                             self.handler.show_transport_v1_start_error(round, &error.to_string());
                         }
                     }
                     if let Some(files) = self.file_io.as_mut() { files.retire(); }
+                    if let Some(leg) = peer.quic_control() { leg.close(); }
                     self.handle_disconnected(round);
                     // A reopened Files session can restore these jobs while this leg drains.
                     let _ = self.sync_jobs_status_to_local().await;
@@ -720,6 +756,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
+        #[cfg(feature = "transport-v1")]
+        if !self.file_publication_current() {
+            return;
+        }
         if let Some(job) = self.remove_jobs.get_mut(&id) {
             if job.no_confirm {
                 let file_num = (file_num + 1) as usize;
@@ -1402,12 +1442,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::SetConfirmOverrideFile((id, file_num, need_override, remember, is_upload)) => {
+                #[cfg(feature = "transport-v1")]
+                let file_effect = self.file_effect();
                 if is_upload {
                     if let Some(job) = fs::get_job(id, &mut self.read_jobs) {
                         if remember {
                             job.set_overwrite_strategy(Some(need_override));
                         }
-                        job.confirm(&FileTransferSendConfirmRequest {
+                        let req = FileTransferSendConfirmRequest {
                             id,
                             file_num,
                             union: if need_override {
@@ -1416,8 +1458,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 Some(file_transfer_send_confirm_request::Union::Skip(true))
                             },
                             ..Default::default()
-                        })
-                        .await;
+                        };
+                        confirm_file_job!(file_effect, job, &req);
                     }
                 } else {
                     if let Some(job) = fs::get_job(id, &mut self.write_jobs) {
@@ -1436,7 +1478,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             },
                             ..Default::default()
                         };
-                        job.confirm(&req).await;
+                        confirm_file_job!(file_effect, job, &req);
                         file_action.set_send_confirm(req);
                         msg.set_file_action(file_action);
                         send_file_record!(self, peer, msg);
@@ -1532,8 +1574,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         fs::remove_file(&path)
                     };
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
                     let result = fs::remove_file(&path);
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let result = self.submit_file_effect(id, || fs::remove_file(&path));
                     match result {
                         Err(err) => {
                             self.handle_job_status(id, file_num, Some(err.to_string()));
@@ -1565,8 +1609,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     } else {
                         fs::create_dir(&path)
                     };
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
                     let result = fs::create_dir(&path);
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let result = self.submit_file_effect(id, || fs::create_dir(&path));
                     match result {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
@@ -1601,8 +1647,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     .err()
                     .map(|e| e.to_string());
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(all(not(target_os = "android"), not(feature = "transport-v1")))]
                     let err = fs::rename_file(&path, &new_name)
+                        .err()
+                        .map(|e| e.to_string());
+                    #[cfg(all(not(target_os = "android"), feature = "transport-v1"))]
+                    let err = self
+                        .submit_file_effect(id, || fs::rename_file(&path, &new_name))
                         .err()
                         .map(|e| e.to_string());
                     self.handle_job_status(id, -1, err);
@@ -1714,6 +1765,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn update_jobs_status(&mut self) {
+        #[cfg(feature = "transport-v1")]
+        if !self.file_publication_current() {
+            return;
+        }
         let elapsed = self.last_update_jobs_status.0.elapsed().as_millis() as i32;
         if elapsed >= 1000 {
             for job in self.read_jobs.iter() {
@@ -1759,6 +1814,14 @@ impl<T: InvokeUiSession> Remote<T> {
             if let Err(error) = job.cancel_document().await {
                 self.handle_job_status(id, job.file_num(), Some(error.to_string()));
             }
+            #[cfg(feature = "transport-v1")]
+            if let Err(error) = self.submit_file_effect(id, || {
+                job.remove_download_file();
+                Ok(())
+            }) {
+                log::trace!("Cancelled file cleanup stopped: {error}");
+            }
+            #[cfg(not(feature = "transport-v1"))]
             job.remove_download_file();
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
@@ -2106,7 +2169,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 files.fail(hbb_common::anyhow::anyhow!("No active console user logged on"));
                                 return false;
                             }
-                            if let Err(error) = files.promote(peer) {
+                            if let Err(error) = files.promote_authorized(peer, self.round).await {
                                 files.fail(error);
                                 return false;
                             }
@@ -2161,6 +2224,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             any(windows, target_os = "linux", target_os = "macos")
                         )))]
                         let handler: Option<Session<T>> = None;
+                        #[cfg(feature = "transport-v1")]
+                        if !self.file_publication_current() {
+                            return false;
+                        }
                         handler
                             .as_ref()
                             .unwrap_or(&self.handler)
@@ -2344,6 +2411,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handle_cliprdr_msg(clip, peer).await;
                 }
                 Some(message::Union::FileResponse(fr)) => {
+                    #[cfg(feature = "transport-v1")]
+                    if !self.file_publication_current() {
+                        return false;
+                    }
                     match fr.union {
                         Some(file_response::Union::EmptyDirs(res)) => {
                             self.handler.update_empty_dirs(res);
@@ -2374,12 +2445,32 @@ impl<T: InvokeUiSession> Remote<T> {
                             // a mutable borrow from fs::get_job(&mut self.write_jobs), so defer
                             // the error handling until after the borrow scope ends.
                             let mut set_files_err = None;
+                            #[cfg(feature = "transport-v1")]
+                            let file_effect = self.file_effect();
                             if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
                                 log::info!("job set_files: {:?}", entries);
-                                if let Err(err) = job.set_files(entries) {
+                                let accept = || {
+                                    job.set_files(entries)?;
+                                    job.set_finished_size_on_resume();
+                                    Ok::<_, hbb_common::anyhow::Error>(())
+                                };
+                                #[cfg(feature = "transport-v1")]
+                                let result = match &file_effect {
+                                    Some(effect) => effect.submit(fd.id, accept),
+                                    None => accept(),
+                                };
+                                #[cfg(not(feature = "transport-v1"))]
+                                let result = accept();
+                                if let Err(err) = result {
                                     set_files_err = Some(err.to_string());
                                 } else {
-                                    job.set_finished_size_on_resume();
+                                    #[cfg(feature = "transport-v1")]
+                                    if file_effect
+                                        .as_ref()
+                                        .is_some_and(|effect| !effect.current(fd.id))
+                                    {
+                                        return true;
+                                    }
                                     self.handler.update_folder_files(
                                         fd.id,
                                         job.files(),
@@ -2410,6 +2501,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
+                            #[cfg(feature = "transport-v1")]
+                            let file_effect = self.file_effect();
                             if digest.is_upload {
                                 if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
@@ -2438,7 +2531,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                     }),
                                                     ..Default::default()
                                                 };
-                                                job.confirm(&req).await;
+                                                confirm_file_job!(file_effect, job, &req);
                                                 let msg = new_send_confirm(req);
                                                 send_file_record!(self, peer, msg);
                                             } else {
@@ -2481,9 +2574,31 @@ impl<T: InvokeUiSession> Remote<T> {
                                             } else {
                                                 job.download_digest(is_support_resume, &digest)
                                             };
-                                            #[cfg(not(target_os = "android"))]
+                                            #[cfg(all(
+                                                not(target_os = "android"),
+                                                not(feature = "transport-v1")
+                                            ))]
                                             let digest_result =
                                                 job.download_digest(is_support_resume, &digest);
+                                            #[cfg(all(
+                                                not(target_os = "android"),
+                                                feature = "transport-v1"
+                                            ))]
+                                            let digest_result = match &file_effect {
+                                                Some(effect) => effect.submit(digest.id, || {
+                                                    job.download_digest(is_support_resume, &digest)
+                                                }),
+                                                None => {
+                                                    job.download_digest(is_support_resume, &digest)
+                                                }
+                                            };
+                                            #[cfg(feature = "transport-v1")]
+                                            if file_effect
+                                                .as_ref()
+                                                .is_some_and(|effect| !effect.current(digest.id))
+                                            {
+                                                return true;
+                                            }
                                             match digest_result {
                                                 Ok(res) => match res {
                                                     DigestCheckResult::IsSame => {
@@ -2493,7 +2608,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             union: Some(file_transfer_send_confirm_request::Union::Skip(true)),
                                                             ..Default::default()
                                                         };
-                                                        job.confirm(&req).await;
+                                                        confirm_file_job!(file_effect, job, &req);
                                                         let msg = new_send_confirm(req);
                                                         send_file_record!(self, peer, msg);
                                                     }
@@ -2521,7 +2636,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                                                     }),
                                                                     ..Default::default()
                                                                 };
-                                                            job.confirm(&req).await;
+                                                            confirm_file_job!(
+                                                                file_effect,
+                                                                job,
+                                                                &req
+                                                            );
                                                             let msg = new_send_confirm(req);
                                                             send_file_record!(self, peer, msg);
                                                         } else {
@@ -2583,8 +2702,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(job) = fs::remove_job(d.id, &mut self.write_jobs) {
                                 #[cfg(target_os = "android")]
                                 let mut job = job;
-                                err = job
-                                    .finish_download()
+                                #[cfg(feature = "transport-v1")]
+                                let finished =
+                                    self.submit_file_effect(d.id, || job.finish_download());
+                                #[cfg(not(feature = "transport-v1"))]
+                                let finished = job.finish_download();
+                                err = finished
                                     .err()
                                     .map(|err| err.to_string())
                                     .or_else(|| job.job_error());
@@ -2935,8 +3058,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => {}
                     },
                     Some(file_action::Union::SendConfirm(c)) => {
+                        #[cfg(feature = "transport-v1")]
+                        let file_effect = self.file_effect();
                         if let Some(job) = fs::get_job(c.id, &mut self.read_jobs) {
-                            job.confirm(&c).await;
+                            confirm_file_job!(file_effect, job, &c);
                         }
                     }
                     _ => {}

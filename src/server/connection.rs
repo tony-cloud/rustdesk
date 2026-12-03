@@ -584,7 +584,7 @@ impl Connection {
             transport_v1,
         } = meta;
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-        let file_v1 = match file_v1::FileIo::prepare(&mut stream, transport_v1.as_ref()) {
+        let file_v1 = match file_v1::FileIo::prepare(&mut stream, transport_v1.as_ref(), id) {
             Ok(file) => file,
             Err(error) => {
                 log::warn!("Could not prepare QUIC file session: {error}");
@@ -1275,9 +1275,15 @@ impl Connection {
                                         }
                                     }
                                 }
+                                let parsed = Message::parse_from_bytes(&bytes);
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                if !conn.authorized && parsed.as_ref().is_ok_and(|message| {
+                                    conn.file_v1.as_ref().is_some_and(|file| file.absorb_prelogin_delay(message))
+                                }) {
+                                    continue;
+                                }
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
-                                let parsed = Message::parse_from_bytes(&bytes);
                                 if conn.uses_file_v1() && conn.authorized {
                                     drop(bytes);
                                 }
@@ -1326,6 +1332,10 @@ impl Connection {
                     }
                 }
                 Ok(conns) = hbbs_rx.recv() => {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    if conn.file_v1.as_ref().is_some_and(file_v1::FileIo::selected_recovery) {
+                        continue;
+                    }
                     if conns.contains(&id) {
                         conn.send_close_reason_no_retry("Closed manually by web console").await;
                         conn.on_close("web console", true).await;
@@ -1497,7 +1507,11 @@ impl Connection {
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                    #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                    let qos_request_available = conn.file_v1.as_ref().map_or(true, file_v1::FileIo::permits_qos_request);
+                    #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
+                    let qos_request_available = true;
+                    if qos_request_available && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
@@ -2280,11 +2294,9 @@ impl Connection {
             return false;
         }
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-        if let Some(file) = self.file_v1.as_mut() {
-            if let Err(error) = file.promote(&mut self.stream) {
-                log::warn!("Could not activate QUIC file session: {error}");
-                return false;
-            }
+        if let Err(error) = self.promote_file_v1().await {
+            log::warn!("Could not activate QUIC file session: {error}");
+            return false;
         }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;

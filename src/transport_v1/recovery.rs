@@ -1,21 +1,26 @@
-#![allow(dead_code)]
-
+use super::{
+    admission::{RecoveryAuthority, RecoverySetup, VerifiedRecovery},
+    authority::{AuthorityCheck, AuthorityTerminalGuard},
+    session::{RecordBudget, RecordClass, RecordPermit, ReserveError, SessionWriter},
+};
 use crate::platform::transport_v1::{
     BootInstant, RouteBinding, RouteCandidate, RouteError, RouteKey, RouteLease, RouteNotice,
 };
 use base::message_proto::{Message, TestDelay};
 use hbb_common::{
     futures_util::FutureExt,
+    protobuf::Message as _,
     rand::{rngs::OsRng, RngCore},
     thiserror, tokio,
     transport_v1::quic::LegControl,
-    Stream,
+    ResultType,
 };
 use std::{
+    collections::HashMap,
     future::{self, Future},
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -28,6 +33,122 @@ const ROUTE_RETRY: Duration = Duration::from_millis(100);
 pub(crate) struct RecoveryFence {
     pub(crate) round: u64,
     pub(crate) policy_generation: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct FileStop(Arc<Mutex<Option<AuthorityTerminalGuard>>>);
+
+impl FileStop {
+    pub(crate) fn new(authority: &RecoveryAuthority) -> ResultType<Self> {
+        Ok(Self(Arc::new(Mutex::new(Some(
+            authority.terminal_guard()?,
+        )))))
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut slot = self.0.lock().unwrap();
+        drop(slot.take());
+    }
+}
+
+type WeakStop = Weak<Mutex<Option<AuthorityTerminalGuard>>>;
+
+fn host_stops() -> &'static Mutex<HashMap<i32, WeakStop>> {
+    static HOSTS: OnceLock<Mutex<HashMap<i32, WeakStop>>> = OnceLock::new();
+    HOSTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) struct HostStop {
+    id: i32,
+    stop: WeakStop,
+}
+
+pub(crate) struct HostStopSnapshot(Vec<(i32, WeakStop)>);
+
+impl HostStop {
+    pub(crate) fn register(id: i32, stop: &FileStop) -> Self {
+        let stop = Arc::downgrade(&stop.0);
+        host_stops().lock().unwrap().insert(id, stop.clone());
+        Self { id, stop }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn snapshot_console() -> (HostStopSnapshot, Vec<i32>) {
+        let hosts = host_stops().lock().unwrap();
+        // FileIo registers before ConnectionID adds the connection to the alive list.
+        let conns = crate::Connection::alive_conns();
+        let selected = conns
+            .iter()
+            .filter_map(|&id| hosts.get(&id).map(|stop| (id, stop.clone())))
+            .collect();
+        (HostStopSnapshot(selected), conns)
+    }
+
+    fn snapshot() -> HostStopSnapshot {
+        HostStopSnapshot(
+            host_stops()
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(&id, stop)| (id, stop.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn retire_all() {
+        for (_, stop) in Self::snapshot().0 {
+            if let Some(stop) = stop.upgrade() {
+                FileStop(stop).retire();
+            }
+        }
+    }
+}
+
+impl Drop for HostStop {
+    fn drop(&mut self) {
+        let mut hosts = host_stops().lock().unwrap();
+        if hosts
+            .get(&self.id)
+            .is_some_and(|stop| Weak::ptr_eq(stop, &self.stop))
+        {
+            hosts.remove(&self.id);
+        }
+    }
+}
+
+impl HostStopSnapshot {
+    pub(crate) fn retire_if_present(&self, id: i32) -> bool {
+        let Some((_, stop)) = self.0.iter().find(|(host, _)| *host == id) else {
+            return false;
+        };
+        if let Some(stop) = stop.upgrade() {
+            FileStop(stop).retire();
+        }
+        true
+    }
+}
+
+pub(crate) async fn guarded_file<T>(
+    check: Option<&AuthorityCheck>,
+    current: impl Fn() -> bool,
+    operation: impl Future<Output = ResultType<T>>,
+) -> ResultType<T> {
+    let Some(check) = check else {
+        return operation.await;
+    };
+    let mut operation = std::pin::pin!(operation);
+    future::poll_fn(|cx| {
+        check
+            .with_current(|_| {
+                if current() {
+                    operation.as_mut().poll(cx)
+                } else {
+                    std::task::Poll::Ready(Err(Terminal::Revoked.into()))
+                }
+            })
+            .unwrap_or_else(|| std::task::Poll::Ready(Err(Terminal::Revoked.into())))
+    })
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,38 +194,75 @@ impl RecoveryControl {
         });
         msg
     }
+
+    pub(crate) fn reserve(self, budget: &RecordBudget) -> ResultType<(RecordPermit, Message)> {
+        let message = self.message();
+        let size = usize::try_from(message.compute_size())?;
+        let permit = budget.try_reserve(
+            RecordClass::Recovery,
+            size + std::mem::size_of::<Message>() + std::mem::size_of::<Self>(),
+            size,
+        )?;
+        Ok((permit, message))
+    }
 }
 
-pub(crate) enum DelayAction {
-    Ordinary,
-    Consumed,
-    Echo(RecoveryControl),
+pub(crate) fn queue_controls<W, F>(
+    recovery: &mut Recovery,
+    writer: &mut SessionWriter<W, F>,
+    control_of: impl Fn(&F) -> Option<RecoveryControl>,
+    make: impl Fn(RecoveryControl, Message) -> (W, F),
+) -> ResultType<()> {
+    writer.discard_uncommitted(|fence| {
+        control_of(fence).map_or(true, |control| recovery.control_current(control))
+    });
+    let budget = writer.budget();
+    for control in recovery.controls().into_iter().flatten() {
+        let (permit, message) = match control.reserve(&budget) {
+            Ok(record) => record,
+            Err(error) if error.downcast_ref::<ReserveError>() == Some(&ReserveError::Full) => {
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let (body, fence) = make(control, message);
+        writer.offer(permit, body, fence)?;
+        recovery.control_queued(control);
+    }
+    Ok(())
 }
 
 pub(crate) struct Recovery {
     active: Option<Active>,
     terminal: Option<Terminal>,
+    owner: RecoveryAuthority,
+    stop_handle: FileStop,
+    armed: bool,
+    echo: Option<(RecoveryControl, Phase)>,
+    committed: Option<RecoveryControl>,
 }
 
 impl Recovery {
-    /// Start after authorization and writer promotion, with the lease and binding from this dial.
-    /// The caller supplies bilateral recovery support from authenticated negotiation.
     pub(crate) fn start(
-        stream: &Stream,
-        lease: RouteLease,
-        binding: RouteBinding,
-        fence: RecoveryFence,
+        verified: VerifiedRecovery,
+        setup: RecoverySetup,
+        round: u64,
         from_client: bool,
-        peer_recovery_negotiated: bool,
+        stop_handle: FileStop,
     ) -> Result<Self, Terminal> {
-        let leg = stream
-            .quic_control()
-            .filter(|leg| peer_recovery_negotiated && stream.is_secured() && !leg.is_closed())
-            .ok_or(Terminal::Unavailable)?
-            .clone();
+        let check = setup.authority.check();
+        let generation = check.current().ok_or(Terminal::Revoked)?;
+        let fence = RecoveryFence {
+            round,
+            policy_generation: generation.get(),
+        };
+        let leg = verified.into_leg();
+        if leg.is_closed() {
+            return Err(Terminal::StreamClosed);
+        }
         let now = BootInstant::now()?;
         let progress = Progress::new(now)?;
-        lease.arm(now)?;
+        let binding = setup.binding;
         Ok(Self {
             active: Some(Active {
                 attachment: Attachment {
@@ -112,7 +270,8 @@ impl Recovery {
                     leg: leg.stable_id(),
                 },
                 leg,
-                lease: Arc::new(lease),
+                lease: setup.route,
+                check,
                 binding,
                 from_client,
                 progress,
@@ -124,12 +283,32 @@ impl Recovery {
                 event: None,
             }),
             terminal: None,
+            owner: setup.authority,
+            stop_handle,
+            armed: false,
+            echo: None,
+            committed: None,
         })
     }
 
-    /// Poll beside the reader, writer and independent stop and policy wakes. Drive on return.
-    /// Give these wakes a turn even while the reader or producer has buffered records.
+    pub(crate) fn check(&self) -> AuthorityCheck {
+        self.owner.check()
+    }
+
+    pub(crate) fn arm(&mut self) -> Result<(), Terminal> {
+        let active = self.active.as_mut().ok_or(Terminal::Unavailable)?;
+        let now = BootInstant::now()?;
+        active.progress = Progress::new(now)?;
+        active.lease.arm(now)?;
+        active.alarm = now;
+        self.armed = true;
+        Ok(())
+    }
+
     pub(crate) async fn wake(&mut self) {
+        if !self.armed {
+            return future::pending().await;
+        }
         let Some(active) = self.active.as_mut() else {
             return future::pending().await;
         };
@@ -138,40 +317,58 @@ impl Recovery {
         }
     }
 
-    /// Reconcile on every wake and immediately before protected dispatch or writer commit.
-    /// The owner supplies the current authorization and round. `None` revokes the attachment.
-    pub(crate) fn drive(&mut self, current: Option<RecoveryFence>) -> bool {
+    pub(crate) fn drive(&mut self) -> Result<(), Terminal> {
         let Some(active) = self.active.as_mut() else {
-            return false;
+            return Err(self.terminal.take().unwrap_or(Terminal::Stopped));
         };
-        let result = if current != Some(active.attachment.fence) {
+        let result = if active.check.current().map(|value| value.get())
+            != Some(active.attachment.fence.policy_generation)
+        {
             Err(Terminal::Revoked)
         } else if active.leg.is_closed() {
             Err(Terminal::StreamClosed)
-        } else {
-            active.drive()
-        };
-        match result {
-            Ok(()) => true,
-            Err(terminal) => {
-                self.stop(terminal);
-                false
+        } else if self.armed {
+            if active.event.is_none() {
+                let _ = active.wake().now_or_never();
             }
+            active.drive()
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.stop_handle.retire();
         }
+        result
     }
 
-    pub(crate) fn probe(&self) -> Option<RecoveryControl> {
-        let active = self.active.as_ref()?;
-        let probe = active
-            .progress
-            .probe
-            .filter(|probe| probe.phase == Phase::Ready)?;
-        Some(active.control(probe.time, active.from_client))
+    pub(crate) fn controls(&self) -> [Option<RecoveryControl>; 2] {
+        if !self.armed {
+            return [None, None];
+        }
+        let echo = self
+            .echo
+            .and_then(|(control, phase)| (phase == Phase::Ready).then_some(control));
+        let probe = self
+            .active
+            .as_ref()
+            .filter(|active| {
+                self.committed
+                    .map_or(true, |control| control.from_client != active.from_client)
+            })
+            .and_then(|active| {
+                active
+                    .progress
+                    .probe
+                    .filter(|probe| probe.phase == Phase::Ready)
+                    .map(|probe| active.control(probe.time, active.from_client))
+            });
+        [echo, probe]
     }
 
-    /// Call after `SessionWriter::offer` succeeds with a reserved control permit.
-    /// If the reserve is full, retry on writer progress.
     pub(crate) fn control_queued(&mut self, control: RecoveryControl) {
+        if self.echo == Some((control, Phase::Ready)) {
+            self.echo = Some((control, Phase::Queued));
+        }
         if let Some(probe) = self.local_probe(control) {
             if probe.phase == Phase::Ready {
                 probe.phase = Phase::Queued;
@@ -179,24 +376,25 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn control_current(
-        &mut self,
-        control: RecoveryControl,
-        current: Option<RecoveryFence>,
-    ) -> bool {
-        self.drive(current)
+    pub(crate) fn control_current(&self, control: RecoveryControl) -> bool {
+        self.armed
             && self.active.as_ref().is_some_and(|active| {
                 control.attachment == active.attachment
-                    && (control.from_client != active.from_client
-                        || active.progress.probe.is_some_and(|probe| {
+                    && if control.from_client != active.from_client {
+                        self.echo == Some((control, Phase::Queued))
+                    } else {
+                        active.progress.probe.is_some_and(|probe| {
                             probe.phase == Phase::Queued && probe.time == control.time
-                        }))
+                        })
+                    }
             })
     }
 
-    /// Call after the writer accepts the encrypted record, before polling peer input again.
-    /// An exact echo proves transmission even when the writer completion is still pending.
     pub(crate) fn control_committed(&mut self, control: RecoveryControl) {
+        self.committed = Some(control);
+        if self.echo == Some((control, Phase::Queued)) {
+            self.echo = Some((control, Phase::Committed));
+        }
         if let Some(probe) = self.local_probe(control) {
             if probe.phase == Phase::Queued {
                 probe.phase = Phase::Committed;
@@ -204,41 +402,43 @@ impl Recovery {
         }
     }
 
-    /// Intercept only after decrypting a record on the promoted stream, before ordinary QoS.
+    pub(crate) fn control_flushed(&mut self, control: RecoveryControl) {
+        if self.committed == Some(control) {
+            self.committed = None;
+        }
+        if self.echo == Some((control, Phase::Committed)) {
+            self.echo = None;
+        }
+    }
+
     pub(crate) fn handle_test_delay(
         &mut self,
         delay: &TestDelay,
-        current: Option<RecoveryFence>,
-    ) -> DelayAction {
-        if !self.drive(current) {
-            return DelayAction::Consumed;
-        }
-        if delay.time >= 0 {
-            return DelayAction::Ordinary;
-        }
-        if delay.last_delay != 0 || delay.target_bitrate != 0 {
-            return DelayAction::Consumed;
+        allow_echo: bool,
+    ) -> Result<(), Terminal> {
+        self.drive()?;
+        if delay.time >= 0 || delay.last_delay != 0 || delay.target_bitrate != 0 {
+            return Ok(());
         }
         if let Some(active) = self.active.as_mut() {
             if delay.from_client != active.from_client {
-                return DelayAction::Echo(active.control(delay.time, delay.from_client));
+                if allow_echo && self.echo.is_none() {
+                    self.echo = Some((active.control(delay.time, delay.from_client), Phase::Ready));
+                }
+            } else if self.armed {
+                active.progress.record_echo(delay.time);
             }
-            active.progress.record_echo(delay.time);
         }
-        self.drive(current);
-        DelayAction::Consumed
+        self.drive()
     }
 
     /// Report EOF, writer failure, explicit stop or revocation before processing buffered work.
     pub(crate) fn stop(&mut self, terminal: Terminal) {
         if let Some(active) = self.active.take() {
+            self.stop_handle.retire();
             active.leg.close();
             self.terminal = Some(terminal);
         }
-    }
-
-    pub(crate) fn take_terminal(&mut self) -> Option<Terminal> {
-        self.terminal.take()
     }
 
     fn local_probe(&mut self, control: RecoveryControl) -> Option<&mut Probe> {
@@ -264,6 +464,7 @@ struct Active {
     attachment: Attachment,
     leg: LegControl,
     lease: Arc<RouteLease>,
+    check: AuthorityCheck,
     binding: RouteBinding,
     from_client: bool,
     progress: Progress,
@@ -288,8 +489,10 @@ impl RouteCheck {
         notice: RouteNotice,
         now: BootInstant,
     ) -> Result<(), Terminal> {
-        let disruption = notice.invalidated_at.into_iter().chain(notice.gap_at).min();
-        if let Some(at) = disruption {
+        if notice.gap_at.is_some() {
+            return Err(RouteError::ObserverUnavailable.into());
+        }
+        if let Some(at) = notice.invalidated_at {
             progress.disrupt(at, now)?;
             *pending = Some(Self::Replace);
         } else if notice.observed_at.is_some() {
@@ -488,11 +691,21 @@ impl Active {
             if binding.key.relay != self.binding.key.relay || binding.revision != self.revision {
                 return Err(RouteError::Stale.into());
             }
-            self.lease.validate_candidate(&candidate)?;
-            self.leg
-                .rebind(candidate.socket)
-                .map_err(RouteError::Socket)?;
-            self.lease.installed(binding)?;
+            self.check
+                .with_current(|generation| {
+                    if generation.get() != self.attachment.fence.policy_generation {
+                        return Err(Terminal::Revoked);
+                    }
+                    self.progress.check_expiry(BootInstant::now()?)?;
+                    self.lease
+                        .submit_candidate(binding, || self.leg.rebind(candidate.socket))?
+                        .map_err(RouteError::Socket)?;
+                    self.lease
+                        .installed(binding)
+                        .map_err(|_| Terminal::Unavailable)?;
+                    Ok(())
+                })
+                .ok_or(Terminal::Revoked)??;
             self.binding = binding;
             self.route = None;
             Ok(())
@@ -727,6 +940,24 @@ mod tests {
         assert!(matches!(
             progress.tick(after(start, 69)),
             Err(Terminal::Expired)
+        ));
+    }
+
+    #[test]
+    fn missing_route_observations_end_the_attachment() {
+        let now = BootInstant::now().unwrap();
+        let mut progress = Progress::new(now).unwrap();
+        assert!(matches!(
+            RouteCheck::observe(
+                &mut None,
+                &mut progress,
+                RouteNotice {
+                    gap_at: Some(now),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Err(Terminal::Route(RouteError::ObserverUnavailable))
         ));
     }
 

@@ -1,6 +1,8 @@
 use super::{
+    authority::AuthorityCheck,
     file_ingress::{Command, FileIngress},
     file_pump::{FilePump, FileRecord},
+    recovery::{guarded_file, Terminal},
     session::{RecordBudget, RecordPermit},
     viewer_file_io::{MAX_UPLOAD_ENTRIES, METADATA_BYTES, SCAN_RETAINED_BYTES},
 };
@@ -88,12 +90,13 @@ impl Production {
         ingress: Arc<FileIngress>,
         overwrite: bool,
         id: i32,
+        authority: Option<AuthorityCheck>,
     ) -> (Self, JoinHandle<Ready>) {
         let work = Self::new(id);
         let cancelled = work.cancelled.clone();
         let task = tokio::task::spawn_blocking(move || {
             let stop = || cancelled.load(Ordering::Acquire) || !ingress.job_current(id);
-            let result = match &command.data {
+            let scan = || match &command.data {
                 Data::AddJob((_, _, path, to, num, hidden, false))
                 | Data::SendFiles((_, _, path, to, num, hidden, false)) => {
                     let result = (|| {
@@ -132,6 +135,12 @@ impl Production {
                 }
                 _ => Scan::Job(Err(anyhow!("Unexpected file scan command"))),
             };
+            let result = match authority {
+                Some(check) => check
+                    .with_current(|_| scan())
+                    .unwrap_or_else(|| Scan::Job(Err(Terminal::Revoked.into()))),
+                None => scan(),
+            };
             Ready::Scan(command, result)
         });
         (work, task)
@@ -144,6 +153,7 @@ impl Production {
         input: RecordPermit,
         reply: RecordPermit,
         ingress: Arc<FileIngress>,
+        authority: Option<AuthorityCheck>,
     ) -> (Self, JoinHandle<Ready>) {
         let id = job.id();
         let mut work = Self::new(id);
@@ -155,7 +165,12 @@ impl Production {
                     !cancelled.load(Ordering::Acquire) && ingress.job_current(id),
                     "File write cancelled"
                 );
-                job.write_bounded(block).await
+                guarded_file(
+                    authority.as_ref(),
+                    || !cancelled.load(Ordering::Acquire) && ingress.job_current(id),
+                    job.write_bounded(block),
+                )
+                .await
             }
             .await;
             Ready::Write {
@@ -174,6 +189,7 @@ impl Production {
         permit: RecordPermit,
         budget: RecordBudget,
         ingress: Arc<FileIngress>,
+        authority: Option<AuthorityCheck>,
     ) -> (Self, JoinHandle<Ready>) {
         let id = job.id();
         let mut work = Self::new(id);
@@ -185,7 +201,12 @@ impl Production {
                     !cancelled.load(Ordering::Acquire) && ingress.job_current(id),
                     "File read cancelled"
                 );
-                FilePump::read_reserved(&mut job, permit, &budget).await
+                guarded_file(
+                    authority.as_ref(),
+                    || !cancelled.load(Ordering::Acquire) && ingress.job_current(id),
+                    FilePump::read_reserved(&mut job, permit, &budget),
+                )
+                .await
             }
             .await;
             Ready::Read(job, result)

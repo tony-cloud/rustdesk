@@ -4,7 +4,9 @@ mod controls;
 mod requests;
 
 use super::{
+    authority::AuthorityCheck,
     host::HostAdmission,
+    recovery::{guarded_file, FileStop, Terminal},
     session::{RecordBudget, RecordClass, RecordPermit},
 };
 use base::{fs::FILE_BLOCK_SIZE, message_proto::LoginRequest};
@@ -23,6 +25,7 @@ use hbb_common::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    future::{self, Future},
     io::{self, Cursor},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -31,6 +34,7 @@ use std::{
 };
 
 const VERSION: u32 = 1;
+const RECOVERY_VERSION: u32 = 2;
 const CONTROL_QUEUE: usize = 4 + 1; // Four critical controls and one optional presentation log.
 const DESCRIPTOR_MAX: usize = 16 * 1024;
 const METADATA_MAX: usize = 1024 * 1024;
@@ -50,6 +54,7 @@ pub(crate) struct FileBinding {
     leg: LegControl,
     budget: RecordBudget,
     pub(crate) selected_user_session: u32,
+    recovery: Option<(FileStop, AuthorityCheck)>,
 }
 
 impl FileBinding {
@@ -78,7 +83,12 @@ impl FileBinding {
             leg,
             budget,
             selected_user_session,
+            recovery: None,
         })
+    }
+
+    pub(crate) fn attach_recovery(&mut self, stop: FileStop, check: AuthorityCheck) {
+        self.recovery = Some((stop, check));
     }
 }
 
@@ -104,6 +114,12 @@ pub(crate) struct Probe {
     version: u32,
     binding: Binding,
     limits: Limits,
+}
+
+impl Probe {
+    fn matches_ready(self, bytes: &[u8]) -> bool {
+        matches!(serde_json::from_slice(bytes), Ok(Descriptor::Ready(ready)) if ready == self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -422,30 +438,38 @@ impl Packet {
             // Linearize the first accepted byte with a local permission change. A
             // Pending first write leaves the record entirely withdrawable.
             let start = std::future::poll_fn(|cx| {
-                let slot = slot.map(|slot| slot.lock().unwrap());
-                let mut fence = control.fence.lock().unwrap();
-                if fence.terminal.is_some() {
-                    return Poll::Ready(Err(anyhow!("File IPC writer closed")));
-                }
-                if let Some(slot) = &slot {
-                    let Some(active) = slot.as_ref().filter(|s| s.grant == grant) else {
-                        return Poll::Ready(Err(anyhow!("Missing unsent file grant")));
-                    };
-                    if active.revoked {
+                let mut submit = || {
+                    let slot = slot.map(|slot| slot.lock().unwrap());
+                    let mut fence = control.fence.lock().unwrap();
+                    if fence.terminal.is_some() {
+                        return Poll::Ready(Err(anyhow!("File IPC writer closed")));
+                    }
+                    if let Some(slot) = &slot {
+                        let Some(active) = slot.as_ref().filter(|s| s.grant == grant) else {
+                            return Poll::Ready(Err(anyhow!("Missing unsent file grant")));
+                        };
+                        if active.revoked {
+                            return Poll::Ready(Ok(None));
+                        }
+                    }
+                    if fence.denied || grant.epoch != fence.sequence {
                         return Poll::Ready(Ok(None));
                     }
-                }
-                if fence.denied || grant.epoch != fence.sequence {
-                    return Poll::Ready(Ok(None));
-                }
-                match Pin::new(&mut *writer).poll_write(cx, &header[..count]) {
-                    Poll::Ready(Ok(0)) => Poll::Ready(Err(anyhow!("File IPC writer closed"))),
-                    Poll::Ready(Ok(n)) => {
-                        fence.writing = Writing::Record;
-                        Poll::Ready(Ok(Some(n)))
+                    match Pin::new(&mut *writer).poll_write(cx, &header[..count]) {
+                        Poll::Ready(Ok(0)) => Poll::Ready(Err(anyhow!("File IPC writer closed"))),
+                        Poll::Ready(Ok(n)) => {
+                            fence.writing = Writing::Record;
+                            Poll::Ready(Ok(Some(n)))
+                        }
+                        Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+                        Poll::Pending => Poll::Pending,
                     }
-                    Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
-                    Poll::Pending => Poll::Pending,
+                };
+                match control.recovery.as_ref() {
+                    Some((_, check)) => check
+                        .with_current(|_| submit())
+                        .unwrap_or_else(|| Poll::Ready(Err(Terminal::Revoked.into()))),
+                    None => submit(),
                 }
             });
             tokio::select! {
@@ -586,10 +610,15 @@ pub(crate) struct Control {
     wake: watch::Sender<u64>,
     priority: mpsc::Sender<Priority>,
     leg: Option<LegControl>,
+    recovery: Option<(FileStop, AuthorityCheck)>,
+    selected_recovery: bool,
 }
 
 impl Control {
     pub(crate) fn abort(&self, reason: CloseReason) {
+        if let Some((stop, _)) = &self.recovery {
+            stop.retire();
+        }
         let mut fence = self.fence.lock().unwrap();
         if fence.terminal.is_none() {
             fence.terminal = Some(reason);
@@ -599,6 +628,10 @@ impl Control {
             self.wake
                 .send_modify(|value| *value = value.wrapping_add(1));
         }
+    }
+
+    fn recovery_check(&self) -> Option<&AuthorityCheck> {
+        self.recovery.as_ref().map(|(_, check)| check)
     }
 
     pub(crate) fn admits_files(&self) -> bool {
@@ -615,6 +648,23 @@ impl Control {
 
     pub(crate) fn grant_admitted(&self, grant: Grant) -> bool {
         self.binding == grant.binding && self.file_epoch() == Some(grant.epoch)
+    }
+
+    pub(crate) fn selected_recovery(&self) -> bool {
+        self.selected_recovery
+    }
+
+    pub(crate) fn with_grant<T>(&self, grant: Grant, submit: impl FnOnce() -> T) -> Option<T> {
+        if !self.selected_recovery() {
+            return self.grant_admitted(grant).then(submit);
+        }
+        let fence = self.fence.lock().unwrap();
+        (self.binding == grant.binding
+            && fence.terminal.is_none()
+            && !fence.denied
+            && fence.sequence == grant.epoch
+            && !self.leg.as_ref().is_some_and(LegControl::is_closed))
+        .then(submit)
     }
 
     pub(crate) fn same_attachment(&self, other: &Self) -> bool {
@@ -643,7 +693,12 @@ impl Control {
 
     fn urgent(&self, descriptor: Descriptor) -> ResultType<()> {
         if let Err(error) = self.queue_control(Packet::control(descriptor)) {
-            self.abort(CloseReason::ControlLost);
+            // Some callers still own their grant lock. The pipe driver observes this close
+            // and retires the recovery authority after the grant lock is released.
+            match (&self.recovery, &self.leg) {
+                (Some(_), Some(leg)) => leg.close(),
+                _ => self.abort(CloseReason::ControlLost),
+            }
             return Err(error);
         }
         Ok(())
@@ -747,9 +802,18 @@ impl Control {
                     std::future::pending::<()>().await;
                 }
             };
+            let authority_revoked = async {
+                match self.recovery_check() {
+                    Some(check) => {
+                        check.revoked().await;
+                    }
+                    None => future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = wake.changed() => {},
                 _ = leg_closed => self.abort(CloseReason::ControlLost),
+                _ = authority_revoked => self.abort(CloseReason::ControlLost),
                 _ = timeout => {
                     let timed_out = self.fence.lock().unwrap().awaiting_ack.is_some_and(|ack| ack.deadline <= Instant::now());
                     if timed_out { self.abort(CloseReason::ControlLost); }
@@ -785,6 +849,7 @@ pub(crate) struct GrantedResult {
 
 pub(crate) struct HostIo {
     probe: Probe,
+    selected_user_session: u32,
     budget: RecordBudget,
     sequence: u64,
     slot: Arc<Mutex<Option<HostSlot>>>,
@@ -794,6 +859,16 @@ pub(crate) struct HostIo {
 }
 
 impl HostIo {
+    pub(crate) fn generation(&self) -> u64 {
+        self.probe.binding.generation
+    }
+
+    pub(crate) fn matches_owner(&self, connection: i32, selected_user_session: u32) -> bool {
+        self.probe.binding.connection == connection
+            && self.selected_user_session == selected_user_session
+            && self.control.admits_files()
+    }
+
     pub(crate) fn idle(&self) -> bool {
         self.slot.lock().unwrap().is_none()
     }
@@ -847,26 +922,37 @@ impl HostIo {
             "CM file request differs from reservation"
         );
         ensure!(self.control.grant_admitted(grant), "CM file work is fenced");
-        let (sender, receiver) = oneshot::channel();
-        *self.slot.lock().unwrap() = Some(HostSlot {
-            grant,
-            storage: Some(storage),
-            permit: Some(permit),
-            result: Some(sender),
-            revoked: false,
-            delivered: false,
-        });
-        self.sequence = sequence;
-        delivery.send(Packet {
-            descriptor: Descriptor::Request(grant),
-            body: Some(bytes),
-        });
-        Ok((grant, receiver))
+        let authority = self.control.recovery_check().cloned();
+        let submit = || {
+            ensure!(self.control.grant_admitted(grant), "CM file work is fenced");
+            let (sender, receiver) = oneshot::channel();
+            *self.slot.lock().unwrap() = Some(HostSlot {
+                grant,
+                storage: Some(storage),
+                permit: Some(permit),
+                result: Some(sender),
+                revoked: false,
+                delivered: false,
+            });
+            self.sequence = sequence;
+            delivery.send(Packet {
+                descriptor: Descriptor::Request(grant),
+                body: Some(bytes),
+            });
+            Ok((grant, receiver))
+        };
+        match authority.as_ref() {
+            Some(check) => check.with_current(|_| submit()).ok_or(Terminal::Revoked)?,
+            None => submit(),
+        }
     }
 
     pub(crate) fn cancel_current(&self, grant: Grant) -> ResultType<()> {
-        let mut slot = self.slot.lock().unwrap();
-        let Some(slot) = slot.as_mut().filter(|s| s.grant == grant && !s.revoked) else {
+        let mut slot_guard = self.slot.lock().unwrap();
+        let Some(slot) = slot_guard
+            .as_mut()
+            .filter(|s| s.grant == grant && !s.revoked)
+        else {
             return Ok(());
         };
         if !self.control.grant_admitted(grant) {
@@ -881,6 +967,7 @@ impl HostIo {
                 return Ok(());
             }
             drop(fence);
+            drop(slot_guard);
             self.control.abort(CloseReason::ControlLost);
             return Err(anyhow!(
                 "File request cancellation before its frame boundary"
@@ -980,6 +1067,40 @@ pub(crate) struct CmGrantGuard {
 }
 
 impl CmGrantGuard {
+    pub(crate) fn selected_recovery(&self) -> bool {
+        self.control.selected_recovery()
+    }
+
+    pub(crate) fn submit<T>(&self, submit: impl FnOnce() -> T) -> ResultType<T> {
+        if !self.selected_recovery() {
+            return Ok(submit());
+        }
+        let state = self.state.lock().unwrap();
+        ensure!(
+            state.active == Some(self.grant) && !state.cancelled && !state.responded,
+            "CM file request revoked"
+        );
+        self.control
+            .with_grant(self.grant, submit)
+            .context("CM file request revoked")
+    }
+
+    pub(crate) async fn submit_async<T>(
+        &self,
+        operation: impl Future<Output = T>,
+    ) -> ResultType<T> {
+        if !self.selected_recovery() {
+            return Ok(operation.await);
+        }
+        let mut operation = std::pin::pin!(operation);
+        future::poll_fn(|cx| match self.submit(|| operation.as_mut().poll(cx)) {
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        })
+        .await
+    }
+
     pub(crate) fn current(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.active == Some(self.grant)
@@ -1095,6 +1216,8 @@ impl Channels {
                 wake,
                 priority: urgent,
                 leg,
+                recovery: None,
+                selected_recovery: false,
             },
             priority,
             writer,
@@ -1203,6 +1326,19 @@ impl Endpoint {
                     return Ok(());
                 }
                 (Self::Host { .. }, Descriptor::Narrow(sequence)) => {
+                    if control.recovery.is_some() {
+                        {
+                            let fence = control.fence.lock().unwrap();
+                            ensure!(
+                                fence.terminal.is_none()
+                                    && !fence.denied
+                                    && sequence > fence.sequence,
+                                "Duplicate file permission revoke"
+                            );
+                        }
+                        control.abort(CloseReason::ControlLost);
+                        return Ok(());
+                    }
                     let active_write = {
                         let mut fence = control.fence.lock().unwrap();
                         ensure!(
@@ -1301,34 +1437,43 @@ impl Endpoint {
                         .context("Unexpected CM file result")?;
                     let bytes = read_body(reader, length as usize, staging).await?;
                     validate_result(grant, kind, &bytes)?;
-                    let mut guard = slot.lock().unwrap();
-                    let active = guard
-                        .as_mut()
-                        .filter(|s| s.grant == grant)
-                        .context("File grant lost while reading body")?;
-                    if active.revoked || !control.grant_admitted(grant) {
-                        control.urgent(Descriptor::Release {
-                            grant,
-                            outcome: Disposition::Discarded,
-                        })?;
-                        guard.take();
-                    } else {
-                        let result = GrantedResult {
-                            grant,
-                            kind,
-                            bytes,
-                            permit: active.permit.take().context("Consumed CM file permit")?,
-                        };
-                        active.delivered = true;
-                        ensure!(
-                            active
-                                .result
-                                .take()
-                                .context("Consumed CM file result slot")?
-                                .send(result)
-                                .is_ok(),
-                            "File result owner disappeared"
-                        );
+                    let publish = || -> ResultType<()> {
+                        let mut guard = slot.lock().unwrap();
+                        let active = guard
+                            .as_mut()
+                            .filter(|s| s.grant == grant)
+                            .context("File grant lost while reading body")?;
+                        if active.revoked || !control.grant_admitted(grant) {
+                            control.urgent(Descriptor::Release {
+                                grant,
+                                outcome: Disposition::Discarded,
+                            })?;
+                            guard.take();
+                        } else {
+                            let result = GrantedResult {
+                                grant,
+                                kind,
+                                bytes,
+                                permit: active.permit.take().context("Consumed CM file permit")?,
+                            };
+                            active.delivered = true;
+                            ensure!(
+                                active
+                                    .result
+                                    .take()
+                                    .context("Consumed CM file result slot")?
+                                    .send(result)
+                                    .is_ok(),
+                                "File result owner disappeared"
+                            );
+                        }
+                        Ok(())
+                    };
+                    match control.recovery_check() {
+                        Some(check) => check
+                            .with_current(|_| publish())
+                            .ok_or(Terminal::Revoked)??,
+                        None => publish()?,
                     }
                 }
                 (Self::Cm { state, events }, Descriptor::Request(grant)) => {
@@ -1463,7 +1608,11 @@ async fn write_packets(
             }
             if matches!(packet.descriptor, Descriptor::FileLog(_)) {
                 let wire = packet.control_wire()?;
-                if let Some(first) = writer.write(&wire).now_or_never() {
+                if let Some(first) = guarded_file(control.recovery_check(), || true, async {
+                    Ok(writer.write(&wire).await?)
+                })
+                .now_or_never()
+                {
                     let first = first?;
                     ensure!(first > 0, "File IPC writer closed");
                     let finish = async {
@@ -1475,9 +1624,19 @@ async fn write_packets(
                 }
             } else {
                 ensure!(Instant::now() < deadline, "File IPC control expired");
-                time::timeout_at(deadline, packet.write_control(writer))
-                    .await
-                    .context("File IPC control stalled")??;
+                let authority = match packet.descriptor {
+                    Descriptor::Release {
+                        outcome: Disposition::Flushed,
+                        ..
+                    } => control.recovery_check(),
+                    _ => None,
+                };
+                time::timeout_at(
+                    deadline,
+                    guarded_file(authority, || true, packet.write_control(writer)),
+                )
+                .await
+                .context("File IPC control stalled")??;
             }
             control.fence.lock().unwrap().writing = Writing::Idle;
         } else {
@@ -1551,19 +1710,25 @@ async fn begin_authenticated<P: NativePipe>(
     deadline: Instant,
 ) -> ResultType<HostIo> {
     let Channels {
-        control,
+        mut control,
         priority,
         records,
         writer,
         event_tx,
         event_rx,
     } = Channels::new(binding.wire, Some(binding.leg));
+    control.recovery = binding.recovery;
+    control.selected_recovery = control.recovery.is_some();
     let mut owner = PipeOwner {
         pipe,
         control: control.clone(),
     };
     let probe = Probe {
-        version: VERSION,
+        version: if control.selected_recovery() {
+            RECOVERY_VERSION
+        } else {
+            VERSION
+        },
         binding: binding.wire,
         limits,
     };
@@ -1587,8 +1752,7 @@ async fn begin_authenticated<P: NativePipe>(
                 .get_mut(..n)
                 .context("Oversized CM readiness frame")?;
             input.read_exact(bytes).await?;
-            if matches!(serde_json::from_slice(bytes), Ok(Descriptor::Ready(ready)) if ready == probe)
-            {
+            if probe.matches_ready(bytes) {
                 break;
             }
             #[cfg(windows)]
@@ -1623,6 +1787,7 @@ async fn begin_authenticated<P: NativePipe>(
     tokio::spawn(driver.run(owner, ahead, probe, Endpoint::Host { slot: slot.clone() }));
     Ok(HostIo {
         probe,
+        selected_user_session: binding.selected_user_session,
         budget: binding.budget,
         sequence: 0,
         slot,
@@ -1665,19 +1830,20 @@ async fn accept_authenticated<P: NativePipe>(
     deadline: Instant,
 ) -> ResultType<CmIo> {
     let Channels {
-        control,
+        mut control,
         priority,
         records,
         writer,
         event_tx,
         event_rx,
     } = Channels::new(probe.binding, None);
+    control.selected_recovery = probe.version == RECOVERY_VERSION;
     let mut owner = PipeOwner {
         pipe,
         control: control.clone(),
     };
     ensure!(
-        probe.version == VERSION
+        matches!(probe.version, VERSION | RECOVERY_VERSION)
             && probe.binding.connection > 0
             && probe.limits == Limits::default(),
         "Unsupported CM file probe"
@@ -1798,6 +1964,10 @@ pub(in crate::transport_v1) mod tests {
     use parity_tokio_ipc::{ConnectionClient, Endpoint};
 
     async fn cm_pair() -> (ConnectionClient, CmIo, Probe) {
+        cm_pair_for(VERSION).await
+    }
+
+    async fn cm_pair_for(version: u32) -> (ConnectionClient, CmIo, Probe) {
         let id = uuid::Uuid::new_v4();
         #[cfg(unix)]
         let name = format!("/tmp/rustdesk-file-{id}");
@@ -1809,7 +1979,7 @@ pub(in crate::transport_v1) mod tests {
         std::fs::remove_file(name).unwrap();
         let mut client = client.unwrap();
         let probe = Probe {
-            version: VERSION,
+            version,
             binding: Binding {
                 connection: 7,
                 generation: 91,
@@ -1828,6 +1998,26 @@ pub(in crate::transport_v1) mod tests {
             matches!(read_descriptor(&mut client, &mut [0; 512]).await.unwrap(), Descriptor::Ready(ready) if ready == probe)
         );
         (client, cm, probe)
+    }
+
+    #[tokio::test]
+    async fn selected_cm_probe_requires_the_original_version() {
+        time::timeout(Duration::from_secs(5), async {
+            let (_pipe, cm, probe) = cm_pair_for(RECOVERY_VERSION).await;
+            assert!(cm.control.selected_recovery());
+            let base = Probe {
+                version: VERSION,
+                ..probe
+            };
+            let reply = serde_json::to_vec(&Descriptor::Ready(base)).unwrap();
+            assert!(!probe.matches_ready(&reply));
+            assert!(base.matches_ready(&reply));
+
+            let (_pipe, cm, _) = cm_pair().await;
+            assert!(!cm.control.selected_recovery());
+        })
+        .await
+        .unwrap();
     }
 
     pub(in crate::transport_v1) struct CmFixture {
@@ -2191,7 +2381,7 @@ pub(in crate::transport_v1) mod tests {
             let budget = RecordBudget::for_stream(&pair.client).unwrap();
             #[cfg(windows)]
             let session = crate::platform::windows::get_current_process_session_id().unwrap();
-            let binding = FileBinding { wire: Binding {connection: 7, generation: 91}, leg: leg.clone(), selected_user_session: session, budget: budget.clone() };
+            let binding = FileBinding { wire: Binding {connection: 7, generation: 91}, leg: leg.clone(), selected_user_session: session, budget: budget.clone(), recovery: None };
             let mut host = begin_file_io(crate::ipc::ConnectionTmpl::new(client), binding, Limits::default(), deadline).await.unwrap();
             let command = crate::ipc::FS::ReadDir { dir: "fixture".to_owned(), include_hidden: false };
             let (retired, cancelled) = host.try_fs(&command).unwrap();

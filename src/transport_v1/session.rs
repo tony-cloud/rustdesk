@@ -1,3 +1,4 @@
+use super::authority::AuthorityCheck;
 use hbb_common::{
     anyhow,
     bytes::Bytes,
@@ -15,7 +16,11 @@ use std::{collections::VecDeque, future, io, sync::Arc};
 pub(crate) enum RecordClass {
     Ordinary,
     Control,
+    Recovery,
 }
+
+const CONTROL_BYTES: usize = 32 * 1024;
+const RECOVERY_CONTROL_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum ReserveError {
@@ -46,6 +51,7 @@ impl Credit {
 struct Budget {
     ordinary: Credit,
     control: Credit,
+    recovery: Option<Credit>,
     leg: LegControl,
 }
 
@@ -65,13 +71,22 @@ pub(crate) struct RecordPermit {
 
 impl RecordBudget {
     pub(crate) fn for_stream(stream: &Stream) -> ResultType<Self> {
+        Self::for_files(stream, false)
+    }
+
+    pub(crate) fn for_files(stream: &Stream, recovery: bool) -> ResultType<Self> {
         let leg = stream
             .quic_control()
             .filter(|leg| !leg.is_closed() && stream.is_secured())
             .ok_or_else(|| anyhow::anyhow!("QUIC record budget needs a live encrypted leg"))?;
         Ok(Self(Arc::new(Budget {
             ordinary: Credit::new(64, 8 * 1024 * 1024),
-            control: Credit::new(8, 32 * 1024),
+            control: if recovery {
+                Credit::new(6, CONTROL_BYTES - 2 * RECOVERY_CONTROL_BYTES)
+            } else {
+                Credit::new(8, CONTROL_BYTES)
+            },
+            recovery: recovery.then(|| Credit::new(2, 2 * RECOVERY_CONTROL_BYTES)),
             leg: leg.clone(),
         })))
     }
@@ -105,6 +120,7 @@ impl RecordBudget {
         let credit = match class {
             RecordClass::Ordinary => &self.0.ordinary,
             RecordClass::Control => &self.0.control,
+            RecordClass::Recovery => self.0.recovery.as_ref().ok_or(ReserveError::Closed)?,
         };
         let ciphertext = plaintext_bound
             .checked_add(MACBYTES)
@@ -112,6 +128,9 @@ impl RecordBudget {
             .ok_or(ReserveError::TooLarge)?;
         let wire = ciphertext.checked_add(4).ok_or(ReserveError::TooLarge)?;
         let charged_bytes = retained_bytes.max(wire);
+        if matches!(class, RecordClass::Recovery) && charged_bytes > RECOVERY_CONTROL_BYTES {
+            return Err(ReserveError::TooLarge);
+        }
         if charged_bytes > credit.max_bytes {
             return Err(ReserveError::TooLarge);
         }
@@ -288,6 +307,16 @@ impl<W, F> SessionWriter<W, F> {
     pub(crate) fn commit_next(
         &mut self,
         stream: &mut Stream,
+        current: impl FnMut(&F) -> bool,
+        encode: impl FnOnce(W) -> ResultType<Vec<u8>>,
+    ) -> ResultType<Commit> {
+        self.commit_next_fenced(stream, None, current, encode)
+    }
+
+    pub(crate) fn commit_next_fenced(
+        &mut self,
+        stream: &mut Stream,
+        authority: Option<&AuthorityCheck>,
         mut current: impl FnMut(&F) -> bool,
         encode: impl FnOnce(W) -> ResultType<Vec<u8>>,
     ) -> ResultType<Commit> {
@@ -305,8 +334,12 @@ impl<W, F> SessionWriter<W, F> {
         let next = match self
             .queue
             .iter()
-            .position(|item| matches!(item.permit.class, RecordClass::Control))
-        {
+            .position(|item| matches!(item.permit.class, RecordClass::Recovery))
+            .or_else(|| {
+                self.queue
+                    .iter()
+                    .position(|item| matches!(item.permit.class, RecordClass::Control))
+            }) {
             Some(index) => self.queue.remove(index),
             None => self.queue.pop_front(),
         };
@@ -322,44 +355,52 @@ impl<W, F> SessionWriter<W, F> {
         if plaintext.len() > permit.plaintext_bound || plaintext.capacity() > permit.charged_bytes {
             return Err(ReserveError::TooLarge.into());
         }
-        if leg.is_closed() {
-            return Err(ReserveError::Closed.into());
-        }
-        if !current(&fence) {
-            return Ok(Commit::Discarded);
-        }
-        let handoff = self.handoff.take().ok_or_else(closed)?;
-        let (done, receipt) = oneshot::channel();
-        let ciphertext = stream.encrypt_quic_record(&plaintext)?;
-        if ciphertext.capacity() > permit.charged_bytes {
-            leg.close();
-            return Err(ReserveError::TooLarge.into());
-        }
-        #[cfg(test)]
-        let buffers = BufferSizes {
-            retained: permit.retained_bytes,
-            plaintext: plaintext.capacity(),
-            ciphertext: ciphertext.capacity(),
-        };
-        drop(plaintext);
-        if handoff
-            .send(Committed {
-                ciphertext: ciphertext.into(),
-                permit,
-                done,
-            })
-            .is_err()
-        {
-            leg.close();
-            return Err(ReserveError::Closed.into());
-        }
-        self.in_flight = Some(InFlight {
-            fence,
-            done: receipt,
+        let submit = || {
+            if leg.is_closed() {
+                return Err(ReserveError::Closed.into());
+            }
+            if !current(&fence) {
+                return Ok(Commit::Discarded);
+            }
+            let handoff = self.handoff.take().ok_or_else(closed)?;
+            let (done, receipt) = oneshot::channel();
+            let ciphertext = stream.encrypt_quic_record(&plaintext)?;
+            if ciphertext.capacity() > permit.charged_bytes {
+                leg.close();
+                return Err(ReserveError::TooLarge.into());
+            }
             #[cfg(test)]
-            buffers,
-        });
-        Ok(Commit::Started)
+            let buffers = BufferSizes {
+                retained: permit.retained_bytes,
+                plaintext: plaintext.capacity(),
+                ciphertext: ciphertext.capacity(),
+            };
+            drop(plaintext);
+            if handoff
+                .send(Committed {
+                    ciphertext: ciphertext.into(),
+                    permit,
+                    done,
+                })
+                .is_err()
+            {
+                leg.close();
+                return Err(ReserveError::Closed.into());
+            }
+            self.in_flight = Some(InFlight {
+                fence,
+                done: receipt,
+                #[cfg(test)]
+                buffers,
+            });
+            Ok(Commit::Started)
+        };
+        match authority {
+            Some(check) => check
+                .with_current(|_| submit())
+                .ok_or(ReserveError::Closed)?,
+            None => submit(),
+        }
     }
 
     pub(crate) async fn write_done(&mut self) -> io::Result<F> {
@@ -552,6 +593,52 @@ pub(crate) mod tests {
             .try_reserve(RecordClass::Ordinary, work.capacity(), work.len())
             .unwrap();
         writer.offer(permit, work, fence).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_controls_fit_inside_the_existing_control_budget() {
+        timeout(DEADLINE, async {
+            let pair = secured_pair().await;
+            let budget = RecordBudget::for_files(&pair.client, true).unwrap();
+            let regular_charge = (CONTROL_BYTES - 2 * RECOVERY_CONTROL_BYTES) / 6;
+            let regular: Vec<_> = (0..6)
+                .map(|_| {
+                    budget
+                        .try_reserve(RecordClass::Control, regular_charge, 0)
+                        .unwrap()
+                })
+                .collect();
+            assert!(matches!(
+                budget.try_reserve(RecordClass::Control, 0, 0),
+                Err(ReserveError::Full)
+            ));
+            let proof: Vec<_> = (0..2)
+                .map(|_| {
+                    budget
+                        .try_reserve(RecordClass::Recovery, RECOVERY_CONTROL_BYTES, 0)
+                        .unwrap()
+                })
+                .collect();
+            assert!(matches!(
+                budget.try_reserve(RecordClass::Recovery, 0, 0),
+                Err(ReserveError::Full)
+            ));
+            drop((regular, proof));
+            assert!(matches!(
+                budget.try_reserve(
+                    RecordClass::Control,
+                    CONTROL_BYTES - 2 * RECOVERY_CONTROL_BYTES + 1,
+                    0
+                ),
+                Err(ReserveError::TooLarge)
+            ));
+            assert!(matches!(
+                budget.try_reserve(RecordClass::Recovery, 0, RECOVERY_CONTROL_BYTES),
+                Err(ReserveError::TooLarge)
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

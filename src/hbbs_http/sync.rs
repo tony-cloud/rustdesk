@@ -119,6 +119,9 @@ async fn start_hbbs_sync_async() {
                 if config::option2bool("stop-service", &Config::get_option("stop-service")) {
                     continue;
                 }
+                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                let (recovery_hosts, conns) = crate::transport_v1::recovery::HostStop::snapshot_console();
+                #[cfg(not(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos"))))]
                 let conns = Connection::alive_conns();
                 if info_uploaded.uploaded && (url != info_uploaded.url || id != info_uploaded.id) {
                     info_uploaded.uploaded = false;
@@ -265,9 +268,13 @@ async fn start_hbbs_sync_async() {
                             log::info!("sysinfo required to forcely update");
                         }
                         if let Some(conns)  = rsp.remove("disconnect") {
-                                if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
-                                    SENDER.lock().unwrap().send(conns).ok();
-                                }
+                            if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
+                                #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+                                let conns = conns.into_iter().filter(|&id| {
+                                    !recovery_hosts.retire_if_present(id)
+                                }).collect();
+                                SENDER.lock().unwrap().send(conns).ok();
+                            }
                         }
                         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         if crate::managed_policy::suppress_legacy_strategy() {

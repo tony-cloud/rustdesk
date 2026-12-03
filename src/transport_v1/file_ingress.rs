@@ -1,5 +1,6 @@
 use super::{
     file_scope::{local_command, LocalCommand, Phase},
+    recovery::FileStop,
     session::{RecordBudget, RecordClass, RecordPermit, ReserveError},
     viewer_file_io::{METADATA_BYTES, SCAN_RETAINED_BYTES},
 };
@@ -16,7 +17,10 @@ use hbb_common::{
 use std::{
     collections::VecDeque,
     mem,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 /// Each file candidate keeps this gate from publication through round retirement.
@@ -34,6 +38,8 @@ impl From<mpsc::UnboundedSender<Data>> for SessionDataSender {
 
 pub(crate) struct FileIngress {
     state: Mutex<State>,
+    recovery: OnceLock<FileStop>,
+    local_close: AtomicBool,
     wake: Notify,
 }
 
@@ -78,6 +84,8 @@ impl SessionDataSender {
             direct,
             gate: Some(Arc::new(FileIngress {
                 state: Mutex::new(State::Selecting),
+                recovery: OnceLock::new(),
+                local_close: AtomicBool::new(false),
                 wake: Notify::new(),
             })),
         }
@@ -104,7 +112,21 @@ impl SessionDataSender {
         let Some(gate) = self.gate.as_ref() else {
             return self.direct.send(data).map_err(|_| SendFailure::Closed);
         };
+        if matches!(&data, Data::Close) {
+            if let Some(stop) = gate.recovery.get() {
+                gate.local_close.store(true, Ordering::Release);
+                stop.retire();
+                gate.close();
+                return Ok(());
+            }
+        }
         let mut state = gate.state.lock().unwrap();
+        if matches!(&data, Data::Close) && gate.recovery.get().is_some() {
+            drop(state);
+            gate.local_close.store(true, Ordering::Release);
+            gate.close();
+            return Ok(());
+        }
         match &mut *state {
             State::Selecting => self.direct.send(data).map_err(|_| SendFailure::Closed),
             State::Closed(_) => Err(SendFailure::Closed),
@@ -118,6 +140,12 @@ impl SessionDataSender {
                     Err(error @ SendFailure::Budget(_)) => {
                         active.leg.close();
                         *state = State::Closed(Some(error));
+                        drop(state);
+                        if let Some(stop) = gate.recovery.get() {
+                            stop.retire();
+                        }
+                        gate.wake.notify_one();
+                        return Err(error);
                     }
                     _ => {}
                 }
@@ -129,7 +157,14 @@ impl SessionDataSender {
 }
 
 impl FileIngress {
+    pub(crate) fn explicitly_closed(&self) -> bool {
+        self.local_close.load(Ordering::Acquire)
+    }
+
     pub(crate) fn locally_closed(&self) -> Result<bool, SendFailure> {
+        if self.explicitly_closed() {
+            return Ok(true);
+        }
         match &*self.state.lock().unwrap() {
             State::Closed(Some(error)) => Err(*error),
             State::Closed(None) => Ok(true),
@@ -142,7 +177,16 @@ impl FileIngress {
         stream: &Stream,
         old: &mut mpsc::UnboundedReceiver<Data>,
     ) -> ResultType<(RecordBudget, Vec<SendFailure>)> {
-        let budget = RecordBudget::for_stream(stream)?;
+        self.enter_files(stream, old, None)
+    }
+
+    pub(crate) fn enter_files(
+        &self,
+        stream: &Stream,
+        old: &mut mpsc::UnboundedReceiver<Data>,
+        recovery: Option<FileStop>,
+    ) -> ResultType<(RecordBudget, Vec<SendFailure>)> {
+        let budget = RecordBudget::for_files(stream, recovery.is_some())?;
         let leg = stream
             .quic_control()
             .ok_or_else(|| anyhow!("Missing verified file leg"))?
@@ -150,8 +194,11 @@ impl FileIngress {
         let (_, empty) = mpsc::unbounded_channel();
         let mut old = mem::replace(old, empty);
         let mut state = self.state.lock().unwrap();
-        if !matches!(*state, State::Selecting) {
+        if !matches!(*state, State::Selecting) || self.local_close.load(Ordering::Acquire) {
             return Err(SendFailure::Closed.into());
+        }
+        if let Some(stop) = recovery {
+            let _ = self.recovery.set(stop);
         }
         old.close();
         // Both queues are charged before the first command may be dispatched.
@@ -248,6 +295,9 @@ impl FileIngress {
     }
 
     pub(crate) fn close(&self) {
+        if let Some(stop) = self.recovery.get() {
+            stop.retire();
+        }
         let mut state = self.state.lock().unwrap();
         if let State::Admitted(active) = &*state {
             active.leg.close();
@@ -292,6 +342,7 @@ impl Active {
         match class {
             RecordClass::Control => self.controls.push_back(command),
             RecordClass::Ordinary => self.files.push_back(command),
+            RecordClass::Recovery => return Err(SendFailure::Unsupported),
         }
         Ok(false)
     }

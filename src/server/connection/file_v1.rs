@@ -1,15 +1,21 @@
 use super::*;
 use crate::transport_v1::{
+    admission::RecoveryHandoff,
+    authority::AuthorityCheck,
     file_ipc::{
         self, CloseReason, ControlEvent, Disposition, FileBinding, Grant, GrantedResult, HostIo,
         Operation, ResultKind,
     },
     file_pump::{FilePump, FileReceipt, FileRecord},
     host::HostAdmission,
-    session::{RecordBudget, RecordClass, RecordPermit, SessionWriter},
+    recovery::{
+        guarded_file, queue_controls, FileStop, HostStop, Recovery, RecoveryControl, Terminal,
+    },
+    session::{Commit, RecordBudget, RecordClass, RecordPermit, SessionWriter},
 };
 use hbb_common::{
     anyhow::{anyhow, ensure, Context},
+    futures_util::FutureExt,
     protobuf::{rt::WireType, CodedInputStream, Message as _},
     sodiumoxide::crypto::secretbox::MACBYTES,
     tokio::{sync::oneshot, task::JoinHandle},
@@ -44,6 +50,9 @@ impl Body {
 pub(super) enum Fence {
     Control,
     Login,
+    Recovery(RecoveryControl),
+    QosReply,
+    QosRequest,
     Local {
         job: i32,
         receipt: Option<FileReceipt>,
@@ -179,12 +188,23 @@ pub(super) struct FileIo {
     leg: LegControl,
     budget: RecordBudget,
     deadline: Instant,
+    login_deadline: Instant,
     cm_start: Option<JoinHandle<ResultType<CmStartup>>>,
     cm: Option<HostIo>,
     pending_login: Option<ipc::Data>,
     resume_login: bool,
     writer: Option<Writer>,
     login_flushed: bool,
+    login_committed: bool,
+    login_permit: Option<RecordPermit>,
+    pending_recovery: Option<RecoveryHandoff>,
+    recovery: Option<Recovery>,
+    recovery_stop: Option<FileStop>,
+    _host_stop: Option<HostStop>,
+    cm_login: Option<([u8; 32], u32)>,
+    qos_reply: bool,
+    qos_request: bool,
+    qos_sent: bool,
     initial_listing: Option<InitialListing>,
     requests: VecDeque<(Request, RecordPermit, usize)>,
     cm_grant: Option<Grant>,
@@ -207,11 +227,27 @@ impl FileIo {
     pub(super) fn prepare(
         stream: &mut Stream,
         admission: Option<&HostAdmission>,
+        id: i32,
     ) -> ResultType<Option<Self>> {
-        if !HOST_FILE_IO_ENABLED || !admission.is_some_and(HostAdmission::is_files) {
+        let Some(admission) = admission.filter(|admission| admission.is_files()) else {
+            return Ok(None);
+        };
+        let pending_recovery = admission.take_verified_recovery(stream)?;
+        if !HOST_FILE_IO_ENABLED {
+            ensure!(
+                pending_recovery.is_none(),
+                "Transport V1 recovery requires the bounded file writer"
+            );
             return Ok(None);
         }
-        let budget = RecordBudget::for_stream(stream)?;
+        let recovery_stop = pending_recovery
+            .as_ref()
+            .map(|handoff| FileStop::new(&handoff.setup.authority))
+            .transpose()?;
+        let budget = RecordBudget::for_files(stream, pending_recovery.is_some())?;
+        let host_stop = recovery_stop
+            .as_ref()
+            .map(|stop| HostStop::register(id, stop));
         let leg = stream
             .quic_control()
             .context("Missing QUIC file leg")?
@@ -221,12 +257,23 @@ impl FileIo {
             leg,
             budget,
             deadline: Instant::now(),
+            login_deadline: Instant::now(),
             cm_start: None,
             cm: None,
             pending_login: None,
             resume_login: false,
             writer: None,
             login_flushed: false,
+            login_committed: false,
+            login_permit: None,
+            pending_recovery,
+            recovery: None,
+            recovery_stop,
+            _host_stop: host_stop,
+            cm_login: None,
+            qos_reply: false,
+            qos_request: false,
+            qos_sent: false,
             initial_listing: None,
             requests: VecDeque::new(),
             cm_grant: None,
@@ -248,6 +295,7 @@ impl FileIo {
 
     pub(super) fn set_login_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
+        self.login_deadline = deadline;
     }
 
     pub(super) fn defer_authorization(&mut self) -> bool {
@@ -269,6 +317,119 @@ impl FileIo {
         tokio::spawn(driver.run());
         self.writer = Some(writer);
         Ok(())
+    }
+
+    pub(super) fn selected_recovery(&self) -> bool {
+        self.recovery_stop.is_some()
+    }
+
+    fn authority(&self) -> Option<AuthorityCheck> {
+        self.recovery.as_ref().map(Recovery::check).or_else(|| {
+            self.pending_recovery
+                .as_ref()
+                .map(|handoff| handoff.setup.authority.check())
+        })
+    }
+
+    fn drive_recovery(&mut self) -> ResultType<()> {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.drive()?;
+        }
+        if self.selected_recovery() {
+            self.budget.check_open()?;
+        }
+        Ok(())
+    }
+
+    async fn promote_recovery(&mut self, conn: &mut Connection) -> ResultType<()> {
+        let mut handoff = self
+            .pending_recovery
+            .take()
+            .context("Missing file recovery handoff")?;
+        let cm = self
+            .cm
+            .as_ref()
+            .context("Missing file connection manager")?;
+        let (login, selected) = self.cm_login.context("Missing file CM login binding")?;
+        let control = cm.control.clone();
+        ensure!(
+            conn.login_scope == Some(login)
+                && conn.transport_v1_login_ready()
+                && conn.file
+                && conn.file_v1_permission_allows()
+                && !conn.one_way_file_transfer()
+                && cm.matches_owner(conn.inner.id(), selected)
+                && handoff.verified.matches_leg(&conn.stream),
+            "File recovery login is unavailable"
+        );
+        let admission = conn
+            .transport_v1
+            .as_ref()
+            .context("Missing original file admission")?;
+        let installed = tokio::select! {
+            biased;
+            _ = unauthorized_evicted(&conn.unauthorized_id) => bail!("File login was evicted"),
+            _ = time::sleep_until(self.login_deadline) => bail!("File login timed out"),
+            _ = admission.registration_closed() => bail!("File registration ended before login"),
+            installed = async {
+                handoff.setup.authority.confirm_current().await?;
+                handoff.setup.inspect().await
+            } => installed?,
+        };
+        ensure!(
+            conn.transport_v1_login_ready()
+                && conn.file_v1_permission_allows()
+                && selected_user_session()? == selected,
+            "File recovery authorization changed"
+        );
+        let stop = self
+            .recovery_stop
+            .clone()
+            .context("Missing recovery stop handle")?;
+        let mut recovery = Some(Recovery::start(
+            handoff.verified,
+            handoff.setup,
+            cm.generation(),
+            false,
+            stop,
+        )?);
+        let permit = self.budget.try_reserve(
+            RecordClass::Control,
+            CONTROL + size_of::<Message>(),
+            CONTROL,
+        )?;
+        conn.stream.set_max_packet_length(METADATA + MACBYTES);
+        let (writer, driver) = Writer::start_with_budget(&mut conn.stream, self.budget.clone())?;
+        let mut writer = Some(writer);
+        installed.submit(|| {
+            ensure!(
+                control.admits_files()
+                    && Instant::now() < self.login_deadline
+                    && !conn
+                        .unauthorized_id
+                        .as_ref()
+                        .is_some_and(UnauthorizedID::is_evicted)
+                    && admission.registration_closed().now_or_never().is_none(),
+                "File recovery authorization changed"
+            );
+            self.writer = writer.take();
+            self.recovery = recovery.take();
+            self.login_permit = Some(permit);
+            conn.authorized = true;
+            conn.last_test_delay = None;
+            Ok::<_, hbb_common::anyhow::Error>(())
+        })??;
+        tokio::spawn(driver.run());
+        Ok(())
+    }
+
+    pub(super) fn permits_qos_request(&self) -> bool {
+        !self.selected_recovery() || !self.qos_request
+    }
+
+    pub(super) fn absorb_prelogin_delay(&self, message: &Message) -> bool {
+        self.selected_recovery()
+            && matches!(message.union.as_ref(), Some(message::Union::TestDelay(delay)) if delay.time < 0)
     }
 
     pub(super) fn promoted(&self) -> bool {
@@ -323,6 +484,19 @@ impl FileIo {
             Some(message::Union::LoginResponse(response)) if response.has_peer_info() => {
                 Some(Fence::Login)
             }
+            Some(message::Union::TestDelay(delay)) if self.selected_recovery() => {
+                if delay.time < 0
+                    || (delay.from_client && self.qos_reply)
+                    || (!delay.from_client && self.qos_request)
+                {
+                    return;
+                }
+                if delay.from_client {
+                    Some(Fence::QosReply)
+                } else {
+                    Some(Fence::QosRequest)
+                }
+            }
             Some(message::Union::LoginResponse(_) | message::Union::TestDelay(_)) => {
                 Some(Fence::Control)
             }
@@ -350,10 +524,24 @@ impl FileIo {
         };
         let result = (|| {
             let size = usize::try_from(message.compute_size())?;
-            let permit =
+            let permit = if matches!(fence, Fence::Login) && self.selected_recovery() {
+                ensure!(
+                    size <= CONTROL,
+                    "File login response exceeds its reserved control"
+                );
+                self.login_permit
+                    .take()
+                    .context("Missing reserved file login response")?
+            } else {
                 self.budget
-                    .try_reserve(RecordClass::Control, size + size_of::<Message>(), size)?;
-            self.offer(permit, Body::Message(message), fence)
+                    .try_reserve(RecordClass::Control, size + size_of::<Message>(), size)?
+            };
+            let qos_reply = matches!(fence, Fence::QosReply);
+            let qos_request = matches!(fence, Fence::QosRequest);
+            self.offer(permit, Body::Message(message), fence)?;
+            self.qos_reply |= qos_reply;
+            self.qos_request |= qos_request;
+            Ok::<_, hbb_common::anyhow::Error>(())
         })();
         if let Err(error) = result {
             log::trace!("QUIC file control rejected: {error}");
@@ -373,6 +561,12 @@ impl FileIo {
     }
 
     pub(super) async fn send_close(&mut self, stream: &mut Stream, message: Message) {
+        if self.selected_recovery() {
+            if let Some(stop) = &self.recovery_stop {
+                stop.retire();
+            }
+            return;
+        }
         if let Some(writer) = self.writer.as_mut() {
             if writer.in_flight_fence().is_some() {
                 return;
@@ -394,6 +588,9 @@ impl FileIo {
             return;
         }
         self.retired = true;
+        if let Some(stop) = &self.recovery_stop {
+            stop.retire();
+        }
         if let Some(cm) = &self.cm {
             let reason = if disconnected {
                 CloseReason::Disconnected
@@ -445,7 +642,18 @@ impl FileIo {
     }
 
     fn current(&self) -> bool {
-        !self.leg.is_closed() && self.cm.as_ref().is_some_and(|cm| cm.control.admits_files())
+        !self.leg.is_closed()
+            && self
+                .authority()
+                .map_or(true, |check| check.current().is_some())
+            && self.cm.as_ref().is_some_and(|cm| cm.control.admits_files())
+    }
+
+    fn check_recovery(&self) -> ResultType<()> {
+        if self.selected_recovery() {
+            ensure!(self.current(), "QUIC file recovery authorization changed");
+        }
+        Ok(())
     }
 
     fn start_cm(&mut self) {
@@ -463,7 +671,7 @@ impl FileIo {
             .transport_v1
             .as_ref()
             .context("Missing signed file admission")?;
-        let binding = FileBinding::new(
+        let mut binding = FileBinding::new(
             conn.inner.id(),
             selected,
             &conn.stream,
@@ -471,6 +679,14 @@ impl FileIo {
             admission,
             &conn.lr,
         )?;
+        if let Some(stop) = &self.recovery_stop {
+            let login = conn.login_scope.context("Missing matched file login")?;
+            binding.attach_recovery(
+                stop.clone(),
+                self.authority().context("Missing file authority")?,
+            );
+            self.cm_login = Some((login, selected));
+        }
         let deadline = self.deadline;
         self.cm_start = Some(tokio::spawn(async move {
             let pipe = time::timeout_at(deadline, connect_cm(selected))
@@ -504,6 +720,7 @@ pub(super) enum Event {
     Result(Result<GrantedResult, oneshot::error::RecvError>),
     Worker(Result<Work, tokio::task::JoinError>),
     Flushed(std::io::Result<Fence>),
+    Recovery,
     PolicyTick,
     PolicyChecked(Result<bool, tokio::task::JoinError>),
 }
@@ -525,6 +742,12 @@ pub(super) async fn next_event(file: &mut Option<FileIo>) -> Event {
                 }
             }
         } => Event::Terminal(reason),
+        _ = async {
+            match &mut file.recovery {
+                Some(recovery) => recovery.wake().await,
+                None => pending().await,
+            }
+        } => Event::Recovery,
         control = async {
             match file.cm.as_mut() {
                 Some(cm) => cm.events.recv().await,
@@ -644,6 +867,19 @@ impl Connection {
         Self::is_permission_enabled_locally(key) && Self::permission(key, &self.control_permissions)
     }
 
+    pub(super) async fn promote_file_v1(&mut self) -> ResultType<()> {
+        let Some(mut file) = self.file_v1.take() else {
+            return Ok(());
+        };
+        let result = if file.selected_recovery() {
+            file.promote_recovery(self).await
+        } else {
+            file.promote(&mut self.stream)
+        };
+        self.file_v1 = Some(file);
+        result
+    }
+
     pub(super) fn advance_file_v1(&mut self) -> ResultType<()> {
         let Some(mut file) = self.file_v1.take() else {
             return Ok(());
@@ -655,6 +891,10 @@ impl Connection {
 
     pub(super) async fn handle_file_v1_event(&mut self, event: Event) -> ResultType<bool> {
         let mut file = self.file_v1.take().context("Missing QUIC file session")?;
+        if let Err(error) = file.drive_recovery() {
+            self.file_v1 = Some(file);
+            return Err(error);
+        }
         // The authorization path and its UI notifications use the ordinary Connection entry points.
         let authorize = match event {
             Event::CmStarted(result) => {
@@ -727,6 +967,7 @@ impl Connection {
                 .map_err(Into::into)
                 .and_then(|receipt| file.flushed(receipt))
                 .map(|_| false),
+            Event::Recovery => Ok(false),
             Event::PolicyTick => {
                 file.renew_policy_at = Instant::now() + Duration::from_millis(50);
                 if file.cm_start.is_some() && Instant::now() >= file.deadline {
@@ -779,6 +1020,7 @@ impl Connection {
     pub(super) async fn route_file_v1_message(&mut self, message: Message) -> ResultType<bool> {
         let permission = self.file && self.file_v1_permission_allows();
         let file = self.file_v1.as_mut().context("Missing QUIC file session")?;
+        file.drive_recovery()?;
         ensure!(!file.leg.is_closed(), "QUIC file session closed");
         let request = match message.union {
             Some(message::Union::FileAction(action)) => {
@@ -827,11 +1069,20 @@ impl Connection {
                 Request::Response(response)
             }
             Some(message::Union::TestDelay(delay)) => {
+                if delay.time < 0 && file.selected_recovery() {
+                    if let Some(recovery) = &mut file.recovery {
+                        recovery.handle_test_delay(&delay, file.login_committed)?;
+                    }
+                    return Ok(true);
+                }
                 if delay.from_client {
                     let mut out = Message::new();
                     out.set_test_delay(delay);
                     file.send_control(out);
+                } else if file.selected_recovery() && (!file.qos_sent || delay.time != 0) {
+                    return Ok(true);
                 } else if let Some(sent) = self.last_test_delay.take() {
+                    file.qos_sent = false;
                     let delay = sent.elapsed().as_millis() as u32;
                     video_service::VIDEO_QOS
                         .lock()
@@ -862,6 +1113,9 @@ impl Connection {
                     && current != sid
                     && sessions.iter().any(|session| session.sid == sid)
                 {
+                    if file.selected_recovery() {
+                        return Ok(false);
+                    }
                     // The CM peer is fixed to this process's user session for the lifetime of the leg.
                     std::thread::spawn(move || {
                         allow_err!(ipc::connect_to_user_session(Some(sid)));
@@ -890,6 +1144,7 @@ impl Connection {
 
 impl FileIo {
     fn advance(&mut self, conn: &mut Connection) -> ResultType<()> {
+        self.drive_recovery()?;
         if !self.promoted() {
             return Ok(());
         }
@@ -904,12 +1159,32 @@ impl FileIo {
             .cm
             .as_ref()
             .context("Missing file connection manager")?;
+        let authority = self.authority();
         if let Some(writer) = self.writer.as_mut() {
-            writer.commit_next(
+            if let Some(recovery) = &mut self.recovery {
+                queue_controls(
+                    recovery,
+                    writer,
+                    |fence| match fence {
+                        Fence::Recovery(control) => Some(*control),
+                        _ => None,
+                    },
+                    |control, message| (Body::Message(message), Fence::Recovery(control)),
+                )?;
+            }
+            let committed = writer.commit_next_fenced(
                 &mut conn.stream,
+                authority.as_ref(),
                 |fence| match fence {
                     Fence::Login => current && cm.control.admits_files(),
-                    Fence::Control => true,
+                    Fence::Control | Fence::QosReply | Fence::QosRequest => true,
+                    Fence::Recovery(control) => {
+                        current
+                            && self
+                                .recovery
+                                .as_ref()
+                                .is_some_and(|recovery| recovery.control_current(*control))
+                    }
                     Fence::Cm { grant, .. } => current && cm.current(*grant),
                     Fence::Local { receipt, .. } => {
                         current
@@ -923,11 +1198,24 @@ impl FileIo {
                 },
                 Body::encode,
             )?;
+            if committed == Commit::Started {
+                match writer.in_flight_fence() {
+                    Some(Fence::Login) => self.login_committed = true,
+                    Some(Fence::QosRequest) => self.qos_sent = true,
+                    Some(Fence::Recovery(control)) => {
+                        if let Some(recovery) = &mut self.recovery {
+                            recovery.control_committed(*control);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
 
     fn drive_requests(&mut self, conn: &mut Connection) -> ResultType<()> {
+        self.check_recovery()?;
         let cm = self
             .cm
             .as_ref()
@@ -947,27 +1235,26 @@ impl FileIo {
             .take_if(|_| conn.delayed_read_dir.is_none())
         {
             return self.start_worker(None, move |state, admitted| async move {
-                let output = tokio::task::spawn_blocking(move || {
-                    let dir = if admitted()
-                        && !path.is_empty()
-                        && path.len() < PATH
-                        && std::path::Path::new(&path).is_dir()
-                        && crate::common::is_peer_path_allowed(&path, false)
-                    {
-                        path
-                    } else {
-                        String::new()
-                    };
-                    LocalResult::Listing {
+                let output = tokio::task::spawn_blocking(move || -> ResultType<LocalResult> {
+                    let allowed = admitted.current()
+                        && admitted.submit(|| {
+                            Ok(!path.is_empty()
+                                && path.len() < PATH
+                                && std::path::Path::new(&path).is_dir()
+                                && crate::common::is_peer_path_allowed(&path, false))
+                        })?;
+                    let dir = if allowed { path } else { String::new() };
+                    Ok(LocalResult::Listing {
                         request: ipc::FS::ReadDir {
                             dir,
                             include_hidden,
                         },
                         permit,
-                    }
+                    })
                 })
                 .await
-                .map_err(Into::into);
+                .map_err(Into::into)
+                .and_then(|result| result);
                 (state, output)
             });
         }
@@ -1007,8 +1294,13 @@ impl FileIo {
             let job = local.jobs[index].id;
             let budget = self.budget.clone();
             self.start_worker(Some(job), move |mut state, admitted| async move {
-                let output = if admitted() {
-                    FilePump::read_reserved(&mut state.jobs[index], permit, &budget)
+                let output = if admitted.current() {
+                    admitted
+                        .run(FilePump::read_reserved(
+                            &mut state.jobs[index],
+                            permit,
+                            &budget,
+                        ))
                         .await
                         .map(|record| {
                             state.pump.track(&record);
@@ -1142,6 +1434,7 @@ impl FileIo {
 
 impl FileIo {
     fn dispatch(&mut self, conn: &mut Connection, request: Request) -> ResultType<()> {
+        self.check_recovery()?;
         use file_action::Union as A;
         use file_response::Union as R;
         let conn_id = conn.inner.id();
@@ -1258,6 +1551,7 @@ impl FileIo {
                             overwrite_detection,
                             total_size: req.total_size,
                         })?;
+                        self.check_recovery()?;
                         conn.post_file_audit(
                             FileAuditType::RemoteReceive,
                             &req.path,
@@ -1357,38 +1651,43 @@ impl FileIo {
         self.start_worker(Some(id), move |state, admitted| async move {
             let output = tokio::task::spawn_blocking(move || -> ResultType<LocalResult> {
                 let max_files = Some(crate::ui_cm_interface::get_max_validated_files());
-                let cancelled = || !admitted();
+                let cancelled = || !admitted.job_current();
                 let limits =
                     fs::ScanLimits::new(METADATA, METADATA * 2, max_files).with_cancel(&cancelled);
-                if !admitted() {
+                if !admitted.current() {
                     return Ok(LocalResult::None);
                 }
                 let (path, file, result) = if let Some(req) = read {
                     let path = req.path;
-                    let result = fs::TransferJob::new_read_bounded(
-                        id,
-                        JobType::Generic,
-                        String::new(),
-                        fs::DataSource::FilePath(PathBuf::from(&path)),
-                        req.file_num,
-                        req.include_hidden,
-                        true,
-                        overwrite,
-                        limits,
-                    )
-                    .map(|mut job| {
-                        job.conn_id = conn_id;
-                        (job.files().clone(), Some(job))
-                    });
+                    let result = admitted
+                        .submit(|| {
+                            fs::TransferJob::new_read_bounded(
+                                id,
+                                JobType::Generic,
+                                String::new(),
+                                fs::DataSource::FilePath(PathBuf::from(&path)),
+                                req.file_num,
+                                req.include_hidden,
+                                true,
+                                overwrite,
+                                limits,
+                            )
+                        })
+                        .map(|mut job| {
+                            job.conn_id = conn_id;
+                            (job.files().clone(), Some(job))
+                        });
                     (path, req.file_num, result)
                 } else {
                     let req = listing.context("Missing recursive file request")?;
-                    let result =
-                        fs::get_recursive_files_bounded(&req.path, req.include_hidden, limits)
-                            .map(|files| (files, None));
+                    let result = admitted
+                        .submit(|| {
+                            fs::get_recursive_files_bounded(&req.path, req.include_hidden, limits)
+                        })
+                        .map(|files| (files, None));
                     (req.path, -1, result)
                 };
-                if !admitted() {
+                if !admitted.current() {
                     return Ok(LocalResult::None);
                 }
                 let (message, job) = match result {
@@ -1437,11 +1736,16 @@ impl FileIo {
             .budget
             .try_reserve(RecordClass::Ordinary, METADATA * 2, METADATA)?;
         self.start_worker(Some(id), move |state, admitted| async move {
-            let result = if admitted() {
+            let result = if admitted.current() {
                 let path = req.path;
-                let outcome =
-                    fs::TransferJob::new_windowed_read(id, path.clone(), req.include_hidden).await;
-                if admitted() {
+                let outcome = admitted
+                    .run(fs::TransferJob::new_windowed_read(
+                        id,
+                        path.clone(),
+                        req.include_hidden,
+                    ))
+                    .await;
+                if admitted.current() {
                     let (job, message) = match outcome {
                         Ok(mut job) => {
                             job.conn_id = conn_id;
@@ -1523,8 +1827,16 @@ impl FileIo {
             let permit = self.budget.try_reserve(RecordClass::Ordinary, CONTROL, 0)?;
             return self.start_worker(Some(req.id), move |mut state, admitted| async move {
                 if let Some(job) = fs::get_job(req.id, &mut state.jobs) {
-                    if admitted() {
-                        job.confirm(&req).await;
+                    if admitted.current() {
+                        let result = admitted
+                            .run(async {
+                                job.confirm(&req).await;
+                                Ok(())
+                            })
+                            .await;
+                        if let Err(error) = result {
+                            return (state, Err(error));
+                        }
                     }
                 }
                 drop(permit);
@@ -1565,6 +1877,7 @@ impl FileIo {
         conn: &mut Connection,
         result: Result<GrantedResult, oneshot::error::RecvError>,
     ) -> ResultType<()> {
+        self.check_recovery()?;
         self.cm_result.take();
         let cm = self
             .cm
@@ -1675,6 +1988,7 @@ impl FileIo {
     }
 
     fn flushed(&mut self, receipt: Fence) -> ResultType<()> {
+        self.check_recovery()?;
         if let Fence::Local { job, .. } = &receipt {
             if self.local_record_pending == Some(*job) {
                 self.local_record_pending = None;
@@ -1682,7 +1996,19 @@ impl FileIo {
         }
         match receipt {
             Fence::Control => {}
-            Fence::Login => self.login_flushed = true,
+            Fence::QosReply => self.qos_reply = false,
+            Fence::QosRequest => self.qos_request = false,
+            Fence::Login => {
+                if let Some(recovery) = &mut self.recovery {
+                    recovery.arm()?;
+                }
+                self.login_flushed = true;
+            }
+            Fence::Recovery(control) => {
+                if let Some(recovery) = &mut self.recovery {
+                    recovery.control_flushed(control);
+                }
+            }
             Fence::Local {
                 job,
                 receipt: Some(receipt),
@@ -1747,7 +2073,44 @@ impl FileIo {
     }
 }
 
-type Admitted = Box<dyn Fn() -> bool + Send + Sync>;
+struct Admitted {
+    authority: Option<AuthorityCheck>,
+    cancelled: Arc<AtomicBool>,
+    control: file_ipc::Control,
+}
+
+impl Admitted {
+    fn current(&self) -> bool {
+        self.job_current()
+            && self
+                .authority
+                .as_ref()
+                .map_or(true, |check| check.current().is_some())
+    }
+
+    fn job_current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.control.admits_files()
+    }
+
+    fn submit<T>(&self, operation: impl FnOnce() -> ResultType<T>) -> ResultType<T> {
+        match self.authority.as_ref() {
+            Some(check) => check
+                .with_current(|_| {
+                    ensure!(self.job_current(), "Local file job ended");
+                    operation()
+                })
+                .ok_or(Terminal::Revoked)?,
+            None => operation(),
+        }
+    }
+
+    async fn run<T>(
+        &self,
+        operation: impl std::future::Future<Output = ResultType<T>>,
+    ) -> ResultType<T> {
+        guarded_file(self.authority.as_ref(), || self.job_current(), operation).await
+    }
+}
 
 impl FileIo {
     fn start_worker<F, Fut>(&mut self, job: Option<i32>, work: F) -> ResultType<()>
@@ -1767,8 +2130,11 @@ impl FileIo {
             .control
             .clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let check = Arc::clone(&cancelled);
-        let admitted = Box::new(move || !check.load(Ordering::Acquire) && control.admits_files());
+        let admitted = Admitted {
+            authority: self.authority(),
+            cancelled: cancelled.clone(),
+            control,
+        };
         let task = tokio::spawn(async move {
             let (state, output) = work(state, admitted).await;
             Work { state, output }
@@ -1788,6 +2154,7 @@ impl FileIo {
         conn: &mut Connection,
         result: Result<Work, tokio::task::JoinError>,
     ) -> ResultType<()> {
+        self.check_recovery()?;
         let worker = self.worker.take().context("Unexpected local file result")?;
         let Work { mut state, output } = result?;
         for id in worker.cancelled_jobs {

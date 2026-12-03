@@ -169,8 +169,9 @@ impl FileJobs {
             .iter()
             .position(|entry| entry.origin == origin)?;
         let job = self.writes.remove(index).job;
-        if control.grant_admitted(origin) {
-            job.remove_download_file();
+        control.with_grant(origin, || job.remove_download_file());
+        if control.selected_recovery() && !control.grant_admitted(origin) {
+            return None;
         }
         Some(FileAudit::transfer(&job, false, true, ""))
     }
@@ -214,6 +215,9 @@ impl FileJobs {
             Some(command) => self.dispatch(grant, command, guard).await,
             None => self.read_step(grant, guard).await,
         };
+        if guard.selected_recovery() && !guard.current() {
+            return Ok(Output::none());
+        }
         let mut output = result.or_else(|error| Output::error(grant, error))?;
         let jobs = match grant.operation {
             Operation::OpenRead
@@ -246,7 +250,7 @@ impl FileJobs {
         let conn = grant.connection();
         let id = grant.job;
         let file = grant.file;
-        let cancelled = || !guard.current();
+        let cancelled = || !guard.selected_recovery() && !guard.current();
         let plaintext = grant.plaintext_limit();
         let metadata_memory = grant.producer_memory_limit() - plaintext;
         let listing = || ScanLimits::new(plaintext, metadata_memory, None).with_cancel(&cancelled);
@@ -264,7 +268,8 @@ impl FileJobs {
                 } else {
                     fs::get_path(&dir)
                 };
-                let directory = fs::read_dir_bounded(&path, include_hidden, listing())?;
+                let directory =
+                    guard.submit(|| fs::read_dir_bounded(&path, include_hidden, listing()))??;
                 Output::message(
                     grant,
                     ResultKind::Directory,
@@ -275,8 +280,9 @@ impl FileJobs {
                 dir,
                 include_hidden,
             } => {
-                let empty_dirs =
-                    fs::get_empty_dirs_recursive_bounded(&dir, include_hidden, listing())?;
+                let empty_dirs = guard.submit(|| {
+                    fs::get_empty_dirs_recursive_bounded(&dir, include_hidden, listing())
+                })??;
                 Output::message(
                     grant,
                     ResultKind::EmptyDirs,
@@ -294,7 +300,9 @@ impl FileJobs {
                 include_hidden,
                 ..
             } => {
-                let files = fs::get_recursive_files_bounded(&path, include_hidden, manifest())?;
+                let files = guard.submit(|| {
+                    fs::get_recursive_files_bounded(&path, include_hidden, manifest())
+                })??;
                 Output::message(grant, ResultKind::Directory, fs::new_dir(id, path, files))?
             }
             FS::ReadFile {
@@ -307,17 +315,19 @@ impl FileJobs {
                     self.reads.iter().all(|entry| entry.origin.job != id),
                     "Read job already active"
                 );
-                let job = TransferJob::new_read_bounded(
-                    id,
-                    JobType::Generic,
-                    String::new(),
-                    DataSource::FilePath(PathBuf::from(&path)),
-                    file,
-                    include_hidden,
-                    true,
-                    overwrite_detection,
-                    manifest(),
-                )?;
+                let job = guard.submit(|| {
+                    TransferJob::new_read_bounded(
+                        id,
+                        JobType::Generic,
+                        String::new(),
+                        DataSource::FilePath(PathBuf::from(&path)),
+                        file,
+                        include_hidden,
+                        true,
+                        overwrite_detection,
+                        manifest(),
+                    )
+                })??;
                 self.open_read(grant, path, job)?
             }
             #[cfg(windows)]
@@ -333,7 +343,13 @@ impl FileJobs {
                         && self.writes.iter().all(|entry| entry.origin.job != id),
                     "Read job already active"
                 );
-                let job = TransferJob::new_windowed_read(id, path.clone(), include_hidden).await?;
+                let job = guard
+                    .submit_async(TransferJob::new_windowed_read(
+                        id,
+                        path.clone(),
+                        include_hidden,
+                    ))
+                    .await??;
                 self.open_read(grant, path, job)?
             }
             #[cfg(windows)]
@@ -385,7 +401,9 @@ impl FileJobs {
                         } else {
                             Confirm::OffsetBlk(offset_blk)
                         };
-                        job.confirm(&confirm(id, file, confirmation)).await;
+                        guard
+                            .submit_async(job.confirm(&confirm(id, file, confirmation)))
+                            .await?;
                         output.settlement.discard_read = true;
                     }
                 }
@@ -424,7 +442,7 @@ impl FileJobs {
                 if !guard.current() {
                     return Ok(Output::none());
                 }
-                job.set_files(entries)?;
+                guard.submit(|| job.set_files(entries))??;
                 job.total_size = total_size;
                 job.conn_id = conn_id;
                 let mut output =
@@ -437,7 +455,7 @@ impl FileJobs {
                 let mut output = Output::none();
                 if let Some(job) = remove_job(id, &mut self.writes) {
                     if guard.current() {
-                        job.remove_download_file();
+                        guard.submit(|| job.remove_download_file())?;
                     }
                     output.settlement.audit = Some(FileAudit::transfer(&job, false, true, ""));
                 }
@@ -452,15 +470,15 @@ impl FileJobs {
                 if !guard.current() {
                     return Ok(Output::none());
                 }
-                let result = job
-                    .write_bounded(FileTransferBlock {
+                let result = guard
+                    .submit_async(job.write_bounded(FileTransferBlock {
                         id,
                         file_num: file,
                         data,
                         compressed,
                         ..Default::default()
-                    })
-                    .await;
+                    }))
+                    .await?;
                 let output = match result {
                     Ok(()) => Output::none(),
                     Err(error) => Output::error(grant, error)?,
@@ -474,7 +492,7 @@ impl FileJobs {
                 if !guard.current() {
                     return Ok(Output::none());
                 }
-                job.modify_time();
+                guard.submit(|| job.modify_time())?;
                 Output::message(grant, ResultKind::Done, fs::new_done(id, file))?
                     .with_audit(FileAudit::transfer(&job, true, false, ""))
             }
@@ -507,7 +525,7 @@ impl FileJobs {
             }
             FS::SendConfirm(bytes) => {
                 let confirmation = FileTransferSendConfirmRequest::parse_from_bytes(&bytes)?;
-                self.confirm_write(guard, id, &confirmation).await;
+                self.confirm_write(guard, id, &confirmation).await?;
                 Output::none()
             }
             FS::WriteOffset { offset_blk, .. } => {
@@ -516,12 +534,12 @@ impl FileJobs {
                     id,
                     &confirm(id, file, Confirm::OffsetBlk(offset_blk)),
                 )
-                .await;
+                .await?;
                 Output::none()
             }
             FS::RemoveFile { path, .. } => {
                 ensure!(guard.current(), "File removal revoked");
-                fs::remove_file(&path)?;
+                guard.submit(|| fs::remove_file(&path))??;
                 Output::message(grant, ResultKind::Done, fs::new_done(id, file))?
                     .with_audit(FileAudit::path("remove", conn, id, &path, false))
             }
@@ -532,20 +550,20 @@ impl FileJobs {
                 if recursive {
                     remove_empty_tree(&fs::get_path(&path), guard, metadata_memory)?;
                 } else {
-                    std::fs::remove_dir(fs::get_path(&path))?;
+                    guard.submit(|| std::fs::remove_dir(fs::get_path(&path)))??;
                 }
                 Output::message(grant, ResultKind::Done, fs::new_done(id, file))?
                     .with_audit(FileAudit::path("remove", conn, id, &path, true))
             }
             FS::CreateDir { path, .. } => {
                 ensure!(guard.current(), "Directory creation revoked");
-                fs::create_dir(&path)?;
+                guard.submit(|| fs::create_dir(&path))??;
                 Output::message(grant, ResultKind::Done, fs::new_done(id, file))?
                     .with_audit(FileAudit::path("create_dir", conn, id, &path, true))
             }
             FS::Rename { path, new_name, .. } => {
                 ensure!(guard.current(), "File rename revoked");
-                fs::rename_file(&path, &new_name)?;
+                guard.submit(|| fs::rename_file(&path, &new_name))??;
                 Output::message(grant, ResultKind::Done, fs::new_done(id, file))?.with_audit(
                     FileAudit {
                         action: "rename",
@@ -595,12 +613,13 @@ impl FileJobs {
         guard: &CmGrantGuard,
         id: i32,
         confirmation: &FileTransferSendConfirmRequest,
-    ) {
+    ) -> ResultType<()> {
         if let Some(job) = active_job(id, &mut self.writes) {
             if guard.current() {
-                job.confirm(confirmation).await;
+                guard.submit_async(job.confirm(confirmation)).await?;
             }
         }
+        Ok(())
     }
 
     async fn read_step(&mut self, grant: Grant, guard: &CmGrantGuard) -> ResultType<Output> {
@@ -619,7 +638,7 @@ impl FileJobs {
         let mut output = if job.read_window.is_some() {
             read_block(grant, guard, job).await?
         } else {
-            match job.init_data_stream_for_cm().await {
+            match guard.submit_async(job.init_data_stream_for_cm()).await? {
                 Ok(Some((last_modified, file_size))) => Output::message(
                     grant,
                     ResultKind::Digest,
@@ -654,7 +673,7 @@ async fn read_block(
     if !guard.current() {
         return Ok(Output::none());
     }
-    match job.read().await {
+    match guard.submit_async(job.read()).await? {
         Ok(Some(block)) => Output::message(grant, ResultKind::Block, fs::new_block(block)),
         Ok(None) if job.job_completed() => {
             if let Some(error) = job.job_error() {
@@ -710,7 +729,7 @@ fn check_digest(
         ..Default::default()
     };
     ensure!(guard.current(), "File digest check revoked");
-    let result = fs::is_write_need_confirmation(is_resume, &path, &digest)?;
+    let result = guard.submit(|| fs::is_write_need_confirmation(is_resume, &path, &digest))??;
     job.set_digest(file_size, last_modified);
     match result {
         DigestCheckResult::NeedConfirm(mut digest) => {
@@ -746,12 +765,14 @@ fn remove_empty_tree(path: &Path, guard: &CmGrantGuard, memory: usize) -> Result
     ) -> ResultType<()> {
         ensure!(depth < 64, "Directory tree exceeds depth limit");
         ensure!(guard.current(), "Directory removal revoked");
-        let cancelled = || !guard.current();
-        let listing = fs::read_dir_bounded(
-            path,
-            true,
-            ScanLimits::new(memory, memory, Some(*visited)).with_cancel(&cancelled),
-        )?;
+        let cancelled = || !guard.selected_recovery() && !guard.current();
+        let listing = guard.submit(|| {
+            fs::read_dir_bounded(
+                path,
+                true,
+                ScanLimits::new(memory, memory, Some(*visited)).with_cancel(&cancelled),
+            )
+        })??;
         *visited -= listing.entries.len();
         let retained = listing.entries.capacity() * std::mem::size_of::<FileEntry>()
             + listing
@@ -779,7 +800,7 @@ fn remove_empty_tree(path: &Path, guard: &CmGrantGuard, memory: usize) -> Result
                     }
                 }
                 Ok(FileType::DirLink | FileType::FileLink) => {
-                    if let Err(error) = std::fs::remove_file(child) {
+                    if let Err(error) = guard.submit(|| std::fs::remove_file(child))? {
                         log::trace!("Cannot remove link during empty directory removal: {error}");
                     }
                 }
@@ -787,7 +808,7 @@ fn remove_empty_tree(path: &Path, guard: &CmGrantGuard, memory: usize) -> Result
             }
         }
         ensure!(guard.current(), "Directory removal revoked");
-        if let Err(error) = std::fs::remove_dir(path) {
+        if let Err(error) = guard.submit(|| std::fs::remove_dir(path))? {
             log::trace!("Cannot remove empty directory: {error}");
         }
         Ok(())

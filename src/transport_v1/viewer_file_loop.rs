@@ -1,7 +1,10 @@
 use super::*;
 use crate::transport_v1::{
-    file_ingress::{Command, SendFailure},
+    admission::RecoveryHandoff,
+    authority::AuthorityCheck,
+    file_ingress::{Command, FileIngress, SendFailure},
     file_scope::PeerRecord,
+    recovery::{guarded_file, Recovery, Terminal},
     viewer_file_io::{Finished, ViewerFiles},
     viewer_file_work::{check_upload, Ready},
 };
@@ -34,7 +37,84 @@ fn staged_job(message: &Message) -> Option<i32> {
     }
 }
 
+async fn drive_while_handling(recovery: &mut Option<Recovery>) -> ResultType<bool> {
+    let Some(recovery) = recovery else {
+        return std::future::pending().await;
+    };
+    loop {
+        recovery.wake().await;
+        recovery.drive()?;
+    }
+}
+
+pub(super) struct FileEffect {
+    authority: AuthorityCheck,
+    ingress: std::sync::Arc<FileIngress>,
+}
+
+impl FileEffect {
+    pub(super) fn current(&self, id: i32) -> bool {
+        self.authority.current().is_some() && self.ingress.job_current(id)
+    }
+
+    pub(super) fn submit<T>(
+        &self,
+        id: i32,
+        submit: impl FnOnce() -> ResultType<T>,
+    ) -> ResultType<T> {
+        self.authority
+            .with_current(|_| {
+                ensure!(self.ingress.job_current(id), "File job ended");
+                submit()
+            })
+            .ok_or(Terminal::Revoked)?
+    }
+
+    pub(super) async fn confirm(
+        &self,
+        job: &mut fs::TransferJob,
+        request: &FileTransferSendConfirmRequest,
+    ) -> bool {
+        let id = job.id();
+        guarded_file(
+            Some(&self.authority),
+            || self.ingress.job_current(id),
+            async {
+                job.confirm(request).await;
+                Ok(())
+            },
+        )
+        .await
+        .is_ok()
+            && self.current(id)
+    }
+}
+
 impl<T: InvokeUiSession> Remote<T> {
+    pub(super) fn file_publication_current(&self) -> bool {
+        self.file_io.as_ref().map_or(true, |files| {
+            !files.recovering() || files.check_current().is_ok()
+        })
+    }
+
+    pub(super) fn file_effect(&self) -> Option<FileEffect> {
+        Some(FileEffect {
+            authority: self.file_io.as_ref()?.authority()?,
+            ingress: self.sender.file_gate()?.clone(),
+        })
+    }
+
+    pub(super) fn submit_file_effect<T>(
+        &self,
+        id: i32,
+        submit: impl FnOnce() -> ResultType<T>,
+    ) -> ResultType<T> {
+        match self.file_effect() {
+            Some(effect) => effect.submit(id, submit),
+            None => submit(),
+        }
+    }
+
     pub(super) fn requires_file_admission(&self, peer: &Stream) -> bool {
         SessionDataSender::FILE_WRITER_ENABLED
             && self.sender.file_gate().is_some()
@@ -48,7 +128,39 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn run_file_loop(&mut self, round: u32, peer: &mut Stream) -> ResultType<()> {
+        let close = self
+            .handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .transport_v1_close_for(round)
+            .ok_or_else(|| anyhow!("File session round ended"))?;
+        let recovery = self.take_file_recovery(round, &close, peer)?;
+        self.run_file_loop_on(round, peer, close, recovery).await
+    }
+
+    pub(super) fn take_file_recovery(
+        &self,
+        round: u32,
+        close: &tokio::sync::watch::Receiver<bool>,
+        peer: &Stream,
+    ) -> ResultType<Option<RecoveryHandoff>> {
+        self.handler
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .take_transport_v1_recovery(round, close, peer)
+    }
+
+    pub(super) async fn run_file_loop_on(
+        &mut self,
+        round: u32,
+        peer: &mut Stream,
+        mut round_close: tokio::sync::watch::Receiver<bool>,
+        recovery: Option<RecoveryHandoff>,
+    ) -> ResultType<()> {
         let ingress = self
             .sender
             .file_gate()
@@ -68,25 +180,18 @@ impl<T: InvokeUiSession> Remote<T> {
             leg.close();
             return Ok(());
         }
-        let (files, rejected) = match ViewerFiles::enter(peer, ingress.clone(), &mut self.receiver)
-        {
-            Ok(entered) => entered,
-            Err(_) if ingress.locally_closed()? => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        let (files, rejected) =
+            match ViewerFiles::enter_files(peer, ingress.clone(), &mut self.receiver, recovery) {
+                Ok(entered) => entered,
+                Err(_) if ingress.locally_closed()? => return Ok(()),
+                Err(error) => return Err(error),
+            };
         self.file_io = Some(files);
         for error in rejected {
             if let SendFailure::UnsupportedJob { id, file_num } = error {
                 self.handler.job_error(id, error.to_string(), file_num);
             }
         }
-        let mut round_close = self
-            .handler
-            .connection_round_state
-            .lock()
-            .unwrap()
-            .transport_v1_close_for(round)
-            .ok_or_else(|| anyhow!("File session round ended"))?;
         let mut last_receive = Instant::now();
         let mut received = false;
         let mut status = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
@@ -108,6 +213,10 @@ impl<T: InvokeUiSession> Remote<T> {
             {
                 return files.outcome();
             }
+            files.drive_recovery()?;
+            if files.recovering() {
+                files.commit(peer)?;
+            }
             let event = if let Some(work) = ingress.take_control() {
                 Event::Command(work, false)
             } else if task.is_none() && deferred.is_some() {
@@ -117,15 +226,18 @@ impl<T: InvokeUiSession> Remote<T> {
                 files.restore_reply(permit);
                 Event::Message(message)
             } else {
-                files.commit(peer)?;
+                if !files.recovering() {
+                    files.commit(peer)?;
+                }
                 let writer_busy = files.writer_busy();
                 let producing = task.is_some();
                 tokio::select! {
                     _ = round_close.changed() => return Ok(()),
                     result = files.flushed(&mut self.read_jobs) => {
                         if result.is_err() && ingress.locally_closed()? { return files.outcome(); }
-                        result?;
-                        self.update_jobs_status();
+                        if result? {
+                            self.update_jobs_status();
+                        }
                         continue;
                     }
                     result = ingress.recv(writer_busy, producing) => {
@@ -151,9 +263,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     incoming = peer.next(), if deferred.is_none() => {
                         if ingress.locally_closed()? { return files.outcome(); }
                         let bytes = incoming.ok_or_else(|| anyhow!("File session closed by peer"))??;
-                        last_receive = Instant::now();
-                        if !files.needs_dispatch(&bytes)? {continue}
+                        if !files.needs_dispatch(&bytes)? {
+                            last_receive = Instant::now();
+                            continue;
+                        }
                         let message = Message::parse_from_bytes(&bytes)?;
+                        files.drive_recovery()?;
+                        if let Some(message::Union::TestDelay(delay)) = message.union.as_ref() {
+                            if files.test_delay(delay)? { continue; }
+                        }
+                        last_receive = Instant::now();
                         match files.begin_peer(&message)? {
                             PeerRecord::Ignore => continue,
                             PeerRecord::Reject => bail!("Unexpected message on a file session"),
@@ -176,7 +295,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         continue
                     }
                     _ = status.tick() => {
-                        ensure!(last_receive.elapsed() < SEC30, "File session timed out");
+                        ensure!(files.recovering() || last_receive.elapsed() < SEC30, "File session timed out");
                         let bytes = self.data_count.swap(0, Ordering::Relaxed);
                         self.handler.update_quality_status(QualityStatus {
                             speed: Some(format!("{:.2}kB/s", bytes as f32 / 1024.0)), ..Default::default()
@@ -185,6 +304,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             };
+            files.drive_recovery()?;
+            let mut recovery = files.recovery.take();
             let handle = async {
                 let files = self
                     .file_io
@@ -287,8 +408,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 biased;
                 _ = round_close.changed() => return Ok(()),
                 _ = leg.closed() => { if ingress.locally_closed()? { return Ok(()) } bail!("File session closed") }
+                result = drive_while_handling(&mut recovery) => result,
                 result = handle => result,
             };
+            if let Some(recovery) = recovery {
+                if let Some(files) = &mut self.file_io {
+                    files.recovery = Some(recovery);
+                }
+            }
             if !keep? {
                 break;
             }

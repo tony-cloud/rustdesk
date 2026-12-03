@@ -462,6 +462,11 @@ impl RendezvousMediator {
                 }
                 join_all(futs).await;
             } else {
+                #[cfg(all(
+                    feature = "transport-v1",
+                    any(windows, target_os = "linux", target_os = "macos")
+                ))]
+                crate::transport_v1::recovery::HostStop::retire_all();
                 server.write().unwrap().close_connections();
             }
             Config::reset_online();

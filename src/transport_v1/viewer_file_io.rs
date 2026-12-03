@@ -1,14 +1,17 @@
 use super::{
+    admission::RecoveryHandoff,
+    authority::AuthorityCheck,
     file_ingress::{Command, FileIngress, SendFailure},
     file_pump::{FilePump, FileReceipt},
     file_scope::{peer_record, PeerRecord, Phase},
-    session::{RecordBudget, RecordClass, RecordPermit, SessionWriter},
+    recovery::{queue_controls, FileStop, Recovery, RecoveryControl, Terminal},
+    session::{Commit, RecordBudget, RecordClass, RecordPermit, SessionWriter},
     viewer_file_work::{Production, Ready, Scan},
     FILE_WRITE_WORKSPACE_BYTES, MAX_FRAME_BYTES,
 };
 use base::{
     fs::TransferJob,
-    message_proto::{file_action, file_response, message, FileTransferBlock, Message},
+    message_proto::{file_action, file_response, message, FileTransferBlock, Message, TestDelay},
 };
 use hbb_common::{
     anyhow::{anyhow, ensure},
@@ -30,6 +33,8 @@ enum Fence {
     Session,
     Job(i32),
     Read(FileReceipt),
+    Recovery(RecoveryControl),
+    QosReply,
 }
 
 pub(crate) enum Finished {
@@ -44,6 +49,11 @@ pub(crate) struct ViewerFiles {
     writer: Option<SessionWriter<Message, Fence>>,
     pump: FilePump,
     reply: Option<RecordPermit>,
+    pending_recovery: Option<RecoveryHandoff>,
+    stop: Option<FileStop>,
+    pub(crate) recovery: Option<Recovery>,
+    authority: Option<AuthorityCheck>,
+    qos_reply: bool,
     pub(crate) producing: Option<Production>,
     scan: Option<Scan>,
     error: Option<hbb_common::anyhow::Error>,
@@ -69,8 +79,21 @@ impl ViewerFiles {
         ingress: Arc<FileIngress>,
         legacy: &mut mpsc::UnboundedReceiver<crate::client::Data>,
     ) -> ResultType<(Self, Vec<SendFailure>)> {
+        Self::enter_files(stream, ingress, legacy, None)
+    }
+
+    pub(crate) fn enter_files(
+        stream: &mut Stream,
+        ingress: Arc<FileIngress>,
+        legacy: &mut mpsc::UnboundedReceiver<crate::client::Data>,
+        pending_recovery: Option<RecoveryHandoff>,
+    ) -> ResultType<(Self, Vec<SendFailure>)> {
         stream.set_max_packet_length(MAX_FRAME_BYTES);
-        let (budget, rejected) = ingress.enter(stream, legacy)?;
+        let stop = pending_recovery
+            .as_ref()
+            .map(|handoff| FileStop::new(&handoff.setup.authority))
+            .transpose()?;
+        let (budget, rejected) = ingress.enter_files(stream, legacy, stop.clone())?;
         Ok((
             Self {
                 ingress,
@@ -78,6 +101,11 @@ impl ViewerFiles {
                 writer: None,
                 pump: FilePump::default(),
                 reply: None,
+                pending_recovery,
+                stop,
+                recovery: None,
+                authority: None,
+                qos_reply: false,
                 producing: None,
                 scan: None,
                 error: None,
@@ -96,6 +124,91 @@ impl ViewerFiles {
         self.writer = Some(writer);
         tokio::spawn(worker.run());
         Ok(())
+    }
+
+    pub(crate) async fn promote_authorized(
+        &mut self,
+        stream: &mut Stream,
+        round: u32,
+    ) -> ResultType<()> {
+        let Some(mut handoff) = self.pending_recovery.take() else {
+            return self.promote(stream);
+        };
+        ensure!(
+            self.writer.is_none() && handoff.verified.matches_leg(stream),
+            "Mismatched file login leg"
+        );
+        handoff.setup.authority.confirm_current().await?;
+        let installed = handoff.setup.inspect().await?;
+        let authority = handoff.setup.authority.check();
+        let stop = self
+            .stop
+            .clone()
+            .ok_or_else(|| anyhow!("Missing recovery stop handle"))?;
+        let mut recovery = Some(Recovery::start(
+            handoff.verified,
+            handoff.setup,
+            u64::from(round),
+            true,
+            stop,
+        )?);
+        if let Some(recovery) = &mut recovery {
+            recovery.arm()?;
+        }
+        stream.set_max_packet_length(
+            METADATA_BYTES + hbb_common::sodiumoxide::crypto::secretbox::MACBYTES,
+        );
+        let (writer, worker) = SessionWriter::start_with_budget(stream, self.budget.clone())?;
+        let mut writer = Some(writer);
+        installed.submit(|| {
+            self.ingress.authorize()?;
+            self.writer = writer.take();
+            self.recovery = recovery.take();
+            self.authority = Some(authority);
+            Ok::<_, SendFailure>(())
+        })??;
+        tokio::spawn(worker.run());
+        Ok(())
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.authority.is_some()
+    }
+
+    pub(crate) fn authority(&self) -> Option<AuthorityCheck> {
+        self.authority.clone()
+    }
+
+    pub(crate) fn check_current(&self) -> ResultType<()> {
+        if self
+            .authority()
+            .is_some_and(|check| check.current().is_none())
+        {
+            return Err(Terminal::Revoked.into());
+        }
+        self.budget.check_open()?;
+        Ok(())
+    }
+
+    pub(crate) fn drive_recovery(&mut self) -> ResultType<()> {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.drive()?;
+        }
+        if self.stop.is_some() {
+            self.check_current()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_delay(&mut self, delay: &TestDelay) -> ResultType<bool> {
+        if delay.time >= 0 {
+            return Ok(!delay.from_client && self.recovering() && self.qos_reply);
+        }
+        if let Some(recovery) = &mut self.recovery {
+            recovery.handle_test_delay(delay, true)?;
+            return Ok(true);
+        }
+        Ok(self.pending_recovery.is_some())
     }
 
     pub(crate) fn authorized(&self) -> bool {
@@ -214,6 +327,12 @@ impl ViewerFiles {
                 Some(file_action::Union::AllFiles(r)) => Fence::Job(r.id),
                 _ => Fence::Session,
             },
+            Some(message::Union::TestDelay(delay))
+                if self.authority.is_some() && !delay.from_client =>
+            {
+                self.qos_reply = true;
+                Fence::QosReply
+            }
             _ => Fence::Session,
         };
         writer.offer(permit, message, fence)
@@ -228,7 +347,7 @@ impl ViewerFiles {
             writer.discard_uncommitted(|fence| match fence {
                 Fence::Job(job) => *job != id,
                 Fence::Read(receipt) => receipt.job_id() != id,
-                Fence::Session => true,
+                Fence::Session | Fence::Recovery(_) | Fence::QosReply => true,
             });
         }
     }
@@ -249,6 +368,7 @@ impl ViewerFiles {
             permit,
             self.budget.clone(),
             self.ingress.clone(),
+            self.authority(),
         );
         self.producing = Some(work);
         Ok(Some(task))
@@ -289,6 +409,7 @@ impl ViewerFiles {
             input,
             reply,
             self.ingress.clone(),
+            self.authority(),
         );
         self.producing = Some(work);
         Ok(Some(task))
@@ -300,7 +421,13 @@ impl ViewerFiles {
         overwrite: bool,
         id: i32,
     ) -> tokio::task::JoinHandle<Ready> {
-        let (work, task) = Production::scan(command, self.ingress.clone(), overwrite, id);
+        let (work, task) = Production::scan(
+            command,
+            self.ingress.clone(),
+            overwrite,
+            id,
+            self.authority(),
+        );
         self.producing = Some(work);
         task
     }
@@ -311,53 +438,60 @@ impl ViewerFiles {
         jobs: &mut Vec<TransferJob>,
         writes: &mut Vec<TransferJob>,
     ) -> ResultType<Finished> {
-        self.budget.check_open()?;
-        let work = self
-            .producing
-            .take()
-            .ok_or_else(|| anyhow!("Missing active file operation"))?;
-        if !work.current() || !self.ingress.job_current(work.id) {
-            if let Ready::Write { job, .. } = result {
-                if (work.remove_partial || work.current()) && self.budget.check_open().is_ok() {
-                    job.remove_download_file();
-                }
-            }
-            return Ok(Finished::Idle);
-        }
-        match result {
-            Ready::Scan(command, scan) => {
-                self.scan = Some(scan);
-                Ok(Finished::Command(command))
-            }
-            Ready::Write {
-                job, result, reply, ..
-            } => {
-                let (index, _) = work
-                    .saved
-                    .ok_or_else(|| anyhow!("Missing write job metadata"))?;
-                let id = job.id();
-                writes.insert(index.min(writes.len()), job);
-                match result {
-                    Ok(()) => Ok(Finished::Idle),
-                    Err(error) => {
-                        self.reply = Some(reply);
-                        Ok(Finished::WriteError(id, error.to_string()))
+        self.check_current()?;
+        let authority = self.authority();
+        let publish = || {
+            let work = self
+                .producing
+                .take()
+                .ok_or_else(|| anyhow!("Missing active file operation"))?;
+            if !work.current() || !self.ingress.job_current(work.id) {
+                if let Ready::Write { job, .. } = result {
+                    if (work.remove_partial || work.current()) && self.budget.check_open().is_ok() {
+                        job.remove_download_file();
                     }
                 }
+                return Ok(Finished::Idle);
             }
-            Ready::Read(job, record) => {
-                let (index, _) = work
-                    .saved
-                    .ok_or_else(|| anyhow!("Missing read job metadata"))?;
-                jobs.insert(index.min(jobs.len()), job);
-                let record = record?;
-                self.pump.track(&record);
-                self.writer
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("Missing file writer"))?
-                    .offer(record.permit, record.message, Fence::Read(record.receipt))?;
-                Ok(Finished::Idle)
+            match result {
+                Ready::Scan(command, scan) => {
+                    self.scan = Some(scan);
+                    Ok(Finished::Command(command))
+                }
+                Ready::Write {
+                    job, result, reply, ..
+                } => {
+                    let (index, _) = work
+                        .saved
+                        .ok_or_else(|| anyhow!("Missing write job metadata"))?;
+                    let id = job.id();
+                    writes.insert(index.min(writes.len()), job);
+                    match result {
+                        Ok(()) => Ok(Finished::Idle),
+                        Err(error) => {
+                            self.reply = Some(reply);
+                            Ok(Finished::WriteError(id, error.to_string()))
+                        }
+                    }
+                }
+                Ready::Read(job, record) => {
+                    let (index, _) = work
+                        .saved
+                        .ok_or_else(|| anyhow!("Missing read job metadata"))?;
+                    jobs.insert(index.min(jobs.len()), job);
+                    let record = record?;
+                    self.pump.track(&record);
+                    self.writer
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("Missing file writer"))?
+                        .offer(record.permit, record.message, Fence::Read(record.receipt))?;
+                    Ok(Finished::Idle)
+                }
             }
+        };
+        match authority.as_ref() {
+            Some(check) => check.with_current(|_| publish()).ok_or(Terminal::Revoked)?,
+            None => publish(),
         }
     }
 
@@ -367,12 +501,29 @@ impl ViewerFiles {
     }
 
     pub(crate) fn commit(&mut self, stream: &mut Stream) -> ResultType<()> {
-        self.budget.check_open()?;
+        self.drive_recovery()?;
+        let authority = self.authority();
         if let Some(writer) = self.writer.as_mut() {
-            writer.commit_next(
+            if let Some(recovery) = &mut self.recovery {
+                queue_controls(
+                    recovery,
+                    writer,
+                    |fence| match fence {
+                        Fence::Recovery(control) => Some(*control),
+                        _ => None,
+                    },
+                    |control, message| (message, Fence::Recovery(control)),
+                )?;
+            }
+            let committed = writer.commit_next_fenced(
                 stream,
+                authority.as_ref(),
                 |fence| match fence {
-                    Fence::Session => true,
+                    Fence::Session | Fence::QosReply => true,
+                    Fence::Recovery(control) => self
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.control_current(*control)),
                     Fence::Job(id) => self.ingress.job_current(*id),
                     Fence::Read(receipt) => {
                         self.pump.current(receipt) && self.ingress.job_current(receipt.job_id())
@@ -380,18 +531,58 @@ impl ViewerFiles {
                 },
                 |m| Ok(m.write_to_bytes()?),
             )?;
+            if committed == Commit::Started {
+                if let (Some(Fence::Recovery(control)), Some(recovery)) =
+                    (writer.in_flight_fence(), &mut self.recovery)
+                {
+                    recovery.control_committed(*control);
+                }
+            }
         }
         Ok(())
     }
 
-    pub(crate) async fn flushed(&mut self, jobs: &mut Vec<TransferJob>) -> ResultType<()> {
-        let Some(writer) = self.writer.as_mut() else {
-            return future::pending().await;
+    pub(crate) async fn flushed(&mut self, jobs: &mut Vec<TransferJob>) -> ResultType<bool> {
+        let fence = tokio::select! {
+            biased;
+            _ = async {
+                match &mut self.recovery {
+                    Some(recovery) => recovery.wake().await,
+                    None => future::pending().await,
+                }
+            } => {
+                self.drive_recovery()?;
+                return Ok(false);
+            }
+            fence = async {
+                match &mut self.writer {
+                    Some(writer) => writer.write_done().await,
+                    None => future::pending().await,
+                }
+            } => fence?,
         };
-        if let Fence::Read(receipt) = writer.write_done().await? {
-            self.pump.flushed(&receipt, jobs);
+        self.drive_recovery()?;
+        match fence {
+            Fence::Read(receipt) => match self.authority() {
+                Some(check) => {
+                    check
+                        .with_current(|_| self.pump.flushed(&receipt, jobs))
+                        .ok_or(Terminal::Revoked)?;
+                }
+                None => {
+                    self.pump.flushed(&receipt, jobs);
+                }
+            },
+            Fence::Recovery(control) => {
+                if let Some(recovery) = &mut self.recovery {
+                    recovery.control_flushed(control);
+                }
+                return Ok(false);
+            }
+            Fence::QosReply => self.qos_reply = false,
+            Fence::Session | Fence::Job(_) => {}
         }
-        Ok(())
+        Ok(true)
     }
 }
 
