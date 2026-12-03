@@ -29,8 +29,12 @@ const CLOCK_SKEW_SECS: u64 = 5;
 const MAX_LIFETIME_SECS: u64 = 30;
 const QUIC_LEG: TransportLegKind = TransportLegKind::TRANSPORT_LEG_KIND_QUIC;
 const SERVICE_FEATURES: u64 = 0b11;
-const RELAY_FIELDS: &[u32] = &[10, 18, 26, 32];
-const TICKET_FIELDS: &[u32] = &[10, 18];
+const RELAY_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18, 26, 32]);
+const TICKET_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18]);
+const INVITATION_FIELDS: WireFields<'static> = WireFields {
+    allowed: &[10, 18, 26, 34, 40],
+    children: &[(26, RELAY_FIELDS), (34, TICKET_FIELDS)],
+};
 pub(crate) type Id = [u8; 16];
 
 pub(crate) enum ControlPhase<'a> {
@@ -76,7 +80,7 @@ fn decode_control(raw: &[u8], phase: ControlPhase<'_>) -> ResultType<ControlRepl
         ControlPhase::Result(id) => (id, &[66][..]),
         ControlPhase::RegistrationChallenge => {
             let bytes = outer_message(raw, 130)?;
-            unique_fields_with_children(&bytes, &[8, 16, 8018], &[(8018, &[10])])?;
+            unique_fields_with_children(&bytes, &[8018], &[(8018, WireFields::leaf(&[10]))])?;
             let response = RegisterPkResponse::parse_from_bytes(&bytes)?;
             ensure!(
                 response.transport_challenge.is_some(),
@@ -88,8 +92,8 @@ fn decode_control(raw: &[u8], phase: ControlPhase<'_>) -> ResultType<ControlRepl
             let bytes = outer_message(raw, 146)?;
             unique_fields_with_children(
                 &bytes,
-                &[10, 18, 26, 34, 40, 50, 56, 66, 74, 82, 90, 8018],
-                &[(8018, &[10, 18, 26, 34, 40])],
+                &[10, 26, 40, 56, 8018],
+                &[(8018, INVITATION_FIELDS)],
             )?;
             let invitation = RequestRelay::parse_from_bytes(&bytes)?;
             ensure!(
@@ -194,10 +198,24 @@ pub(super) fn unique_fields(bytes: &[u8], allowed: &[u32]) -> ResultType<()> {
     unique_fields_with_children(bytes, allowed, &[])
 }
 
+struct WireFields<'a> {
+    allowed: &'a [u32],
+    children: &'a [(u32, WireFields<'a>)],
+}
+
+impl<'a> WireFields<'a> {
+    const fn leaf(allowed: &'a [u32]) -> Self {
+        Self {
+            allowed,
+            children: &[],
+        }
+    }
+}
+
 fn unique_fields_with_children(
     bytes: &[u8],
     allowed: &[u32],
-    children: &[(u32, &[u32])],
+    children: &[(u32, WireFields<'_>)],
 ) -> ResultType<()> {
     let mut wire = CodedInputStream::from_bytes(bytes);
     let mut seen = 0u32;
@@ -210,7 +228,9 @@ fn unique_fields_with_children(
         ensure!(seen & bit == 0, "Repeated Transport V1 field");
         seen |= bit;
         match children.iter().find(|(field, _)| *field == tag) {
-            Some((_, fields)) => unique_fields(&wire.read_bytes()?, fields)?,
+            Some((_, fields)) => {
+                unique_fields_with_children(&wire.read_bytes()?, fields.allowed, fields.children)?
+            }
             None => {
                 wire.skip_field(WireType::new(tag & 7).context("Invalid Transport V1 field type")?)?
             }
@@ -624,5 +644,46 @@ mod tests {
             );
         }
         assert!(decode_control(&message(&unsupported), ControlPhase::Prepare(&[3; 16])).is_err());
+    }
+
+    #[test]
+    fn host_control_rejects_unsupported_and_repeated_fields_before_parsing() {
+        let field = |number, bytes: &[u8]| {
+            let mut result = Vec::new();
+            let mut wire = hbb_common::protobuf::CodedOutputStream::vec(&mut result);
+            wire.write_bytes(number, bytes).unwrap();
+            wire.flush().unwrap();
+            drop(wire);
+            result
+        };
+        let challenge = field(1002, &field(1, b"claims"));
+        assert!(matches!(
+            decode_control(&field(16, &challenge), ControlPhase::RegistrationChallenge),
+            Ok(ControlReply::RegistrationChallenge(_))
+        ));
+        for unsupported in [[8, 0], [16, 0]] {
+            let response = [challenge.as_slice(), &unsupported].concat();
+            assert!(
+                decode_control(&field(16, &response), ControlPhase::RegistrationChallenge).is_err()
+            );
+        }
+
+        let relay = field(1, b"relay");
+        let ticket = field(1, b"claims");
+        let invitation = |relay: &[u8], ticket: &[u8]| {
+            field(1002, &[field(3, relay), field(4, ticket)].concat())
+        };
+        let valid = invitation(&relay, &ticket);
+        assert!(matches!(
+            decode_control(&field(18, &valid), ControlPhase::Invitation),
+            Ok(ControlReply::Invitation(_))
+        ));
+        for invalid in [
+            [valid.as_slice(), &[18, 0]].concat(),
+            invitation(&[relay.as_slice(), &relay].concat(), &ticket),
+            invitation(&relay, &[ticket.as_slice(), &ticket].concat()),
+        ] {
+            assert!(decode_control(&field(18, &invalid), ControlPhase::Invitation).is_err());
+        }
     }
 }

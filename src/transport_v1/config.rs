@@ -9,12 +9,13 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
+use std::collections::HashMap;
 use url::Url;
 
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_IPC_REPLY_BYTES: usize = MAX_SETTINGS_BYTES * 6 + 1024;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ServiceSnapshot {
     control_url: Option<String>,
     authority_id: Option<String>,
@@ -30,7 +31,19 @@ pub struct ServiceSnapshot {
 impl ServiceSnapshot {
     /// Call in the process that owns the effective settings.
     pub(crate) fn read_local() -> ResultType<Self> {
-        let (mut settings, socks_required) = Config::get_options_with_proxy(&[
+        Self::read(true)
+    }
+
+    pub(crate) fn read_host() -> ResultType<Self> {
+        Self::read(false)
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        self.control_url.is_some() || self.authority_id.is_some()
+    }
+
+    fn read(include_viewer_fallback: bool) -> ResultType<Self> {
+        let (settings, socks_required) = Config::get_options_with_proxy(&[
             keys::OPTION_TRANSPORT_V1_CONTROL_URL,
             keys::OPTION_TRANSPORT_V1_AUTHORITY_ID,
             keys::OPTION_KEY,
@@ -40,6 +53,14 @@ impl ServiceSnapshot {
             keys::OPTION_ALLOW_WEBSOCKET,
             keys::OPTION_WHITELIST,
         ]);
+        Self::from_effective_options(settings, socks_required, include_viewer_fallback)
+    }
+
+    fn from_effective_options(
+        mut settings: HashMap<String, String>,
+        socks_required: bool,
+        include_viewer_fallback: bool,
+    ) -> ResultType<Self> {
         let websocket_required = settings
             .get(keys::OPTION_ALLOW_WEBSOCKET)
             .is_some_and(|value| option2bool(keys::OPTION_ALLOW_WEBSOCKET, value));
@@ -54,13 +75,17 @@ impl ServiceSnapshot {
             host_ip_restricted,
             ..Default::default()
         };
-        if snapshot.control_url.is_none() && snapshot.authority_id.is_none() {
+        if !snapshot.configured() {
             return Ok(snapshot);
         }
         let snapshot = Self {
             deployment_key: settings.remove(keys::OPTION_KEY),
             ca_pem: settings.remove(keys::OPTION_TRANSPORT_V1_CA_PEM),
-            legacy_fallback: settings.remove(keys::OPTION_TRANSPORT_V1_ALLOW_LEGACY_FALLBACK),
+            legacy_fallback: if include_viewer_fallback {
+                settings.remove(keys::OPTION_TRANSPORT_V1_ALLOW_LEGACY_FALLBACK)
+            } else {
+                None
+            },
             incoming_preference: settings.remove(keys::OPTION_INCOMING_TRANSPORT_PREFERENCE),
             ..snapshot
         };
@@ -71,7 +96,7 @@ impl ServiceSnapshot {
     pub(crate) fn profile(&self) -> ResultType<Option<Profile>> {
         let (Some(control_url), Some(authority_id)) = (&self.control_url, &self.authority_id)
         else {
-            if self.control_url.is_none() && self.authority_id.is_none() {
+            if !self.configured() {
                 return Ok(None);
             }
             return Err(anyhow!(
@@ -196,6 +221,31 @@ mod tests {
         settings.legacy_fallback = Some("true".into());
         assert!(settings.profile().is_err());
         settings.legacy_fallback = None;
+
+        let effective = HashMap::from([
+            (
+                keys::OPTION_TRANSPORT_V1_CONTROL_URL.into(),
+                settings.control_url.clone().unwrap(),
+            ),
+            (
+                keys::OPTION_TRANSPORT_V1_AUTHORITY_ID.into(),
+                settings.authority_id.clone().unwrap(),
+            ),
+            (keys::OPTION_KEY.into(), valid_key.clone()),
+        ]);
+        let host =
+            ServiceSnapshot::from_effective_options(effective.clone(), false, false).unwrap();
+        assert!(host.configured());
+        for value in ["Y".into(), "invalid".into(), "Y".repeat(MAX_SETTINGS_BYTES)] {
+            let mut effective = effective.clone();
+            effective.insert(
+                keys::OPTION_TRANSPORT_V1_ALLOW_LEGACY_FALLBACK.into(),
+                value,
+            );
+            let current = ServiceSnapshot::from_effective_options(effective, false, false).unwrap();
+            assert_eq!(current, host);
+            assert!(!current.profile().unwrap().unwrap().allow_legacy_fallback);
+        }
 
         let invalid_point = STANDARD.encode([0; sign::PUBLICKEYBYTES]);
         for invalid in ["", "AAAA", valid_key.trim_end_matches('='), &invalid_point] {
