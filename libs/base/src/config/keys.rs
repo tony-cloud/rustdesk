@@ -106,6 +106,10 @@ pub const OPTION_FILE_TRANSFER_MAX_FILES: &str = "file-transfer-max-files";
 pub const OPTION_DISABLE_UDP: &str = "disable-udp";
 pub const OPTION_TRANSPORT_PREFERENCE: &str = "transport-preference";
 pub const OPTION_INCOMING_TRANSPORT_PREFERENCE: &str = "incoming-transport-preference";
+pub const OPTION_TRANSPORT_V1_CONTROL_URL: &str = "transport-v1-control-url";
+pub const OPTION_TRANSPORT_V1_AUTHORITY_ID: &str = "transport-v1-authority-id";
+pub const OPTION_TRANSPORT_V1_CA_PEM: &str = "transport-v1-ca-pem";
+pub const OPTION_TRANSPORT_V1_ALLOW_LEGACY_FALLBACK: &str = "transport-v1-allow-legacy-fallback";
 pub const OPTION_SHOW_VIRTUAL_MOUSE: &str = "show-virtual-mouse";
 // joystick is the virtual mouse.
 // So `OPTION_SHOW_VIRTUAL_MOUSE` should also be set if `OPTION_SHOW_VIRTUAL_JOYSTICK` is set.
@@ -341,6 +345,10 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ICE_SERVERS,
     OPTION_DISABLE_UDP,
     OPTION_INCOMING_TRANSPORT_PREFERENCE,
+    OPTION_TRANSPORT_V1_CONTROL_URL,
+    OPTION_TRANSPORT_V1_AUTHORITY_ID,
+    OPTION_TRANSPORT_V1_CA_PEM,
+    OPTION_TRANSPORT_V1_ALLOW_LEGACY_FALLBACK,
     OPTION_ALLOW_INSECURE_TLS_FALLBACK,
     OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
     OPTION_ALLOW_AUTO_UPDATE,

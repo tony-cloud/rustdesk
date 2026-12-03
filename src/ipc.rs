@@ -25,6 +25,8 @@ pub(crate) use ipc_drm::DrmConn;
 #[cfg(all(target_os = "linux", feature = "drm"))]
 pub(crate) use ipc_drm::connect_drm;
 
+#[cfg(feature = "transport-v1")]
+use crate::transport_v1::config::ServiceSnapshot;
 use crate::{
     common::{is_server, CheckTestNatType},
     privacy_mode,
@@ -423,6 +425,10 @@ pub enum Data {
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
     Options(Option<HashMap<String, String>>),
+    #[cfg(feature = "transport-v1")]
+    GetTransportV1Profile,
+    #[cfg(feature = "transport-v1")]
+    TransportV1Profile(Option<Box<ServiceSnapshot>>),
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ManagedHostOption(String, Option<String>),
     NatType(Option<i32>),
@@ -748,6 +754,13 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         }
                                         continue;
                                     }
+                                    #[cfg(feature = "transport-v1")]
+                                    if matches!(data, Data::GetTransportV1Profile) {
+                                        if postfix.is_empty() && crate::is_server_running() {
+                                            send_transport_v1_profile(&mut stream).await;
+                                        }
+                                        break;
+                                    }
                                     handle(data, &mut stream).await;
                                 }
                                 Ok(None) => {
@@ -917,6 +930,25 @@ impl Drop for CheckIfRestart {
                 true,
             )
         }
+    }
+}
+
+#[cfg(feature = "transport-v1")]
+async fn send_transport_v1_profile(stream: &mut Connection) {
+    let snapshot = match ServiceSnapshot::read_local() {
+        Ok(snapshot) => Some(Box::new(snapshot)),
+        Err(error) => {
+            log::trace!("Unable to read Transport V1 service settings: {error}");
+            None
+        }
+    };
+    let response = Data::TransportV1Profile(snapshot);
+    if let Err(error) = timeout(1_000, stream.send(&response))
+        .await
+        .map_err(hbb_common::anyhow::Error::from)
+        .and_then(|result| result)
+    {
+        log::trace!("Unable to send Transport V1 service settings: {error}");
     }
 }
 
@@ -2478,6 +2510,42 @@ pub async fn get_socks_ws() -> (Option<config::Socks5Server>, String) {
 pub fn get_proxy_status() -> bool {
     Config::get_socks().is_some()
 }
+
+#[cfg(all(feature = "transport-v1", not(target_os = "android")))]
+pub(crate) async fn get_transport_v1_snapshot() -> ResultType<ServiceSnapshot> {
+    use crate::transport_v1::config::MAX_IPC_REPLY_BYTES;
+
+    const TIMEOUT_MS: u64 = 1_000;
+    timeout(TIMEOUT_MS, async {
+        let mut connection = connect(TIMEOUT_MS, "").await?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let uid = unsafe { hbb_common::libc::geteuid() };
+            let user_main = USE_USER_MAIN_IPC.with(|scope| scope.get());
+            let expected_uid = if uid == 0 && user_main {
+                user_main_ipc_server_uid()?
+            } else {
+                uid
+            };
+            if connection.peer_uid() != Some(expected_uid) {
+                bail!("Unverified Transport V1 settings process");
+            }
+            ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(connection.peer_pid(), "")?;
+        }
+        connection
+            .inner
+            .codec_mut()
+            .set_max_packet_length(MAX_IPC_REPLY_BYTES);
+        connection.send(&Data::GetTransportV1Profile).await?;
+        match connection.next().await? {
+            Some(Data::TransportV1Profile(Some(snapshot))) => Ok(*snapshot),
+            Some(Data::TransportV1Profile(None)) => bail!("Invalid Transport V1 service settings"),
+            _ => bail!("Transport V1 service settings are unavailable"),
+        }
+    })
+    .await?
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn test_rendezvous_server() -> ResultType<()> {
     let mut c = connect(1000, "").await?;

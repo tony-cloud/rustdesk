@@ -90,7 +90,27 @@ fn install_android_deps() {
     println!("cargo:rustc-link-lib=OpenSLES");
 }
 
+fn register_transport_v1_cfg() {
+    let Some(cargo) = std::env::var_os("CARGO") else {
+        return;
+    };
+    let Ok(output) = std::process::Command::new(cargo).arg("-V").output() else {
+        return;
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    let cargo_version = version.split_whitespace().nth(1).and_then(|version| {
+        let mut parts = version.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        Some((major, minor))
+    });
+    if output.status.success() && cargo_version.is_some_and(|version| version >= (1, 80)) {
+        println!("cargo:rustc-check-cfg=cfg(feature, values(\"transport-v1\"))");
+    }
+}
+
 fn main() {
+    register_transport_v1_cfg();
     hbb_common::gen_version();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]
