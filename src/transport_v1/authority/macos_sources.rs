@@ -180,6 +180,14 @@ pub(super) async fn subscribe(
     if !request.is_host() && uid == 0 {
         return Err(AuthorityError::Denied);
     }
+    let owner_ready = SOURCE_OWNER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|owner| owner.lifetime.has_changed().is_ok());
+    if !owner_ready {
+        return Err(unqualified(Source::InstallationAndSeat));
+    }
     let issuer = settings_issuer().map_err(|_| unqualified(Source::InstallationAndSeat))?;
     settings::with_source_order(|| issuer.lock().unwrap().desktop_config(request).map(|_| ()))
         .ok_or_else(|| unqualified(Source::InstallationAndSeat))??;

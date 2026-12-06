@@ -3,8 +3,9 @@
 use super::{Connection, ConnectionTmpl, Data};
 use crate::transport_v1::{
     authority::{
-        subscribe_desktop, AuthorityCheck, AuthorityError, AuthorityLease, AuthorityReservation, AuthorityScope,
-        AuthorityTerminalGuard, MissingPublisher, ProfileFingerprint,
+        subscribe_desktop, subscribe_files, AuthorityCheck, AuthorityError, AuthorityLease,
+        AuthorityReservation, AuthorityScope, AuthorityTerminalGuard, MissingPublisher,
+        ProfileFingerprint,
     },
     policy::Purpose,
 };
@@ -264,6 +265,18 @@ async fn serve_subscription<T: AsyncRead + AsyncWrite + Unpin>(
             _ = unexpected_input(&mut pipe.reader) => return Ok(()),
             result = subscribe_desktop(slot, scope, source_deadline) => result,
         }
+    } else if scope.purpose() == Purpose::Files {
+        #[cfg(target_os = "macos")]
+        if let Some(peer_uid) = peer_uid {
+            let own_uid = unsafe { hbb_common::libc::geteuid() };
+            ensure!(own_uid != 0 && peer_uid == own_uid, "Unexpected Files subscriber UID");
+        }
+        let source_deadline = Instant::now() + RESPONSE / 2;
+        tokio::select! {
+            biased;
+            _ = unexpected_input(&mut pipe.reader) => return Ok(()),
+            result = subscribe_files(slot, scope, source_deadline) => result,
+        }
     } else {
         slot.subscribe(scope)
     };
@@ -434,14 +447,17 @@ pub(crate) async fn subscribe(
     let slot = AuthorityReservation::local()?;
     let scope = AuthorityScope::viewer(target.clone(), purpose, relay, profile)?;
     #[cfg(target_os = "macos")]
-    if purpose == Purpose::Desktop {
-        ensure!(unsafe { hbb_common::libc::geteuid() } != 0, "Desktop viewer requires the primary user");
+    if matches!(purpose, Purpose::Desktop | Purpose::Files) {
+        ensure!(unsafe { hbb_common::libc::geteuid() } != 0, "macOS viewer requires the primary user");
     }
     if crate::is_server_running() {
-        let lease = if purpose == Purpose::Desktop {
-            subscribe_desktop(slot, scope, deadline.min(Instant::now() + RESPONSE)).await?
-        } else {
-            slot.subscribe(scope)?
+        let lease = match purpose {
+            Purpose::Desktop => {
+                subscribe_desktop(slot, scope, deadline.min(Instant::now() + RESPONSE)).await?
+            }
+            Purpose::Files => {
+                subscribe_files(slot, scope, deadline.min(Instant::now() + RESPONSE)).await?
+            }
         };
         return Ok(ViewerAuthority(Owner::Local(lease)));
     }
@@ -460,7 +476,7 @@ pub(crate) async fn subscribe(
         },
         profile_fingerprint: profile.0,
     };
-    let response = if purpose == Purpose::Desktop {
+    let response = if matches!(purpose, Purpose::Desktop | Purpose::Files) {
         RESPONSE.min(deadline.saturating_duration_since(Instant::now()))
     } else {
         RESPONSE

@@ -195,52 +195,88 @@ impl HostSettings {
         let device_key = self
             .device_pk
             .context("Missing registered device identity")?;
-        let ceiling = match purpose {
-            Purpose::Files => RecoveryHostCeiling::Files(HostRequirements::new(
-                device_key.0,
-                None,
-                &[HostPermission::Files],
-                false,
-                true,
-            )?),
-            #[cfg(target_os = "macos")]
-            Purpose::Desktop => {
-                use super::authority::{subscribe_desktop_host, AuthorityReservation, DesktopHostCandidate};
-                let lease = subscribe_desktop_host(
-                    AuthorityReservation::local()?,
-                    DesktopHostCandidate {
-                        target: self.target.clone(),
+        #[cfg(target_os = "macos")]
+        {
+            use super::authority::{
+                subscribe_desktop_host, subscribe_files, AuthorityReservation,
+                DesktopHostCandidate,
+            };
+            return match purpose {
+                Purpose::Files => {
+                    let requirements = HostRequirements::new(
+                        device_key.0,
+                        None,
+                        &[HostPermission::Files],
+                        false,
+                        true,
+                    )?;
+                    let host_profile = RecoveryHostProfile {
+                        device_key,
+                        ceiling: RecoveryHostCeiling::Files(requirements),
+                    };
+                    let scope = host_profile.scope(
+                        &self.target,
                         relay,
-                        profile: ProfileFingerprint::of(profile),
-                        device_key: device_key.0,
-                    },
-                    deadline,
-                )
-                .await?;
-                let desktop = lease.scope().desktop_host_profile().context("Missing Desktop host profile")?;
-                return Ok(RecoveryAuthority::Host(lease, RecoveryHostProfile {
-                    device_key,
-                    ceiling: RecoveryHostCeiling::Desktop(desktop),
-                }));
-            }
-            #[cfg(target_os = "linux")]
-            Purpose::Desktop => {
-                RecoveryHostCeiling::Desktop(DesktopHostProfile::read(&device_key)?)
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Purpose::Desktop => bail!("Desktop recovery requires a native route observer"),
-        };
+                        ProfileFingerprint::of(profile),
+                    )?;
+                    let lease =
+                        subscribe_files(AuthorityReservation::local()?, scope, deadline).await?;
+                    Ok(RecoveryAuthority::Host(lease, host_profile))
+                }
+                Purpose::Desktop => {
+                    let lease = subscribe_desktop_host(
+                        AuthorityReservation::local()?,
+                        DesktopHostCandidate {
+                            target: self.target.clone(),
+                            relay,
+                            profile: ProfileFingerprint::of(profile),
+                            device_key: device_key.0,
+                        },
+                        deadline,
+                    )
+                    .await?;
+                    let desktop = lease
+                        .scope()
+                        .desktop_host_profile()
+                        .context("Missing Desktop host profile")?;
+                    Ok(RecoveryAuthority::Host(
+                        lease,
+                        RecoveryHostProfile {
+                            device_key,
+                            ceiling: RecoveryHostCeiling::Desktop(desktop),
+                        },
+                    ))
+                }
+            };
+        }
         #[cfg(not(target_os = "macos"))]
-        let _ = deadline;
-        RecoveryAuthority::host(
-            &self.target,
-            relay,
-            profile,
-            RecoveryHostProfile {
-                device_key,
-                ceiling,
-            },
-        )
+        {
+            let _ = deadline;
+            let ceiling = match purpose {
+                Purpose::Files => RecoveryHostCeiling::Files(HostRequirements::new(
+                    device_key.0,
+                    None,
+                    &[HostPermission::Files],
+                    false,
+                    true,
+                )?),
+                #[cfg(target_os = "linux")]
+                Purpose::Desktop => {
+                    RecoveryHostCeiling::Desktop(DesktopHostProfile::read(&device_key)?)
+                }
+                #[cfg(not(target_os = "linux"))]
+                Purpose::Desktop => bail!("Desktop recovery requires a native route observer"),
+            };
+            RecoveryAuthority::host(
+                &self.target,
+                relay,
+                profile,
+                RecoveryHostProfile {
+                    device_key,
+                    ceiling,
+                },
+            )
+        }
     }
 
     async fn wait_for_change(&self) {

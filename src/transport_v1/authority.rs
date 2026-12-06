@@ -603,6 +603,7 @@ pub(crate) struct AuthorityLease {
 enum DesktopLease {
     Viewer,
     Host(DesktopHostFacts),
+    FilesHost,
     BorrowedMain,
 }
 
@@ -881,7 +882,7 @@ impl AuthorityReservation {
     ) -> Result<AuthorityLease, AuthorityError> {
         let (scope, generation) = grant.into_parts();
         #[cfg(target_os = "macos")]
-        if scope.purpose == Purpose::Desktop {
+        if matches!(scope.purpose, Purpose::Desktop | Purpose::Files) {
             let mut issuer = local_publisher().issuer.lock().unwrap();
             if issuer.desktop.stopped() {
                 return Err(AuthorityError::Denied);
@@ -923,6 +924,25 @@ pub(crate) async fn subscribe_desktop(
     deadline: hbb_common::tokio::time::Instant,
 ) -> Result<AuthorityLease, AuthorityError> {
     if scope.purpose != Purpose::Desktop {
+        return Err(AuthorityError::InvalidScope);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_sources::subscribe(reservation, desktop::Request::Scoped(&scope), deadline).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = deadline;
+        reservation.subscribe(scope)
+    }
+}
+
+pub(crate) async fn subscribe_files(
+    reservation: AuthorityReservation,
+    scope: AuthorityScope,
+    deadline: hbb_common::tokio::time::Instant,
+) -> Result<AuthorityLease, AuthorityError> {
+    if scope.purpose != Purpose::Files {
         return Err(AuthorityError::InvalidScope);
     }
     #[cfg(target_os = "macos")]

@@ -244,6 +244,41 @@ impl HostProjection {
     }
 }
 
+struct FilesHostProjection {
+    files_enabled: bool,
+    files_export: bool,
+}
+
+impl FilesHostProjection {
+    fn read(config: &Snapshot, policy: &VerifiedPolicy) -> Result<Self, AuthorityError> {
+        let local = HostEffective::read(config).ok_or(AuthorityError::Denied)?;
+        let files_enabled = local.permissions & HostPermission::Files.bit() != 0
+            && !policy
+                .denials()
+                .blocks_option(keys::OPTION_ENABLE_FILE_TRANSFER);
+        let restrictions = SessionRestrictions::resolve(
+            policy.snapshot(),
+            false,
+            |key| match key {
+                keys::OPTION_ONE_WAY_FILE_TRANSFER => config.custom.one_way_file,
+                _ => None,
+            },
+            |_| None,
+        );
+        Ok(Self {
+            files_enabled,
+            files_export: !restrictions.one_way_file_transfer && files_enabled,
+        })
+    }
+
+    fn allows(&self, scope: &AuthorityScope) -> bool {
+        scope.purpose == Purpose::Files
+            && scope.host.as_ref().is_some_and(|host| {
+                self.files_enabled && (!host.host_to_viewer_files || self.files_export)
+            })
+    }
+}
+
 fn qualified_trust(config: &Snapshot) -> bool {
     value(config, keys::OPTION_TRANSPORT_V1_CA_PEM).is_ok_and(|pem| pem.is_some())
 }
@@ -271,6 +306,21 @@ impl Sources {
                         .and_then(|watch| watch.baseline.as_ref())
                         .and_then(|policy| HostProjection::read(config, policy).ok())
                         .is_some_and(|projection| projection.preserves(&sub.scope, facts))
+            }
+            Some(DesktopLease::FilesHost) => {
+                let masked = masking.files
+                    && sub
+                        .scope
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.host_to_viewer_files);
+                !masked
+                    && self
+                        .store
+                        .as_ref()
+                        .and_then(|watch| watch.baseline.as_ref())
+                        .and_then(|policy| FilesHostProjection::read(config, policy).ok())
+                        .is_some_and(|projection| projection.allows(&sub.scope))
             }
             _ => true,
         }
@@ -400,13 +450,18 @@ impl Issuer {
         }
         store.dirty = !clean;
         let mut projected = None;
+        let mut files_projected = None;
         if let (Some(config), Some(policy)) = (self.baseline.as_ref(), store.baseline.as_ref()) {
             projected = HostProjection::read(config, policy).ok();
+            files_projected = FilesHostProjection::read(config, policy).ok();
         }
         let wake = Self::latch_ineligible_where(&mut self.subscriptions, |sub| match sub.desktop {
             Some(DesktopLease::Host(facts)) => projected
                 .as_ref()
                 .is_some_and(|value| value.preserves(&sub.scope, facts)),
+            Some(DesktopLease::FilesHost) => files_projected
+                .as_ref()
+                .is_some_and(|value| value.allows(&sub.scope)),
             _ => true,
         });
         (true, wake)
@@ -430,8 +485,11 @@ impl Issuer {
             }
         }
         Self::latch_ineligible_where(&mut self.subscriptions, |sub| match (source, sub.desktop) {
-            (Source::InstallationAndSeat, Some(DesktopLease::Host(_) | DesktopLease::Viewer))
-            | (Source::Store, Some(DesktopLease::Host(_))) => false,
+            (
+                Source::InstallationAndSeat,
+                Some(DesktopLease::Host(_) | DesktopLease::FilesHost | DesktopLease::Viewer),
+            )
+            | (Source::Store, Some(DesktopLease::Host(_) | DesktopLease::FilesHost)) => false,
             _ => true,
         })
     }
@@ -468,6 +526,21 @@ impl Issuer {
             };
             if own_uid != 0 && own_uid != seat {
                 return Err(AuthorityError::Denied);
+            }
+            if let Request::Scoped(scope) = request {
+                if scope.purpose == Purpose::Files {
+                    let projected = FilesHostProjection::read(config, policy)?;
+                    if !projected.allows(scope) || !Effective::read(config).allows(scope) {
+                        return Err(AuthorityError::Denied);
+                    }
+                    return self
+                        .issue_with_desktop(
+                            scope.clone(),
+                            reservation.0.clone(),
+                            Some(DesktopLease::FilesHost),
+                        )
+                        .map(Some);
+                }
             }
             let projected = HostProjection::read(config, policy)?;
             let scope = match request {
@@ -797,5 +870,208 @@ mod tests {
             issuer.start_desktop_source(Source::InstallationAndSeat),
             Err(AuthorityError::Denied)
         ));
+    }
+
+    #[test]
+    fn watched_files_policy_status_restriction_builtin_and_gap() {
+        with_private_config(
+            "transport_v1::authority::desktop::tests::watched_files_policy_status_restriction_builtin_and_gap",
+            || {
+                hbb_common::sodiumoxide::init().unwrap();
+                let (_, public) = Config::get_key_pair();
+                Config::set_id("target");
+                Config::set_option(
+                    keys::OPTION_TRANSPORT_V1_CONTROL_URL.into(),
+                    "wss://localhost/ws/transport-v1".into(),
+                );
+                Config::set_option(keys::OPTION_TRANSPORT_V1_AUTHORITY_ID.into(), "test".into());
+                Config::set_option(keys::OPTION_KEY.into(), STANDARD.encode(&public));
+                Config::set_option(keys::OPTION_TRANSPORT_V1_CA_PEM.into(), CA.into());
+                Config::set_option(keys::OPTION_ENABLE_FILE_TRANSFER.into(), "Y".into());
+                // Files must not depend on Desktop's incoming recording restriction.
+                Config::set_option(keys::OPTION_ALLOW_AUTO_RECORD_INCOMING.into(), "Y".into());
+
+                let issuer = settings_issuer().unwrap();
+                let expected_key: [u8; 32] = public.try_into().unwrap();
+                let start = Instant::now();
+                while issuer.lock().unwrap().baseline.as_ref().unwrap().host.key
+                    != Some(expected_key)
+                {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(1),
+                        "HostConfig key publication timed out"
+                    );
+                    std::thread::yield_now();
+                }
+
+                let limit = Arc::new(Semaphore::new(6));
+                let (seat, mut store) = {
+                    let mut issuer = issuer.lock().unwrap();
+                    let seat = issuer
+                        .start_desktop_source(Source::InstallationAndSeat)
+                        .unwrap();
+                    let store = issuer.start_desktop_source(Source::Store).unwrap();
+                    assert!(issuer.publish_seat(seat, 501));
+                    (seat, store)
+                };
+                let fingerprint =
+                    ProfileFingerprint::read(issuer.lock().unwrap().baseline.as_ref().unwrap())
+                        .unwrap();
+                let relay = "127.0.0.1:21117".parse().unwrap();
+                let viewer_scope =
+                    AuthorityScope::viewer("target".into(), Purpose::Files, relay, fingerprint)
+                        .unwrap();
+                let host_scope = AuthorityScope::host(
+                    "target".into(),
+                    Purpose::Files,
+                    relay,
+                    fingerprint,
+                    HostRequirements::new(expected_key, None, &[HostPermission::Files], false, true)
+                        .unwrap(),
+                )
+                .unwrap();
+
+                let publish = |receipt, policy, drained| {
+                    let decision = issuer
+                        .lock()
+                        .unwrap()
+                        .publish_verified(receipt, policy, drained);
+                    finish(decision)
+                };
+                let dirty = |receipt| {
+                    let result = issuer.lock().unwrap().begin_verification(receipt);
+                    finish(result).unwrap()
+                };
+
+                assert!(publish(store, policy(1, 1, None), true));
+                let viewer = grant(
+                    issuer,
+                    &viewer_scope,
+                    &isolated_reservation(&limit),
+                    seat,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                let host = grant(
+                    issuer,
+                    &host_scope,
+                    &isolated_reservation(&limit),
+                    seat,
+                    Some(store),
+                )
+                .unwrap()
+                .unwrap();
+                let host_check = host.check();
+                let generation = host_check.current().unwrap();
+
+                // Status-only sync and unrelated revision preserve the Files host lease.
+                store = dirty(store);
+                assert!(publish(store, policy(1, 1, None), true));
+                assert_eq!(host_check.current(), Some(generation));
+                store = dirty(store);
+                assert!(publish(
+                    store,
+                    policy(2, 2, Some((keys::OPTION_ENABLE_KEYBOARD, false))),
+                    true
+                ));
+                assert_eq!(host_check.current(), Some(generation));
+
+                // Signed one-way-file-transfer retires when builtin override is absent.
+                let (woke, terminal) = std::sync::mpsc::channel();
+                host.attach_terminal(move |_| {
+                    assert!(settings::with_source_order(|| {
+                        local_publisher().issuer.try_lock().is_ok()
+                    })
+                    .unwrap());
+                    woke.send(()).unwrap();
+                })
+                .unwrap();
+                store = dirty(store);
+                assert!(publish(
+                    store,
+                    policy(3, 3, Some((keys::OPTION_ONE_WAY_FILE_TRANSFER, true))),
+                    true
+                ));
+                terminal.try_recv().unwrap();
+                assert!(host_check.current().is_none());
+                assert!(viewer.check().current().is_some());
+                assert!(matches!(
+                    grant(
+                        issuer,
+                        &host_scope,
+                        &isolated_reservation(&limit),
+                        seat,
+                        Some(store),
+                    ),
+                    Err(AuthorityError::Denied)
+                ));
+
+                // Explicit builtin false overrides signed one-way-file-transfer.
+                let mutation = settings::Mutation::custom();
+                config::BUILTIN_SETTINGS
+                    .write()
+                    .unwrap()
+                    .insert(keys::OPTION_ONE_WAY_FILE_TRANSFER.to_owned(), "N".to_owned());
+                drop(mutation.finish_custom());
+                let host_builtin = grant(
+                    issuer,
+                    &host_scope,
+                    &isolated_reservation(&limit),
+                    seat,
+                    Some(store),
+                )
+                .unwrap()
+                .unwrap();
+                assert!(host_builtin.check().current().is_some());
+
+                // File permission denial still retires even with builtin direction override.
+                store = dirty(store);
+                assert!(publish(
+                    store,
+                    policy(4, 4, Some((keys::OPTION_ENABLE_FILE_TRANSFER, false))),
+                    true
+                ));
+                assert!(host_builtin.check().current().is_none());
+                assert!(viewer.check().current().is_some());
+
+                // Skipped revision and store gap retire Files host lease, leaving viewer active.
+                store = dirty(store);
+                assert!(publish(store, policy(5, 5, None), true));
+                let host_skip = grant(
+                    issuer,
+                    &host_scope,
+                    &isolated_reservation(&limit),
+                    seat,
+                    Some(store),
+                )
+                .unwrap()
+                .unwrap();
+                store = dirty(store);
+                assert!(!publish(store, policy(7, 7, None), true));
+                assert!(host_skip.check().current().is_none());
+                assert!(viewer.check().current().is_some());
+
+                let new_store = issuer.lock().unwrap().start_desktop_source(Source::Store).unwrap();
+                assert!(publish(new_store, policy(7, 7, None), true));
+                let host_gap = grant(
+                    issuer,
+                    &host_scope,
+                    &isolated_reservation(&limit),
+                    seat,
+                    Some(new_store),
+                )
+                .unwrap()
+                .unwrap();
+                let wake = issuer.lock().unwrap().publish_gap(Source::Store, new_store);
+                finish(((), wake));
+                assert!(host_gap.check().current().is_none());
+                assert!(viewer.check().current().is_some());
+                assert_eq!(
+                    PRODUCTION_RECOVERY.offer(true, &[Purpose::Files]),
+                    PeerProfile::Base
+                );
+            },
+        );
     }
 }
