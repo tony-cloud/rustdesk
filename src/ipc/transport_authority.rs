@@ -377,6 +377,11 @@ enum Owner {
 }
 
 impl ViewerAuthority {
+    #[cfg(test)]
+    pub(crate) fn from_local_lease(lease: AuthorityLease) -> Self {
+        Self(Owner::Local(lease))
+    }
+
     pub(crate) fn terminal_guard(&self) -> Result<AuthorityTerminalGuard, AuthorityError> {
         match &self.0 {
             Owner::Local(lease) => Ok(lease.terminal_guard()),

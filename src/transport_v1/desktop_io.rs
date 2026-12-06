@@ -759,6 +759,16 @@ impl DesktopIo {
         self.egress.check_current()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_disrupted(&self) -> bool {
+        self.recovery.is_disrupted()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proven_count(&self) -> u64 {
+        self.recovery.proven_count()
+    }
+
     /// Run outside the installed-route and authority locks.
     pub(crate) fn arm(&mut self) -> ResultType<()> {
         ensure!(

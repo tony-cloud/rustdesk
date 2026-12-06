@@ -490,6 +490,20 @@ impl Recovery {
         self.drive()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_disrupted(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.progress.deadline.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proven_count(&self) -> u64 {
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.progress.proven_count)
+    }
+
     /// Report EOF, writer failure, explicit stop or revocation before processing buffered work.
     pub(crate) fn stop(&mut self, terminal: Terminal) {
         if let Some(active) = self.active.take() {
@@ -825,6 +839,8 @@ struct Progress {
     expected_at: BootInstant,
     deadline: Option<BootInstant>,
     probe: Option<Probe>,
+    #[cfg(test)]
+    proven_count: u64,
 }
 
 impl Progress {
@@ -834,6 +850,8 @@ impl Progress {
             expected_at: add(now, RESPONSE_WINDOW)?,
             deadline: None,
             probe: None,
+            #[cfg(test)]
+            proven_count: 0,
         })
     }
 
@@ -892,6 +910,10 @@ impl Progress {
     fn accept_echo(&mut self, now: BootInstant) -> Result<(), Terminal> {
         self.check_expiry(now)?;
         if self.probe.is_some_and(|probe| probe.phase == Phase::Proven) {
+            #[cfg(test)]
+            {
+                self.proven_count += 1;
+            }
             self.probe_at = add(now, PROBE_INTERVAL)?;
             self.expected_at = add(self.probe_at, RESPONSE_WINDOW)?;
             self.deadline = None;

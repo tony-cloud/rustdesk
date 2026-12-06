@@ -1000,6 +1000,16 @@ pub(crate) fn isolated_reservation(slots: &Arc<Semaphore>) -> AuthorityReservati
 }
 
 #[cfg(test)]
+pub(crate) fn isolated_lease(scope: AuthorityScope, slots: &Arc<Semaphore>) -> AuthorityLease {
+    AuthorityLease::new(
+        scope,
+        NonZeroU64::new(1).unwrap(),
+        isolated_reservation(slots).0,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

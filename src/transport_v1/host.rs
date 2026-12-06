@@ -115,6 +115,20 @@ impl DesktopHostProfile {
 }
 
 impl RecoveryHostProfile {
+    #[cfg(test)]
+    pub(super) fn desktop_for_test(
+        device_key: sign::PublicKey,
+        requirements: HostRequirements,
+    ) -> Self {
+        Self {
+            device_key,
+            ceiling: RecoveryHostCeiling::Desktop(DesktopHostProfile {
+                requirements,
+                incoming_recording_veto: false,
+            }),
+        }
+    }
+
     pub(super) fn purpose(&self) -> Purpose {
         match &self.ceiling {
             RecoveryHostCeiling::Files(_) => Purpose::Files,
