@@ -39,6 +39,37 @@ pub fn pairing(event: &str, attempt_id: &[u8], pairing_id: &[u8]) {
     }));
 }
 
+pub fn negotiated(attempt_id: &[u8], pairing_id: &[u8], peer_features: u64) {
+    record(json!({
+        "event": "negotiated",
+        "attempt_id": hex::encode(attempt_id),
+        "pairing_id": hex::encode(pairing_id),
+        "peer_features": peer_features,
+    }));
+}
+
+pub fn udp_peer(peer: SocketAddr, upstream: SocketAddr) {
+    record(json!({
+        "event": "udp_peer_seen",
+        "peer": peer.to_string(),
+        "upstream": upstream.to_string(),
+    }));
+}
+
+pub fn udp_impairment(
+    event: &str,
+    addr: SocketAddr,
+    host_to_relay_dropped: u64,
+    relay_to_host_dropped: u64,
+) {
+    record(json!({
+        "event": event,
+        "addr": addr.to_string(),
+        "host_to_relay_dropped": host_to_relay_dropped,
+        "relay_to_host_dropped": relay_to_host_dropped,
+    }));
+}
+
 fn record(event: Value) {
     if let Some(file) = EVENTS.get() {
         let mut file = file.lock().unwrap();

@@ -90,6 +90,13 @@ pub(crate) fn bounded_viewer_observation(round: u32) {
     event("bounded_file_loop", json!({ "round": round }));
 }
 
+pub(crate) fn recovery_observation(name: &str, recovered: bool, challenge: i64) {
+    event(
+        name,
+        json!({ "recovered": recovered, "challenge": challenge }),
+    );
+}
+
 fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap()
 }

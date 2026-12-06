@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 
-SERVER_REV = "f34adb83cffeb7770478f1e6d1c77d54f62182a9"
-HBB_REV = "9fc4c2468e9166abae347a30483933b722a4322b"
+SERVER_REV = "425b1920368813fb63092d592584fbccb961626f"
+HBB_REV = "c8682e8ea914533cc72c556a91cc2ecc58e3c3ec"
 HBB = Path("libs/hbb_common")
 FILES = Path(__file__).resolve().parent
 
@@ -68,7 +68,7 @@ def prepare(source, destination):
     print(destination)
 
 
-def run(binary, root):
+def run(binary, root, udp_proxy=False):
     if root is None:
         raise ValueError("specify --root or set NATIVE_V1_FIXTURE_ROOT")
     if root.is_symlink() or not root.is_dir():
@@ -79,7 +79,10 @@ def run(binary, root):
     binary = binary.resolve(strict=True)
     os.chdir(root)
     os.umask(0o077)
-    os.execve(binary, [str(binary)], {"NATIVE_V1_FIXTURE_ROOT": str(root)})
+    env = {"NATIVE_V1_FIXTURE_ROOT": str(root)}
+    if udp_proxy or os.environ.get("NATIVE_V1_UDP_PROXY") == "1":
+        env["NATIVE_V1_UDP_PROXY"] = "1"
+    os.execve(binary, [str(binary)], env)
 
 
 def main():
@@ -91,12 +94,14 @@ def main():
     launch = commands.add_parser("run", help="run the compiled fixture in the foreground")
     launch.add_argument("--binary", type=Path, required=True)
     launch.add_argument("--root", type=Path, default=os.environ.get("NATIVE_V1_FIXTURE_ROOT"))
+    launch.add_argument("--udp-proxy", action="store_true",
+                        help="place a bounded loopback UDP impairment forwarder ahead of HBBr")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             prepare(args.server_source, args.destination)
         else:
-            run(args.binary, args.root)
+            run(args.binary, args.root, udp_proxy=args.udp_proxy)
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Strict server fixture failed. {error}", file=sys.stderr)

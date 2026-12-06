@@ -25,6 +25,12 @@ DOWNLOAD_BYTES = 512 * 1024 + 19
 UPLOAD_BYTES = 384 * 1024 + 31
 REVOKED = {"event": "message", "kind": "transport-v1-terminal-error", "title": "Error",
            "text": "File transfer permission was revoked", "retry": False}
+REVOKED_RECOVERY = (
+    {"event": "message", "kind": "transport-v1-terminal-error", "title": "Error",
+     "text": "QUIC stream closed", "retry": False},
+    {"event": "message", "kind": "transport-v1-terminal-error", "title": "Error",
+     "text": "connection lost", "retry": False},
+)
 
 
 def require(condition, message):
@@ -84,6 +90,8 @@ class Run:
                    NATIVE_V1_FIXTURE_ROOT=str(self.root), NATIVE_V1_ROLE=role,
                    NATIVE_V1_PURPOSE=self.args.purpose, RUST_LOG="info")
         if role == "server":
+            if self.args.recovery_udp_loss:
+                env["NATIVE_V1_UDP_PROXY"] = "1"
             cmd = self.args.server
         else:
             side = "host" if role in ("host", "cm") else "viewer"
@@ -92,6 +100,8 @@ class Run:
                 env["NATIVE_V1_IPC_DIR"] = str(self.ipc[side][1])
             if self.bounded_end:
                 env["NATIVE_V1_BOUNDED_FILES"] = self.bounded_end
+            if self.args.recovery_udp_loss:
+                env["NATIVE_V1_RECOVERY"] = self.args.purpose
             cmd = [self.args.client, "--ignored", "--exact", TEST, "--nocapture", "--test-threads=1"]
         with (self.root / f"{role}.log").open("wb") as log:
             self.jobs[role] = subprocess.Popen(cmd, cwd=self.root, env=env, stdout=log,
@@ -111,7 +121,11 @@ class Run:
             if row["kind"] in ("error", "custom-error", "re-input-password", "input-password",
                                "transport-v1-terminal-error")
         ]
-        require(not errors or (expect_revocation and errors == [REVOKED]), f"viewer reported {errors}")
+        if self.args.recovery_udp_loss:
+            ok_revoke = expect_revocation and len(errors) == 1 and errors[0] in REVOKED_RECOVERY
+        else:
+            ok_revoke = expect_revocation and errors == [REVOKED]
+        require(not errors or ok_revoke, f"viewer reported {errors}")
         require(not any(row["error"] or row["cancelled"] for row in self.events("cm", "cm_upload")),
                 "CM reported an upload error or cancellation")
 
@@ -197,7 +211,54 @@ class Run:
         require(not self.events("viewer", "file_request") and not self.events("viewer", "upload_request"),
                 "an explicit file request preceded the initial listing")
 
-        (self.root / "continue-session").touch()
+        recovery_summary = None
+        if self.args.recovery_udp_loss:
+            negotiated = self.one("server", "negotiated")
+            require(negotiated["peer_features"] == 0x11,
+                    f"expected negotiated Recovery profile 0x11, got {negotiated}")
+            self.wait("healthy host and viewer recovery proofs", lambda: (
+                any(not row["recovered"] for row in self.events("host", "recovery_proven"))
+                and any(not row["recovered"] for row in self.events("viewer", "recovery_proven"))
+            ), timeout=20)
+            host_local = self.one("host", "ready")["local"]
+            host_peer = f"127.0.0.1:{host_local.rsplit(':', 1)[1]}" if host_local.startswith("0.0.0.0:") else host_local
+            blackhole = self.root / "udp-blackhole"
+            tmp_blackhole = self.root / "udp-blackhole.tmp"
+            tmp_blackhole.write_text(json.dumps({"drop_addr": host_peer}))
+            tmp_blackhole.replace(blackhole)
+            self.wait("UDP blackhole start", lambda: self.events("server", "udp_blackhole_started"), timeout=10)
+            outage_started = time.monotonic()
+            (self.root / "continue-session").touch()
+            self.wait("missed recovery proof window during active download", lambda: (
+                bool(self.events("viewer", "recovery_disrupted"))
+                or bool(self.events("host", "recovery_disrupted"))
+            ), timeout=20)
+            time.sleep(1.0)
+            blackhole.unlink()
+            self.wait("UDP blackhole restore", lambda: self.events("server", "udp_blackhole_restored"), timeout=10)
+            outage_seconds = time.monotonic() - outage_started
+            restored = self.one("server", "udp_blackhole_restored")
+            require(restored["addr"] == host_peer
+                    and restored["host_to_relay_dropped"] > 0
+                    and restored["relay_to_host_dropped"] > 0,
+                    f"expected bidirectional UDP drops on {host_peer}, got {restored}")
+            self.wait("post-outage recovery proof echo", lambda: (
+                any(row["recovered"] for row in self.events("viewer", "recovery_proven"))
+                or any(row["recovered"] for row in self.events("host", "recovery_proven"))
+            ), timeout=25)
+            recovery_summary = {
+                "negotiated_peer_features": negotiated["peer_features"],
+                "host_local": host_local,
+                "outage_seconds": round(outage_seconds, 3),
+                "host_to_relay_dropped": restored["host_to_relay_dropped"],
+                "relay_to_host_dropped": restored["relay_to_host_dropped"],
+                "host_disrupted": len(self.events("host", "recovery_disrupted")),
+                "viewer_disrupted": len(self.events("viewer", "recovery_disrupted")),
+                "host_recovered": sum(1 for r in self.events("host", "recovery_proven") if r["recovered"]),
+                "viewer_recovered": sum(1 for r in self.events("viewer", "recovery_proven") if r["recovered"]),
+            }
+        else:
+            (self.root / "continue-session").touch()
         self.wait("download job 37", lambda: any(
             row["id"] == 37 for row in self.events("viewer", "job_done")))
         download = self.verify_payload("source/payload.bin", "receiver/payload.bin", DOWNLOAD_BYTES)
@@ -248,10 +309,17 @@ class Run:
         denied = [row for row in self.events("viewer", "file_permission") if not row["enabled"]]
         if revoke:
             require(self.one("cm", "cm_revoke")["connection"] == conn, "wrong CM connection revoked")
-            require(self.one("viewer", "message") == REVOKED and len(denied) == 1,
-                    "viewer did not report a single non-retryable permission revocation")
-            require(viewer_events.index(denied[0]) < viewer_events.index(REVOKED) < viewer_events.index(loop_exit),
-                    "viewer exited out of order after permission revocation")
+            if self.args.recovery_udp_loss:
+                msg = self.one("viewer", "message")
+                require(msg in REVOKED_RECOVERY,
+                        f"viewer did not report a single non-retryable Probe v2 revocation close: {msg}")
+                require(viewer_events.index(msg) < viewer_events.index(loop_exit),
+                        "viewer exited out of order after Probe v2 revocation")
+            else:
+                require(self.one("viewer", "message") == REVOKED and len(denied) == 1,
+                        "viewer did not report a single non-retryable permission revocation")
+                require(viewer_events.index(denied[0]) < viewer_events.index(REVOKED) < viewer_events.index(loop_exit),
+                        "viewer exited out of order after permission revocation")
             require(not self.events("viewer", "close_requested"), "viewer requested a local close")
         else:
             require(self.one("viewer", "close_requested")["round"] == 1 and not denied and
@@ -262,6 +330,8 @@ class Run:
                        initial_listing=listing, download=download, upload=upload, teardown=self.bounded_end,
                        cm_row_closed=removed["close"], viewer_exit_observed_seconds=viewer_exit,
                        cm_teardown_observed_seconds=cm_removed)
+        if recovery_summary is not None:
+            session["recovery_udp_loss"] = recovery_summary
         return session
 
     def execute(self):
@@ -397,6 +467,8 @@ def main():
                         help="stop and restart strict WSS after login, then download in the same session")
     parser.add_argument("--bounded-files", action="store_true",
                         help="run separate bounded Files sessions for normal close and CM permission revocation")
+    parser.add_argument("--recovery-udp-loss", action="store_true",
+                        help="negotiate Recovery (0x11) and blackhole host UDP mid-session before restoring")
     parser.add_argument("--runtime-parent", type=lambda p: Path(p).resolve(strict=True),
                         help="place temporary run files and IPC sockets under this directory")
     parser.add_argument("--require-frame", action="store_true")
@@ -413,6 +485,8 @@ def main():
         parser.error("--control-loss requires --purpose files")
     if args.bounded_files and (args.purpose != "files" or args.control_loss):
         parser.error("--bounded-files requires --purpose files and a stable control listener")
+    if args.recovery_udp_loss and (args.purpose != "files" or not args.bounded_files):
+        parser.error("--recovery-udp-loss currently requires --purpose files --bounded-files")
     if not args.server or "/Applications/" in str(args.client):
         parser.error("supply the fixture test executable and strict-only server launcher")
     if args.bounded_files:

@@ -50,7 +50,16 @@
  impl Listener {
      pub(super) async fn from_profile(
          config: Option<HbbsConfig>,
-@@ -699,6 +719,8 @@
+@@ -464,6 +484,8 @@
+             }),
+             ..Default::default()
+         };
++        #[cfg(unix)]
++        crate::strict_fixture_events::negotiated(&attempt.id, &attempt.pairing, negotiated);
+         let mut message = RendezvousMessage::new();
+         message.set_request_relay(invitation);
+         let pending = Pending {
+@@ -712,6 +734,8 @@
          if let Some(old) = registry.hosts.insert(host.clone(), registration) {
              registry.invalidate(old.generation);
          }
@@ -59,7 +68,7 @@
      }
      let _proven = ProvenHost {
          state: control,
-@@ -772,6 +794,8 @@
+@@ -786,6 +810,8 @@
          else {
              return Err(anyhow!("Expected Commit"));
          };
@@ -68,7 +77,7 @@
          if !matches_attempt
              || pairing_id.as_ref() != attempt.pairing
              || selected_leg.enum_value() != Ok(TransportLegKind::TRANSPORT_LEG_KIND_QUIC)
-@@ -783,11 +807,19 @@
+@@ -797,11 +823,19 @@
              Some(reply) => reply,
              None => {
                  let reply = control.commit(slot.owner).await.err().unwrap_or(ACCEPTED);
@@ -128,12 +137,10 @@
  fn check_params() {
 --- a/src/transport_v1/relay.rs
 +++ b/src/transport_v1/relay.rs
-@@ -264,6 +264,22 @@
-                 total_limiter: Limiter::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _),
-             }),
+@@ -267,6 +267,22 @@
          }))
-+    }
-+
+     }
+ 
 +    #[cfg(unix)]
 +    pub(super) fn fixture_address(&self) -> ResultType<SocketAddr> {
 +        Ok(self.listener.local_addr()?)
@@ -148,10 +155,12 @@
 +            "Strict fixture relay admission clock did not settle"
 +        );
 +        Ok(())
-     }
- 
++    }
++
      pub(super) fn total_limiter(&self) -> Limiter {
-@@ -709,6 +725,8 @@
+         self.state.total_limiter.clone()
+     }
+@@ -712,6 +728,8 @@
                  result = watch_pending_stream(&mut viewer.receive, &mut viewer.read_ahead) => return result.map_err(Into::into),
                  result = host => result.context("HBBr host did not attach")?,
              };

@@ -11,6 +11,7 @@ SOURCE = Path(__file__).resolve().parents[2]
 PROBE = "crate::transport_v1::integration_tests::host_observation"
 MACOS_TEST = '#[cfg(all(test, target_os = "macos"))]'
 BOUNDED = 'std::env::var_os("NATIVE_V1_BOUNDED_FILES").is_some()'
+RECOVERY = 'std::env::var("NATIVE_V1_RECOVERY").ok().as_deref()'
 PATCHES = {
     "src/transport_v1/integration_tests.rs": [],
     "src/transport_v1/admission.rs": [
@@ -54,6 +55,30 @@ BOUNDED_PATCHES = {
     "src/transport_v1/file_ingress.rs": [],
     "src/ui_session_interface.rs": [],
 }
+RECOVERY_FILES_PATCHES = {
+    "src/transport_v1/policy.rs": [],
+    "src/transport_v1/host.rs": [],
+    "src/platform/transport_v1/macos_sources/mod.rs": [],
+    "src/managed_policy/desktop_source.rs": [],
+    "src/transport_v1/recovery.rs": [
+        ("        self.deadline = Some(",
+         f'        {MACOS_TEST}\n'
+         '        if self.deadline.is_none() {\n'
+         '            crate::transport_v1::integration_tests::recovery_observation(\n'
+         '                "recovery_disrupted",\n'
+         '                false,\n'
+         '                self.probe.map_or(0, |probe| probe.time),\n'
+         '            );\n'
+         '        }', False),
+        ("        if self.probe.is_some_and(|probe| probe.phase == Phase::Proven) {",
+         f'            {MACOS_TEST}\n'
+         '            crate::transport_v1::integration_tests::recovery_observation(\n'
+         '                "recovery_proven",\n'
+         '                self.deadline.is_some(),\n'
+         '                self.probe.map_or(0, |probe| probe.time),\n'
+         '            );', True),
+    ],
+}
 IPC_PATH = ('fn ipc_parent_dir_for_uid(uid: u32, postfix: &str) -> String {\n'
             '    let app_name = APP_NAME.read().unwrap().clone();')
 IPC_PATCHES = {
@@ -72,10 +97,8 @@ REPLACEMENTS = {
                                                 "const FIXTURE_INSTRUMENTED: bool = true;")],
     "src/server/connection/file_v1.rs": [
         ("const HOST_FILE_IO_ENABLED: bool = false;", "const HOST_FILE_IO_ENABLED: bool = true;"),
-        ("        if !HOST_FILE_IO_ENABLED || !admission.is_some_and(HostAdmission::is_files) {",
-         f'        if !HOST_FILE_IO_ENABLED || !cfg!(all(test, target_os = "macos")) || !{BOUNDED}\n'
-         '            || !admission.is_some_and(HostAdmission::is_files)\n'
-         '        {'),
+        ("        if !HOST_FILE_IO_ENABLED {",
+         f'        if !HOST_FILE_IO_ENABLED || !cfg!(all(test, target_os = "macos")) || !{BOUNDED} {{'),
     ],
     "src/transport_v1/file_ingress.rs": [
         ('        false && cfg!(any(windows, target_os = "macos", target_os = "linux"));',
@@ -86,6 +109,73 @@ REPLACEMENTS = {
          '    let ui_sender = if SessionDataSender::FILE_WRITER_ENABLED && handler.is_file_transfer()\n'
          f'        && cfg!(all(test, target_os = "macos")) && {BOUNDED}\n'
          '    {'),
+    ],
+    "src/transport_v1/policy.rs": [
+        ('        if self.enabled\n'
+         '            && service_support\n'
+         '            && !purposes.is_empty()\n'
+         '            && purposes.iter().all(|p| self.qualified_purposes.contains(p))\n'
+         '        {',
+         '        let fixture_recovery = cfg!(all(test, target_os = "macos"))\n'
+         '            && match std::env::var("NATIVE_V1_RECOVERY").ok().as_deref() {\n'
+         '                Some("files") => purposes == [Purpose::Files],\n'
+         '                Some("desktop") => purposes == [Purpose::Desktop],\n'
+         '                _ => false,\n'
+         '            };\n'
+         '        if (self.enabled\n'
+         '            && !purposes.is_empty()\n'
+         '            && purposes.iter().all(|p| self.qualified_purposes.contains(p))\n'
+         '            || fixture_recovery)\n'
+         '            && service_support\n'
+         '        {'),
+    ],
+    "src/transport_v1/host.rs": [
+        ('        let purposes = if settings.allow_files {\n'
+         '            &[Purpose::Desktop, Purpose::Files][..]\n'
+         '        } else {\n'
+         '            &[Purpose::Desktop][..]\n'
+         '        };',
+         '        let purposes = if cfg!(all(test, target_os = "macos"))\n'
+         '            && std::env::var("NATIVE_V1_RECOVERY").ok().as_deref() == Some("files")\n'
+         '            && settings.allow_files\n'
+         '        {\n'
+         '            &[Purpose::Files][..]\n'
+         '        } else if settings.allow_files {\n'
+         '            &[Purpose::Desktop, Purpose::Files][..]\n'
+         '        } else {\n'
+         '            &[Purpose::Desktop][..]\n'
+         '        };'),
+    ],
+    "src/platform/transport_v1/macos_sources/mod.rs": [
+        ('    ensure!(installed(), "Desktop authority requires an installed app");\n'
+         '    let executable = std::env::current_exe()?;\n'
+         '    ensure!(\n'
+         '        executable == Path::new("/Applications/TcDesk.app/Contents/MacOS/TcDesk"),\n'
+         '        "Unexpected installed Desktop executable"\n'
+         '    );',
+         '    let fixture_recovery = cfg!(all(test, target_os = "macos"))\n'
+         '        && std::env::var_os("NATIVE_V1_RECOVERY").is_some();\n'
+         '    ensure!(fixture_recovery || installed(), "Desktop authority requires an installed app");\n'
+         '    let executable = std::env::current_exe()?;\n'
+         '    ensure!(\n'
+         '        fixture_recovery\n'
+         '            || executable == Path::new("/Applications/TcDesk.app/Contents/MacOS/TcDesk"),\n'
+         '        "Unexpected installed Desktop executable"\n'
+         '    );'),
+        ('        if part != "Applications" {',
+         '        if part != "Applications" && !(fixture_recovery && part == "tmp") {'),
+    ],
+    "src/managed_policy/desktop_source.rs": [
+        ('    ensure!(\n'
+         '        installed(),\n'
+         '        "Managed Desktop policy requires an installed app"\n'
+         '    );',
+         '    let fixture_recovery = cfg!(all(test, target_os = "macos"))\n'
+         '        && std::env::var_os("NATIVE_V1_RECOVERY").is_some();\n'
+         '    ensure!(\n'
+         '        fixture_recovery || installed(),\n'
+         '        "Managed Desktop policy requires an installed app"\n'
+         '    );'),
     ],
 }
 
@@ -103,14 +193,18 @@ def main():
     parser.add_argument("overlay", type=Path)
     parser.add_argument("--bounded-files", action="store_true",
                         help="enable bounded file I/O for opt-in macOS fixture sessions")
+    parser.add_argument("--recovery-files", action="store_true",
+                        help="enable opt-in macOS Files recovery fixture eligibility and probes")
     args = parser.parse_args()
     overlay = args.overlay.resolve(strict=True)
     if overlay == SOURCE or overlay.is_relative_to(SOURCE):
         parser.error("supply a disposable overlay outside the source checkout")
     updates = []
     patches_by_file = PATCHES | IPC_PATCHES
-    if args.bounded_files:
+    if args.bounded_files or args.recovery_files:
         patches_by_file |= BOUNDED_PATCHES
+    if args.recovery_files:
+        patches_by_file |= RECOVERY_FILES_PATCHES
     for rel, patches in patches_by_file.items():
         path = overlay / rel
         if path.resolve(strict=True) != path:

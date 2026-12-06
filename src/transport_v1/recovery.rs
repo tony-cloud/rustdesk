@@ -232,13 +232,65 @@ pub(crate) fn queue_controls<W, F>(
     Ok(())
 }
 
+#[derive(Default)]
+struct EchoSlot {
+    current: Option<(RecoveryControl, Phase)>,
+    next: Option<RecoveryControl>,
+}
+
+impl EchoSlot {
+    fn receive(&mut self, control: RecoveryControl) {
+        match self.current {
+            None | Some((_, Phase::Ready | Phase::Queued)) => {
+                self.current = Some((control, Phase::Ready));
+                self.next = None;
+            }
+            Some((_, Phase::Committed | Phase::Proven)) => {
+                self.next = Some(control);
+            }
+        }
+    }
+
+    fn ready(&self) -> Option<RecoveryControl> {
+        self.current
+            .and_then(|(control, phase)| (phase == Phase::Ready).then_some(control))
+    }
+
+    fn queued(&mut self, control: RecoveryControl) {
+        if self.current == Some((control, Phase::Ready)) {
+            self.current = Some((control, Phase::Queued));
+        }
+    }
+
+    fn is_current(&self, control: RecoveryControl) -> bool {
+        self.current == Some((control, Phase::Queued))
+    }
+
+    fn committed(&mut self, control: RecoveryControl) {
+        if self.current == Some((control, Phase::Queued)) {
+            self.current = Some((control, Phase::Committed));
+        }
+    }
+
+    fn flushed(&mut self, control: RecoveryControl) {
+        if self.current == Some((control, Phase::Committed)) {
+            self.current = self.next.take().map(|next| (next, Phase::Ready));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.current = None;
+        self.next = None;
+    }
+}
+
 pub(crate) struct Recovery {
     active: Option<Active>,
     terminal: Option<Terminal>,
     owner: RecoveryAuthority,
     stop_handle: FileStop,
     armed: bool,
-    echo: Option<(RecoveryControl, Phase)>,
+    echo: EchoSlot,
     committed: Option<RecoveryControl>,
 }
 
@@ -286,7 +338,7 @@ impl Recovery {
             owner: setup.authority,
             stop_handle,
             armed: false,
-            echo: None,
+            echo: EchoSlot::default(),
             committed: None,
         })
     }
@@ -358,9 +410,7 @@ impl Recovery {
         if !self.armed {
             return [None, None];
         }
-        let echo = self
-            .echo
-            .and_then(|(control, phase)| (phase == Phase::Ready).then_some(control));
+        let echo = self.echo.ready();
         let probe = self
             .active
             .as_ref()
@@ -379,9 +429,7 @@ impl Recovery {
     }
 
     pub(crate) fn control_queued(&mut self, control: RecoveryControl) {
-        if self.echo == Some((control, Phase::Ready)) {
-            self.echo = Some((control, Phase::Queued));
-        }
+        self.echo.queued(control);
         if let Some(probe) = self.local_probe(control) {
             if probe.phase == Phase::Ready {
                 probe.phase = Phase::Queued;
@@ -394,7 +442,7 @@ impl Recovery {
             && self.active.as_ref().is_some_and(|active| {
                 control.attachment == active.attachment
                     && if control.from_client != active.from_client {
-                        self.echo == Some((control, Phase::Queued))
+                        self.echo.is_current(control)
                     } else {
                         active.progress.probe.is_some_and(|probe| {
                             probe.phase == Phase::Queued && probe.time == control.time
@@ -405,9 +453,7 @@ impl Recovery {
 
     pub(crate) fn control_committed(&mut self, control: RecoveryControl) {
         self.committed = Some(control);
-        if self.echo == Some((control, Phase::Queued)) {
-            self.echo = Some((control, Phase::Committed));
-        }
+        self.echo.committed(control);
         if let Some(probe) = self.local_probe(control) {
             if probe.phase == Phase::Queued {
                 probe.phase = Phase::Committed;
@@ -419,9 +465,7 @@ impl Recovery {
         if self.committed == Some(control) {
             self.committed = None;
         }
-        if self.echo == Some((control, Phase::Committed)) {
-            self.echo = None;
-        }
+        self.echo.flushed(control);
     }
 
     pub(crate) fn handle_test_delay(
@@ -435,8 +479,9 @@ impl Recovery {
         }
         if let Some(active) = self.active.as_mut() {
             if delay.from_client != active.from_client {
-                if allow_echo && self.echo.is_none() {
-                    self.echo = Some((active.control(delay.time, delay.from_client), Phase::Ready));
+                if allow_echo {
+                    self.echo
+                        .receive(active.control(delay.time, delay.from_client));
                 }
             } else if self.armed {
                 active.progress.record_echo(delay.time);
@@ -448,6 +493,7 @@ impl Recovery {
     /// Report EOF, writer failure, explicit stop or revocation before processing buffered work.
     pub(crate) fn stop(&mut self, terminal: Terminal) {
         if let Some(active) = self.active.take() {
+            self.echo.clear();
             self.stop_handle.retire();
             active.leg.close();
             self.terminal = Some(terminal);
@@ -999,5 +1045,44 @@ mod tests {
         progress.record_echo(-2);
         progress.accept_echo(after(start, 4)).unwrap();
         assert!(progress.check_expiry(deadline).is_ok());
+    }
+
+    #[test]
+    fn latest_peer_challenge_supersedes_earlier_echo_within_one_slot() {
+        let control = |time| RecoveryControl {
+            attachment: Attachment {
+                fence: RecoveryFence {
+                    round: 1,
+                    policy_generation: 1,
+                },
+                leg: 7,
+            },
+            time,
+            from_client: true,
+        };
+        let mut echo = EchoSlot::default();
+        let first = control(-1);
+        let second = control(-2);
+        let third = control(-3);
+        let fourth = control(-4);
+
+        echo.receive(first);
+        echo.receive(second);
+        assert_eq!(echo.ready(), Some(second));
+
+        echo.queued(second);
+        assert!(echo.is_current(second));
+        echo.receive(third);
+        assert!(!echo.is_current(second));
+        assert_eq!(echo.ready(), Some(third));
+
+        echo.queued(third);
+        echo.committed(third);
+        echo.receive(first);
+        echo.receive(fourth);
+        assert_eq!(echo.ready(), None);
+
+        echo.flushed(third);
+        assert_eq!(echo.ready(), Some(fourth));
     }
 }
