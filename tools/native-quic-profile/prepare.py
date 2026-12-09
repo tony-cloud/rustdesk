@@ -183,6 +183,12 @@ def prepare(source, revision, destination):
     enigo = tomllib.loads((destination / "libs/enigo/Cargo.toml").read_text(encoding="utf-8"))
     if "fenced-input" in enigo["features"]:
         app_features.append("enigo/fenced-input")
+    app_features.extend((
+        "windows/Win32_NetworkManagement_IpHelper",
+        "windows/Win32_NetworkManagement_Ndis",
+        "windows/Win32_Networking_WinSock",
+        "windows/Win32_System_Power",
+    ))
     apply_manifest(destination, profile_file("root.patch"), app_features)
     apply_manifest(hbb, profile_file("hbb.patch"), [f"dep:{dep}" for dep in HBB_DEPS], HBB_DEPS)
     lock = profile_file("Cargo.lock")

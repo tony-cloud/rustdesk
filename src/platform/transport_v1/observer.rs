@@ -2,6 +2,8 @@
 use super::linux as backend;
 #[cfg(target_os = "macos")]
 use super::macos as backend;
+#[cfg(target_os = "windows")]
+use super::windows as backend;
 use super::{
     BootInstant, Hint, IdentifiedRoute, RouteBinding, RouteCandidate, RouteError, RouteIdentity,
     RouteKey, RouteNotice, RoutePolicyDecision,
@@ -15,25 +17,32 @@ use std::{
         Arc, Mutex,
     },
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::{
-    os::unix::net::UnixDatagram,
     sync::{atomic::AtomicU64, mpsc},
     thread,
     time::Duration,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::net::UnixDatagram;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type WakeEndpoint = UnixDatagram;
+#[cfg(target_os = "windows")]
+type WakeEndpoint = Arc<backend::WakeEvent>;
+
 #[cfg(all(test, target_os = "macos"))]
 #[path = "tests.rs"]
 mod tests;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 static OBSERVER: Mutex<Option<Arc<Observer>>> = Mutex::new(None);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 static OBSERVER_EXITED: Notify = Notify::const_new();
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 static QUERY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
@@ -57,8 +66,8 @@ impl From<WorkerError> for RouteError {
 
 struct Observer {
     state: Mutex<State>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    wake: UnixDatagram,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    wake: WakeEndpoint,
 }
 
 #[derive(Default)]
@@ -97,10 +106,10 @@ struct Work {
     reply: oneshot::Sender<Result<Outcome, RouteError>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 type WorkItem = (u64, SocketAddr, u64, Work);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) type QueryResult = Result<(IdentifiedRoute, u16, Option<UdpSocket>), RouteError>;
 
 enum Outcome {
@@ -119,11 +128,13 @@ pub(crate) struct RouteLease {
 }
 
 pub(crate) async fn subscribe(relay: SocketAddr) -> Result<RouteLease, RouteError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         if !backend::supports_relay(relay) {
             return Err(RouteError::Unsupported);
         }
+        #[cfg(target_os = "windows")]
+        backend::require_system_compartment()?;
         loop {
             let exited = OBSERVER_EXITED.notified();
             let lease = {
@@ -142,7 +153,7 @@ pub(crate) async fn subscribe(relay: SocketAddr) -> Result<RouteLease, RouteErro
             exited.await;
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = relay;
         Err(RouteError::Unsupported)
@@ -150,11 +161,20 @@ pub(crate) async fn subscribe(relay: SocketAddr) -> Result<RouteLease, RouteErro
 }
 
 impl Observer {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn start() -> Result<Arc<Self>, RouteError> {
-        let (wake, listener) = UnixDatagram::pair().map_err(RouteError::Socket)?;
-        wake.set_nonblocking(true).map_err(RouteError::Socket)?;
-        listener.set_nonblocking(true).map_err(RouteError::Socket)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (wake, listener) = {
+            let (wake, listener) = UnixDatagram::pair().map_err(RouteError::Socket)?;
+            wake.set_nonblocking(true).map_err(RouteError::Socket)?;
+            listener.set_nonblocking(true).map_err(RouteError::Socket)?;
+            (wake, listener)
+        };
+        #[cfg(target_os = "windows")]
+        let (wake, listener) = {
+            let wake = Arc::new(backend::WakeEvent::new()?);
+            (wake.clone(), wake)
+        };
         let observer = Arc::new(Self {
             state: Mutex::new(State::default()),
             wake,
@@ -183,7 +203,7 @@ impl Observer {
         Ok(observer)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn add_lease(self: &Arc<Self>, relay: SocketAddr) -> Option<RouteLease> {
         let mut state = self.state.lock().unwrap();
         if state.stopping || matches!(state.ready, Some(Err(_))) {
@@ -204,9 +224,11 @@ impl Observer {
     fn wake(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         wake(&self.wake);
+        #[cfg(target_os = "windows")]
+        self.wake.signal();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn fail(&self, error: WorkerError) {
         let mut state = self.state.lock().unwrap();
         state.ready = Some(Err(error));
@@ -216,14 +238,17 @@ impl Observer {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn run(&self, wake: UnixDatagram) -> Result<(), WorkerError> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn run(&self, wake: WakeEndpoint) -> Result<(), WorkerError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut native = backend::NativeObserver::start(
             wake,
             self.wake
                 .try_clone()
                 .map_err(|_| WorkerError::Unavailable)?,
         )?;
+        #[cfg(target_os = "windows")]
+        let mut native = backend::NativeObserver::start(wake)?;
         {
             let mut state = self.state.lock().unwrap();
             state.ready = Some(Ok(()));
@@ -256,7 +281,7 @@ impl Observer {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn drain(&self, native: &mut backend::NativeObserver) -> Result<bool, WorkerError> {
         native.drain(|hint, at| {
             let mut state = self.state.lock().unwrap();
@@ -266,7 +291,7 @@ impl Observer {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn next_work(&self) -> Result<Option<(Option<BootInstant>, Option<WorkItem>)>, WorkerError> {
         let mut state = self.state.lock().unwrap();
         if state.stopping {
@@ -308,7 +333,7 @@ impl Observer {
         Ok(Some((deadline, None)))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn complete(
         &self,
         id: u64,
@@ -361,7 +386,7 @@ impl Observer {
 }
 
 impl RouteLease {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     async fn wait_for_start(&self) -> Result<(), RouteError> {
         loop {
             let wake = self.signal.notified();
@@ -685,6 +710,10 @@ impl LeaseState {
         let selected = self.selected.as_ref().map(|(_, route)| route);
         let matches_route = |removed: RouteIdentity| {
             installed.into_iter().chain(selected).any(|route| {
+                #[cfg(target_os = "windows")]
+                if removed.interface_luid != route.identity.interface_luid {
+                    return false;
+                }
                 removed.interface == route.identity.interface
                     && removed.prefix == route.identity.prefix
                     && removed
@@ -697,6 +726,7 @@ impl LeaseState {
         };
         let (lookup, invalidated) = match hint {
             Hint::Lookup => (true, false),
+            #[cfg(not(target_os = "windows"))]
             Hint::InterfaceDown(interface) => (
                 true,
                 self.selecting
@@ -705,10 +735,32 @@ impl LeaseState {
                         .chain(selected)
                         .any(|route| route.key.interface == interface),
             ),
-            Hint::AddressRemoved { interface, source } => (
+            #[cfg(target_os = "windows")]
+            Hint::InterfaceDown {
+                interface,
+                interface_luid,
+                ipv4,
+            } => (
+                ipv4 == self.relay.is_ipv4(),
+                self.selecting
+                    || installed.into_iter().chain(selected).any(|route| {
+                        route.key.interface == interface
+                            && route.key.interface_luid == interface_luid
+                    }),
+            ),
+            Hint::AddressRemoved {
+                interface,
+                #[cfg(target_os = "windows")]
+                interface_luid,
+                source,
+            } => (
                 source.ip.is_ipv4() == self.relay.is_ipv4(),
                 (self.selecting && source.ip.is_ipv4() == self.relay.is_ipv4())
                     || installed.into_iter().chain(selected).any(|route| {
+                        #[cfg(target_os = "windows")]
+                        if route.key.interface_luid != interface_luid {
+                            return false;
+                        }
                         route.key.interface == interface && route.key.source == source
                     }),
             ),
@@ -781,11 +833,11 @@ pub(super) fn wake(socket: &UnixDatagram) {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn bounded_query(
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(super) fn bounded_query<T: Send + 'static>(
     cancelled: &Arc<AtomicBool>,
-    lookup: impl FnOnce(BootInstant, &AtomicBool) -> QueryResult + Send + 'static,
-) -> QueryResult {
+    lookup: impl FnOnce(BootInstant, &AtomicBool) -> Result<T, RouteError> + Send + 'static,
+) -> Result<T, RouteError> {
     const QUERY_TIMEOUT: Duration = Duration::from_millis(50);
     const CANCEL_CHECK: Duration = Duration::from_millis(5);
 
@@ -833,7 +885,7 @@ pub(super) fn bounded_query(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn check_query_live(
     deadline: BootInstant,
     cancelled: &AtomicBool,

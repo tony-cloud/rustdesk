@@ -7,6 +7,8 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_sources;
 mod observer;
+#[cfg(any(target_os = "windows", test))]
+mod windows;
 
 #[allow(unused_imports)]
 pub(crate) use observer::{subscribe, RouteLease};
@@ -26,7 +28,11 @@ pub(crate) fn supports_recovery_relay(relay: SocketAddr) -> bool {
     {
         macos::supports_relay(relay)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::supports_relay(relay)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = relay;
         false
@@ -46,7 +52,11 @@ impl BootInstant {
         {
             macos::now()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            windows::now()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             Err(RouteError::Unsupported)
         }
@@ -87,6 +97,8 @@ pub(crate) struct RouteKey {
     pub(crate) relay: SocketAddr,
     pub(crate) source: ScopedIp,
     pub(crate) interface: u32,
+    #[cfg(target_os = "windows")]
+    pub(crate) interface_luid: u64,
     pub(crate) next_hop: RouteNextHop,
     pub(crate) table: Option<u32>,
 }
@@ -175,6 +187,8 @@ impl Prefix {
 struct RouteIdentity {
     prefix: Prefix,
     interface: u32,
+    #[cfg(target_os = "windows")]
+    pub(crate) interface_luid: u64,
     next_hop: Option<RouteNextHop>,
     table: Option<u32>,
 }
@@ -188,8 +202,20 @@ struct IdentifiedRoute {
 #[derive(Clone, Copy, Debug)]
 enum Hint {
     Lookup,
+    #[cfg(not(target_os = "windows"))]
     InterfaceDown(u32),
-    AddressRemoved { interface: u32, source: ScopedIp },
+    #[cfg(target_os = "windows")]
+    InterfaceDown {
+        interface: u32,
+        interface_luid: u64,
+        ipv4: bool,
+    },
+    AddressRemoved {
+        interface: u32,
+        #[cfg(target_os = "windows")]
+        interface_luid: u64,
+        source: ScopedIp,
+    },
     RouteChanged(Prefix),
     RouteRemoved(RouteIdentity),
     Gap,
