@@ -51,3 +51,11 @@ jobs:
           npm test
       - name: Build TcDesk Web assets
         run: python3 flutter/web/js/build_flutter.py --base-href /webui/
+      - name: Package TcDesk Web tarball
+        run: tar -czf tcdesk-web.tar.gz -C flutter/build/tcdesk-web .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tcdesk-web
+          path: tcdesk-web.tar.gz
+          retention-days: 7
+          if-no-files-found: error
