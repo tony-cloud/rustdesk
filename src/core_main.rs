@@ -59,7 +59,10 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(not(all(target_os = "linux", feature = "drm")))]
     crate::load_custom_client();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    crate::managed_policy::backend::initialize();
+    {
+        crate::managed_policy::backend::initialize();
+        crate::managed_policy::overlay::initialize();
+    }
     crate::platform::managed_service::initialize();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {

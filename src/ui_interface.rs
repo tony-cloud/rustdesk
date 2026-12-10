@@ -171,6 +171,8 @@ fn writable_options() -> HashMap<String, String> {
 
 #[inline]
 pub fn refresh_options() {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    crate::managed_policy::overlay::apply_current();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         cache_written_options(writable_options());

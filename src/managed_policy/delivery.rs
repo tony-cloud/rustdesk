@@ -226,6 +226,7 @@ fn enroll(input: &str) -> ResultType<()> {
             "enrollment was revoked"
         );
         store::replace(Some(&pending), Some(&serde_json::to_vec(&record)?))?;
+        super::overlay::apply_current();
         println!("Enrolled at revision {}.", verified.revision);
         Ok(())
     })();
@@ -288,6 +289,7 @@ fn sync() -> ResultType<bool> {
         }
     }
     store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
+    super::overlay::apply_current();
     Ok(true)
 }
 
@@ -338,6 +340,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
         }
         (Some("unenroll"), 2) => {
             store::clear()?;
+            super::overlay::apply_current();
             println!("Machine policy cleared.");
         }
         _ => bail!("use --policy identity | enroll https://authority | status | sync | unenroll"),

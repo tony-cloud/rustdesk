@@ -21,6 +21,7 @@ pub(crate) mod desktop_source;
 pub(crate) mod display;
 pub(crate) mod host;
 pub(crate) mod local_ui;
+pub(crate) mod overlay;
 mod store;
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +149,7 @@ fn unsupported_on_build(key: &str) -> bool {
         || desktop::unsupported(key)
         || host::unsupported(key)
         || local_ui::unsupported(key)
+        || overlay::unsupported(key)
         || (!cfg!(feature = "flutter") && is_address_book_key(key))
 }
 
@@ -313,6 +315,7 @@ pub(crate) fn locked(key: &str) -> bool {
         || display::locked(key)
         || desktop::locked(key)
         || host::locked(key)
+        || overlay::locked(key)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -347,8 +350,15 @@ pub(crate) fn profile_sources() -> Option<String> {
                 .filter(|key| host_profile_source(&s, key)),
         )
         .chain(s.defaults.keys().filter(|key| backend_profile_source(&s, key)))
+        .chain(s.defaults.keys().filter(|key| overlay::needs_profile_source(&s, key)))
     {
-        let source = if backend::is_key(key) {
+        let source = if overlay::is_key(key) {
+            let Some((_, source)) = overlay::report(&s, key, Some(&config::Config2::get().options))
+            else {
+                continue;
+            };
+            source
+        } else if backend::is_key(key) {
             backend::report(&s, key, Some(backend::profile_option(key))).1
         } else if host::is_key(key) {
             host::report(&s, key, &config::Config2::get().options).1
@@ -395,6 +405,11 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             EffectiveSource::PermissionCeiling
         } else if let Some((_, source)) = host::direction_report(s, key) {
             source
+        } else if overlay::is_key(key) {
+            let Some(source) = overlay::delivery_source(s, key) else {
+                continue;
+            };
+            source
         } else if backend::is_key(key) {
             let Some(source) = backend::delivery_source(s, key) else {
                 continue;
@@ -437,6 +452,7 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             .chain(s.enforced.keys())
             .any(|key| host_profile_source(s, key))
         || s.defaults.keys().any(|key| backend_profile_source(s, key))
+        || s.defaults.keys().any(|key| overlay::needs_profile_source(s, key))
     {
         // This synchronous IPC entry runs only on the CLI or dedicated delivery thread.
         let _scope = crate::ipc::UserMainIpcScope::new();
@@ -445,7 +461,9 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
                 if let Ok(report) = serde_json::from_str::<ProfileSources>(&raw) {
                     if report.enrollment_id == s.enrollment_id && report.revision == s.revision {
                         for (key, source) in report.sources {
-                            if ((host_profile_source(s, &key) || backend_profile_source(s, &key))
+                            if ((host_profile_source(s, &key)
+                                || backend_profile_source(s, &key)
+                                || overlay::needs_profile_source(s, &key))
                                 && matches!(
                                     source,
                                     EffectiveSource::Fixed
@@ -473,7 +491,9 @@ fn effective_sources(s: &Snapshot) -> Option<BTreeMap<String, EffectiveSource>> 
             }
         }
     }
-    for key in s.defaults.keys().filter(|key| backend_profile_source(s, key)) {
+    for key in s.defaults.keys().filter(|key| {
+        backend_profile_source(s, key) || overlay::needs_profile_source(s, key)
+    }) {
         sources.entry(key.clone()).or_insert(EffectiveSource::SessionDependent);
     }
     (!sources.is_empty()).then_some(sources)
@@ -519,6 +539,7 @@ fn status_with_host_profile(from_ui: bool) -> Value {
     if !store::installed() {
         return json!({"state":"unsupported","scope":"portable"});
     }
+    overlay::apply_current();
     let (r, s) = match read_record() {
         Ok(State::Applied(_, record, snapshot)) => (record, snapshot),
         Ok(State::None) => return json!({"state":"unenrolled","scope":"machine"}),
@@ -556,6 +577,14 @@ fn status_with_host_profile(from_ui: bool) -> Value {
             if let Some((effective, source)) = host::direction_report(&s, key) {
                 settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
                     "effect":base::managed_policy::effect(key),"effective":effective,"source":source}));
+                continue;
+            }
+            if overlay::is_key(key) {
+                if let Some((effective, source)) = overlay::report(&s, key, host_options) {
+                    settings.push(json!({"key":key,"mode":mode,"value":setting.value,"scope":setting.scope,
+                        "effect":base::managed_policy::effect(key),
+                        "effective":effective,"source":source}));
+                }
                 continue;
             }
             if backend::is_key(key) {
