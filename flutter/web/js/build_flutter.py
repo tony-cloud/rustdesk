@@ -50,8 +50,10 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
         project = stage / "flutter"
         web = project / "web"
         web.mkdir(parents=True)
-        for folder in ("lib", "assets"):
-            shutil.copytree(ROOT / "flutter" / folder, project / folder)
+        for folder in ("lib", "assets", "vendor"):
+            src_folder = ROOT / "flutter" / folder
+            if src_folder.exists():
+                shutil.copytree(src_folder, project / folder)
         for name in ("pubspec.yaml", "pubspec.lock"):
             shutil.copy2(ROOT / "flutter" / name, project / name)
         for name in ("index.html", "flutter_bootstrap.js", "manifest.json", "favicon.svg", "network.json"):
