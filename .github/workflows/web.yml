@@ -2,6 +2,17 @@ name: TcDesk Web
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/patches/flutter_3.44_pubspec.lock.diff'
+      - '.github/patches/apply_flutter_3.44_*_patches.sh'
+      - '.github/workflows/web.yml'
+      - 'Cargo.toml'
+      - 'flutter/**'
+      - 'libs/base/protos/**'
+      - 'libs/hbb_common'
+      - 'src/lang.rs'
+      - 'src/lang/**'
   pull_request:
     paths:
       - '.github/patches/flutter_3.44_pubspec.lock.diff'
