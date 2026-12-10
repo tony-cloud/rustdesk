@@ -25,6 +25,8 @@ const CATALOG_54: &[u8] = include_bytes!("../policy/catalog-v1-54.json");
 const CATALOG_54_SHA256: &str = "038a88189f4293b1cb58f1e8df470044a1ea7d95552062dd50a8760df28dbaef";
 const CATALOG_59: &[u8] = include_bytes!("../policy/catalog-v1-59.json");
 const CATALOG_59_SHA256: &str = "ea70e1e952d4740f2342a49417650b8d2f833996643fbd1ba50e0634c0707b9f";
+const CATALOG_72: &[u8] = include_bytes!("../policy/catalog-v1-72.json");
+const CATALOG_72_SHA256: &str = "d4beea19472a0e19ebdce4b3582f11f1d0793418283bda3cb65c4fe98e7c4f5f";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -66,6 +68,11 @@ impl CatalogEntry {
         if let Some(range) = self.numeric_range.as_ref().filter(|_| self.value_type == "integer") {
             return range.scale == 1 && value.as_i64().is_some_and(|value| {
                 (i64::from(range.min)..=i64::from(range.max)).contains(&value)
+            });
+        }
+        if self.value_type == "string" && self.allowed_values.is_empty() {
+            return value.as_str().is_some_and(|s| {
+                s.len() <= 1024 && !s.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
             });
         }
         if self.value_type != "decimal" {
@@ -129,6 +136,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_50: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_54: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_59: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_72: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
@@ -137,6 +145,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
         CATALOG_50_SHA256 => parse_catalog(CATALOG_50, &PARSED_50),
         CATALOG_54_SHA256 => parse_catalog(CATALOG_54, &PARSED_54),
         CATALOG_59_SHA256 => parse_catalog(CATALOG_59, &PARSED_59),
+        CATALOG_72_SHA256 => parse_catalog(CATALOG_72, &PARSED_72),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -352,7 +361,7 @@ impl Signed {
                     match scope.kind.as_str() {
                         "global" => scope.id == "all",
                         "device" => scope.id == guid,
-                        "group" => hbb_common::uuid::Uuid::parse_str(&scope.id)
+                        "group" | "template" => hbb_common::uuid::Uuid::parse_str(&scope.id)
                             .is_ok_and(|id| id.to_string() == scope.id),
                         _ => false,
                     },
@@ -428,6 +437,14 @@ mod tests {
         assert_eq!(s.defaults["allow-always-software-render"].value, true);
         assert_eq!(s.defaults["use-texture-render"].value, false);
         assert_eq!(s.enforced["enable-hwcodec"].value, false);
+        assert_eq!(s.defaults["allow-hide-cm"].value, true);
+        assert_eq!(s.defaults["allow-hide-cm"].scope.kind, "template");
+        assert_eq!(s.defaults["hide-recording-button"].value, true);
+        assert_eq!(s.defaults["whitelist"].value, "10.0.0.0/8");
+        assert_eq!(s.enforced["hide-stop-service"].value, true);
+        assert_eq!(s.enforced["access-mode"].value, "full");
+        assert_eq!(s.enforced["direct-access-port"].value, 21118);
+        assert_eq!(s.enforced["temporary-password-length"].value, 8);
         assert_eq!(s.unsupported, ["main-window-always-on-top"]);
         assert!(check("tampered_snapshot", field("device_guid")).is_err());
         assert!(check("snapshot", "another-device").is_err());
@@ -479,6 +496,7 @@ mod tests {
         assert_eq!(digest(CATALOG_50), CATALOG_50_SHA256);
         assert_eq!(digest(CATALOG_54), CATALOG_54_SHA256);
         assert_eq!(digest(CATALOG_59), CATALOG_59_SHA256);
+        assert_eq!(digest(CATALOG_72), CATALOG_72_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
@@ -488,6 +506,7 @@ mod tests {
             ("predecessor_50_snapshot", CATALOG_50_SHA256),
             ("predecessor_54_snapshot", CATALOG_54_SHA256),
             ("predecessor_59_snapshot", CATALOG_59_SHA256),
+            ("predecessor_72_snapshot", CATALOG_72_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -545,6 +564,8 @@ mod tests {
         payload.as_object_mut().unwrap().remove("unsupported");
         let tombstone = if digest == CATALOG_59_SHA256 {
             serde_json::from_value(fixture["predecessor_59_revocation"].clone()).unwrap()
+        } else if digest == CATALOG_72_SHA256 {
+            serde_json::from_value(fixture["predecessor_72_revocation"].clone()).unwrap()
         } else {
             sign_snapshot(&payload)
         };
