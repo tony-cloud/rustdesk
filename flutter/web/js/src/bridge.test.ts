@@ -355,3 +355,31 @@ test('hardware KVM display toggles last for the current session only', async () 
     globalThis.VideoDecoder = decoder;
   }
 });
+
+test('installBridge redeems console handoff hash before runtimeReady resolves and strips it from URL', async () => {
+  const browser = makeBrowser();
+  const replaceState = jest.fn();
+  const fetch = jest.fn(async () => new Response(JSON.stringify({
+    access_token: 'console-session-token',
+    user: { name: 'admin', email: 'admin@example.org', status: 1, is_admin: true },
+    issuer: 'https://rd.example.test:21111',
+    rendezvous: 'wss://rd.example.test:21111/ws/id',
+    relay: 'wss://rd.example.test:21111/ws/relay',
+    key: 'A'.repeat(43) + '=',
+  })));
+  Object.assign(browser, {
+    location: new URL('https://rd.example.test:21111/webui/#handoff=one-time-code') as unknown as Location,
+    history: { replaceState } as unknown as History,
+    fetch,
+  });
+
+  await installBridge(browser);
+
+  expect(replaceState).toHaveBeenCalledWith(null, '', '/webui/');
+  expect(fetch).toHaveBeenCalledWith('https://rd.example.test:21111/api/webclient/handoff/redeem', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({ code: 'one-time-code' }),
+  }));
+  expect(browser.getByName?.('option:local', 'access_token')).toBe('console-session-token');
+  expect(JSON.parse(browser.getByName?.('option:local', 'user_info') ?? '{}')).toMatchObject({ name: 'admin' });
+});

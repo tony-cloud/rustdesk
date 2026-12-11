@@ -94,7 +94,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const videoReady = typeof document === 'undefined'
     ? Promise.all([probeDecoders(), { video: emptyDecoders(), opus: false }])
     : (pageVideoProbes ??= probePageVideo());
-  const runtimeReady = Promise.all([cryptoReady, videoReady, probeOpus()]).then(([, [native, software], audio]) => {
+  const runtimeReady = Promise.all([cryptoReady, videoReady, probeOpus(), redeemConsoleHandoff()]).then(([, [native, software], audio]) => {
     settings.identity();
     capabilities = { native, software: software.video };
     nativeAudio = audio;
@@ -855,19 +855,24 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   };
   async function redeemConsoleHandoff(): Promise<void> {
     const rawHash = browser.location?.hash ?? '';
-    if (!rawHash || !rawHash.includes('handoff=')) return;
-    const params = new URLSearchParams(rawHash.replace(/^#/, ''));
-    const code = params.get('handoff')?.trim();
+    const rawSearch = browser.location?.search ?? '';
+    const hashParams = new URLSearchParams(rawHash.replace(/^#/, ''));
+    const searchParams = new URLSearchParams(rawSearch.replace(/^\?/, ''));
+    const fromHash = hashParams.get('handoff')?.trim() ?? '';
+    const fromSearch = searchParams.get('handoff')?.trim() ?? '';
+    const code = fromHash || fromSearch;
     if (!code) return;
-    params.delete('handoff');
+    if (fromHash) hashParams.delete('handoff');
+    if (fromSearch) searchParams.delete('handoff');
     try {
-      const remaining = params.toString();
-      const cleanUrl = `${browser.location.pathname}${browser.location.search}${remaining ? `#${remaining}` : ''}`;
+      const nextSearch = searchParams.toString();
+      const nextHash = hashParams.toString();
+      const cleanUrl = `${browser.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${nextHash ? `#${nextHash}` : ''}`;
       browser.history?.replaceState?.(null, '', cleanUrl);
     } catch {
       // Ignore history restrictions.
     }
-    const baseIssuer = accountScope.authority()?.issuer || browser.location.origin;
+    const baseIssuer = settings.get('api-server').trim() || browser.location.origin;
     let redeemUrl: URL;
     try {
       redeemUrl = new URL('/api/webclient/handoff/redeem', `${baseIssuer.replace(/\/$/, '')}/`);
@@ -908,7 +913,6 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     await runtimeReady;
     if (initialized) return;
     initialized = true;
-    await redeemConsoleHandoff();
     browser.document.addEventListener('fullscreenchange', () => {
       browser.onFullscreenChanged?.(browser.document.fullscreenElement !== null);
     });
