@@ -16,29 +16,53 @@
     document.body.appendChild(script);
   };
 
-  const refreshDiskCacheOnce = async () => {
+  const usesChromiumCanvasKit = () => {
+    const isBlink = navigator.vendor === 'Google Inc.' || navigator.userAgent.includes('Edg/');
+    return (
+      isBlink &&
+      typeof ImageDecoder !== 'undefined' &&
+      typeof Intl !== 'undefined' &&
+      typeof Intl.v8BreakIterator !== 'undefined' &&
+      typeof Intl.Segmenter !== 'undefined'
+    );
+  };
+
+  const isLegacyDiskCache = async () => {
+    try {
+      const res = await fetch('assets/FontManifest.json');
+      const server = (res.headers.get('server') || '').toLowerCase();
+      const lastModified = res.headers.get('last-modified') || '';
+      return server.includes('nginx') || lastModified.includes('2025');
+    } catch {
+      return false;
+    }
+  };
+
+  const refreshDiskCacheOnce = async (hadStaleSw) => {
     if (!buildVersion) return;
     const cacheVerKey = 'tcdesk-web-cache-ver';
     try {
-      if (localStorage.getItem(cacheVerKey) === buildVersion) return;
+      if (!hadStaleSw && localStorage.getItem(cacheVerKey) === buildVersion) return;
     } catch {
       return;
     }
-    const urls = [
-      'assets/FontManifest.json',
-      'assets/AssetManifest.bin.json',
-      'assets/AssetManifest.bin',
-      'assets/fonts/MaterialIcons-Regular.otf',
-      'assets/assets/gestures.ttf',
-      'assets/assets/tabbar.ttf',
-      'assets/assets/peer_searchbar.ttf',
-      'assets/assets/address_book.ttf',
-      'canvaskit/canvaskit.js',
-      'canvaskit/canvaskit.wasm',
-      'canvaskit/chromium/canvaskit.js',
-      'canvaskit/chromium/canvaskit.wasm',
-    ];
-    await Promise.allSettled(urls.map((path) => fetch(path, { cache: 'reload' })));
+    const needsRefresh = hadStaleSw || (await isLegacyDiskCache());
+    if (needsRefresh) {
+      const ckDir = usesChromiumCanvasKit() ? 'canvaskit/chromium' : 'canvaskit';
+      const urls = [
+        'assets/FontManifest.json',
+        'assets/AssetManifest.bin.json',
+        'assets/AssetManifest.bin',
+        'assets/fonts/MaterialIcons-Regular.otf',
+        'assets/assets/gestures.ttf',
+        'assets/assets/tabbar.ttf',
+        'assets/assets/peer_searchbar.ttf',
+        'assets/assets/address_book.ttf',
+        `${ckDir}/canvaskit.js`,
+        `${ckDir}/canvaskit.wasm`,
+      ];
+      await Promise.allSettled(urls.map((path) => fetch(path, { cache: 'reload' })));
+    }
     try {
       localStorage.setItem(cacheVerKey, buildVersion);
     } catch {
@@ -51,6 +75,7 @@
   const flagKey = 'tcdesk-sw-cleaned';
 
   (async () => {
+    let hadStaleSw = false;
     try {
       if (sw && typeof sw.getRegistrations === 'function') {
         const regs = await sw.getRegistrations();
@@ -64,6 +89,7 @@
         });
         const hadController = !!sw.controller;
         if (matching.length > 0) {
+          hadStaleSw = true;
           await Promise.all(matching.map((reg) => reg.unregister().catch(() => false)));
           if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
             const keys = await caches.keys();
@@ -95,7 +121,7 @@
           // Ignore storage restrictions.
         }
       }
-      await refreshDiskCacheOnce();
+      await refreshDiskCacheOnce(hadStaleSw);
     } catch {
       // Proceed to bootstrap even if cache/SW inspection fails.
     }
