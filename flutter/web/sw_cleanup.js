@@ -28,8 +28,15 @@
       'assets/FontManifest.json',
       'assets/AssetManifest.bin.json',
       'assets/AssetManifest.bin',
+      'assets/fonts/MaterialIcons-Regular.otf',
+      'assets/assets/gestures.ttf',
+      'assets/assets/tabbar.ttf',
+      'assets/assets/peer_searchbar.ttf',
+      'assets/assets/address_book.ttf',
       'canvaskit/canvaskit.js',
+      'canvaskit/canvaskit.wasm',
       'canvaskit/chromium/canvaskit.js',
+      'canvaskit/chromium/canvaskit.wasm',
     ];
     await Promise.allSettled(urls.map((path) => fetch(path, { cache: 'reload' })));
     try {

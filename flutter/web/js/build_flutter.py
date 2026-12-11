@@ -101,7 +101,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
         # Stamp a content-based build version onto sw_cleanup.js in index.html so
         # browsers bypass stale heuristic HTTP disk caches from prior deployments.
         digest = hashlib.sha256()
-        for rel in ("main.dart.js", "js/dist/tcdesk.js"):
+        for rel in ("main.dart.js", "js/dist/tcdesk.js", "sw_cleanup.js", "flutter_bootstrap.js"):
             p = project / "build/web" / rel
             if p.exists():
                 digest.update(p.read_bytes())
