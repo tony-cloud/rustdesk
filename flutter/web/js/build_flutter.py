@@ -2,6 +2,7 @@
 """Build the TcDesk browser controller in an isolated Flutter project."""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -95,6 +96,21 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
             "    for (const client of clients) { client.navigate(client.url); }\n"
             "  })());\n"
             "});\n",
+            encoding="utf-8",
+        )
+        # Stamp a content-based build version onto sw_cleanup.js in index.html so
+        # browsers bypass stale heuristic HTTP disk caches from prior deployments.
+        digest = hashlib.sha256()
+        for rel in ("main.dart.js", "js/dist/tcdesk.js"):
+            p = project / "build/web" / rel
+            if p.exists():
+                digest.update(p.read_bytes())
+        build_id = digest.hexdigest()[:12]
+        index_html = project / "build/web/index.html"
+        index_html.write_text(
+            index_html.read_text(encoding="utf-8").replace(
+                'src="sw_cleanup.js"', f'src="sw_cleanup.js?v={build_id}"'
+            ),
             encoding="utf-8",
         )
         shutil.copytree(project / "build/web", output)

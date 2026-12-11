@@ -4,7 +4,16 @@
 (async () => {
   const status = document.getElementById('startup-status');
   try {
-    const runtimeUrl = new URL('js/dist/tcdesk.js', document.baseURI);
+    const buildVersion = window.__tcdeskBuildVersion || '';
+    const suffix = buildVersion ? `?v=${encodeURIComponent(buildVersion)}` : '';
+    if (suffix && _flutter?.buildConfig?.builds) {
+      for (const build of _flutter.buildConfig.builds) {
+        if (build && typeof build.mainJsPath === 'string' && !build.mainJsPath.includes('?')) {
+          build.mainJsPath = `${build.mainJsPath}${suffix}`;
+        }
+      }
+    }
+    const runtimeUrl = new URL(`js/dist/tcdesk.js${suffix}`, document.baseURI);
     const { runtimeReady } = await import(runtimeUrl);
     await runtimeReady;
     const config = { fontFallbackBaseUrl: new URL('fonts/', document.baseURI).href };
