@@ -56,7 +56,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
                 shutil.copytree(src_folder, project / folder)
         for name in ("pubspec.yaml", "pubspec.lock"):
             shutil.copy2(ROOT / "flutter" / name, project / name)
-        for name in ("index.html", "flutter_bootstrap.js", "manifest.json", "favicon.svg", "network.json"):
+        for name in ("index.html", "flutter_bootstrap.js", "sw_cleanup.js", "manifest.json", "favicon.svg", "network.json"):
             shutil.copy2(ROOT / "flutter/web" / name, web / name)
         (web / "fonts").mkdir()
         shutil.copy2(ROOT / "flutter/web/fonts/sync_fonts.py", web / "fonts")
@@ -81,6 +81,21 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
             "build", "web", "--release", "--no-pub", "--no-web-resources-cdn",
             "--pwa-strategy=none", "--base-href", base_href,
             directory=project, env=env,
+        )
+        # Replace Flutter's empty 0-byte service worker with a self-unregistering worker so
+        # browsers upgrading from legacy RustDesk Web installs evict stale cached bundles.
+        (project / "build/web/flutter_service_worker.js").write_text(
+            "self.addEventListener('install', () => { self.skipWaiting(); });\n"
+            "self.addEventListener('activate', (event) => {\n"
+            "  event.waitUntil((async () => {\n"
+            "    const keys = await caches.keys();\n"
+            "    await Promise.all(keys.map((k) => caches.delete(k)));\n"
+            "    await self.registration.unregister();\n"
+            "    const clients = await self.clients.matchAll({ type: 'window' });\n"
+            "    for (const client of clients) { client.navigate(client.url); }\n"
+            "  })());\n"
+            "});\n",
+            encoding="utf-8",
         )
         shutil.copytree(project / "build/web", output)
     print(f"Built {output}")

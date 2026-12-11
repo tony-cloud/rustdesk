@@ -58,6 +58,7 @@ libsciter.dylib
 /flutter/web/*
 !/flutter/web/index.html
 !/flutter/web/flutter_bootstrap.js
+!/flutter/web/sw_cleanup.js
 !/flutter/web/manifest.json
 !/flutter/web/network.json
 !/flutter/web/js/
