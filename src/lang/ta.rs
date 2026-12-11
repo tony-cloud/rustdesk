@@ -885,5 +885,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Trusted-device credentials forgotten.", ""),
         ("Could not forget trusted devices.", ""),
         ("Connected, but this browser could not be remembered.", ""),
+        ("Enable Unicode input", "Unicode உள்ளீட்டை இயக்கு"),
+        ("unicode-input-tip", "KeePassXC Auto-Type போன்ற கருவிகள் அனுப்பும் Unicode உரையைப் பிடிக்கவும். உள்ளீட்டு மூலம் 1 தேவை."),
+        ("Remote terminal access requires an active desktop session", "முனையத்தைத் தொலைவிலிருந்து அணுக, செயலில் உள்ள டெஸ்க்டாப் அமர்வு தேவை"),
     ].iter().cloned().collect();
 }

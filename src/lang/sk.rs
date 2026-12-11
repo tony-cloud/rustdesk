@@ -885,5 +885,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Trusted-device credentials forgotten.", ""),
         ("Could not forget trusted devices.", ""),
         ("Connected, but this browser could not be remembered.", ""),
+        ("Enable Unicode input", "Povoliť vstup Unicode"),
+        ("unicode-input-tip", "Zachytávať text Unicode odosielaný nástrojmi, ako je KeePassXC Auto-Type. Vyžaduje sa zdroj vstupu 1."),
+        ("Remote terminal access requires an active desktop session", "Vzdialený prístup k terminálu vyžaduje aktívnu reláciu pracovnej plochy"),
     ].iter().cloned().collect();
 }

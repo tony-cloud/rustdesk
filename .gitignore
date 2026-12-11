@@ -66,3 +66,4 @@ libsciter.dylib
 /third_party/libdrmtap/
 # Local git worktrees
 .worktrees/
+flutter/*.sh

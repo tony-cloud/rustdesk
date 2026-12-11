@@ -1,6 +1,9 @@
 use super::{gtk_sudo, CursorData, ResultType};
+use crate::server::uinput::session as uinput_session;
 use desktop::Desktop;
 pub use base::platform::linux::*;
+
+pub(crate) mod terminal;
 
 #[cfg(feature = "drm")]
 pub fn dispatch_wayland_display_probe() {
@@ -857,16 +860,18 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     }
 }
 
-fn start_uinput_service() {
+fn start_uinput_service(control: uinput_session::SessionChanges) {
     use crate::server::uinput::service;
-    std::thread::spawn(|| {
-        service::start_service_control();
+    let keyboard = control.clone();
+    let mouse = control.clone();
+    std::thread::spawn(move || {
+        service::start_service_control(control);
     });
-    std::thread::spawn(|| {
-        service::start_service_keyboard();
+    std::thread::spawn(move || {
+        service::start_service_keyboard(keyboard);
     });
-    std::thread::spawn(|| {
-        service::start_service_mouse();
+    std::thread::spawn(move || {
+        service::start_service_mouse(mouse);
     });
 }
 
@@ -1089,9 +1094,16 @@ mod audio_latency_env_tests {
     }
 }
 
+const LOGIND_SESSION_ARG: &str = "--logind-session=";
+
 #[inline]
 fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
-    match desktop {
+    let session = desktop
+        .map_or(Some(""), Desktop::root_server_session)
+        .map(|id| format!("{LOGIND_SESSION_ARG}{id}"));
+    let mut args = vec!["--server"];
+    args.extend(session.as_deref());
+    match desktop.filter(|desktop| !desktop.uses_service_environment()) {
         Some(desktop) => {
             let mut envs = vec![];
             if !desktop.display.is_empty() {
@@ -1131,17 +1143,26 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
                 get_cur_term(&desktop.uid).unwrap_or_else(|| suggest_best_term()),
             ));
             run_as_user(
-                vec!["--server"],
+                args,
                 Some((desktop.uid.clone(), desktop.username.clone())),
                 envs,
             )
         }
-        None => Ok(Some(crate::run_me(vec!["--server"])?)),
+        None => Ok(Some(crate::run_me(args)?)),
     }
 }
 
 #[inline]
 fn start_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
+    // should_start_server checked before force_stop_server() and the DRM greeter grace, so a
+    // sleep requested in between would otherwise still get a --server.
+    if is_system_preparing_for_sleep() {
+        return;
+    }
+    spawn_server(desktop, server);
+}
+
+fn spawn_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
     match try_start_server_(desktop) {
         Ok(ps) => *server = ps,
         Err(err) => {
@@ -1275,8 +1296,45 @@ fn should_start_server(
     } else {
         start_new = true;
     }
+    if start_new && is_system_preparing_for_sleep() {
+        start_new = false;
+    }
     *cm0 = cm;
     start_new
+}
+
+// A --server started while the system enters sleep probes the GPU encoders, and NVENC init during
+// suspend entry can hang the NVIDIA driver (#17208). logind keeps PreparingForSleep set from the
+// sleep request until the system has resumed, so the start is retried by the loop after wake.
+fn is_system_preparing_for_sleep() -> bool {
+    use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
+    let preparing = Connection::new_system().and_then(|conn| {
+        conn.with_proxy(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            Duration::from_secs(1),
+        )
+        .get::<bool>("org.freedesktop.login1.Manager", "PreparingForSleep")
+    });
+    match preparing {
+        Ok(true) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                info,
+                "system is preparing for sleep; --server starts after wake"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(err) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(600),
+                warn,
+                "failed to read logind PreparingForSleep: {err}"
+            );
+            false
+        }
+    }
 }
 
 // to-do: stop_server(&mut user_server); may not stop child correctly
@@ -1289,7 +1347,11 @@ fn force_stop_server() {
 pub fn start_os_service() {
     check_if_stop_service();
     stop_rustdesk_servers();
-    start_uinput_service();
+    let forced_display_server = std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let (uinput_fallback, mut uinput_changes) = uinput_session::watch_seat();
+    start_uinput_service(uinput_changes.clone());
 
     std::thread::spawn(|| {
         allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
@@ -1325,18 +1387,25 @@ pub fn start_os_service() {
             stop_server(&mut user_server);
             force_stop_server();
         }
-        desktop.refresh();
+        desktop.refresh(&uinput_fallback);
         update_active_user_lookup_cache(&desktop);
 
         // Duplicate logic here with should_start_server.
-        if desktop.username == "root" || desktop.is_login_wayland() {
+        let root_desktop = desktop.uses_service_environment().then_some(&desktop);
+        // Acknowledge this version only after its replacement server starts.
+        let mut input_at_refresh = uinput_changes.clone();
+        let recover_input =
+            desktop.take_uinput_restart(&mut input_at_refresh, forced_display_server.as_deref());
+        let session_changed = (desktop.uid == "0" && sid != desktop.sid) || recover_input;
+        let mut server_started = false;
+        if root_desktop.is_some() || desktop.is_login_wayland() {
             // try kill subprocess "--server"
             stop_server(&mut user_server);
             // try start subprocess "--server"
-            // No need to check is_display_changed here.
+            // A switch between root logins needs a new server bound to the selected session.
             if should_start_server(
                 true,
-                false,
+                session_changed,
                 &mut uid,
                 &desktop,
                 &mut cm0,
@@ -1344,21 +1413,29 @@ pub fn start_os_service() {
                 &mut server,
             ) {
                 force_stop_server();
+                let can_start_root = || {
+                    !is_system_preparing_for_sleep()
+                        && desktop.allows_root_server_start(&uinput_changes, recover_input)
+                };
                 // Run the login-screen --server as the active seat0 session user (the greeter
                 // account) rather than root, so the DRM capture GPU/EGL convert never loads the
                 // vendor GPU userspace in a privileged process. is_login_wayland() matches a GDM or
                 // SDDM Wayland greeter (is_gdm_user covers both) or a greetd one (tty_greeter), and
                 // desktop.uid is that greeter's uid, so this drops to whichever greeter owns seat0.
                 // A greeter neither recognizes (e.g. LightDM) never reaches this branch -- it takes
-                // the unprivileged else-branch below already. A genuine root graphical session (username=="root")
+                // the unprivileged else-branch below already. A genuine root graphical session (UID 0)
                 // has no lower uid to drop to, so it stays root. The whole branch is gated on the drm
-                // feature and on allow-drm-capture; otherwise it is upstream's single
-                // `start_server(None, ..)` line.
+                // feature and on allow-drm-capture. Only a root desktop supplies a session ID for terminals.
                 #[cfg(not(feature = "drm"))]
-                start_server(None, &mut server);
+                if can_start_root() {
+                    spawn_server(root_desktop, &mut server);
+                }
                 #[cfg(feature = "drm")]
-                if drm_capture_enabled() && desktop.username != "root" && !desktop.uid.is_empty() {
-                    start_server(Some(&desktop), &mut server);
+                if drm_capture_enabled() && root_desktop.is_none() && !desktop.uid.is_empty() {
+                    let attempted = !is_system_preparing_for_sleep();
+                    if attempted {
+                        spawn_server(Some(&desktop), &mut server);
+                    }
                     // If dropping to the greeter uid did not produce a RUNNING server, fall back to a
                     // root --server so the login screen stays remotable instead of looping on a
                     // failing greeter spawn. This pays the GPU-in-root tradeoff only on that failure
@@ -1368,21 +1445,23 @@ pub fn start_os_service() {
                     // notices only that the child is gone and respawns it, forever, without ever
                     // reaching this fallback -- so the login screen becomes permanently un-remotable
                     // on a host where it used to work.
-                    if !server_survived_grace(&mut server) {
+                    if attempted && !server_survived_grace(&mut server) && can_start_root() {
                         log::warn!(
                             "greeter --server did not stay up; falling back to a root --server"
                         );
-                        start_server(None, &mut server);
+                        spawn_server(None, &mut server);
                     }
-                } else {
-                    start_server(None, &mut server);
+                } else if can_start_root() {
+                    spawn_server(root_desktop, &mut server);
                 }
+                server_started = server.is_some();
             }
         } else if desktop.username != "" {
             // try kill subprocess "--server"
             stop_server(&mut server);
 
-            let is_display_changed = desktop.display != display || desktop.xauth != xauth;
+            let is_display_changed =
+                session_changed || desktop.display != display || desktop.xauth != xauth;
             display = desktop.display.clone();
             xauth = desktop.xauth.clone();
 
@@ -1398,6 +1477,7 @@ pub fn start_os_service() {
             ) {
                 force_stop_server();
                 start_server(Some(&desktop), &mut user_server);
+                server_started = user_server.is_some();
             }
         } else {
             force_stop_server();
@@ -1405,6 +1485,9 @@ pub fn start_os_service() {
             stop_server(&mut server);
         }
 
+        if recover_input && server_started {
+            uinput_changes = input_at_refresh;
+        }
         let keeps_session = sid == desktop.sid;
         if keeps_session {
             // for fixing https://github.com/rustdesk/rustdesk/issues/3129 to avoid too much dbus calling,
@@ -1481,13 +1564,13 @@ impl DrmCaptureSwitch {
 /// carries the whole config, and a long-lived process may hold an older copy of the rest.
 #[cfg(feature = "drm")]
 pub async fn sync_drm_capture_to_service(was_on: bool) {
-    use crate::ipc::{connect_trusted_device_service, Data};
+    use crate::ipc::{connect_root_service, Data};
     use hbb_common::config::Config2;
     if !is_root() || drm_capture_enabled() == was_on {
         return;
     }
     let result = async {
-        let mut conn = connect_trusted_device_service(1000).await?;
+        let mut conn = connect_root_service(1000).await?;
         let config2 = crate::trusted_devices::config::update(Config2::get_for_sync).await?;
         let configs = Box::new((Config::get(), config2));
         conn.send(&Data::SyncConfig(Some(configs))).await?;
@@ -2364,7 +2447,7 @@ DP-0 disconnected (normal left inverted right x axis y axis)
 }
 
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
-    Command::new("xrandr")
+    let child = Command::new("xrandr")
         .args(vec![
             "--output",
             name,
@@ -2372,6 +2455,7 @@ pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> Re
             &format!("{}x{}", width, height),
         ])
         .spawn()?;
+    crate::server::CHILD_PROCESS.lock().unwrap().push(child);
     Ok(())
 }
 
@@ -2439,6 +2523,31 @@ mod desktop {
             self.protocol == DISPLAY_SERVER_WAYLAND
         }
 
+        pub(super) fn take_uinput_restart(
+            &self,
+            input: &mut uinput_session::SessionChanges,
+            forced_display_server: Option<&str>,
+        ) -> bool {
+            let seat = input.borrow_and_update();
+            forced_display_server.unwrap_or(&self.protocol) == DISPLAY_SERVER_WAYLAND
+                && seat.has_changed()
+                && seat.session_id() == Some(self.sid.as_str())
+        }
+
+        pub(super) fn allows_root_server_start(
+            &self,
+            input: &uinput_session::SessionChanges,
+            recovering_input: bool,
+        ) -> bool {
+            if !self.is_login_wayland() {
+                return true;
+            }
+            match &*input.borrow() {
+                uinput_session::Seat::Unavailable => !recovering_input,
+                seat => seat.session_id() == Some(self.sid.as_str()),
+            }
+        }
+
         #[inline]
         pub fn is_login_wayland(&self) -> bool {
             #[cfg(feature = "drm")]
@@ -2446,6 +2555,22 @@ mod desktop {
                 return true;
             }
             super::is_gdm_user(&self.username) && self.protocol == DISPLAY_SERVER_WAYLAND
+        }
+
+        /// An empty session ID marks a privileged greeter and denies its terminal.
+        pub(super) fn root_server_session(&self) -> Option<&str> {
+            if self.uid != "0" {
+                return None;
+            }
+            if self.username.is_empty() || self.is_login_wayland() {
+                Some("")
+            } else {
+                Some(&self.sid)
+            }
+        }
+
+        pub(super) fn uses_service_environment(&self) -> bool {
+            self.uid == "0" && (self.username == "root" || self.is_login_wayland())
         }
 
         /// The greeter's compositor creates its socket after logind has registered the session,
@@ -2809,7 +2934,7 @@ mod desktop {
 
         /// Preserves an active seat0 session's cached identity so the service loop only retries
         /// late Wayland display discovery instead of repeating the full seat lookup.
-        pub fn refresh(&mut self) {
+        pub fn refresh(&mut self, uinput_fallback: &uinput_session::FallbackSeat) {
             if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
                 #[cfg(feature = "drm")]
                 if self.tty_greeter {
@@ -2831,6 +2956,7 @@ mod desktop {
             }
 
             let seat0_values = get_values_of_seat0_with_gdm_wayland(&[0, 1, 2]);
+            uinput_fallback.observe(&seat0_values[0]);
             if seat0_values[0].is_empty() {
                 *self = Self::default();
                 return;
@@ -2885,6 +3011,85 @@ mod desktop {
                 self.get_display_x11();
                 self.get_xauth_x11();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::server::uinput::session::Seat;
+        use hbb_common::tokio::sync::watch;
+
+        #[test]
+        fn wayland_server_restarts_once_when_its_input_is_ready_again() {
+            let mut desktop = Desktop {
+                sid: "7".into(),
+                protocol: DISPLAY_SERVER_WAYLAND.into(),
+                ..Desktop::default()
+            };
+            let (seat, mut changes) = watch::channel(Seat::Seat0("7".into()));
+            assert!(!desktop.take_uinput_restart(&mut changes, None));
+            seat.send_replace(Seat::Unavailable);
+            assert!(!desktop.take_uinput_restart(&mut changes, None));
+            seat.send_replace(Seat::Seat0("7".into()));
+            let mut handled = changes.clone();
+            assert!(desktop.take_uinput_restart(&mut handled, None));
+            assert!(!desktop.take_uinput_restart(&mut handled, None));
+
+            seat.send_replace(Seat::Changing);
+            seat.send_replace(Seat::Seat0("8".into()));
+            changes = handled;
+            assert!(!desktop.take_uinput_restart(&mut changes.clone(), None));
+            desktop.sid = "8".into();
+            assert!(!desktop.take_uinput_restart(&mut changes.clone(), Some("x11")));
+            desktop.protocol = DISPLAY_SERVER_X11.into();
+            assert!(!desktop.take_uinput_restart(&mut changes.clone(), None));
+            assert!(desktop.take_uinput_restart(&mut changes, Some("wayland")));
+            assert!(!desktop.take_uinput_restart(&mut changes, Some("wayland")));
+        }
+
+        #[test]
+        fn root_greeter_waits_for_the_matching_desktop() {
+            let mut desktop = Desktop {
+                sid: "7".into(),
+                username: "gdm".into(),
+                protocol: DISPLAY_SERVER_WAYLAND.into(),
+                ..Desktop::default()
+            };
+            let (seat, changes) = watch::channel(Seat::Seat0("7".into()));
+            assert!(desktop.allows_root_server_start(&changes, false));
+            seat.send_replace(Seat::Changing);
+            assert!(!desktop.allows_root_server_start(&changes, false));
+            seat.send_replace(Seat::Fallback(String::new()));
+            assert!(!desktop.allows_root_server_start(&changes, false));
+            seat.send_replace(Seat::Seat0("8".into()));
+            assert!(!desktop.allows_root_server_start(&changes, true));
+            desktop.sid = "8".into();
+            assert!(desktop.allows_root_server_start(&changes, true));
+
+            seat.send_replace(Seat::Unavailable);
+            assert!(desktop.allows_root_server_start(&changes, false));
+            assert!(!desktop.allows_root_server_start(&changes, true));
+        }
+
+        #[test]
+        fn uid_zero_alias_binds_terminal_to_its_desktop() {
+            let session = |uid: &str, username: &str, protocol: &str| Desktop {
+                sid: "8".into(),
+                uid: uid.into(),
+                username: username.into(),
+                protocol: protocol.into(),
+                ..Desktop::default()
+            };
+            let admin = session("0", "desktop-admin", DISPLAY_SERVER_WAYLAND);
+            assert_eq!(admin.root_server_session(), Some("8"));
+            assert!(!admin.uses_service_environment());
+            assert!(session("0", "root", DISPLAY_SERVER_WAYLAND).uses_service_environment());
+            let user = session("1000", "root", DISPLAY_SERVER_X11);
+            assert_eq!(user.root_server_session(), None);
+            let greeter = session("0", "gdm", DISPLAY_SERVER_WAYLAND);
+            assert_eq!(greeter.root_server_session(), Some(""));
+            assert!(greeter.uses_service_environment());
         }
     }
 }

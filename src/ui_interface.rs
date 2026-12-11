@@ -302,6 +302,10 @@ pub(crate) fn try_set_local_option(key: String, value: String) -> bool {
     if crate::managed_policy::write_local(&key, &value) {
         return true;
     }
+    #[cfg(windows)]
+    if key == keys::OPTION_ALLOW_UNICODE_INPUT {
+        crate::keyboard::client::set_unicode_input_enabled(value == "Y");
+    }
     LocalConfig::set_option(key.clone(), value);
     true
 }
