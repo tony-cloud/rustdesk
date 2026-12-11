@@ -37,6 +37,8 @@ struct Record {
     snapshot: Signed,
     last_sync: u64,
     #[serde(default)]
+    last_restarted_nonce: Option<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 

@@ -232,6 +232,8 @@ pub struct Snapshot {
     pub catalog_sha256: String,
     #[serde(default)]
     pub unsupported: Vec<String>,
+    #[serde(default)]
+    pub restart_nonce: Option<String>,
     pub defaults: BTreeMap<String, Setting>,
     pub enforced: BTreeMap<String, Setting>,
 }
@@ -314,6 +316,12 @@ impl Signed {
         let payload = verify_bytes(self, public_key, SNAPSHOT_CONTEXT)?;
         let s: Snapshot = serde_json::from_slice(&payload)?;
         ensure!(s.schema_version == 1, "unsupported policy snapshot schema");
+        ensure!(
+            s.restart_nonce
+                .as_deref()
+                .is_none_or(|nonce| !nonce.is_empty() && nonce.len() <= 128),
+            "invalid policy restart nonce"
+        );
         let catalog = if s.catalog_sha256 == catalog_sha256() {
             catalog()?
         } else if allow_predecessor(&s) {
@@ -823,5 +831,44 @@ mod tests {
         let mut granted = original;
         granted["enforced"]["enable-clipboard"]["value"] = serde_json::json!(true);
         assert!(verify(&sign_snapshot(&granted)).is_err());
+    }
+
+    #[test]
+    fn signed_snapshot_accepts_optional_restart_nonce_and_rejects_empty() {
+        let f: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
+        let pk = f["policy_public_key"].as_str().unwrap();
+        let verify = |s: &Signed| {
+            s.verify_snapshot(
+                pk,
+                f["authority"].as_str().unwrap(),
+                f["device_guid"].as_str().unwrap(),
+                f["enrollment_id"].as_str().unwrap(),
+                "linux",
+            )
+        };
+        let signed: Signed = serde_json::from_value(f["snapshot"].clone()).unwrap();
+        let baseline = verify(&signed).unwrap();
+        assert!(baseline.restart_nonce.is_none());
+
+        let mut payload: Value =
+            serde_json::from_slice(&STANDARD.decode(&signed.payload).unwrap()).unwrap();
+        let seed = sign::Seed::from_slice(&(0u8..32).collect::<Vec<_>>()).unwrap();
+        let (_, secret) = sign::keypair_from_seed(&seed);
+        let sign_snapshot = |s: &Value| {
+            let bytes = serde_json::to_vec(s).unwrap();
+            Signed {
+                signature: STANDARD.encode(
+                    sign::sign_detached(&[SNAPSHOT_CONTEXT, &bytes].concat(), &secret).to_bytes(),
+                ),
+                payload: STANDARD.encode(bytes),
+            }
+        };
+
+        payload["restart_nonce"] = serde_json::json!("restart-nonce-1");
+        let with_nonce = verify(&sign_snapshot(&payload)).unwrap();
+        assert_eq!(with_nonce.restart_nonce.as_deref(), Some("restart-nonce-1"));
+
+        payload["restart_nonce"] = serde_json::json!("");
+        assert!(verify(&sign_snapshot(&payload)).is_err());
     }
 }

@@ -142,6 +142,17 @@ export class AccountScope {
     return true;
   }
 
+  applyHandoff(authority: Authority, token: unknown): boolean {
+    void this.revision;
+    if (!validToken(token) || !sameAuthority(authority, this.authority())) return false;
+    this.clearDerivedStorage();
+    this.settings.set(scopedKey, JSON.stringify({ ...authority, token }));
+    this.settings.set(legacyKey, '');
+    this.cancelAttempt();
+    this.publishTransition();
+    return true;
+  }
+
   token(): string {
     const { token, issuer, rendezvous, key } = this.settings.object(scopedKey);
     if (!validToken(token) || typeof issuer !== 'string' || typeof rendezvous !== 'string' || typeof key !== 'string') return '';

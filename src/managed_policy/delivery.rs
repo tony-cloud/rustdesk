@@ -212,6 +212,7 @@ fn enroll(input: &str) -> ResultType<()> {
             device_public_key: STANDARD.encode(public_key.0),
             snapshot: reply.snapshot,
             last_sync: now()?,
+            last_restarted_nonce: None,
             error: None,
         };
         let verified = record.snapshot.verify_snapshot(
@@ -236,7 +237,7 @@ fn enroll(input: &str) -> ResultType<()> {
     result
 }
 
-fn sync() -> ResultType<bool> {
+fn sync(allow_restart: bool) -> ResultType<bool> {
     let State::Applied(old, mut record, current) = read_record()? else {
         return Ok(false);
     };
@@ -271,13 +272,21 @@ fn sync() -> ResultType<bool> {
         let next =
             signed.verify_sync_snapshot(&record.public_key, &current, std::env::consts::OS)?;
         signed.accept_after(&next, &record.snapshot, &current)?;
-        Ok(signed)
+        Ok((signed, next.restart_nonce))
     })();
-    match result {
-        Ok(snapshot) => {
+    let restart_requested = match result {
+        Ok((snapshot, restart_nonce)) => {
             record.snapshot = snapshot;
             record.last_sync = now()?;
             record.error = None;
+            let is_new = restart_nonce
+                .as_deref()
+                .filter(|nonce| !nonce.is_empty())
+                .is_some_and(|nonce| record.last_restarted_nonce.as_deref() != Some(nonce));
+            if is_new && allow_restart {
+                record.last_restarted_nonce = restart_nonce;
+            }
+            is_new
         }
         Err(error) => {
             let message = error.to_string();
@@ -287,10 +296,29 @@ fn sync() -> ResultType<bool> {
             }
             return Err(error);
         }
-    }
+    };
     store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
     super::overlay::apply_current();
+    if restart_requested && allow_restart {
+        trigger_service_restart();
+    }
     Ok(true)
+}
+
+fn trigger_service_restart() {
+    hbb_common::log::info!("Managed policy requested a client restart; restarting service.");
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("systemctl")
+        .args(["restart", "--no-block", "tcdesk.service"])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["kickstart", "-k", "system/org.tonycloud.TcDesk_service"])
+        .spawn();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "net stop TcDesk && net start TcDesk"])
+        .spawn();
 }
 
 fn admin() -> bool {
@@ -336,7 +364,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
         }
         (Some("enroll"), 3) => enroll(&args[2])?,
         (Some("sync"), 2) => {
-            ensure!(sync()?, "device is not enrolled");
+            ensure!(sync(false)?, "device is not enrolled");
         }
         (Some("unenroll"), 2) => {
             store::clear()?;
@@ -355,7 +383,7 @@ pub(crate) fn start_polling() {
     std::thread::spawn(|| {
         let mut delay = Duration::from_secs(30);
         loop {
-            match sync() {
+            match sync(true) {
                 Ok(_) => delay = Duration::from_secs(30),
                 Err(_) => delay = (delay * 2).min(Duration::from_secs(600)),
             }

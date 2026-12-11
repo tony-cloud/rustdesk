@@ -162,3 +162,14 @@ test('account replacement clears old caches and another tab keeps the successor 
   expect(settings.get('ab')).toBe('other tab address book');
   expect(onChanged).toHaveBeenCalledTimes(3);
 });
+
+test('console handoff binds token only for matching authority and clears stale caches', () => {
+  const { settings, scope } = accountFixture();
+  const authority = scope.authority()!;
+  settings.set('ab', 'stale address book');
+  expect(scope.applyHandoff({ ...authority, issuer: 'https://other.test' }, 'handoff-token')).toBe(false);
+  expect(scope.token()).toBe('');
+  expect(scope.applyHandoff(authority, 'handoff-token')).toBe(true);
+  expect(scope.token()).toBe('handoff-token');
+  expect(settings.get('ab')).toBe('');
+});

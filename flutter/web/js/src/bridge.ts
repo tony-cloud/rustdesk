@@ -853,10 +853,62 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   browser.reloadShortcuts = (config) => {
     shortcuts.reload(config);
   };
+  async function redeemConsoleHandoff(): Promise<void> {
+    const rawHash = browser.location?.hash ?? '';
+    if (!rawHash || !rawHash.includes('handoff=')) return;
+    const params = new URLSearchParams(rawHash.replace(/^#/, ''));
+    const code = params.get('handoff')?.trim();
+    if (!code) return;
+    params.delete('handoff');
+    try {
+      const remaining = params.toString();
+      const cleanUrl = `${browser.location.pathname}${browser.location.search}${remaining ? `#${remaining}` : ''}`;
+      browser.history?.replaceState?.(null, '', cleanUrl);
+    } catch {
+      // Ignore history restrictions.
+    }
+    const baseIssuer = accountScope.authority()?.issuer || browser.location.origin;
+    let redeemUrl: URL;
+    try {
+      redeemUrl = new URL('/api/webclient/handoff/redeem', `${baseIssuer.replace(/\/$/, '')}/`);
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(redeemUrl.hostname);
+      if (redeemUrl.protocol !== 'https:' && !(local && redeemUrl.protocol === 'http:')) return;
+    } catch {
+      return;
+    }
+    try {
+      const response = await browser.fetch(redeemUrl.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      if (!response.ok) return;
+      const body = parseObject(await response.text());
+      const token = text(body.access_token);
+      if (!token) return;
+      const issuer = text(body.issuer).replace(/\/$/, '');
+      const rendezvous = text(body.rendezvous);
+      const relay = text(body.relay);
+      const key = text(body.key);
+      if (issuer) settings.set('api-server', issuer);
+      if (rendezvous) settings.set('custom-rendezvous-server', rendezvous);
+      if (relay) settings.set('relay-server', relay);
+      if (key) settings.set('key', key);
+      const authority = accountScope.authority();
+      if (!authority || !accountScope.applyHandoff(authority, token)) return;
+      if (body.user && typeof body.user === 'object' && !Array.isArray(body.user)) {
+        settings.set('option:local:user_info', JSON.stringify(body.user));
+      }
+    } catch {
+      // Ignore transient handoff errors; user can still sign in manually.
+    }
+  }
+
   browser.init = async () => {
     await runtimeReady;
     if (initialized) return;
     initialized = true;
+    await redeemConsoleHandoff();
     browser.document.addEventListener('fullscreenchange', () => {
       browser.onFullscreenChanged?.(browser.document.fullscreenElement !== null);
     });
