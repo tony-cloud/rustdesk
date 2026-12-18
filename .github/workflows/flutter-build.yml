@@ -882,7 +882,7 @@ jobs:
         job:
           - {
               target: x86_64-apple-darwin,
-              os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
+              os: macos-15-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
               extra-build-args: "",
               extra-cargo-features: "",
               arch: x86_64,
@@ -1157,6 +1157,7 @@ jobs:
           security unlock-keychain -p "$keychain_password" "$keychain"
           security import "$private_dir/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
           rm "$private_dir/signing.p12"
           unset keychain_password P12_BASE64 P12_PASSWORD NOTARY_KEY_BASE64
           identity="$(security find-identity -v -p codesigning "$keychain" |
@@ -1165,6 +1166,7 @@ jobs:
             echo "::error::Expected one valid Developer ID Application certificate for team 43FN6K7B4C."
             exit 1
           fi
+          echo "::add-mask::$identity"
 
           notarize() {
             local result="$private_dir/result.json"
@@ -1178,7 +1180,7 @@ jobs:
 
           app="$RUNNER_TEMP/dmg/TcDesk.app"
           cli="$RUNNER_TEMP/rustdesk-cli"
-          bash .github/scripts/sign-macos-app.sh "$app" "$identity" flutter/macos/Runner/Release.entitlements "$keychain"
+          bash .github/scripts/sign-macos-app.sh "$app" "$identity" flutter/macos/Runner/Release.entitlements
           ditto -c -k --keepParent "$app" "$private_dir/TcDesk.zip"
           notarize "$private_dir/TcDesk.zip"
           xcrun stapler staple "$app"
@@ -1186,14 +1188,14 @@ jobs:
           spctl --assess --type execute "$app"
 
           create-dmg --hdiutil-retries 7 --icon "TcDesk.app" 200 190 --hide-extension "TcDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$RUNNER_TEMP/dmg"
-          codesign --force --timestamp --sign "$identity" --keychain "$keychain" "$DMG"
+          codesign --force --timestamp --sign "$identity" "$DMG"
           codesign --verify --strict "$DMG"
           notarize "$DMG"
           xcrun stapler staple "$DMG"
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature "$DMG"
 
-          codesign --force --timestamp --options runtime --sign "$identity" --keychain "$keychain" "$cli"
+          codesign --force --timestamp --options runtime --sign "$identity" "$cli"
           codesign --verify --strict "$cli"
           zip -j "$CLI_ZIP" "$cli"
           notarize "$CLI_ZIP"

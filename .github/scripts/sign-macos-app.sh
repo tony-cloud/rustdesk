@@ -7,9 +7,6 @@ identity=$2
 entitlements=$3
 
 sign_args=(--force --options runtime --sign "$identity")
-if [[ -n "${4:-}" ]]; then
-  sign_args+=(--keychain "$4")
-fi
 if [[ "$identity" != "-" ]]; then
   sign_args+=(--timestamp)
 fi
