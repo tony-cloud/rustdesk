@@ -30,6 +30,7 @@ PROMOTER_SCRIPTS = {
 PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
 RETRY_SOURCE = "e9a66be8a3616950a6afb32869b407f4f86ddf9d"
 ARCHES = ("x86_64", "aarch64")
+UPSTREAM_RISCV_JOB = "build / build rustdesk linux riscv64"
 ANDROID_JOBS = (
     "build / build rustdesk android apk x86_64-linux-android",
     "build / build rustdesk android apk aarch64-linux-android",
@@ -371,7 +372,8 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
         seen_names = set()
         for job in api.pages(f"{path}/jobs", "jobs"):
             name, job_id, origin = job.get("name"), job.get("id"), job.get("run_attempt")
-            require(name in expected_jobs and type(job_id) is int and job_id > 0 and job_id not in seen,
+            require((name in expected_jobs or name == UPSTREAM_RISCV_JOB)
+                    and type(job_id) is int and job_id > 0 and job_id not in seen,
                     f"Unexpected or duplicate job {name!r} in build attempt {number}")
             seen.add(job_id)
             require(job.get("run_id") == run_id and job.get("head_sha") == source_sha
@@ -385,6 +387,11 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     f"Duplicate execution for job {name!r} in build attempt {number}")
             seen_names.add(name)
             executions[job_id] = job
+            if name == UPSTREAM_RISCV_JOB:
+                require(job["conclusion"] == "skipped" and job.get("steps") == []
+                        and job.get("runner_id") is None and job.get("runner_name") is None,
+                        "The upstream RISC-V job must be skipped without a runner or steps")
+                continue
             if number == 1 or is_fresh_execution(job, attempt_start, selected.get(name)):
                 selected[name] = job
         require(seen_names, f"Missing job executions in build attempt {number}")

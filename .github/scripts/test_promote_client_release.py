@@ -399,6 +399,17 @@ class PromotionTests(unittest.TestCase):
         api.set_archive("release-windows-x86_64", zip_bytes([f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]))
         self.reject(api, "missing, unexpected or duplicate ZIP entries")
 
+    def test_upstream_riscv_job_must_be_skipped_if_listed(self):
+        for change in ({}, {"conclusion": "success"}, {"runner_id": 123}, {"steps": [{"name": "Publish"}]}):
+            with self.subTest(change=change):
+                api = FakeGitHub()
+                skipped = next(job for job in api.jobs if job["name"] == "stage-release")
+                api.jobs.append(skipped | {"id": 999, "name": "build / build rustdesk linux riscv64"} | change)
+                if change:
+                    self.reject(api, "RISC-V job must be skipped")
+                else:
+                    self.promote(api)
+
     def test_retry_accepts_exact_prior_job_echoes(self):
         api = FakeGitHub()
         api.retry_universal()

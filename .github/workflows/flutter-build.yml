@@ -2292,9 +2292,9 @@ jobs:
   # their sonames change between distribution releases. opus, libyuv and libsodium, whose sonames
   # are stable, come from the distribution (linux-pkg-config). Like the other Linux debs it carries
   # the drm backend and libdrmtap, off until allow-drm-capture is on.
-  # Built only when uploading (nightly, tags), as build-rustdesk-linux builds aarch64.
+  # This job publishes directly to upstream releases, outside the TcDesk draft workflow.
   build-rustdesk-linux-riscv64:
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ github.repository == 'rustdesk/rustdesk' && inputs.upload-artifact }}
     needs: [generate-bridge]
     name: build rustdesk linux riscv64
     runs-on: ubuntu-24.04
