@@ -1,0 +1,80 @@
+name: tcdesk-host
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, 'tonycloud/**']
+    paths:
+      - '.github/workflows/tcdesk-host.yml'
+      - '.gitmodules'
+      - 'tcdesk-host/**'
+      - 'libs/base/**'
+      - 'libs/hbb_common'
+  pull_request:
+    paths:
+      - '.github/workflows/tcdesk-host.yml'
+      - '.gitmodules'
+      - 'tcdesk-host/**'
+      - 'libs/base/**'
+      - 'libs/hbb_common'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      SODIUM_USE_PKG_CONFIG: '1'
+      ZSTD_SYS_USE_PKG_CONFIG: '1'
+      ARCHIVE: tcdesk-host-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - run: git submodule update --init libs/hbb_common
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential dpkg-dev debhelper binutils pkg-config libsodium-dev libzstd-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.90.0
+      - name: Test and build
+        working-directory: tcdesk-host
+        run: |
+          cargo test --release --locked
+          cargo build --release --locked
+      - name: Check headless binary and package
+        shell: bash
+        run: |
+          mkdir dist
+          install -s tcdesk-host/target/release/tcdesk-host dist/
+          cp tcdesk-host/README.md dist/
+          cd dist
+          env -u DISPLAY -u WAYLAND_DISPLAY ./tcdesk-host --help
+          deps=$(readelf -d tcdesk-host)
+          echo "$deps"
+          if grep -Ei 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter)' <<< "$deps"; then
+            echo 'Unexpected GUI dependency' >&2
+            exit 1
+          fi
+          tar -czf "$ARCHIVE.tar.gz" tcdesk-host README.md
+          ../tcdesk-host/packaging/build-deb.sh "$PWD/tcdesk-host" "$PWD"
+          sha256sum -- "$ARCHIVE.tar.gz" *.deb > SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error

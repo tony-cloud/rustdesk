@@ -1,0 +1,15 @@
+[Unit]
+Description=TcDesk headless host
+After=network.target
+ConditionPathExists=/etc/tcdesk-host/host.toml
+
+[Service]
+User=root
+Environment=XDG_CONFIG_HOME=/etc
+UMask=0077
+ExecStart=/usr/bin/tcdesk-host run
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

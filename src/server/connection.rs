@@ -3523,6 +3523,7 @@ impl Connection<'_> {
                     host,
                     port,
                     multiplex,
+                    multi_target: _,
                     special_fields: _,
                 } = pf;
                 push(b"port_forward");

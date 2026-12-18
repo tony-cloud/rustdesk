@@ -1,0 +1,14 @@
+Source: tcdesk-host
+Section: net
+Priority: optional
+Maintainer: Tony <tonylu@tony-cloud.com>
+Homepage: https://github.com/tony-cloud/rustdesk
+Build-Depends: debhelper-compat (= 13)
+Rules-Requires-Root: no
+
+Package: tcdesk-host
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Headless TcDesk host for Linux
+ Provides relay access to selected file transfers, terminals and TCP tunnels.
+ The system service runs as root after the administrator initializes the host.

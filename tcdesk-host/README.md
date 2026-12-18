@@ -1,0 +1,157 @@
+# tcdesk-host
+
+`tcdesk-host` accepts up to two concurrent encrypted relay sessions on Linux,
+including connections still logging in. You choose which services to enable
+at initialization. There is no GUI, remote desktop, direct IP listener or
+local approval prompt.
+
+The Debian package runs the systemd service as root by default. Running the
+binary directly keeps the current user. **Enabling `--terminal` as root
+gives anyone who can log in to the terminal a full root shell.**
+
+## Install the Debian package
+
+Install the package for your architecture from the directory containing
+the downloaded `.deb`. This example assumes one matching package.
+
+```sh
+sudo apt install ./tcdesk-host_*_"$(dpkg --print-architecture)".deb
+```
+
+Installation enables `tcdesk-host.service` at boot. A fresh install has no
+credentials. The service starts only if `/etc/tcdesk-host/host.toml` exists.
+For an unprivileged host, skip the root setup and follow
+[Run as a regular user](#run-as-a-regular-user).
+
+## Initialize the system service
+
+Obtain the base64 public key from the administrator of your rendezvous server
+(`hbbs`). Verify it through a trusted channel and save the public key alone
+in `id_ed25519.pub`. The host pins this key to verify the server's signed
+key exchange. Both the server and controller must support KX v1.
+
+This example enables only file transfer. Replace the example server address.
+Choose at least one of `--file-root DIR`, `--terminal` or `--forward IP:PORT`
+in the same `init` command.
+
+```sh
+sudo mkdir -m 700 /srv/tcdesk-transfers
+sudo env XDG_CONFIG_HOME=/etc tcdesk-host init --server desk.example.org:21116 \
+  --key "$(cat id_ed25519.pub)" --file-root /srv/tcdesk-transfers
+sudo env XDG_CONFIG_HOME=/etc tcdesk-host id
+sudo systemctl start tcdesk-host
+sudo journalctl -u tcdesk-host -n 20
+```
+
+By default the host connects to the relay (`hbbr`) on the same hostname
+and the next TCP port, here `21117`. If your deployment uses another relay,
+pass `--relay HOST:PORT` to `init`. Use the endpoint advertised to controllers.
+Allow outbound TCP to both servers.
+
+`init` prompts for a unique random password of 16 to 128 bytes and prints
+the new ID. It refuses to overwrite an existing configuration. Keep the
+configuration file and its parent directory private to the account running
+the host. The file contains the private identity key and password verifier.
+
+`id` prints the saved ID. Wait for `Registered with the rendezvous server`
+in the journal before connecting. To change the password, run the following
+commands. Both `init` and `password` hide interactive input and also accept
+one line on stdin.
+
+```sh
+sudo env XDG_CONFIG_HOME=/etc tcdesk-host password
+sudo systemctl restart tcdesk-host
+```
+
+## Run as a regular user
+
+Use the verified `id_ed25519.pub` described above and replace the example
+server address. Run these commands without `sudo` as the account that should
+own the host.
+This creates a separate identity in
+`${XDG_CONFIG_HOME:-$HOME/.config}/tcdesk-host/host.toml`.
+
+```sh
+mkdir -m 700 "$HOME/transfers"
+tcdesk-host init --server desk.example.org:21116 \
+  --key "$(cat id_ed25519.pub)" --file-root "$HOME/transfers"
+tcdesk-host id
+tcdesk-host run
+```
+
+`run` stays in the foreground. Stop it with Ctrl+C or SIGTERM. Run
+`tcdesk-host password` under the same account and restart the host to
+change its password.
+
+## Connect from a controller
+
+Configure the current desktop client with the same rendezvous server and
+public key. Select the host by ID, choose a service from the peer menu and
+enter the host password. OS login and managed credentials are unsupported.
+Server permissions can further restrict enabled services.
+
+- **Transfer file** requires `--file-root DIR`. The controller sees this
+  directory as `/`. Use an existing directory owned by the host account,
+  with mode `0700` and a canonical absolute path. It cannot be `/`, contain
+  the configuration directory or sit inside it. For the root service,
+  choose a path with root-owned parents protected against other users'
+  writes. File access requires `/proc/self/fd`. You can list files, download
+  regular files, create directories and upload under new names.
+  Symlinks, multiply linked files, overwrites, renames and deletion are
+  unsupported.
+- **Terminal** requires `--terminal` and Linux 4.13 or newer. It starts
+  `/bin/sh` as the service user. Anyone with terminal access can read the
+  host configuration and use the account's filesystem and network access.
+  The file root and tunnel allowlist do not restrict shell commands.
+  Detached jobs can keep running after you close the terminal.
+  From an interactive terminal on the configured controller, you can also
+  run `rustdesk-cli terminal <ID>`, enter the password and type `exit` to
+  disconnect.
+- **TCP tunneling** requires one `--forward IP:PORT` per allowed destination.
+  For example, with `--forward 127.0.0.1:8080`, choose a free local port
+  on the controller and set the remote host to `127.0.0.1` and remote port
+  to `8080`. Only exact loopback addresses and ports are accepted, including
+  IPv6 such as `[::1]:8080`. A blank remote host or `localhost` selects
+  `127.0.0.1`. Multiplexing is enabled by default and required. Raw
+  forwarding and RDP are unsupported.
+
+Build both the controller and host from this revision to negotiate support
+for multiple destinations. All mappings in one TCP tunneling window then
+share one encrypted relay connection, with up to 32 concurrent streams.
+Repeat `--forward` at initialization to allow each
+destination. Older controllers such as 1.5.5 share a connection only within
+each mapping. In both cases concurrent HTTP requests reuse the active
+tunnel. An interruption can require a new connection.
+
+## Build on Linux
+
+Use Rust 1.90 and Cargo. From the repository root on Debian or Ubuntu,
+install the native build dependencies and build the standalone workspace.
+
+```sh
+sudo apt-get install build-essential pkg-config libsodium-dev libzstd-dev libssl-dev
+git submodule update --init libs/hbb_common
+export SODIUM_USE_PKG_CONFIG=1 ZSTD_SYS_USE_PKG_CONFIG=1
+cargo build --release --locked --manifest-path tcdesk-host/Cargo.toml
+tcdesk-host/target/release/tcdesk-host --help
+```
+
+Put the release binary on your `PATH` for direct use. To build the systemd
+package on amd64 or arm64, run the following from the same directory.
+
+```sh
+sudo apt-get install dpkg-dev binutils debhelper
+tcdesk-host/packaging/build-deb.sh
+```
+
+The package is written to `tcdesk-host/target/debian/`.
+
+## Check a 128 MB deployment
+
+Treat 128 MB as a runtime test target. Build on a larger machine and test
+the release binary on the intended system. Measure idle usage after
+registration, then exercise two simultaneous sessions with representative
+files, commands or tunnel traffic. Include shell children and leave room for
+the OS and other services. Check peak memory and kernel OOM events before
+deciding whether the workload fits. A process memory limit alone does not
+simulate a whole machine with 128 MB of RAM.

@@ -51,6 +51,7 @@ message PortForward {
   string host = 1;
   int32 port = 2;
   bool multiplex = 3;
+  bool multi_target = 4;
 }
 
 message FileTransfer {
@@ -111,6 +112,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool port_forward_multi_target = 4;
 }
 
 message CodecAbility {

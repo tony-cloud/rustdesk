@@ -1,0 +1,24 @@
+[package]
+name = "tcdesk-host"
+version = "1.5.5"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+base = { path = "../libs/base" }
+hbb_common = { path = "../libs/hbb_common" }
+libc = "0.2"
+rpassword = "2.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.44", features = ["full"] }
+zstd = "0.13"
+
+[patch.crates-io]
+# Keep the WebSocket receive limit in sync with the desktop workspace.
+tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }
+
+[profile.release]
+opt-level = "s"
+strip = true

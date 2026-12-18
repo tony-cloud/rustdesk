@@ -1,0 +1,75 @@
+mod files;
+mod forward;
+mod session;
+mod settings;
+mod terminal;
+mod transport;
+
+use hbb_common::{anyhow::ensure, config::APP_NAME, env_logger, sodiumoxide, ResultType};
+use settings::Settings;
+use std::{env, sync::Arc};
+use tokio::signal::unix::{signal, SignalKind};
+
+const HELP: &str = "tcdesk-host runs an encrypted, relay-only Linux host as the current user.
+
+  tcdesk-host init --server HOST:PORT --key BASE64 [--relay HOST:PORT]
+                   [--file-root DIR] [--terminal] [--forward IP:PORT]...
+  tcdesk-host id
+  tcdesk-host password
+  tcdesk-host run
+
+Enable at least one service. Use a private, absolute directory for file transfer.
+Enabling --terminal as root grants a root shell to authenticated viewers.
+Forwarding accepts explicit loopback destinations only. The relay defaults to
+the server's next port. Configuration is stored in tcdesk-host/host.toml under
+XDG_CONFIG_HOME, which defaults to /etc for root and ~/.config for other users.
+The server key is the public key from hbbs. Enter a unique, random password
+of 16 to 128 bytes at the hidden prompt or pipe one line to init or password.
+Restart the running host after changing its password or configuration.";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ResultType<()> {
+    let mut args = env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    match command.as_str() {
+        "" | "-h" | "--help" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        "-V" | "--version" => {
+            println!("tcdesk-host {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    ensure!(cfg!(target_os = "linux"), "tcdesk-host requires Linux");
+    // The shell and every helper it launches must stay under the service account.
+    unsafe {
+        ensure!(
+            libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid(),
+            "tcdesk-host cannot run setuid or setgid"
+        );
+        #[cfg(target_os = "linux")]
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        libc::umask(0o077);
+    }
+    *APP_NAME.write().unwrap() = "tcdesk-host".into();
+    ensure!(
+        sodiumoxide::init().is_ok(),
+        "Could not initialize cryptography"
+    );
+    let Some(settings) = Settings::command(&command, args)? else {
+        return Ok(());
+    };
+    env_logger::Builder::new()
+        .filter_level(hbb_common::log::LevelFilter::Info)
+        .init();
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        result = tokio::signal::ctrl_c() => Ok(result?),
+        result = transport::run(Arc::new(settings)) => result,
+    }
+}
