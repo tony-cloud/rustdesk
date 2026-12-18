@@ -41,7 +41,7 @@ REQUIRED_JOBS = {
     "windows-installer-preflight",
     "build / generate-sbom",
     "build / generate-bridge / generate_bridge (x86_64-unknown-linux-gnu, ubuntu-22.04, 3.22.3, bridge-artifact)",
-    "build / generate-bridge / generate_bridge (x86_64-unknown-linux-gnu, ubuntu-22.04, 3.44.8, bridge-artifact-flutter-3.44)",
+    "build / generate-bridge / generate_bridge (x86_64-unknown-linux-gnu, ubuntu-22.04, 3.44.9, bridge-artifact-flutter-3.44)",
     "build / build-RustDeskTempTopMostWindow (windows-2022, x64) / build-RustDeskTempTopMostWindow",
     "build / build-RustDeskTempTopMostWindow (windows-11-arm, ARM64) / build-RustDeskTempTopMostWindow",
     "build / x86_64-pc-windows-msvc",
@@ -421,9 +421,15 @@ def expected_assets(version):
     }
     for arch in ARCHES:
         stem = f"{prefix}-{arch}"
-        assets[f"release-windows-{arch}"] = ({f"{stem}.exe", f"{stem}.msi"},)
-        assets[f"release-macos-{arch}"] = ({f"{stem}.dmg"}, {f"{stem}-unsigned.dmg"})
-        assets[f"release-linux-{arch}"] = ({f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm"},)
+        cli = f"rustdesk-cli-{version}"
+        assets[f"release-windows-{arch}"] = ({f"{stem}.exe", f"{stem}.msi", f"{cli}-windows-{arch}.exe"},)
+        assets[f"release-macos-{arch}"] = (
+            {f"{stem}.dmg", f"{cli}-macos-{arch}.zip"},
+            {f"{stem}-unsigned.dmg", f"{cli}-macos-{arch}-unsigned.zip"},
+        )
+        assets[f"release-linux-{arch}"] = ({
+            f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm", f"{cli}-linux-{arch}.tar.gz",
+        },)
         assets[f"release-appimage-{arch}"] = ({f"{stem}.AppImage"},)
         assets[f"release-flatpak-{arch}"] = ({f"{stem}.flatpak"},)
     for arch in ("x86_64", "aarch64", "armv7", "universal"):
@@ -621,7 +627,7 @@ def prepare_assets(api, artifacts, expected, work):
         remaining -= extract_archive(archive, output, expected[name], name, remaining)
         archive.unlink()
     files = sorted(output.iterdir(), key=lambda path: path.name.encode("ascii"))
-    require(len(files) == 28, f"Expected 28 release assets, found {len(files)}")
+    require(len(files) == 34, f"Expected 34 release assets, found {len(files)}")
     hashes = {file.name: sha256(file) for file in files}
     sums = output / "SHA256SUMS"
     sums.write_text("".join(f"{digest}  {name}\n" for name, digest in hashes.items()), encoding="ascii")
@@ -636,6 +642,8 @@ def provenance(run_id, attempt, source_sha):
 def draft_notes(marker, run_id, attempt, source_sha):
     return f"""{marker}
 TcDesk build from commit `{source_sha}`. [Actions run {run_id}, attempt {attempt}](https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}).
+
+For an interactive terminal, download `rustdesk-cli` for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
 
 Check the downloaded package against `SHA256SUMS`. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages are unsigned.
 

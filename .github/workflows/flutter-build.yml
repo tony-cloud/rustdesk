@@ -533,6 +533,16 @@ jobs:
           name: tcdesk-unsigned-msi-template-${{ matrix.job.arch }}
           path: ./msi-template
 
+      - name: Build and check the terminal CLI
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        run: |
+          features=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+          cargo build --locked --release --bin rustdesk-cli --features "$features"
+          cli="SignOutput/rustdesk-cli-$VERSION-windows-${{ matrix.job.arch }}.exe"
+          cp target/release/rustdesk-cli.exe "$cli"
+          "$cli" --help | grep -F 'Usage: rustdesk-cli terminal'
+
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -542,6 +552,7 @@ jobs:
           path: |
             SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
             SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+            SignOutput/rustdesk-cli-${{ env.VERSION }}-windows-${{ matrix.job.arch }}.exe
 
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
@@ -1161,6 +1172,24 @@ jobs:
           dmg="tcdesk-${VERSION}-${{ matrix.job.arch }}.dmg"
           mv "$dmg" "${dmg%.dmg}-unsigned.dmg"
 
+      - name: Package and check the terminal CLI
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        run: |
+          # build.py builds all native binaries on macOS, including rustdesk-cli.
+          cp target/release/rustdesk-cli "$RUNNER_TEMP/rustdesk-cli"
+          archive="rustdesk-cli-$VERSION-macos-${{ matrix.job.arch }}"
+          if [[ -n "$MACOS_P12_BASE64" ]]; then
+            codesign --force --options runtime --timestamp -s ${{ secrets.MACOS_CODESIGN_IDENTITY }} "$RUNNER_TEMP/rustdesk-cli"
+          else
+            archive="$archive-unsigned"
+          fi
+          "$RUNNER_TEMP/rustdesk-cli" --help | grep -F 'Usage: rustdesk-cli terminal'
+          zip -j "$archive.zip" "$RUNNER_TEMP/rustdesk-cli"
+          if [[ -n "$MACOS_P12_BASE64" ]]; then
+            rcodesign notary-submit --api-key-path "$GITHUB_WORKSPACE/rustdesk.json" --wait "$archive.zip"
+          fi
+
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1169,6 +1198,7 @@ jobs:
           if-no-files-found: error
           path: |
             tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}*.dmg
+            rustdesk-cli-${{ env.VERSION }}-macos-${{ matrix.job.arch }}*.zip
 
   package-unsigned-desktop:
     needs:
@@ -2011,7 +2041,19 @@ jobs:
               export JOBS=""
             fi
             echo $JOBS
-            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
+            cli=()
+            if [[ "${{ inputs.upload-artifact }}" == "true" ]]; then
+              cli=(--bin rustdesk-cli)
+            fi
+            cargo build --locked --lib "${cli[@]}" $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
+            if [[ ${#cli[@]} -gt 0 ]]; then
+              mkdir cli
+              cp target/release/rustdesk-cli cli/
+              cli/rustdesk-cli --help | grep -F 'Usage: rustdesk-cli terminal' || exit 1
+              readelf -d cli/rustdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
+              test -s cli/libraries.txt || exit 1
+              tar czf "rustdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli rustdesk-cli libraries.txt
+            fi
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
@@ -2232,6 +2274,7 @@ jobs:
           path: |
             tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
             tcdesk-${{ env.VERSION }}-*.${{ matrix.job.arch }}*.rpm
+            rustdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz
 
       - name: Upload release assets
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'

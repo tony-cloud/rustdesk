@@ -212,6 +212,9 @@ jobs:
 
           prefix="tcdesk-$VERSION"
           for arch in x86_64 aarch64; do
+            require "rustdesk-cli-$VERSION-windows-$arch.exe"
+            require "rustdesk-cli-$VERSION-linux-$arch.tar.gz"
+            require "rustdesk-cli-$VERSION-macos-$arch*.zip"
             require "$prefix-$arch.exe"
             require "$prefix-$arch.msi"
             require "$prefix-$arch*.dmg"
@@ -253,7 +256,9 @@ jobs:
           cat > release-notes.md <<EOF
           TcDesk build from commit $RELEASE_COMMIT.
 
-          Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned. A macOS DMG includes an unsigned suffix when signing credentials were unavailable.
+          For an interactive terminal, download rustdesk-cli for your OS and architecture. See the [CLI instructions](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_COMMIT/docs/client-release.md#interactive-terminal).
+
+          Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned. macOS downloads include an unsigned suffix when signing credentials were unavailable.
 
           Check SHA256SUMS against the downloaded asset. The desktop and mobile update prompts open this repository's GitHub Releases page.
           EOF

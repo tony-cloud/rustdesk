@@ -374,8 +374,8 @@ class PromotionTests(unittest.TestCase):
         self.promote(api)
         self.assertEqual(set(api.log_calls), set(api.logs))
         self.assertEqual(len(api.log_calls), 21)
-        self.assertEqual(len(api.assets), 29)
-        self.assertEqual(len(api.mutations), 26)
+        self.assertEqual(len(api.assets), 35)
+        self.assertEqual(len(api.mutations), 32)
         self.assertEqual({name: api.assets[name] for name in partial}, partial)
         checksums = api.uploaded["SHA256SUMS"].decode("ascii").splitlines()
         self.assertEqual(checksums, [f"{hashlib.sha256(content).hexdigest()}  {name}"
@@ -387,15 +387,24 @@ class PromotionTests(unittest.TestCase):
     def test_first_attempt_promotes_without_job_logs(self):
         api = FakeGitHub()
         self.promote(api)
-        self.assertEqual(len(api.assets), 29)
+        self.assertEqual(len(api.assets), 35)
+        for arch in ("x86_64", "aarch64"):
+            self.assertIn(f"rustdesk-cli-{VERSION}-windows-{arch}.exe", api.assets)
+            self.assertIn(f"rustdesk-cli-{VERSION}-linux-{arch}.tar.gz", api.assets)
+            self.assertIn(f"rustdesk-cli-{VERSION}-macos-{arch}-unsigned.zip", api.assets)
         self.assertEqual(api.log_calls, [])
+
+    def test_missing_cli_rejected_before_draft(self):
+        api = FakeGitHub()
+        api.set_archive("release-windows-x86_64", zip_bytes([f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]))
+        self.reject(api, "missing, unexpected or duplicate ZIP entries")
 
     def test_retry_accepts_exact_prior_job_echoes(self):
         api = FakeGitHub()
         api.retry_universal()
         api.rosters[RETRY].extend(api.jobs)
         self.promote(api)
-        self.assertEqual(len(api.assets), 29)
+        self.assertEqual(len(api.assets), 35)
 
     def test_latest_execution_overrides_retained_success(self):
         for conclusion in ("failure", "skipped", "success"):
