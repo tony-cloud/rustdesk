@@ -1856,10 +1856,13 @@ jobs:
           RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
           echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
 
-      - name: Disable rust bridge build
+      - name: Select Linux library outputs
         run: |
-          # only build cdylib
-          sed -i  "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
+          # Flutter loads the cdylib. The terminal CLI also needs the rlib at link time.
+          sed -i '/^crate-type = /s/"staticlib", //' Cargo.toml
+          if [[ "$UPLOAD_ARTIFACT" != true ]]; then
+            sed -i '/^crate-type = /s/, "rlib"//' Cargo.toml
+          fi
 
       - name: Restore bridge files
         if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
