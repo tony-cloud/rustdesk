@@ -354,11 +354,15 @@ enum ConnAuditPrimaryAuth {
     TemporaryPassword = 2,
     PermanentPassword = 3,
     SwitchSides = 4,
+    ManagedDevicePassword = 5,
 }
 
 impl ConnAuditPrimaryAuth {
     fn as_i64(self) -> i64 {
-        self as i64
+        match self {
+            Self::ManagedDevicePassword => Self::PermanentPassword as i64,
+            _ => self as i64,
+        }
     }
 }
 
@@ -2833,7 +2837,9 @@ impl Connection<'_> {
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
             self.desktop_v1.as_ref().map(desktop_v1::HostDesktop::stop_handle),
         ));
-        if !self.kvm.requested() {
+        if !self.kvm.requested()
+            && self.conn_audit_primary_auth != ConnAuditPrimaryAuth::ManagedDevicePassword
+        {
             self.session_last_recv_time = SESSIONS
                 .lock()
                 .unwrap()
@@ -3347,11 +3353,27 @@ impl Connection<'_> {
                     return true;
                 }
             }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if password::permanent_enabled()
+                && password::approve_mode() != ApproveMode::Click
+                && crate::managed_policy::delivery::device_password::matches(|password| {
+                    self.validate_password_plain(password)
+                })
+            {
+                self.lr.trusted_device_v2_supported = false;
+                self.lr.trusted_device_v2_token.clear();
+                self.lr.hwid.clear();
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::ManagedDevicePassword);
+                return true;
+            }
         }
         false
     }
 
     fn is_recent_session(&mut self, tfa: bool) -> bool {
+        if tfa && self.conn_audit_primary_auth == ConnAuditPrimaryAuth::ManagedDevicePassword {
+            return false;
+        }
         // KVM authorization belongs to the profile and role selected for this connection.
         if self.kvm.requested() {
             return false;
@@ -3858,8 +3880,16 @@ impl Connection<'_> {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
+            let has_valid_password = || {
+                let valid = password::has_valid_password();
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                if !valid && password::permanent_enabled() {
+                    return crate::managed_policy::delivery::device_password::matches(|_| true);
+                }
+                valid
+            };
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+                || password::approve_mode() == ApproveMode::Both && !has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
@@ -3939,7 +3969,9 @@ impl Connection<'_> {
                         if let Some(attempt) = self.trusted_device.as_mut() {
                             attempt.enroll = tfa.trust_this_device;
                         }
-                        if !self.kvm.requested() {
+                        if !self.kvm.requested()
+                            && self.conn_audit_primary_auth != ConnAuditPrimaryAuth::ManagedDevicePassword
+                        {
                             raii::AuthedConnID::set_session_2fa(self.session_key());
                         }
                         if !self.send_logon_response_and_keep_alive().await {

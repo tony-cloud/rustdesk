@@ -22,6 +22,7 @@ use std::{
 };
 use url::Url;
 
+pub(crate) mod device_password;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod windows_console;
 
@@ -102,17 +103,12 @@ impl Authority {
         serde_json::from_slice(&bytes).context("invalid policy response")
     }
 
-    fn proof(
+    fn challenge(
         &self,
-        key: &sign::SecretKey,
         guid: &str,
         operation: &str,
         enrollment_id: Option<&str>,
-        applied_revision: Option<&str>,
-        status: &str,
-        ticket_sha256: Option<&str>,
-        sources: Option<&BTreeMap<String, EffectiveSource>>,
-    ) -> ResultType<(Signed, Signed)> {
+    ) -> ResultType<(String, Signed)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Challenge {
@@ -126,6 +122,21 @@ impl Authority {
             URL_SAFE_NO_PAD.decode(&challenge.nonce)?.len() == 32,
             "invalid device challenge"
         );
+        Ok((challenge.nonce, challenge.challenge))
+    }
+
+    fn proof(
+        &self,
+        key: &sign::SecretKey,
+        guid: &str,
+        operation: &str,
+        enrollment_id: Option<&str>,
+        applied_revision: Option<&str>,
+        status: &str,
+        ticket_sha256: Option<&str>,
+        sources: Option<&BTreeMap<String, EffectiveSource>>,
+    ) -> ResultType<(Signed, Signed)> {
+        let (nonce, challenge) = self.challenge(guid, operation, enrollment_id)?;
         let proof = Proof {
             schema_version: 1,
             operation,
@@ -134,7 +145,7 @@ impl Authority {
             device_guid: guid,
             enrollment_id,
             applied_revision,
-            nonce: &challenge.nonce,
+            nonce: &nonce,
             public_key: &STANDARD.encode(key.public_key().0),
             catalog_sha256: catalog_sha256(),
             status,
@@ -142,7 +153,7 @@ impl Authority {
             effective_sources: sources,
         }
         .sign(key)?;
-        Ok((proof, challenge.challenge))
+        Ok((proof, challenge))
     }
 }
 
@@ -211,6 +222,7 @@ fn enroll(input: &str) -> ResultType<()> {
             public_key: reply.public_key,
             device_public_key: STANDARD.encode(public_key.0),
             snapshot: reply.snapshot,
+            device_password: None,
             last_sync: now()?,
             last_restarted_nonce: None,
             error: None,
@@ -272,10 +284,14 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         let next =
             signed.verify_sync_snapshot(&record.public_key, &current, std::env::consts::OS)?;
         signed.accept_after(&next, &record.snapshot, &current)?;
-        Ok((signed, next.restart_nonce))
+        Ok((signed, next))
     })();
-    let restart_requested = match result {
-        Ok((snapshot, restart_nonce)) => {
+    let (restart_requested, revision) = match result {
+        Ok((snapshot, next)) => {
+            if next.disposition == Disposition::Revoked {
+                record.device_password = None;
+            }
+            let restart_nonce = next.restart_nonce;
             record.snapshot = snapshot;
             record.last_sync = now()?;
             record.error = None;
@@ -286,7 +302,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             if is_new && allow_restart {
                 record.last_restarted_nonce = restart_nonce;
             }
-            is_new
+            (is_new, next.revision)
         }
         Err(error) => {
             let message = error.to_string();
@@ -297,10 +313,20 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             return Err(error);
         }
     };
-    store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
+    let applied = serde_json::to_vec(&record)?;
+    store::replace(Some(&old), Some(&applied))?;
     super::overlay::apply_current();
     if restart_requested && allow_restart {
         trigger_service_restart();
+    }
+    if record.device_password.is_some() {
+        if let Err(error) = device_password::refresh(&applied, record, &revision) {
+            if !allow_restart {
+                return Err(error);
+            }
+            // A missing desktop session must not delay the next policy poll.
+            hbb_common::log::trace!("Policy applied, but the device password could not be refreshed");
+        }
     }
     Ok(true)
 }
@@ -363,6 +389,8 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
             );
         }
         (Some("enroll"), 3) => enroll(&args[2])?,
+        (Some("enable-device-password"), 2 | 3) => device_password::enable(args.get(2))?,
+        (Some("disable-device-password"), 2) => device_password::disable()?,
         (Some("sync"), 2) => {
             ensure!(sync(false)?, "device is not enrolled");
         }
@@ -371,7 +399,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
             super::overlay::apply_current();
             println!("Machine policy cleared.");
         }
-        _ => bail!("use --policy identity | enroll https://authority | status | sync | unenroll"),
+        _ => bail!("use --policy identity | enroll https://authority | status | sync | enable-device-password [tenant-guid] | disable-device-password | unenroll"),
     }
     Ok(())
 }

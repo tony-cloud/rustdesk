@@ -1174,6 +1174,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     { value = crate::managed_policy::profile_sources(); }
                     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                     { value = None; }
+                } else if name == "managed-policy-host" {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    { value = crate::managed_policy::delivery::device_password::host_info(); }
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    { value = None; }
                 } else if name == "fingerprint" {
                     value = if Config::get_key_confirmed() {
                         Some(crate::common::pk_to_fingerprint(Config::get_key_pair().1))
@@ -2097,7 +2102,7 @@ pub async fn get_config(name: &str) -> ResultType<Option<String>> {
 async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
     let mut c = connect(ms_timeout, "").await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if name == "managed-policy-sources" {
+    if matches!(name, "managed-policy-sources" | "managed-policy-host") {
         let uid = active_uid().filter(|uid| *uid != 0);
         if uid.is_none() || c.peer_uid() != uid {
             bail!("No authenticated active user profile");

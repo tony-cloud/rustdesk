@@ -39,6 +39,19 @@ The `enable-audio` permission controls capture of the host's audio for the remot
 
 For explicit device key rotation, clear enrollment, remove the private key as an OS administrator, run `--policy identity` again and approve the new fingerprint. Keep this key in administrator-controlled storage. A missing or corrupted identity requires local recovery. The private Unix file is `policy-identity.key` beside `managed-policy.json` under `/etc/tcdesk` on Linux or `/private/var/db/tcdesk` on macOS. Windows uses the 64-bit machine registry under `HKLM\Software`, with `SigningKey` in `TonyCloud.TcDesk.PolicyIdentity` and the public `State` in `TonyCloud.TcDesk.ManagedPolicy`. For a storage-permission repair, restore the OS-admin protection of these locations before running the command.
 
+### Enable a password for one managed host
+
+This option starts off. After enrollment, start the installed host in the intended desktop session and verify its device ID. On macOS and Linux the service needs an active user session to read the host ID and public key. From an OS administrator terminal, run one of these commands.
+
+- `TcDesk --policy enable-device-password` grants system administrators access to this host's managed password.
+- `TcDesk --policy enable-device-password <tenant-guid>` also grants access to administrators of the specified tenant. Use the tenant's lowercase, hyphenated UUID.
+
+Each enable command requests a new password. The host accepts it alongside the local password when permanent passwords are enabled. Click-only approval still requires a click. If two-factor authentication is configured, each login with the managed password requires a fresh code, even on a trusted device.
+
+The machine record contains a signed password encrypted to the host's existing key. Protect the desktop account and its TcDesk configuration. Anyone with the host private key and the record can recover this host's password. The service renews the credential during policy sync. The host can use its last verified credential offline for up to seven days. Server changes take effect after sync or when the credential expires. A different host ID or key cannot use the saved credential. Enable it again after changing the host identity or re-enrolling.
+
+Run `TcDesk --policy disable-device-password` to remove the credential locally, even when offline. The command then asks the authority to remove it. If the request fails, the authority can retain the password until it expires. Revoke the enrollment in the admin console if you also need to end machine management. Disable the password before downgrading. Older clients reject a machine record with the extra field.
+
 ### Windows ARM64 enrollment prompt
 
 The prompt restores the console mode after a read error. Pressing Ctrl+C may terminate TcDesk before it restores the mode. If typing stops appearing in your terminal, open a new terminal window.

@@ -35,6 +35,8 @@ struct Record {
     public_key: String,
     device_public_key: String,
     snapshot: Signed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_password: Option<Signed>,
     last_sync: u64,
     #[serde(default)]
     last_restarted_nonce: Option<String>,

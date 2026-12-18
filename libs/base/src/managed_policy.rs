@@ -189,8 +189,21 @@ pub struct Proof<'a> {
 
 impl Proof<'_> {
     pub fn sign(&self, secret: &sign::SecretKey) -> ResultType<Signed> {
+        Self::sign_payload(serde_json::to_vec(self)?, secret)
+    }
+
+    pub fn sign_device_password(
+        &self,
+        secret: &sign::SecretKey,
+        binding: serde_json::Value,
+    ) -> ResultType<Signed> {
+        let mut proof = serde_json::to_value(self)?;
+        proof["device_password"] = binding;
+        Self::sign_payload(serde_json::to_vec(&proof)?, secret)
+    }
+
+    fn sign_payload(payload: Vec<u8>, secret: &sign::SecretKey) -> ResultType<Signed> {
         sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
-        let payload = serde_json::to_vec(self)?;
         let message = [PROOF_CONTEXT, &payload].concat();
         Ok(Signed {
             payload: STANDARD.encode(&payload),
@@ -263,6 +276,10 @@ fn verify_bytes(signed: &Signed, public_key: &str, context: &[u8]) -> ResultType
 }
 
 impl Signed {
+    pub fn verify_device_password(&self, public_key: &str) -> ResultType<Vec<u8>> {
+        verify_bytes(self, public_key, b"TcDesk/policy/v1/device-password\0")
+    }
+
     pub fn verify_snapshot(
         &self,
         public_key: &str,
