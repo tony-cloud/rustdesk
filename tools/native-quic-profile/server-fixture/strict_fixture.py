@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 
-SERVER_REV = "425b1920368813fb63092d592584fbccb961626f"
+SERVER_REV = "967c3859ba1050825e68b62ff876ea6acdc8b1c2"
 HBB_REV = "c8682e8ea914533cc72c556a91cc2ecc58e3c3ec"
 HBB = Path("libs/hbb_common")
 FILES = Path(__file__).resolve().parent

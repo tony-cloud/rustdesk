@@ -1,5 +1,7 @@
 # Native QUIC checkpoint, 2026-12-07
 
+See the [December 18 checkpoint](checkpoint-quic-20261218.md) for the current Files opt-in, server requirements and Windows route observer status.
+
 Continuation of [Native QUIC checkpoint, 2026-12-04](checkpoint-quic-20261204.md). Recovery must keep the original authorized session, stream, round, file jobs, and last real image across brief UDP disruptions and route rebinds without reconnect prompts, repeat logins, or extra video refresh requests. [Original proposal](reference-quic-plan-20261203.md) · [Desktop live qualification plan](plan-quic-desktop-live-qualification.md) · [Files managed-policy source design](design-quic-managed-policy-source.md) · [Broader TcDesk backlog](checkpoint-20261202.md)
 
 ## Committed milestones

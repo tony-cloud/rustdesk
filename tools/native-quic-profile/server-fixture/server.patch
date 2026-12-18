@@ -55,7 +55,7 @@
              ..Default::default()
          };
 +        #[cfg(unix)]
-+        crate::strict_fixture_events::negotiated(&attempt.id, &attempt.pairing, negotiated);
++        crate::strict_fixture_events::negotiated(&attempt.id, &attempt.pairing, purpose, viewer_features, negotiated);
          let mut message = RendezvousMessage::new();
          message.set_request_relay(invitation);
          let pending = Pending {
@@ -64,7 +64,7 @@
              registry.invalidate(old.generation);
          }
 +        #[cfg(unix)]
-+        crate::strict_fixture_events::registered(&host);
++        crate::strict_fixture_events::registered(&host, SERVICE_FEATURES, &caps);
      }
      let _proven = ProvenHost {
          state: control,

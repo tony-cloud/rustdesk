@@ -7,7 +7,7 @@ Use a disposable native profile checkout containing the candidate app, matching 
 ```sh
 python3 /path/to/rustdesk/tools/native-quic-profile/instrument-native-session.py /path/to/overlay
 cd /path/to/overlay
-cargo +1.90.0 test --locked --lib --features transport-v1 --no-run \
+cargo +1.90.0 test --locked -p rustdesk --lib --features flutter,transport-v1 --no-run \
     transport_v1::integration_tests::subprocess
 ```
 
@@ -32,6 +32,26 @@ python3 "$SOURCE/tools/native-quic-profile/native_session.py" \
 ```
 
 Each evidence directory must be new. It receives the public event transcripts and the result on success. The temporary run directory, credentials, payload and private IPC directories are removed at teardown. Each role runs in its own process group so children such as the macOS wake helper can be stopped with the fixture.
+
+## Bounded Files and UDP recovery
+
+Use a fresh overlay for each instrumenter mode. For the Base writer test, add `--bounded-files` to the instrumenter command, build as above and run the driver with `--purpose files --bounded-files`. That overlay forces bounded I/O for the two test sessions while host and viewer negotiate Base (`0x01`).
+
+For recovery, add `--recovery-files` to the instrumenter command and rebuild. Use a private copy of the test executable under `/private/tmp` with no hard links or group-writable parent directories below `/private/tmp`. Run the driver with both flags shown here.
+
+```sh
+python3 "$SOURCE/tools/native-quic-profile/native_session.py" \
+  --client "$CLIENT_TEST" --purpose files --bounded-files --recovery-udp-loss \
+  --evidence /private/tmp/v1-files-udp-loss-events \
+  -- python3 "$SOURCE/tools/native-quic-profile/server-fixture/strict_fixture.py" \
+     run --binary "$STRICT_SERVER"
+```
+
+The driver sets `TCDESK_QUIC_RECOVERY=files` only for the host and viewer. The test overlay substitutes the disposable executable for the installed app identity, including in the settings process that owns the viewer's authority watches. The production offer, registration, file writer selection, policy verification and console checks stay in place. This run cannot qualify a signed installation under `/Applications`.
+
+Both cases require HBBS service features `0x0f`, a proven host registration for Desktop and Files (`0x21`), and a Files viewer offer and negotiated profile of `0x11` on the committed pair. The driver drops traffic in both directions on the host's UDP leg, restores it after a missed proof window and compares the downloaded and uploaded files byte for byte. One case closes normally and the other revokes file permission through the connection manager. Desktop remains on Base in production.
+
+## Session checks
 
 The isolated build records the actual Ready attempt, pairing and local socket at each endpoint. It records the host connection ID and local socket on allocation, each decoded LoginRequest and the authorization transition. The host starts through `start_server`. The instrumenter excludes its unrelated public STUN probe from this build. Classic rendezvous and API options point to reserved loopback ports, direct IP access is disabled, and the unpackaged test executable passes the host's uninstalled-app check. V1 uses the production registration, handshake, password, authorization and file-transfer paths.
 

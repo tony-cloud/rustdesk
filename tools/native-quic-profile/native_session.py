@@ -83,7 +83,7 @@ class Run:
     def spawn(self, role):
         env = dict(os.environ)
         for var in list(env):
-            if "proxy" in var.lower() or var.startswith(("RUSTDESK_", "HBBS_", "HBBR_", "NATIVE_V1_")):
+            if "proxy" in var.lower() or var.startswith(("RUSTDESK_", "TCDESK_", "HBBS_", "HBBR_", "NATIVE_V1_")):
                 del env[var]
         home = self.root / role
         env.update(HOME=str(home), TMPDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
@@ -100,8 +100,10 @@ class Run:
                 env["NATIVE_V1_IPC_DIR"] = str(self.ipc[side][1])
             if self.bounded_end:
                 env["NATIVE_V1_BOUNDED_FILES"] = self.bounded_end
-            if self.args.recovery_udp_loss:
-                env["NATIVE_V1_RECOVERY"] = self.args.purpose
+            if self.args.recovery_udp_loss and role in ("host", "viewer", "settings"):
+                env["NATIVE_V1_RECOVERY"] = "files"
+                if role in ("host", "viewer"):
+                    env["TCDESK_QUIC_RECOVERY"] = "files"
             cmd = [self.args.client, "--ignored", "--exact", TEST, "--nocapture", "--test-threads=1"]
         with (self.root / f"{role}.log").open("wb") as log:
             self.jobs[role] = subprocess.Popen(cmd, cwd=self.root, env=env, stdout=log,
@@ -213,9 +215,6 @@ class Run:
 
         recovery_summary = None
         if self.args.recovery_udp_loss:
-            negotiated = self.one("server", "negotiated")
-            require(negotiated["peer_features"] == 0x11,
-                    f"expected negotiated Recovery profile 0x11, got {negotiated}")
             self.wait("healthy host and viewer recovery proofs", lambda: (
                 any(not row["recovered"] for row in self.events("host", "recovery_proven"))
                 and any(not row["recovered"] for row in self.events("viewer", "recovery_proven"))
@@ -242,12 +241,12 @@ class Run:
                     and restored["host_to_relay_dropped"] > 0
                     and restored["relay_to_host_dropped"] > 0,
                     f"expected bidirectional UDP drops on {host_peer}, got {restored}")
-            self.wait("post-outage recovery proof echo", lambda: (
+            self.wait("post-outage recovery proofs from host and viewer", lambda: (
                 any(row["recovered"] for row in self.events("viewer", "recovery_proven"))
-                or any(row["recovered"] for row in self.events("host", "recovery_proven"))
+                and any(row["recovered"] for row in self.events("host", "recovery_proven"))
             ), timeout=25)
             recovery_summary = {
-                "negotiated_peer_features": negotiated["peer_features"],
+                "negotiated_peer_features": session["negotiated"]["peer_features"],
                 "host_local": host_local,
                 "outage_seconds": round(outage_seconds, 3),
                 "host_to_relay_dropped": restored["host_to_relay_dropped"],
@@ -399,8 +398,20 @@ class Run:
                 f"unexpected route {route}")
         require(self.one("viewer", "connected")["files"] == files, "wrong viewer purpose")
         self.one("viewer", "peer_info")
+        registered = self.events("server", "registered")
+        enrollment = json.loads((self.root / "enrollment.json").read_text())
+        host_features = 0x21 if self.args.recovery_udp_loss else 0x01
+        require(registered and all(
+            row["id"] == enrollment["id"] and row["service_features"] == 0x0f
+            and row["peer_features"] == host_features and sorted(row["purposes"]) == [0, 1]
+            for row in registered), f"unexpected host registration {registered}")
+        negotiated = self.one("server", "negotiated")
+        selected = 0x11 if self.args.recovery_udp_loss else 0x01
+        require(negotiated["purpose"] == (1 if files else 0)
+                and negotiated["viewer_features"] == selected and negotiated["peer_features"] == selected,
+                f"unexpected viewer offer or selected profile {negotiated}")
         commit = self.one("server", "commit")
-        for role, event in (("server", "invitation"), ("server", "accepted"), ("server", "relay_pair"),
+        for role, event in (("server", "negotiated"), ("server", "invitation"), ("server", "accepted"), ("server", "relay_pair"),
                             ("viewer", "ready"), ("host", "ready")):
             other = self.one(role, event)
             require(all(commit[key] == other[key] for key in ("attempt_id", "pairing_id")),
@@ -415,7 +426,8 @@ class Run:
         cm = [row for row in self.events("cm", "cm_login") if row["authorized"]]
         require(len(cm) == 1 and cm[0]["connection"] == connection and cm[0]["files"] == files
                 and cm[0]["peer_id"] == "815005678", f"incorrect CM authorization {cm}")
-        return {"route": route, "commit": commit, "host_connection": connection}
+        return {"route": route, "registration": registered[0], "negotiated": negotiated,
+                "commit": commit, "host_connection": connection}
 
     def stop(self):
         # Children such as the host's short-lived caffeinate inherit our private process groups.
