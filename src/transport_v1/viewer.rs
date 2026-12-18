@@ -5,10 +5,7 @@ use super::{
     },
     authority::AuthorityError,
     config::{Profile, ServiceSnapshot},
-    policy::{
-        Choice, PeerCapabilities, PeerProfile, Purpose, RoutePolicy, ViewerPreferences,
-        PRODUCTION_RECOVERY,
-    },
+    policy::{Choice, PeerCapabilities, PeerProfile, Purpose, RoutePolicy, ViewerPreferences},
     MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
 };
 use crate::ui_session_interface::ConnectionRoundState;
@@ -65,6 +62,7 @@ pub(crate) struct ViewerSetup<'a> {
     pub(crate) round_state: &'a Mutex<ConnectionRoundState>,
     pub(crate) cancellation: watch::Receiver<bool>,
     pub(crate) desktop_sender_ready: bool,
+    pub(crate) file_sender_ready: bool,
 }
 
 pub(crate) fn may_offer_desktop_recovery() -> bool {
@@ -72,7 +70,6 @@ pub(crate) fn may_offer_desktop_recovery() -> bool {
     VIEWER_DESKTOP_IO_ENABLED
         && cfg!(all(feature = "flutter", target_os = "macos"))
         && crate::ui_interface::use_texture_render()
-        && PRODUCTION_RECOVERY.offer(true, &[Purpose::Desktop]) == PeerProfile::Recovery
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -301,17 +298,25 @@ async fn negotiate(
     let relay_address = relay.address();
     let (policy, preference) =
         refresh_policy(profile, purpose, intent, None, relay_address).await?;
-    let mut viewer_profile = PRODUCTION_RECOVERY.offer(
-        relay.selects_peer_features
-            && purpose.recovery_relay_supported(relay_address)
-            && (purpose != Purpose::Desktop
-                || (setup.desktop_sender_ready && may_offer_desktop_recovery())),
-        &[purpose],
-    );
-    let authority = if viewer_profile == PeerProfile::Recovery {
-        match time::timeout_at(
-            first_deadline,
-            RecoveryAuthority::viewer(target, purpose, relay_address, profile, first_deadline),
+    let recovery_candidate = match purpose {
+        Purpose::Desktop => {
+            relay.selects_peer_features
+                && purpose.recovery_relay_supported(relay_address)
+                && setup.desktop_sender_ready
+                && may_offer_desktop_recovery()
+        }
+        Purpose::Files => setup.file_sender_ready && relay.supports_files_recovery(profile),
+    };
+    let authority = if recovery_candidate {
+        let probe_deadline = if purpose == Purpose::Files {
+            let now = Instant::now();
+            now + first_deadline.saturating_duration_since(now) / 2
+        } else {
+            first_deadline
+        };
+        let mut authority = match time::timeout_at(
+            probe_deadline,
+            RecoveryAuthority::viewer(target, purpose, relay_address, profile, probe_deadline),
         )
         .await
         {
@@ -322,15 +327,50 @@ async fn negotiate(
                     Some(AuthorityError::Unqualified(_) | AuthorityError::Busy)
                 ) =>
             {
-                refresh_policy(profile, purpose, intent, None, relay_address).await?;
-                viewer_profile = PeerProfile::Base;
                 None
             }
             Ok(Err(error)) => return Err(StartFailure::Settings(error)),
             Err(error) => return Err(StartFailure::Settings(error.into())),
+        };
+        if let Some(owner) = authority.as_ref().filter(|_| purpose == Purpose::Files) {
+            let check = owner.check();
+            let probe = time::timeout_at(probe_deadline, owner.probe_relay(relay_address));
+            let route = tokio::select! {
+                biased;
+                _ = check.revoked() => return Err(StartFailure::Policy),
+                result = probe => result,
+            };
+            let route_error = match route {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(error) => Some(error.into()),
+            };
+            if let Some(error) = route_error {
+                if check.current().is_none() {
+                    return Err(StartFailure::Policy);
+                }
+                hbb_common::log::trace!("Transport V1 Files viewer route probe: {error:#}");
+                tokio::select! {
+                    biased;
+                    _ = check.revoked() => return Err(StartFailure::Policy),
+                    policy = refresh_policy(profile, purpose, intent, None, relay_address) => policy?,
+                };
+                if check.current().is_none() {
+                    return Err(StartFailure::Policy);
+                }
+                authority = None;
+            }
+        } else if authority.is_none() {
+            refresh_policy(profile, purpose, intent, None, relay_address).await?;
         }
+        authority
     } else {
         None
+    };
+    let viewer_profile = if authority.is_some() {
+        PeerProfile::Recovery
+    } else {
+        PeerProfile::Base
     };
     let prepare = TransportPrepare {
         target: target.to_owned(),

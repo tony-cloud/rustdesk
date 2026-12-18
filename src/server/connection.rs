@@ -645,19 +645,19 @@ impl Connection<'_> {
             is_kcp,
         } = meta;
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-        let file_v1 = match file_v1::FileIo::prepare(&mut stream, transport_v1.as_ref(), id) {
+        let file_v1 = match file_v1::FileIo::prepare(stream, transport_v1.as_ref(), id) {
             Ok(file) => file,
             Err(error) => {
                 log::warn!("Could not prepare QUIC file session: {error}");
-                return;
+                return (None, None);
             }
         };
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
-        let desktop_v1 = match desktop_v1::HostDesktop::prepare(&mut stream, transport_v1.as_ref(), id) {
+        let desktop_v1 = match desktop_v1::HostDesktop::prepare(stream, transport_v1.as_ref(), id) {
             Ok(desktop) => desktop,
             Err(error) => {
                 log::warn!("Could not prepare QUIC desktop: {error}");
-                return;
+                return (None, None);
             }
         };
         // Android is not supported yet, so we always set control_permissions to None.
@@ -703,7 +703,7 @@ impl Connection<'_> {
         let inner = ConnInner::new(id, Some(tx), Some(tx_video));
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let inner = inner.with_incoming_recording_veto(host_restrictions.incoming_recording_veto);
-        let mut conn = Self {
+        let mut conn = Connection {
             inner,
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -3100,6 +3100,11 @@ impl Connection<'_> {
 
     /// For the last message before the connection closes, so WebRTC and KCP get to deliver it.
     async fn send_before_close(&mut self, msg: Message) {
+        #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
+        if self.uses_desktop_v1() || self.uses_file_v1() {
+            self.send(msg).await;
+            return;
+        }
         match self.stream.send(&msg).await {
             Ok(()) => self.sent_final_message = true,
             Err(err) => log::debug!("Failed to send the last message before closing: {err}"),
@@ -6372,8 +6377,9 @@ impl Connection<'_> {
         msg_out.set_misc(misc);
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if let Some(file) = self.file_v1.as_mut() {
-            file.send_close(&mut self.stream, msg_out).await;
-            self.sent_final_message = true;
+            file.send_close(self.stream, msg_out).await;
+        } else if self.uses_desktop_v1() {
+            self.send(msg_out).await;
         } else {
             match self.stream.send(&msg_out).await {
                 Ok(()) => self.sent_final_message = true,

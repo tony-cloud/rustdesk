@@ -115,12 +115,6 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    pub(super) fn requires_file_admission(&self, peer: &Stream) -> bool {
-        SessionDataSender::FILE_WRITER_ENABLED
-            && self.sender.file_gate().is_some()
-            && peer.quic_control().is_some()
-    }
-
     pub(super) async fn drain_file_leg(peer: &Stream) {
         if let Some(leg) = peer.quic_control() {
             // The viewer runtime stops polling Quinn as soon as the I/O thread returns.

@@ -18,7 +18,7 @@ enum DelegatedRead {
     Stopping,
 }
 
-impl Connection {
+impl Connection<'_> {
     pub(super) fn windowed_read_id(&self) -> Option<i32> {
         #[cfg(windows)]
         if let Some((id, _)) = &self.windowed_reads.delegated {

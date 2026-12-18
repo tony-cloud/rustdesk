@@ -276,6 +276,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 round_state: &self.handler.connection_round_state,
                 cancellation: cancellation.clone(),
                 desktop_sender_ready: self.sender.desktop_gate().is_some(),
+                file_sender_ready: self.sender.file_gate().is_some(),
             }),
         )
         .await
@@ -399,16 +400,15 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
                 #[cfg(feature = "transport-v1")]
-                let file_recovery =
-                    if self.handler.is_file_transfer() && peer.quic_control().is_some() {
-                        self.take_file_recovery(round, &cancellation, &peer)
-                    } else {
-                        Ok(None)
-                    };
+                let file_recovery = if self.handler.is_file_transfer() {
+                    self.take_file_recovery(round, &cancellation, &peer)
+                } else {
+                    Ok(None)
+                };
                 #[cfg(feature = "transport-v1")]
-                if self.requires_file_admission(&peer) || !matches!(&file_recovery, Ok(None)) {
+                if !matches!(&file_recovery, Ok(None)) {
                     let result = match file_recovery {
-                        Ok(recovery) if self.requires_file_admission(&peer) => {
+                        Ok(recovery) if self.sender.file_gate().is_some() => {
                             self.run_file_loop_on(round, &mut peer, cancellation, recovery)
                                 .await
                         }

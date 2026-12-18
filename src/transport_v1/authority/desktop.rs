@@ -584,7 +584,6 @@ pub(super) fn finish<T>((result, wake): (T, Option<Wake>)) -> T {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::transport_v1::policy::{PeerProfile, PRODUCTION_RECOVERY};
     use base::managed_policy::{Disposition, Scope, Setting};
     use hbb_common::config::{self, Config};
     use std::{
@@ -650,6 +649,7 @@ mod tests {
             revision: revision.to_string(),
             disposition: Disposition::Active,
             catalog_sha256: "test-catalog".into(),
+            restart_nonce: None,
             unsupported: Vec::new(),
             defaults: Default::default(),
             enforced: enforced
@@ -811,7 +811,6 @@ mod tests {
                 assert!(original_viewer.check().with_current(|_| ()).is_none());
                 Config::set_option(keys::OPTION_TRANSPORT_V1_CA_PEM.into(), CA.into());
                 assert!(original_viewer.check().current().is_none());
-                assert_eq!(PRODUCTION_RECOVERY.offer(true, &[Purpose::Desktop]), PeerProfile::Base);
             },
         );
     }
@@ -1067,10 +1066,6 @@ mod tests {
                 finish(((), wake));
                 assert!(host_gap.check().current().is_none());
                 assert!(viewer.check().current().is_some());
-                assert_eq!(
-                    PRODUCTION_RECOVERY.offer(true, &[Purpose::Files]),
-                    PeerProfile::Base
-                );
             },
         );
     }

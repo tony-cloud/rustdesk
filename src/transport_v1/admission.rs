@@ -7,7 +7,7 @@ use super::{
     },
     config::Profile,
     host::{DesktopHostProfile, RecoveryHostProfile},
-    policy::{PeerProfile, Purpose},
+    policy::{files_recovery_enabled, PeerProfile, Purpose},
     valid_identity, MAX_FRAME_BYTES, QUIC_FEATURE, VERSION,
 };
 use crate::platform::transport_v1::{
@@ -29,7 +29,7 @@ use hbb_common::{
         time::{self, Instant},
     },
     transport_v1::{
-        control::{ControlClient, ControlError},
+        control::{ControlClient, ControlError, Trust},
         quic::{self, LegControl, QuicError},
     },
     ResultType, Stream,
@@ -46,6 +46,7 @@ const MAX_LIFETIME_SECS: u64 = 30;
 const QUIC_LEG: TransportLegKind = TransportLegKind::TRANSPORT_LEG_KIND_QUIC;
 const SERVICE_FEATURES: u64 = 0b11;
 const PEER_SELECTION_SERVICE: u64 = 0x4;
+const SCOPED_HOST_SERVICE: u64 = 0x8;
 const SESSION_READY_BYTES: usize = 64;
 const RELAY_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18, 26, 32]);
 const TICKET_FIELDS: WireFields<'static> = WireFields::leaf(&[10, 18]);
@@ -290,6 +291,7 @@ pub(crate) struct OfferedRelay {
     descriptor: TransportRelayEndpoint,
     address: SocketAddr,
     pub(super) selects_peer_features: bool,
+    scopes_host_peer_features: bool,
 }
 
 impl OfferedRelay {
@@ -352,6 +354,9 @@ impl OfferedRelay {
             descriptor: endpoint,
             address,
             selects_peer_features: offer.service_features & PEER_SELECTION_SERVICE != 0,
+            scopes_host_peer_features: offer.service_features
+                & (PEER_SELECTION_SERVICE | SCOPED_HOST_SERVICE)
+                == (PEER_SELECTION_SERVICE | SCOPED_HOST_SERVICE),
         }))
     }
 
@@ -369,6 +374,13 @@ impl OfferedRelay {
 
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub(super) fn supports_files_recovery(&self, profile: &Profile) -> bool {
+        self.scopes_host_peer_features
+            && files_recovery_enabled()
+            && matches!(&profile.trust, Trust::ProvisionedPem(_))
+            && Purpose::Files.recovery_relay_supported(self.address)
     }
 }
 
@@ -697,6 +709,16 @@ impl RecoveryAuthority {
         }
     }
 
+    pub(super) async fn probe_relay(&self, relay: SocketAddr) -> ResultType<()> {
+        let check = self.check();
+        let (_route, _candidate) = recovery_route(relay, &check).await?;
+        ensure!(
+            check.current().is_some(),
+            "Transport V1 recovery authority expired"
+        );
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn desktop_host_profile(&self) -> Option<&DesktopHostProfile> {
         match self {
@@ -876,13 +898,8 @@ pub(super) async fn redeem_recovery(
     );
     let check = authority.check();
     let redeem = async {
-        let route = Arc::new(routes::subscribe(relay.address()).await?);
-        check
-            .with_current(|generation| {
-                route.set_policy(generation.get(), RoutePolicyDecision::System)
-            })
-            .context("Transport V1 recovery authority expired")??;
-        let candidate = route.socket_for(relay.address()).await?;
+        let (route, candidate) = recovery_route(relay.address(), &check).await?;
+        let route = Arc::new(route);
         let binding = candidate.binding;
         let stream = redeem(
             profile,
@@ -913,6 +930,20 @@ pub(super) async fn redeem_recovery(
         _ = check.revoked() => Err(anyhow!("Transport V1 recovery authority expired")),
         result = time::timeout_at(deadline, redeem) => result?,
     }
+}
+
+async fn recovery_route(
+    relay: SocketAddr,
+    check: &AuthorityCheck,
+) -> ResultType<(RouteLease, RouteCandidate)> {
+    let route = routes::subscribe(relay).await?;
+    check
+        .with_current(|generation| {
+            route.set_policy(generation.get(), RoutePolicyDecision::System)
+        })
+        .context("Transport V1 recovery authority expired")??;
+    let candidate = route.socket_for(relay).await?;
+    Ok((route, candidate))
 }
 
 pub(super) enum RelayDial<'a> {
@@ -1078,6 +1109,32 @@ mod tests {
     use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
 
     #[test]
+    fn scoped_host_advertisements_require_both_service_features() {
+        for (features, selects, scopes) in [
+            (0x03, false, false),
+            (0x07, true, false),
+            (0x0b, false, false),
+            (0x0f, true, true),
+        ] {
+            let relay = OfferedRelay::from_offer(TransportOffer {
+                service_features: features,
+                endpoints: vec![TransportRelayEndpoint {
+                    authority_id: "relay".into(),
+                    address: "127.0.0.1:21117".into(),
+                    tls_name: "relay.example".into(),
+                    leg_features: QUIC_FEATURE,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(relay.selects_peer_features, selects);
+            assert_eq!(relay.scopes_host_peer_features, scopes);
+        }
+    }
+
+    #[test]
     fn server_ticket_vector_binds_the_exact_claims_and_this_exchange() {
         hbb_common::sodiumoxide::init().unwrap();
         let (key, secret) = sign::keypair_from_seed(&sign::Seed([7; sign::SEEDBYTES]));
@@ -1144,6 +1201,7 @@ mod tests {
             (&[112, 0], false),
             (&[112, 1], false),
             (&[112, 0x19], false),
+            (&[112, 0x21], false),
             (&[112, 0x11, 112, 0x11], false),
             (&[114, 1, 0x11], false),
         ] {

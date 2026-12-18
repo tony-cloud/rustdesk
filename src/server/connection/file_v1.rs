@@ -8,7 +8,7 @@ use crate::transport_v1::{
     },
     file_pump::{FilePump, FileReceipt, FileRecord},
     host::HostAdmission,
-    policy::Purpose,
+    policy::{files_recovery_enabled, Purpose},
     recovery::{
         guarded_file, queue_controls, FileStop, HostStop, Recovery, RecoveryControl, Terminal,
     },
@@ -24,7 +24,6 @@ use hbb_common::{
 };
 use std::{collections::VecDeque, future::pending, mem::size_of};
 
-const HOST_FILE_IO_ENABLED: bool = false;
 const METADATA: usize = 1024 * 1024;
 const CONTROL: usize = 16 * 1024;
 const PATH: usize = 16 * 1024;
@@ -234,13 +233,13 @@ impl FileIo {
             return Ok(None);
         };
         let pending_recovery = admission.take_verified_recovery(Purpose::Files, stream)?;
-        if !HOST_FILE_IO_ENABLED {
-            ensure!(
-                pending_recovery.is_none(),
-                "Transport V1 recovery requires the bounded file writer"
-            );
+        if pending_recovery.is_none() {
             return Ok(None);
         }
+        ensure!(
+            files_recovery_enabled(),
+            "Transport V1 recovery requires the bounded file writer"
+        );
         let recovery_stop = pending_recovery
             .as_ref()
             .map(|handoff| FileStop::new(&handoff.setup.authority))
@@ -342,7 +341,7 @@ impl FileIo {
         Ok(())
     }
 
-    async fn promote_recovery(&mut self, conn: &mut Connection) -> ResultType<()> {
+    async fn promote_recovery(&mut self, conn: &mut Connection<'_>) -> ResultType<()> {
         let mut handoff = self
             .pending_recovery
             .take()
@@ -856,7 +855,7 @@ pub(super) async fn connect_cm(
     }
 }
 
-impl Connection {
+impl Connection<'_> {
     pub(super) fn begin_file_v1_cm(&mut self) {
         if let Some(file) = self.file_v1.as_mut() {
             file.start_cm();

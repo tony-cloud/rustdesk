@@ -84,10 +84,6 @@ pub(crate) enum SendFailure {
 }
 
 impl SessionDataSender {
-    // Enable only with the corresponding credited host and qualified native CM driver.
-    pub(crate) const FILE_WRITER_ENABLED: bool =
-        false && cfg!(any(windows, target_os = "macos", target_os = "linux"));
-
     pub(crate) fn candidate(direct: mpsc::UnboundedSender<Data>) -> Self {
         Self {
             direct,
@@ -483,6 +479,28 @@ mod tests {
     const DEADLINE: Duration = Duration::from_secs(5);
     const BLOCKED: Duration = Duration::from_millis(100);
     const CLOSE_DEADLINE: Duration = Duration::from_millis(250);
+
+    #[test]
+    fn file_candidate_on_base_keeps_ui_commands_in_fifo_order() {
+        let (tx, mut receiver) = mpsc::unbounded_channel();
+        let sender = SessionDataSender::candidate(tx);
+        sender.send(Data::ResumeJob((7, false))).unwrap();
+        sender
+            .send(Data::Login(("u".into(), String::new(), String::new(), false)))
+            .unwrap();
+        sender.send(Data::Close).unwrap();
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Data::ResumeJob((7, false)))
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Data::Login(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Data::Close)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
 
     #[tokio::test]
     async fn file_round_holds_commands_until_login_and_closes_without_output_credit() {

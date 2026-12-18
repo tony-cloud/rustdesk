@@ -112,7 +112,7 @@ impl KvmConnection {
     }
 }
 
-impl Connection {
+impl Connection<'_> {
     pub(super) async fn send_hardware_kvm_status(&mut self, update: StatusUpdate) -> bool {
         #[cfg(target_os = "linux")]
         self.send_kvm_status_to_cm(&update.status);
@@ -266,7 +266,7 @@ async fn load_target() -> Option<host::Target> {
 }
 
 #[cfg(target_os = "linux")]
-impl Connection {
+impl Connection<'_> {
     fn send_kvm_status_to_cm(&mut self, status: &KvmStatus) {
         self.send_to_cm(crate::ipc::Data::HardwareKvmStatus {
             capture: status.capture.value(),

@@ -545,7 +545,7 @@ pub(super) async fn next_event(desktop: &mut Option<HostDesktop>, stream: &mut S
     }
 }
 
-impl Connection {
+impl Connection<'_> {
     fn desktop_grants_current(&self, profile: &DesktopHostProfile) -> bool {
         use HostPermission::*;
         let caps = profile.requirements();

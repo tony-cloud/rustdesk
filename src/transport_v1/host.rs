@@ -7,7 +7,7 @@ use super::{
         AuthorityError, AuthorityScope, HostPermission, HostRequirements, ProfileFingerprint,
     },
     config::{Profile, ServiceSnapshot},
-    policy::{PeerCapabilities, PeerProfile, Purpose, RoutePolicy, PRODUCTION_RECOVERY},
+    policy::{HostAdvertisement, PeerCapabilities, PeerProfile, Purpose, RoutePolicy},
     valid_identity, VERSION,
 };
 use crate::server::{self, Connection, ConnectionMeta, ServerPtr};
@@ -441,12 +441,12 @@ pub(crate) async fn run_registration(server: ServerPtr) {
                 setup = register(&profile, &settings, &device_pk) => setup,
             };
             let failure = match setup {
-                Ok((control, relay, advertised_profile)) => {
+                Ok((control, relay, advertisement)) => {
                     let registered_at = Instant::now();
                     let failure = tokio::select! {
                         biased;
                         _ = settings.wait_for_change() => break,
-                        failure = serve_invitations(&server, &profile, &settings, control, relay, advertised_profile) => failure,
+                        failure = serve_invitations(&server, &profile, &settings, control, relay, advertisement) => failure,
                     };
                     if registered_at.elapsed() >= MAX_RETRY {
                         delay = CHECK_INTERVAL;
@@ -477,7 +477,7 @@ async fn register(
     profile: &Profile,
     settings: &HostSettings,
     device_pk: &sign::PublicKey,
-) -> Result<(ControlClient, OfferedRelay, PeerProfile), RegistrationError> {
+) -> Result<(ControlClient, OfferedRelay, HostAdvertisement), RegistrationError> {
     let mut control =
         ControlClient::connect(&profile.control_url, &profile.trust, CONNECT_DEADLINE).await?;
     let registration_deadline = Instant::now() + REGISTRATION_DEADLINE;
@@ -511,32 +511,36 @@ async fn register(
         } else {
             &[Purpose::Desktop][..]
         };
-        let mut advertised_profile =
-            PRODUCTION_RECOVERY.offer(relay.selects_peer_features, purposes);
-        if advertised_profile == PeerProfile::Recovery {
+        let mut advertisement = HostAdvertisement::Base;
+        if settings.allow_files
+            && relay.supports_files_recovery(profile)
+            && route.quic_eligible(Purpose::Files, None, Some(relay.address()))
+        {
             // Keep time for Base registration if the optional recovery probe fails.
             let now = Instant::now();
             let probe_deadline = now + registration_deadline.saturating_duration_since(now) / 2;
-            for &purpose in purposes {
-                if !purpose.recovery_relay_supported(relay.address())
-                    || settings
-                        .recovery_authority(purpose, relay.address(), profile, probe_deadline)
-                        .await
-                        .is_err()
-                {
-                    advertised_profile = PeerProfile::Base;
-                    break;
-                }
+            let probe = async {
+                let authority = settings
+                    .recovery_authority(Purpose::Files, relay.address(), profile, probe_deadline)
+                    .await?;
+                authority.probe_relay(relay.address()).await
+            };
+            match time::timeout_at(probe_deadline, probe).await {
+                Ok(Ok(())) => advertisement = HostAdvertisement::FilesRecovery,
+                Ok(Err(error)) => log::trace!("Transport V1 Files registration probe: {error:#}"),
+                Err(error) => log::trace!("Transport V1 Files registration probe: {error}"),
             }
         }
-        let caps = PeerCapabilities::encode(
+        let mut caps = PeerCapabilities::encode(
             purposes,
             profile.incoming_preference,
             route.local_wires,
-            advertised_profile,
-        )
-        .write_to_bytes()
-        .map_err(|error| RegistrationError::Hold(error.into()))?;
+            PeerProfile::Base,
+        );
+        caps.peer_features = advertisement.mask();
+        let caps = caps
+            .write_to_bytes()
+            .map_err(|error| RegistrationError::Hold(error.into()))?;
         let mut request = RendezvousMessage::new();
         request.set_register_pk(RegisterPk {
             id: settings.target.clone(),
@@ -577,15 +581,15 @@ async fn register(
                     "Transport V1 host proof was refused"
                 )));
             }
-            Ok((relay, advertised_profile))
+            Ok((relay, advertisement))
         })
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))?
     };
-    let (relay, advertised_profile) = time::timeout_at(registration_deadline, operation)
+    let (relay, advertisement) = time::timeout_at(registration_deadline, operation)
         .await
         .map_err(|error| RegistrationError::Retry(error.into()))??;
-    Ok((control, relay, advertised_profile))
+    Ok((control, relay, advertisement))
 }
 
 async fn read_registration(
@@ -655,7 +659,7 @@ async fn serve_invitations(
     settings: &Arc<HostSettings>,
     mut control: ControlClient,
     relay: OfferedRelay,
-    advertised_profile: PeerProfile,
+    advertisement: HostAdvertisement,
 ) -> RegistrationError {
     control.set_receive_idle_timeout(PROVEN_CONTROL_IDLE_TIMEOUT);
     let relay = Arc::new(relay);
@@ -705,7 +709,7 @@ async fn serve_invitations(
             settings,
             &relay,
             active.clone(),
-            advertised_profile,
+            advertisement,
         ) {
             Ok((admission, ticket)) => {
                 let profile = profile.clone();
@@ -727,7 +731,7 @@ fn admit_invitation(
     settings: &Arc<HostSettings>,
     relay: &OfferedRelay,
     active: watch::Receiver<()>,
-    advertised_profile: PeerProfile,
+    advertisement: HostAdvertisement,
 ) -> ResultType<(HostAdmission, VerifiedAdmission)> {
     ensure!(
         invitation.id == settings.target
@@ -778,8 +782,9 @@ fn admit_invitation(
         },
         unix_time()?,
     )?;
+    let ceiling = advertisement.for_purpose(purpose);
     ensure!(
-        ticket.peer_profile() == ticket.peer_profile().intersect(advertised_profile),
+        ticket.peer_profile() == ticket.peer_profile().intersect(ceiling),
         "The signed Transport V1 peer selection exceeds the proven host advertisement"
     );
     let recovery = ticket

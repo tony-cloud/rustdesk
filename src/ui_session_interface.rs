@@ -345,6 +345,9 @@ impl ConnectionRoundState {
         cancellation: &tokio::sync::watch::Receiver<bool>,
         stream: &Stream,
     ) -> hbb_common::ResultType<Option<RecoveryHandoff>> {
+        if stream.quic_control().is_none() && self.transport_v1_recovery.is_none() {
+            return Ok(None);
+        }
         let leg = stream
             .quic_control()
             .ok_or_else(|| hbb_common::anyhow::anyhow!("Missing Transport V1 Files leg"))?;
@@ -2586,7 +2589,9 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     #[cfg(feature = "transport-v1")]
-    let ui_sender = if SessionDataSender::FILE_WRITER_ENABLED && handler.is_file_transfer() {
+    let ui_sender = if handler.is_file_transfer()
+        && crate::transport_v1::policy::files_recovery_enabled()
+    {
         SessionDataSender::candidate(sender.clone())
     } else if crate::client::Client::may_select_desktop_recovery(&handler.lc.read().unwrap())
         && handler.ui_handler.desktop_renderer_ready()

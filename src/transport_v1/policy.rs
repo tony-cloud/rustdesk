@@ -8,6 +8,7 @@ use hbb_common::{
 use std::net::{IpAddr, SocketAddr};
 
 const RECOVERY_PEER_FEATURES: u64 = QUIC_FEATURE | 0x10;
+const FILES_RECOVERY_HOST_FEATURES: u64 = QUIC_FEATURE | 0x20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PeerProfile {
@@ -40,27 +41,41 @@ impl PeerProfile {
     }
 }
 
-pub(super) struct RecoveryEligibility {
-    enabled: bool,
-    qualified_purposes: &'static [Purpose],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HostAdvertisement {
+    Base,
+    FilesRecovery,
 }
 
-pub(super) const PRODUCTION_RECOVERY: RecoveryEligibility = RecoveryEligibility {
-    enabled: false,
-    qualified_purposes: &[],
-};
-
-impl RecoveryEligibility {
-    pub(super) fn offer(&self, service_support: bool, purposes: &[Purpose]) -> PeerProfile {
-        if self.enabled
-            && service_support
-            && !purposes.is_empty()
-            && purposes.iter().all(|p| self.qualified_purposes.contains(p))
-        {
+impl HostAdvertisement {
+    pub(super) fn for_purpose(self, purpose: Purpose) -> PeerProfile {
+        if self == Self::FilesRecovery && purpose == Purpose::Files {
             PeerProfile::Recovery
         } else {
             PeerProfile::Base
         }
+    }
+
+    pub(super) fn mask(self) -> u64 {
+        match self {
+            Self::Base => QUIC_FEATURE,
+            Self::FilesRecovery => FILES_RECOVERY_HOST_FEATURES,
+        }
+    }
+}
+
+pub(crate) fn files_recovery_enabled() -> bool {
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("TCDESK_QUIC_RECOVERY").is_some_and(|value| value == "files")
+                && crate::platform::is_installed()
+        })
+    }
+    #[cfg(not(all(feature = "flutter", target_os = "macos")))]
+    {
+        false
     }
 }
 
@@ -72,7 +87,7 @@ pub(crate) enum Purpose {
 
 impl Purpose {
     pub(super) fn recovery_relay_supported(self, relay: SocketAddr) -> bool {
-        self != Self::Desktop || crate::platform::transport_v1::supports_recovery_relay(relay)
+        crate::platform::transport_v1::supports_recovery_relay(relay)
     }
 
     pub(crate) fn from_conn_type(conn_type: ConnType) -> Option<Self> {
@@ -345,36 +360,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_service_and_unqualified_purposes_keep_the_base_offer() {
-        let desktop = [Purpose::Desktop];
-        let files = [Purpose::Files];
-        let both = [Purpose::Desktop, Purpose::Files];
-        let qualified = RecoveryEligibility {
-            enabled: true,
-            qualified_purposes: &[Purpose::Desktop, Purpose::Files],
-        };
-        let desktop_only = RecoveryEligibility {
-            enabled: true,
-            qualified_purposes: &[Purpose::Desktop],
-        };
-        assert_eq!(qualified.offer(false, &both), PeerProfile::Base);
-        assert_eq!(PRODUCTION_RECOVERY.offer(true, &both), PeerProfile::Base);
-        assert_eq!(desktop_only.offer(true, &both), PeerProfile::Base);
-        assert_eq!(desktop_only.offer(true, &desktop), PeerProfile::Recovery);
-        assert_eq!(qualified.offer(true, &files), PeerProfile::Recovery);
-        assert_eq!(qualified.offer(true, &both), PeerProfile::Recovery);
+    fn host_only_features_project_to_the_signed_session_purpose() {
+        let scoped = HostAdvertisement::FilesRecovery;
+        assert_eq!(scoped.mask(), 0x21);
+        assert!(PeerProfile::from_mask(scoped.mask()).is_err());
+        assert_eq!(scoped.for_purpose(Purpose::Desktop).mask(), 0x01);
+        assert_eq!(scoped.for_purpose(Purpose::Files).mask(), 0x11);
+        for purpose in [Purpose::Desktop, Purpose::Files] {
+            assert_eq!(HostAdvertisement::Base.for_purpose(purpose).mask(), 0x01);
+            assert_eq!(
+                scoped.for_purpose(purpose).intersect(PeerProfile::Base),
+                PeerProfile::Base
+            );
+        }
     }
 
     #[test]
-    fn desktop_recovery_requires_a_relay_supported_by_the_local_observer() {
+    fn recovery_requires_a_relay_supported_by_the_local_observer() {
         let mapped = "[::ffff:127.0.0.1]:21117".parse().unwrap();
-        assert!(!Purpose::Desktop.recovery_relay_supported(mapped));
-        assert!(Purpose::Files.recovery_relay_supported(mapped));
         let relay = "127.0.0.1:21117".parse().unwrap();
-        assert_eq!(
-            Purpose::Desktop.recovery_relay_supported(relay),
-            cfg!(any(target_os = "linux", target_os = "macos"))
-        );
+        for purpose in [Purpose::Desktop, Purpose::Files] {
+            assert!(!purpose.recovery_relay_supported(mapped));
+            assert_eq!(
+                purpose.recovery_relay_supported(relay),
+                cfg!(any(target_os = "linux", target_os = "macos", windows))
+            );
+        }
     }
 
     #[test]

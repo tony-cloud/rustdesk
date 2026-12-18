@@ -2533,7 +2533,10 @@ pub mod sessions {
             .read()
             .unwrap()
             .iter()
-            .filter(|((id, conn_type), _)| id == &peer_id && *conn_type != ConnType::DEFAULT_CONN)
+            .filter(|(key, _)| {
+                matches!(key, SessionKey::Peer(id, conn_type)
+                    if id == &peer_id && *conn_type != ConnType::DEFAULT_CONN)
+            })
             .map(|(_, session)| session.clone())
             .collect();
         for session in sessions {
@@ -2822,13 +2825,13 @@ pub mod sessions {
                 lc.initialize(id.into(), kind, None, false, None, None, None, "");
                 drop(lc);
                 let (tx, rx) = mpsc::unbounded_channel();
-                *session.sender.write().unwrap() = Some(tx);
+                *session.sender.write().unwrap() = Some(tx.into());
                 if kind == ConnType::DEFAULT_CONN {
                     let mut handlers = session.session_handlers.write().unwrap();
                     handlers.insert(desktop_id, Default::default());
                     handlers.insert(display_id, Default::default());
                 }
-                SESSIONS.write().unwrap().insert((id.into(), kind), session);
+                SESSIONS.write().unwrap().insert(SessionKey::Peer(id.into(), kind), session);
                 receivers.push((id, kind, rx));
             }
             let option = keys::OPTION_ALLOW_CLOSE_OTHER_CONNECTIONS_ON_REMOTE_DESKTOP_WINDOW_CLOSE;
@@ -2860,7 +2863,7 @@ pub mod sessions {
             for (id, kind, mut rx) in receivers {
                 let closed = matches!(rx.try_recv(), Ok(Data::Close));
                 assert_eq!(closed, id == "close-test-a", "{id} {kind:?}");
-                SESSIONS.write().unwrap().remove(&(id.into(), kind));
+                SESSIONS.write().unwrap().remove(&SessionKey::Peer(id.into(), kind));
             }
             let mut options = OVERWRITE_LOCAL_SETTINGS.write().unwrap();
             if let Some(previous) = previous {

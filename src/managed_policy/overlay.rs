@@ -432,6 +432,7 @@ mod tests {
             device_guid: "ZGV2aWNl".into(),
             enrollment_id: "00000000-0000-4000-8000-000000000099".into(),
             revision: "1".into(),
+            restart_nonce: None,
             disposition: Disposition::Active,
             catalog_sha256: base::managed_policy::catalog_sha256().into(),
             unsupported: Vec::new(),

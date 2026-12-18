@@ -1340,6 +1340,11 @@ mod tests {
     #[hbb_common::tokio::test]
     async fn selected_round_with_missing_handoff_fails_and_replacement_retires_it() {
         let pair = crate::transport_v1::session::tests::secured_pair().await;
+        let (legacy, _peer) = hbb_common::tokio::io::duplex(64);
+        let legacy = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(
+            legacy,
+            "127.0.0.1:21118".parse().unwrap(),
+        ));
         let leg = pair.client.quic_control().unwrap().stable_id();
         let mut state = crate::ui_session_interface::ConnectionRoundState::default();
         let first = state.new_round();
@@ -1369,6 +1374,9 @@ mod tests {
         assert!(state
             .take_transport_v1_recovery(first, &close, &pair.client)
             .is_err());
+        assert!(state
+            .take_transport_v1_recovery(first, &close, &legacy)
+            .is_err());
         let next = state.new_round();
         assert!(lease.check().current().is_none());
         let fresh = state.transport_v1_close_for(next).unwrap();
@@ -1380,6 +1388,10 @@ mod tests {
             .is_err());
         assert!(state
             .take_transport_v1_recovery(next, &fresh, &pair.client)
+            .unwrap()
+            .is_none());
+        assert!(state
+            .take_transport_v1_recovery(next, &fresh, &legacy)
             .unwrap()
             .is_none());
 
