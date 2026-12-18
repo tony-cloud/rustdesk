@@ -384,6 +384,27 @@ pub async fn run_channel<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    relay_channel(id, reader, writer, prebuf, initial_out, credit, window, inbound, sink, async {
+        let _ = teardown.wait_for(|down| *down).await;
+        RelayEnd::TunnelGone
+    }).await;
+}
+
+async fn relay_channel<R, W>(
+    id: i32,
+    reader: R,
+    writer: W,
+    prebuf: Vec<u8>,
+    initial_out: Vec<Bytes>,
+    credit: Arc<SendCredit>,
+    window: Arc<Mutex<RecvWindow>>,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    sink: FrameSink,
+    shutdown: impl std::future::Future<Output = RelayEnd>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut to_tunnel = tokio::spawn(relay_socket_to_tunnel(
         id, reader, prebuf, credit, sink.clone(), cancel_rx.clone(),
@@ -400,11 +421,11 @@ pub async fn run_channel<R, W>(
             let _ = cancel_tx.send(true);
             (r.unwrap_or(RelayEnd::Cancelled), to_tunnel.await.unwrap_or(RelayEnd::Cancelled))
         }
-        // Wrapped so `select!` keeps a `bool`, not the `Ref` (a read guard,
-        // not `Send`) it would otherwise hold across the joins.
-        _ = async { teardown.wait_for(|down| *down).await.is_ok() } => {
+        reason = shutdown => {
             let _ = cancel_tx.send(true);
-            (to_tunnel.await.unwrap_or(RelayEnd::Cancelled), to_socket.await.unwrap_or(RelayEnd::Cancelled))
+            let sent = to_tunnel.await.unwrap_or(RelayEnd::Cancelled);
+            let received = to_socket.await.unwrap_or(RelayEnd::Cancelled);
+            (if sent == RelayEnd::Cancelled { reason } else { sent }, received)
         }
     };
     let peer_closed = first == RelayEnd::PeerClosed || second == RelayEnd::PeerClosed;
@@ -460,9 +481,8 @@ mod tunnel {
         Legacy,
     }
 
-    /// One per listener. The accept loop owns it and reads it between
-    /// accepts; the tunnel loop resets it when it ends, so the next accept
-    /// establishes again.
+    /// Owned by one listener or shared across a window's listeners. The
+    /// tunnel loop resets it on disconnect so the next accept can reconnect.
     pub struct Tunnel {
         state: watch::Sender<TunnelState>,
         /// Never sent on. The loop's receiver errors when the listener drops
@@ -552,6 +572,17 @@ mod tunnel {
             socket: TcpStream,
             prebuf: Vec<u8>,
         ) -> ResultType<()> {
+            self.open_for(host, port, socket, prebuf, None)
+        }
+
+        pub fn open_for(
+            self: &Arc<Self>,
+            host: &str,
+            port: i32,
+            socket: TcpStream,
+            prebuf: Vec<u8>,
+            listener: Option<&Tunnel>,
+        ) -> ResultType<()> {
             if self.sink.is_closed() {
                 hbb_common::bail!("port forward tunnel is gone");
             }
@@ -584,10 +615,27 @@ mod tunnel {
             let open = open_msg(id, host, port, CHANNEL_WINDOW);
             let (reader, writer) = socket.into_split();
             let sink = self.sink.clone();
-            let teardown = self.teardown.subscribe();
+            let mut teardown = self.teardown.subscribe();
+            let listener = listener.map(|t| t.lifetime.subscribe());
             let handle = self.clone();
             tokio::spawn(async move {
-                if sink.send_ordered(open).await.is_ok() {
+                if let Some(mut lifetime) = listener {
+                    let opened = tokio::select! {
+                        biased;
+                        _ = lifetime.changed() => false,
+                        result = sink.send_ordered(open) => result.is_ok(),
+                    };
+                    if opened {
+                        // Stop both relays before queueing close behind their last data.
+                        let shutdown = async {
+                            tokio::select! {
+                                _ = teardown.wait_for(|down| *down) => RelayEnd::TunnelGone,
+                                _ = lifetime.changed() => RelayEnd::LocalEof,
+                            }
+                        };
+                        relay_channel(id, reader, writer, prebuf, Vec::new(), credit, window, inbound_rx, sink, shutdown).await;
+                    }
+                } else if sink.send_ordered(open).await.is_ok() {
                     run_channel(id, reader, writer, prebuf, Vec::new(), credit, window, inbound_rx, sink, teardown).await;
                 }
                 handle.channels.lock().unwrap().remove(&id);

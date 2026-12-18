@@ -2969,6 +2969,14 @@ struct ConnToken {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::managed_policy::display::{self, Rules as DisplayRules, SessionPreferences};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PortForwardMode {
+    #[default]
+    Raw,
+    Multiplex,
+    MultiTarget,
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -2985,11 +2993,9 @@ pub struct LoginConfigHandler {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     auto_record_outgoing: Option<bool>,
     pub port_forward: (String, i32),
-    /// This login's `multiplex`, filled with `port_forward` under the turn
-    /// lock. `port_forward_mux` says whether a mapping probes for the tunnel;
-    /// one the probe latched to the raw pipe logs in without asking, so an
-    /// upgraded peer keeps giving it the raw pipe.
-    pub(crate) port_forward_multiplex: bool,
+    /// Set with the target under the login turn lock. Only the listener
+    /// probing for the window's shared tunnel asks for multiple targets.
+    pub(crate) port_forward_mode: PortForwardMode,
     /// Set once per window, before its mappings start: every accept's claim
     /// reads it.
     pub(crate) port_forward_mux: bool,
@@ -4418,7 +4424,9 @@ impl LoginConfigHandler {
             ConnType::PORT_FORWARD | ConnType::RDP => lr.set_port_forward(PortForward {
                 host: self.port_forward.0.clone(),
                 port: self.port_forward.1,
-                multiplex: self.port_forward_multiplex,
+                multiplex: self.port_forward_mode != PortForwardMode::Raw,
+                multi_target: self.port_forward_mode == PortForwardMode::MultiTarget
+                    && self.conn_type == ConnType::PORT_FORWARD,
                 ..Default::default()
             }),
             ConnType::TERMINAL => {

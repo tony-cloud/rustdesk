@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use crate::client::*;
 use crate::port_forward_mux::{Claim, Tunnel, CHANNEL_WINDOW};
@@ -10,7 +10,11 @@ use hbb_common::{
     protobuf::Message as _,
     rendezvous_proto::ConnType,
     tcp, timeout,
-    tokio::{self, net::TcpStream, sync::mpsc},
+    tokio::{
+        self,
+        net::TcpStream,
+        sync::{mpsc, Semaphore, SemaphorePermit},
+    },
     tokio_util::codec::{BytesCodec, Framed},
     ResultType, Stream,
 };
@@ -69,7 +73,42 @@ fn rdp_display_name(lc: &Arc<RwLock<LoginConfigHandler>>, id: &str) -> String {
     }
 }
 
-pub async fn listen(
+/// The window keeps a weak reference so its last listener ends the tunnel.
+pub(crate) struct TunnelPool {
+    tunnel: Tunnel,
+    negotiate: Semaphore,
+}
+
+impl TunnelPool {
+    pub fn join(window: &mut Weak<Self>) -> Arc<Self> {
+        window.upgrade().unwrap_or_else(|| {
+            let pool = Arc::new(Self {
+                tunnel: Tunnel::new(),
+                negotiate: Semaphore::new(1),
+            });
+            *window = Arc::downgrade(&pool);
+            pool
+        })
+    }
+
+    async fn claim(&self) -> (Claim, Option<SemaphorePermit<'_>>) {
+        match self.tunnel.claim() {
+            Claim::Claimed => {
+                let Ok(permit) = self.negotiate.acquire().await else {
+                    return (Claim::Legacy, None);
+                };
+                // A previous login may have published a tunnel or ruled out sharing.
+                match self.tunnel.claim() {
+                    Claim::Claimed => (Claim::Claimed, Some(permit)),
+                    ready => (ready, None),
+                }
+            }
+            ready => (ready, None),
+        }
+    }
+}
+
+pub(crate) async fn listen(
     id: String,
     password: String,
     port: i32,
@@ -80,6 +119,7 @@ pub async fn listen(
     lc: Arc<RwLock<LoginConfigHandler>>,
     remote_host: String,
     remote_port: i32,
+    shared: Option<Arc<TunnelPool>>,
 ) -> ResultType<()> {
     let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
     let addr = listener.local_addr()?;
@@ -89,8 +129,7 @@ pub async fn listen(
         run_rdp(addr.port(), &rdp_display_name(&lc, &id));
     }
     let mut ui_receiver = ui_receiver;
-    // One tunnel per mapping; the listener drops it on its way out, and that
-    // ends the tunnel.
+    // Also owns this listener's channel lifetime when using a shared tunnel.
     let tunnel = Tunnel::new();
     loop {
         tokio::select! {
@@ -109,7 +148,7 @@ pub async fn listen(
                         continue;
                     }
                     Claim::Claimed => {
-                        if establish_tunnel(&tunnel, &id, &password, &mut ui_receiver, &interface, forward, addr, key, token, is_rdp, &remote_host, remote_port).await {
+                        if establish_tunnel(&tunnel, shared.as_deref(), &id, &password, &mut ui_receiver, &interface, forward, addr, key, token, is_rdp, &remote_host, remote_port).await {
                             break;
                         }
                         continue;
@@ -142,7 +181,7 @@ pub async fn listen(
             }
             d = ui_receiver.recv() => {
                 match d {
-                    Some(Data::Close) => {
+                    Some(Data::Close) | None => {
                         break;
                     }
                     Some(Data::NewRDP) => {
@@ -208,7 +247,7 @@ async fn connect_and_login(
                     match msg_in.union {
                         Some(message::Union::Hash(hash)) => {
                             challenge = Some(hash.clone());
-                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, false, &mut trust, &mut stream).await {
+                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, PortForwardMode::Raw, &mut trust, &mut stream).await {
                                 return Ok(None);
                             }
                         }
@@ -240,7 +279,7 @@ async fn connect_and_login(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, false, &mut trust, &mut stream).await,
+                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, PortForwardMode::Raw, &mut trust, &mut stream).await,
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -274,7 +313,7 @@ async fn connect_and_login(
 
 
 /// A mapping's login is built from the window's shared handler:
-/// `create_login_msg` reads `port_forward` and `port_forward_multiplex`,
+/// `create_login_msg` reads `port_forward` and `port_forward_mode`,
 /// `handle_login_from_ui` reads `hash`. Mappings log in concurrently, so each
 /// fills them and sends under the window's turn lock, or one login carried
 /// another mapping's target or answered another's challenge.
@@ -284,7 +323,7 @@ async fn login_with_hash(
     hash: Hash,
     remote_host: &str,
     remote_port: i32,
-    mux: bool,
+    mode: PortForwardMode,
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) -> bool {
@@ -292,7 +331,7 @@ async fn login_with_hash(
     let turn = lc.read().unwrap().port_forward_login_turn.clone();
     let _turn = turn.lock().await;
     lc.write().unwrap().port_forward = (remote_host.to_owned(), remote_port);
-    lc.write().unwrap().port_forward_multiplex = mux;
+    lc.write().unwrap().port_forward_mode = mode;
     interface.handle_hash(password, hash, trust, stream).await
 }
 
@@ -310,16 +349,16 @@ async fn hash_arrived(
     pending_login: Option<UiLogin>,
     remote_host: &str,
     remote_port: i32,
-    mux: bool,
+    mode: PortForwardMode,
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) -> bool {
     match pending_login {
         Some(login) => {
-            login_from_ui(interface, &hash, login, remote_host, remote_port, mux, trust, stream).await;
+            login_from_ui(interface, &hash, login, remote_host, remote_port, mode, trust, stream).await;
             true
         }
-        None => login_with_hash(interface, password, hash, remote_host, remote_port, mux, trust, stream).await,
+        None => login_with_hash(interface, password, hash, remote_host, remote_port, mode, trust, stream).await,
     }
 }
 
@@ -331,7 +370,7 @@ async fn login_from_ui(
     login: UiLogin,
     remote_host: &str,
     remote_port: i32,
-    mux: bool,
+    mode: PortForwardMode,
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) {
@@ -341,7 +380,7 @@ async fn login_from_ui(
     {
         let mut lc = lc.write().unwrap();
         lc.port_forward = (remote_host.to_owned(), remote_port);
-        lc.port_forward_multiplex = mux;
+        lc.port_forward_mode = mode;
         lc.set_hash(hash.clone());
     }
     let (os_username, os_password, password, remember) = login;
@@ -350,15 +389,12 @@ async fn login_from_ui(
         .await;
 }
 
-/// The first accept of a multiplexed mapping. It logs in asking for the
-/// tunnel, and the peer's answer fixes this listener's mode until it closes:
-/// a peer with the feature gets a tunnel every later accept joins, one
-/// without gets today's raw pipe for this connection and `Legacy` for the
-/// rest. Re-adding the mapping is how a user picks up an upgraded peer;
-/// nothing switches modes underneath live connections. Returns `true` when
-/// the listener should stop.
+/// Join a negotiated tunnel or log in once to probe for one. A peer without
+/// multi-target support keeps the original per-listener mux or raw pipe.
+/// Returns `true` when the listener should stop.
 async fn establish_tunnel(
     tunnel: &Tunnel,
+    shared: Option<&TunnelPool>,
     id: &str,
     password: &str,
     ui_receiver: &mut mpsc::UnboundedReceiver<Data>,
@@ -371,14 +407,50 @@ async fn establish_tunnel(
     remote_host: &str,
     remote_port: i32,
 ) -> bool {
+    let mut pending_login = None;
+    let mut negotiation = None;
+    if let Some(pool) = shared {
+        let claim = pool.claim();
+        tokio::pin!(claim);
+        loop {
+            tokio::select! {
+                d = ui_receiver.recv() => match d {
+                    Some(Data::Close) | None => return true,
+                    Some(Data::Login(login)) => pending_login = Some(login),
+                    _ => {}
+                },
+                (claim, permit) = &mut claim => {
+                    if let Claim::Muxed(handle) = claim {
+                        if let Err(e) = handle.open_for(remote_host, remote_port, forward, Vec::new(), Some(tunnel)) {
+                            log::trace!("cannot open channel for {:?}: {}", addr, e);
+                        }
+                        return false;
+                    }
+                    negotiation = permit;
+                    break;
+                }
+            }
+        }
+    }
     let mut forward = Framed::new(forward, BytesCodec::new());
     let mut close_port_forward = false;
-    match connect_and_login_mux(id, password, ui_receiver, interface.clone(), &mut forward, key, token, is_rdp, &mut close_port_forward, remote_host, remote_port).await {
+    let outcome = connect_and_login_mux(id, password, ui_receiver, interface.clone(), &mut forward, key, token, is_rdp, &mut close_port_forward, remote_host, remote_port, pending_login, negotiation.is_some()).await;
+    let mut owner = tunnel;
+    let mut listener = None;
+    if let (Some(pool), Some(_), Ok(Some(login))) = (shared, &negotiation, &outcome) {
+        if login.multi_target {
+            owner = &pool.tunnel;
+            listener = Some(tunnel);
+        } else {
+            pool.tunnel.set_legacy();
+        }
+    }
+    match outcome {
         Ok(Some(outcome)) if outcome.mux => {
-            let handle = tunnel.set_muxed(outcome.stream, outcome.kcp, interface.clone());
+            let handle = owner.set_muxed(outcome.stream, outcome.kcp, interface.clone());
             if !outcome.local_eof {
                 let (socket, prebuf) = take_socket(forward, outcome.prebuf);
-                if let Err(e) = handle.open(remote_host, remote_port, socket, prebuf) {
+                if let Err(e) = handle.open_for(remote_host, remote_port, socket, prebuf, listener) {
                     log::debug!("cannot open channel for {:?}: {}", addr, e);
                 }
             }
@@ -422,6 +494,8 @@ async fn connect_and_login_mux(
     close_port_forward: &mut bool,
     remote_host: &str,
     remote_port: i32,
+    mut pending_login: Option<UiLogin>,
+    probe_shared: bool,
 ) -> ResultType<Option<LoginOutcome>> {
     let conn_type = if is_rdp {
         ConnType::RDP
@@ -440,11 +514,18 @@ async fn connect_and_login_mux(
         }
     }
     let mut buffer = Vec::new();
+    let mode = if probe_shared && !is_rdp && kcp.is_none()
+        && matches!(stream, Stream::Tcp(_)) && stream.is_secured()
+    {
+        PortForwardMode::MultiTarget
+    } else {
+        PortForwardMode::Multiplex
+    };
     let mut local_eof = false;
     let mux;
+    let multi_target;
     let mut received = false;
     let mut challenge = None;
-    let mut pending_login = None;
 
     let _keep_it = hc_connection(feedback, rendezvous_server, token).await;
 
@@ -463,7 +544,7 @@ async fn connect_and_login_mux(
                     match msg_in.union {
                         Some(message::Union::Hash(hash)) => {
                             challenge = Some(hash.clone());
-                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, true, &mut trust, &mut stream).await {
+                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, mode, &mut trust, &mut stream).await {
                                 return Ok(None);
                             }
                         }
@@ -475,6 +556,7 @@ async fn connect_and_login_mux(
                             }
                             Some(login_response::Union::PeerInfo(pi)) => {
                                 mux = peer_supports_mux(&pi);
+                                multi_target = mode == PortForwardMode::MultiTarget && peer_supports_multi_target(&pi);
                                 interface.handle_peer_info(pi);
                                 break;
                             }
@@ -496,7 +578,7 @@ async fn connect_and_login_mux(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, true, &mut trust, &mut stream).await,
+                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, mode, &mut trust, &mut stream).await,
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -528,6 +610,7 @@ async fn connect_and_login_mux(
         stream,
         kcp,
         mux,
+        multi_target,
         prebuf: buffer,
         local_eof,
     }))
@@ -561,12 +644,17 @@ struct LoginOutcome {
     // Drives a KCP stream's UDP I/O; dropping it kills the stream.
     kcp: Option<crate::kcp_stream::KcpStream>,
     mux: bool,
+    multi_target: bool,
     prebuf: Vec<u8>,
     local_eof: bool,
 }
 
 fn peer_supports_mux(pi: &PeerInfo) -> bool {
     pi.features.as_ref().map(|f| f.port_forward_mux).unwrap_or(false)
+}
+
+fn peer_supports_multi_target(pi: &PeerInfo) -> bool {
+    pi.features.as_ref().is_some_and(|f| f.port_forward_mux && f.port_forward_multi_target)
 }
 
 /// `into_inner()` would drop bytes the codec pulled but never yielded.
@@ -635,8 +723,9 @@ mod login_tests {
     use super::*;
     use async_trait::async_trait;
     use hbb_common::{
+        sodiumoxide::crypto::secretbox,
         tcp::FramedStream,
-        tokio::time::{sleep, Duration},
+        tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{sleep, Duration}},
     };
     use sha2::{Digest, Sha256};
 
@@ -753,8 +842,8 @@ mod login_tests {
             let (mut b, mut b_peer) = loopback().await;
             let (mut a_trust, mut b_trust) = Default::default();
             tokio::join!(
-                login_with_hash(&ui, "pw", hash("a"), "a", 1, false, &mut a_trust, &mut a),
-                login_with_hash(&ui, "pw", hash("b"), "b", 2, false, &mut b_trust, &mut b),
+                login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &mut a_trust, &mut a),
+                login_with_hash(&ui, "pw", hash("b"), "b", 2, PortForwardMode::Raw, &mut b_trust, &mut b),
             );
             assert_eq!(target(&login_at(&mut a_peer).await), ("a".to_owned(), 1));
             assert_eq!(target(&login_at(&mut b_peer).await), ("b".to_owned(), 2));
@@ -772,10 +861,10 @@ mod login_tests {
             let (mut a, mut a_peer) = loopback().await;
             let (mut b, mut b_peer) = loopback().await;
             // A's hash arrived last, so it is the one the handler holds.
-            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, false, &mut Default::default(), &mut a).await);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &mut Default::default(), &mut a).await);
             login_at(&mut a_peer).await;
             let typed = (String::new(), String::new(), "pw".to_owned(), false);
-            login_from_ui(&ui, &hash("b"), typed, "b", 2, false, &mut Default::default(), &mut b).await;
+            login_from_ui(&ui, &hash("b"), typed, "b", 2, PortForwardMode::Raw, &mut Default::default(), &mut b).await;
             let lr = login_at(&mut b_peer).await;
             assert_eq!(lr.password, digest("b"));
             assert_eq!(target(&lr), ("b".to_owned(), 2));
@@ -791,8 +880,95 @@ mod login_tests {
         rt.block_on(async {
             let ui = window();
             let (mut a, mut a_peer) = loopback().await;
-            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, true, &mut Default::default(), &mut a).await);
-            assert!(login_at(&mut a_peer).await.port_forward().multiplex);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::MultiTarget, &mut Default::default(), &mut a).await);
+            let login = login_at(&mut a_peer).await;
+            assert!(login.port_forward().multiplex && login.port_forward().multi_target);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Multiplex, &mut Default::default(), &mut a).await);
+            let login = login_at(&mut a_peer).await;
+            assert!(login.port_forward().multiplex && !login.port_forward().multi_target);
+            ui.lc.write().unwrap().conn_type = ConnType::RDP;
+            assert!(login_with_hash(&ui, "pw", hash("b"), "", 3389, PortForwardMode::MultiTarget, &mut Default::default(), &mut a).await);
+            assert!(!login_at(&mut a_peer).await.port_forward().multi_target);
         });
+    }
+
+    #[test]
+    fn old_mux_peers_keep_separate_tunnels() {
+        let mut peer = PeerInfo::new();
+        peer.features = Some(Features {
+            port_forward_mux: true,
+            port_forward_multi_target: true,
+            ..Default::default()
+        }).into();
+        assert!(peer_supports_multi_target(&peer));
+        peer.features.as_mut().unwrap().port_forward_multi_target = false;
+        assert!(peer_supports_mux(&peer) && !peer_supports_multi_target(&peer));
+    }
+
+    #[tokio::test]
+    async fn two_listeners_share_one_encrypted_tunnel_until_the_last_closes() {
+        use crate::port_forward_mux::{data_msg, opened_msg};
+
+        async fn frame(peer: &mut Stream) -> PortForwardChannel {
+            let bytes = peer.next().await.unwrap().unwrap();
+            Message::parse_from_bytes(&bytes).unwrap().port_forward_channel().clone()
+        }
+
+        timeout(5000, async {
+            let ui = window();
+            ui.lc.write().unwrap().port_forward_mux = true;
+            let mut window = Weak::new();
+            let pool = TunnelPool::join(&mut window);
+            // Both accepts arrive while the first login is still in flight.
+            let (_, permit) = pool.claim().await;
+            let mut apps = Vec::new();
+            for target in [80, 443] {
+                let probe = tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+                let addr = probe.local_addr().unwrap();
+                drop(probe);
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::spawn(listen(
+                    String::new(), String::new(), addr.port().into(), ui.clone(), rx,
+                    "", "", ui.lc.clone(), "localhost".into(), target, Some(TunnelPool::join(&mut window)),
+                ));
+                let app = loop {
+                    if let Ok(socket) = TcpStream::connect(addr).await {
+                        break socket;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                };
+                apps.push((tx, app));
+            }
+            let (mut stream, mut peer) = loopback().await;
+            let key = secretbox::gen_key();
+            stream.set_key(key.clone());
+            peer.set_key(key);
+            pool.tunnel.set_muxed(stream, None, ui);
+            drop(permit);
+            drop(pool);
+
+            let mut ids = std::collections::HashMap::new();
+            for _ in 0..2 {
+                let msg = frame(&mut peer).await;
+                let open = msg.open();
+                assert_eq!(open.host, "localhost");
+                ids.insert(open.port, open.channel_id);
+                peer.send(&opened_msg(open.channel_id, true, "", CHANNEL_WINDOW)).await.unwrap();
+            }
+            assert_ne!(ids[&80], ids[&443]);
+            apps[0].0.send(Data::Close).unwrap();
+            assert_eq!(frame(&mut peer).await.close().channel_id, ids[&80]);
+            assert_eq!(apps[0].1.read(&mut [0]).await.unwrap(), 0);
+            apps[1].1.write_all(b"ping").await.unwrap();
+            let reply = frame(&mut peer).await;
+            assert_eq!(reply.data().channel_id, ids[&443]);
+            assert_eq!(reply.data().data.as_ref(), b"ping");
+            peer.send(&data_msg(ids[&443], b"pong".to_vec().into())).await.unwrap();
+            let mut buf = [0; 4];
+            apps[1].1.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+            apps[1].0.send(Data::Close).unwrap();
+            while let Some(Ok(_)) = peer.next().await {}
+        }).await.unwrap();
     }
 }
