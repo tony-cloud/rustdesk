@@ -208,7 +208,7 @@ pub fn window_update_msg(id: i32, add: u32) -> Message {
 pub enum FrameSink {
     Queued {
         data: mpsc::Sender<Message>,
-        control: mpsc::UnboundedSender<Message>,
+        control: mpsc::Sender<Message>,
     },
     Direct(mpsc::UnboundedSender<(Instant, Arc<Message>)>),
 }
@@ -230,10 +230,11 @@ impl FrameSink {
         }
     }
 
-    pub fn send_control(&self, msg: Message) -> ResultType<()> {
+    pub async fn send_control(&self, msg: Message) -> ResultType<()> {
         match self {
             FrameSink::Queued { control, .. } => control
                 .send(msg)
+                .await
                 .map_err(|_| writer_gone("tunnel writer").into()),
             FrameSink::Direct(tx) => tx
                 .send((Instant::now(), Arc::new(msg)))
@@ -301,8 +302,13 @@ async fn relay_socket_to_tunnel<R: AsyncRead + Unpin>(
             return RelayEnd::LocalEof;
         }
         let frame = data_msg(id, Bytes::copy_from_slice(&scratch[..got]));
-        if sink.send_ordered(frame).await.is_err() {
-            return RelayEnd::TunnelGone;
+        tokio::select! {
+            result = sink.send_ordered(frame) => {
+                if result.is_err() {
+                    return RelayEnd::TunnelGone;
+                }
+            }
+            _ = cancel.changed() => return RelayEnd::Cancelled,
         }
     }
 }
@@ -344,8 +350,13 @@ async fn relay_tunnel_to_socket<W: AsyncWrite + Unpin>(
         }
         let update = window.lock().unwrap().drained(chunk.len());
         if let Some(add) = update {
-            if sink.send_control(window_update_msg(id, add)).is_err() {
-                return RelayEnd::TunnelGone;
+            tokio::select! {
+                result = sink.send_control(window_update_msg(id, add)) => {
+                    if result.is_err() {
+                        return RelayEnd::TunnelGone;
+                    }
+                }
+                _ = cancel.changed() => return RelayEnd::Cancelled,
             }
         }
     }
@@ -477,7 +488,7 @@ mod tunnel {
         pub fn set_muxed(&self, mut stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
             cap_packet_size(&mut stream);
             let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
-            let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let (control_tx, control_rx) = mpsc::channel(2 * MAX_CHANNELS);
             let handle = Arc::new(TunnelHandle {
                 sink: FrameSink::Queued { data: data_tx, control: control_tx },
                 channels: Mutex::new(HashMap::new()),
@@ -687,67 +698,149 @@ mod tunnel {
         }
     }
 
-    /// The only task that touches the stream. The three arms keep tokio's
-    /// default random fairness: a `biased` control -> read -> data order would
-    /// starve outbound data whenever inbound is saturated (a LAN-speed
-    /// download keeps the read arm ready on every poll), and the reverse would
-    /// starve the reads that carry the peer's window updates and pings.
-    /// Random order is safe only because nothing order-sensitive is split
-    /// across the queues: `open`, `data` and `close` share the data queue and
-    /// the control queue carries `window_update` alone.
+    // Both peers can fill their send buffers during simultaneous uploads and
+    // downloads. Keep polling the controller's reader even while a send waits
+    // for the other end to make room. Only the writer ever sends, including
+    // delay replies, so frame order and the send nonce stay in sync.
+    fn split_tcp(tcp: &mut hbb_common::tcp::FramedStream) -> (Stream, u64) {
+        use hbb_common::{tcp::FramedStream, tokio::io};
+
+        // Keep the decoder and any bytes read ahead during login. Each
+        // direction continues at its own counter from the negotiated cipher.
+        let socket = std::mem::replace(&mut tcp.get_mut().0, Box::new(io::empty()));
+        let (read, write) = io::split(socket);
+        tcp.get_mut().0 = Box::new(io::join(read, io::sink()));
+        let mut writer = FramedStream::from(io::join(io::empty(), write), tcp.1);
+        std::mem::swap(writer.write_buffer_mut(), tcp.write_buffer_mut());
+        writer.2 = tcp.2.clone();
+        // Match the host's SEND_TIMEOUT_OTHER when there is no tighter limit.
+        const SEND_TIMEOUT_MS: u64 = 120_000;
+        let timeout = match tcp.3 {
+            0 => SEND_TIMEOUT_MS,
+            ms => ms.min(SEND_TIMEOUT_MS),
+        };
+        (Stream::Tcp(std::mem::replace(tcp, writer)), timeout)
+    }
+
+    fn receive(
+        result: Option<std::io::Result<hbb_common::bytes::BytesMut>>,
+        handle: &TunnelHandle,
+        interface: &impl Interface,
+    ) -> Result<Option<TestDelay>, String> {
+        let bytes = match result {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return Err(format!("read failed: {}", e)),
+            None => return Err("timeout or reset by the peer".to_owned()),
+        };
+        let Ok(msg) = Message::parse_from_bytes(&bytes) else { return Ok(None) };
+        match msg.union {
+            Some(message::Union::PortForwardChannel(ch)) => {
+                if let Some(err) = handle.on_frame(ch) {
+                    interface.on_error(&err);
+                }
+            }
+            Some(message::Union::TestDelay(t)) => return Ok(Some(t)),
+            Some(message::Union::Misc(misc)) => {
+                if let Some(misc::Union::CloseReason(r)) = misc.union {
+                    return Err(format!("closed by peer: {}", r));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
     async fn tunnel_loop(
         mut stream: Stream,
         // Drives a KCP stream's UDP I/O; dropping it kills the stream.
         kcp: Option<crate::kcp_stream::KcpStream>,
         handle: Arc<TunnelHandle>,
         mut data_rx: mpsc::Receiver<Message>,
-        mut control_rx: mpsc::UnboundedReceiver<Message>,
+        mut control_rx: mpsc::Receiver<Message>,
         interface: impl Interface,
         state: watch::Sender<TunnelState>,
         mut lifetime: watch::Receiver<()>,
     ) {
-        let err = loop {
-            tokio::select! {
-                Some(msg) = control_rx.recv() => {
-                    if let Err(e) = stream.send(&msg).await {
-                        break format!("send failed: {}", e);
-                    }
-                }
-                res = stream.next_timeout(READ_TIMEOUT) => match res {
-                    Some(Ok(bytes)) => {
-                        let Ok(msg) = Message::parse_from_bytes(&bytes) else { continue };
-                        match msg.union {
-                            Some(message::Union::PortForwardChannel(ch)) => {
-                                if let Some(err) = handle.on_frame(ch) {
-                                    interface.on_error(&err);
-                                }
-                            }
-                            Some(message::Union::TestDelay(t)) => {
-                                interface.handle_test_delay(t, &mut stream).await;
-                            }
-                            Some(message::Union::Misc(misc)) => {
-                                if let Some(misc::Union::CloseReason(r)) = misc.union {
-                                    break format!("closed by peer: {}", r);
-                                }
-                            }
-                            _ => {}
+        let (reader, send_timeout) = match &mut stream {
+            Stream::Tcp(tcp) => {
+                let (reader, timeout) = split_tcp(tcp);
+                (Some(reader), timeout)
+            }
+            _ => (None, 0),
+        };
+        let split = reader.is_some();
+        let mut shutdown = lifetime.clone();
+        let is_kcp = kcp.is_some();
+        let (delay_tx, mut delay_rx) = mpsc::channel(1);
+        let read_handle = handle.clone();
+        let read_ui = interface.clone();
+        let read = async move {
+            let Some(mut reader) = reader else { return std::future::pending().await };
+            loop {
+                match receive(reader.next_timeout(READ_TIMEOUT).await, &read_handle, &read_ui) {
+                    Ok(Some(t)) => {
+                        // The host waits for its reply before sending another ping.
+                        if delay_tx.try_send(t).is_err() {
+                            log::trace!("port forward delay reply already pending");
                         }
                     }
-                    Some(Err(e)) => break format!("read failed: {}", e),
-                    None => break "timeout or reset by the peer".to_owned(),
-                },
-                Some(msg) = data_rx.recv() => {
-                    if let Err(e) = stream.send(&msg).await {
-                        break format!("send failed: {}", e);
-                    }
-                }
-                _ = lifetime.changed() => {
-                    if kcp.is_some() {
-                        send_kcp_close_reason(&mut stream).await;
-                    }
-                    break "window closed".to_owned()
+                    Ok(None) => {}
+                    Err(e) => break e,
                 }
             }
+        };
+        let write_handle = handle.clone();
+        let write = async move {
+            loop {
+                let msg = tokio::select! {
+                    Some(msg) = control_rx.recv() => msg,
+                    Some(msg) = data_rx.recv() => msg,
+                    Some(t) = delay_rx.recv(), if split => {
+                        // The UI callback consumes send errors, so bound the callback itself.
+                        if hbb_common::timeout(send_timeout, interface.handle_test_delay(t, &mut stream)).await.is_err() {
+                            break "delay reply timed out".to_owned();
+                        }
+                        continue;
+                    }
+                    res = stream.next_timeout(READ_TIMEOUT), if !split => {
+                        match receive(res, &write_handle, &interface) {
+                            Ok(Some(t)) => interface.handle_test_delay(t, &mut stream).await,
+                            Ok(None) => {}
+                            Err(e) => break e,
+                        }
+                        continue;
+                    }
+                    _ = lifetime.changed() => {
+                        if kcp.is_some() {
+                            send_kcp_close_reason(&mut stream).await;
+                        }
+                        break "window closed".to_owned()
+                    }
+                };
+                let result = if split {
+                    match hbb_common::timeout(send_timeout, stream.send(&msg)).await {
+                        Ok(result) => result,
+                        Err(_) => break "send timed out".to_owned(),
+                    }
+                } else {
+                    stream.send(&msg).await
+                };
+                if let Err(e) = result {
+                    break format!("send failed: {}", e);
+                }
+            }
+        };
+        let err = tokio::select! {
+            e = read => e,
+            e = write => e,
+            // Abandon a blocked send only together with the entire stream.
+            // Give the KCP writer its usual chance to send a close reason.
+            _ = async {
+                let _ = shutdown.changed().await;
+                if is_kcp {
+                    tokio::time::sleep(3 * KCP_CLOSE_REASON_FLUSH_DELAY).await;
+                }
+            }, if split => "window closed".to_owned(),
         };
         log::info!("port forward tunnel ended: {}", err);
         handle.close_all();
@@ -769,9 +862,7 @@ mod tunnel {
     /// The send is bounded too: KCP's stream has no send timeout, so on a dead
     /// link with a full window it would hold the teardown until KCP itself gave
     /// up. Bounded, this part of the close fits inside the wait the window
-    /// gives it (`port_forward::wait_for_tunnel_close_reasons`); a data send
-    /// already in flight in another arm is not bounded here, and holds this
-    /// arm until it returns.
+    /// gives it (`port_forward::wait_for_tunnel_close_reasons`).
     async fn send_kcp_close_reason(stream: &mut Stream) {
         let mut misc = Misc::new();
         misc.set_close_reason("kcp".to_owned());
@@ -884,7 +975,7 @@ mod tests {
 
     struct Harness {
         data_rx: mpsc::Receiver<Message>,
-        _control_rx: mpsc::UnboundedReceiver<Message>,
+        _control_rx: mpsc::Receiver<Message>,
         _inbound_tx: mpsc::UnboundedSender<Inbound>,
         credit: Arc<SendCredit>,
         local: tokio::io::DuplexStream,
@@ -900,7 +991,7 @@ mod tests {
 
     fn harness_on(id: i32, prebuf: Vec<u8>, initial_out: Vec<Bytes>, teardown: watch::Sender<bool>) -> Harness {
         let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel(2 * MAX_CHANNELS);
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (local, remote) = tokio::io::duplex(1 << 20);
         let (r, w) = tokio::io::split(remote);
@@ -1328,6 +1419,92 @@ mod tests {
             t.claim();
             let h = t.set_muxed(ours, None, NoUi::default());
             (t, h, port)
+        }
+
+        #[test]
+        fn closing_a_mapping_interrupts_a_blocked_upload() {
+            rt().block_on(async {
+                let (ours, mut peer) = tokio::io::duplex(256);
+                let stream = FramedStream::from(ours, "127.0.0.1:0".parse().unwrap());
+                let tunnel = Tunnel::new();
+                let handle = tunnel.set_muxed(Stream::Tcp(stream), None, NoUi::default());
+                let (mut app, socket) = local_pair().await;
+                handle.open("localhost", 80, socket, vec![1; MAX_FRAME]).unwrap();
+                // The peer stops reading in the middle of the upload.
+                peer.read_exact(&mut [0; 256]).await.unwrap();
+                drop(tunnel);
+                let end = hbb_common::timeout(2000, app.read(&mut [0])).await;
+                assert!(matches!(end, Ok(Ok(0))));
+            });
+        }
+
+        #[test]
+        fn concurrent_http_uploads_and_downloads_reuse_the_tunnel() {
+            rt().block_on(async {
+                use hbb_common::sodiumoxide::crypto::secretbox;
+                let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = target.local_addr().unwrap();
+                // Less than one data frame in each direction, like a congested link.
+                let (a, b) = tokio::io::duplex(4096);
+                let mut ours = Stream::Tcp(FramedStream::from(a, addr));
+                let mut theirs = Stream::Tcp(FramedStream::from(b, addr));
+                let key = secretbox::gen_key();
+                ours.set_key(key.clone());
+                theirs.set_key(key);
+                let login = opened_msg(0, true, "", CHANNEL_WINDOW);
+                ours.send(&login).await.unwrap();
+                theirs.next().await.unwrap().unwrap();
+                theirs.send(&login).await.unwrap();
+                ours.next().await.unwrap().unwrap();
+                fake_controlled(theirs, addr.to_string());
+                let tunnel = Tunnel::new();
+                let handle = tunnel.set_muxed(ours, None, NoUi::default());
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let mut apps = Vec::new();
+                    let request = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\n\r\n";
+                    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n";
+                    for _ in 0..32 {
+                        let (app, sock) = local_pair().await;
+                        handle.open("127.0.0.1", addr.port() as i32, sock, request.to_vec()).unwrap();
+                        apps.push(app);
+                    }
+                    let mut jobs = Vec::new();
+                    for _ in 0..apps.len() {
+                        let (mut server, _) = target.accept().await.unwrap();
+                        jobs.push(tokio::spawn(async move {
+                            let mut header = vec![0; request.len()];
+                            let mut body = vec![0; 65536];
+                            for _ in 0..2 {
+                                server.read_exact(&mut header).await.unwrap();
+                                assert_eq!(&header[..], request);
+                                server.read_exact(&mut body).await.unwrap();
+                                server.write_all(response).await.unwrap();
+                                server.write_all(&body).await.unwrap();
+                            }
+                        }));
+                    }
+                    for (i, mut app) in apps.into_iter().enumerate() {
+                        jobs.push(tokio::spawn(async move {
+                            let body = vec![i as u8; 65536];
+                            for round in 0..2 {
+                                if round != 0 {
+                                    app.write_all(request).await.unwrap();
+                                }
+                                app.write_all(&body).await.unwrap();
+                                let mut header = vec![0; response.len()];
+                                app.read_exact(&mut header).await.unwrap();
+                                assert_eq!(&header[..], response);
+                                let mut reply = vec![0; body.len()];
+                                app.read_exact(&mut reply).await.unwrap();
+                                assert_eq!(reply, body);
+                            }
+                        }));
+                    }
+                    for job in jobs {
+                        job.await.unwrap();
+                    }
+                }).await.expect("simultaneous HTTP uploads and downloads stalled");
+            });
         }
 
         #[test]
