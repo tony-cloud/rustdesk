@@ -143,7 +143,9 @@ impl Connection<'_> {
                     Some((_, DelegatedRead::Sending(window))) => {
                         window.grant(request.written_blocks)
                     }
-                    Some((_, DelegatedRead::Opening)) => Err(anyhow!("Read header pending")),
+                    Some((_, DelegatedRead::Opening)) => {
+                        Err(hbb_common::anyhow::anyhow!("Read header pending"))
+                    }
                     _ => return,
                 }
             }
