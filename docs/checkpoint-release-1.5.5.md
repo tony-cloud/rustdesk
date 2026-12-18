@@ -47,6 +47,10 @@ An isolated Ubuntu 24.04.5 arm64 VM running X11 used the installed Debian packag
 
 The GUI client ran `--port-forward`. At both synchronization points, 32 simultaneous client sockets and 32 destination sockets shared one transport. All 64 HTTP POSTs and their replies matched the expected 64 KiB payload in each direction.
 
+In the same Ubuntu X11 VM, the released arm64 `hbbs` binary matched its manifest (SHA-256 `0fff73a73d67248aba3405c165d2eb9611dbe01f4dd2a283a0d340741118ccb3`). The installed host enrolled through a local HTTPS proxy with certificate and hostname verification. Authenticated password reveal returned HTTP 404 before local opt-in and HTTP 200 afterward. The revealed password opened a fresh CLI session that passed the full terminal test.
+
+Revoking enrollment immediately disabled reveal. After policy sync, a fresh login with the revoked password failed with exit code 1. The independent local password still passed the full terminal test. Terminal and port-forwarding sessions used unencrypted loopback inside the VM. These checks excluded production routing, relays, tenant delegation and two-factor authentication.
+
 ## Server package verification
 
 Server revision `b3fb069` produced 41 public assets, including the signed Linux amd64 update ZIP with SHA-256 `11efd30c8823007d6fd459ee00d2ca7b086de5d8d6a763e2d7f305823a804eec`. Workflow records cover [candidate CI](https://github.com/tony-cloud/rustdesk-server/actions/runs/50235184762), [packaging](https://github.com/tony-cloud/rustdesk-server/actions/runs/50235379340), [main CI](https://github.com/tony-cloud/rustdesk-server/actions/runs/50238177340) and [promotion](https://github.com/tony-cloud/rustdesk-server/actions/runs/50241876451).
