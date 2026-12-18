@@ -151,5 +151,12 @@ fn main() {
     if target_os == "android" {
         build_android_ifaddrs();
     }
+    if cfg!(feature = "hwcodec")
+        && std::env::var("TARGET").as_deref() == Ok("aarch64-unknown-linux-gnu")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        // FFmpeg's static id3v2.o needs uncompress from zlib after the hwcodec archive.
+        println!("cargo:rustc-link-arg-bin=rustdesk-cli=-lz");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }
