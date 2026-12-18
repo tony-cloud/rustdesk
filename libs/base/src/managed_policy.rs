@@ -336,7 +336,7 @@ impl Signed {
         ensure!(
             s.restart_nonce
                 .as_deref()
-                .is_none_or(|nonce| !nonce.is_empty() && nonce.len() <= 128),
+                .map_or(true, |nonce| !nonce.is_empty() && nonce.len() <= 128),
             "invalid policy restart nonce"
         );
         let catalog = if s.catalog_sha256 == catalog_sha256() {
