@@ -641,7 +641,7 @@ Check the downloaded package against `SHA256SUMS`. Android APKs are signed with 
 
 For a macOS DMG with an `-unsigned` suffix, move TcDesk to Applications and approve the app in Privacy & Security if macOS blocks the first launch. Sign the unsigned iOS IPA for your device before installing it.
 
-The release includes the shared offline master password. Anyone with an installer can recover it. [Client release notes](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md).
+Older builds may contain a shared offline password recoverable from the installer. Check the host access settings for this build before deployment. [Client release notes](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md).
 """
 
 

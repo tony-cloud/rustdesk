@@ -55,16 +55,6 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Check offline master password is configured
-        if: ${{ !inputs.windows-msi-smoke-only }}
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
-        run: |
-          if [[ -z "$MASTER_PASSWORD" ]]; then
-            echo "::error::Configure the repository MASTER_PASSWORD secret for release builds."
-            exit 1
-          fi
-
       - name: Check Android release signing is configured
         if: ${{ !inputs.windows-msi-smoke-only }}
         env:

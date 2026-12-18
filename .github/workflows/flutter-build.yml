@@ -338,8 +338,6 @@ jobs:
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
 
       - name: Build rustdesk
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         run: |
           # Windows: build RustDesk
           # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
@@ -641,8 +639,6 @@ jobs:
           name: ${{ matrix.job.target }}
 
       - name: Build rustdesk
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         id: build
         shell: bash
         run: |
@@ -804,8 +800,6 @@ jobs:
           path: ./
 
       - name: Build rustdesk lib
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         run: |
           rustup target add ${{ matrix.job.target }}
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
@@ -1058,8 +1052,6 @@ jobs:
           rustc -V
 
       - name: Build rustdesk
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
@@ -1431,7 +1423,6 @@ jobs:
 
       - name: Build rustdesk lib
         env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
@@ -1930,8 +1921,6 @@ jobs:
 
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build rustdesk
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         id: vcpkg
         if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
         with:
@@ -1947,7 +1936,6 @@ jobs:
             --env RENDEZVOUS_SERVER
             --env API_SERVER
             --env RS_PUB_KEY
-            --env MASTER_PASSWORD
           shell: /bin/bash
           install: |
             apt-get update -y
@@ -2627,8 +2615,6 @@ jobs:
 
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build rustdesk sciter binary for ${{ matrix.job.arch }}
-        env:
-          MASTER_PASSWORD: ${{ secrets.MASTER_PASSWORD }}
         id: vcpkg
         with:
           arch: ${{ matrix.job.arch }}
@@ -2641,7 +2627,6 @@ jobs:
             --env RENDEZVOUS_SERVER
             --env API_SERVER
             --env RS_PUB_KEY
-            --env MASTER_PASSWORD
           shell: /bin/bash
           install: |
             apt-get update

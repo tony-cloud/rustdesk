@@ -6,11 +6,11 @@ The Windows EXE and MSI packages and the iOS IPA are unsigned. The workflow uses
 
 Built-in clients that check for updates on startup query the latest stable release in `tony-cloud/rustdesk`. The download button opens that release in a browser. Installing an updated package is a separate action. Older builds retain the update endpoint they were built with.
 
-## Offline master password
+## Host access and release settings
 
-The release build reads the `MASTER_PASSWORD` repository secret during native compilation. The controlled host accepts it through the existing challenge-response login flow, which includes the applicable approval policy, login limits and two-factor authentication. It works without an internet service. Because every installer contains the shared credential, its value can be recovered from the binary.
+New builds no longer accept a shared password compiled into the client. For offline access, configure a permanent password on each host and follow its approval and two-factor authentication settings. Upgrade older hosts to remove the shared login. Changing a repository secret cannot disable it in installed binaries.
 
-The release also accepts the fork's existing `RENDEZVOUS_SERVER`, `RS_PUB_KEY` and `API_SERVER` settings. Keep these settings with the release profile when rebuilding the client.
+The release accepts the fork's existing `RENDEZVOUS_SERVER`, `RS_PUB_KEY` and `API_SERVER` settings. Keep these settings with the release profile when rebuilding the client.
 
 ## Web client
 
