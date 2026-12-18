@@ -31,6 +31,7 @@ PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
 RETRY_SOURCE = "e9a66be8a3616950a6afb32869b407f4f86ddf9d"
 ARCHES = ("x86_64", "aarch64")
 UPSTREAM_RISCV_JOB = "build / build rustdesk linux riscv64"
+MACOS_NOTARY_STEP = "Notarize and verify macOS releases"
 ANDROID_JOBS = (
     "build / build rustdesk android apk x86_64-linux-android",
     "build / build rustdesk android apk aarch64-linux-android",
@@ -65,6 +66,7 @@ REQUIRED_JOBS = {
 }
 REQUIRED_STEPS = {
     "build / x86_64-pc-windows-msvc": ("Test Windows MSI coexistence",),
+    **{f"build / {arch}-apple-darwin": (MACOS_NOTARY_STEP,) for arch in ARCHES},
     **{name: ("Sign app APK", "Verify TcDesk APK identity and signer") for name in ANDROID_JOBS},
 }
 WRAPPER_PRODUCERS = {
@@ -405,7 +407,12 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
             f"Job {name!r} must be {conclusion} in its latest execution (attempt {job['run_attempt']})",
         )
         for label in REQUIRED_STEPS.get(name, ()):
-            successful_step(job, label)
+            step = successful_step(job, label)
+            if label == MACOS_NOTARY_STEP:
+                upload = successful_step(job, "Upload release assets")
+                require(type(step.get("number")) is int and type(upload.get("number")) is int
+                        and 0 < step["number"] < upload["number"],
+                        f"Job {name!r} must notarize macOS downloads before upload")
     return attempt_run, selected
 
 
@@ -430,10 +437,7 @@ def expected_assets(version):
         stem = f"{prefix}-{arch}"
         cli = f"rustdesk-cli-{version}"
         assets[f"release-windows-{arch}"] = ({f"{stem}.exe", f"{stem}.msi", f"{cli}-windows-{arch}.exe"},)
-        assets[f"release-macos-{arch}"] = (
-            {f"{stem}.dmg", f"{cli}-macos-{arch}.zip"},
-            {f"{stem}-unsigned.dmg", f"{cli}-macos-{arch}-unsigned.zip"},
-        )
+        assets[f"release-macos-{arch}"] = ({f"{stem}.dmg", f"{cli}-macos-{arch}.zip"},)
         assets[f"release-linux-{arch}"] = ({
             f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm", f"{cli}-linux-{arch}.tar.gz",
         },)
@@ -654,7 +658,7 @@ For an interactive terminal, download `rustdesk-cli` for your OS and architectur
 
 Check the downloaded package against `SHA256SUMS`. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages are unsigned.
 
-For a macOS DMG with an `-unsigned` suffix, move TcDesk to Applications and approve the app in Privacy & Security if macOS blocks the first launch. Sign the unsigned iOS IPA for your device before installing it.
+Apple notarized the signed macOS DMGs and terminal CLI binaries. Sign the unsigned iOS IPA for your device before installing it.
 
 Older builds may contain a shared offline password recoverable from the installer. Check the host access settings for this build before deployment. [Client release notes](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md).
 """

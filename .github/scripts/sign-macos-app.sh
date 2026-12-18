@@ -7,6 +7,9 @@ identity=$2
 entitlements=$3
 
 sign_args=(--force --options runtime --sign "$identity")
+if [[ -n "${4:-}" ]]; then
+  sign_args+=(--keychain "$4")
+fi
 if [[ "$identity" != "-" ]]; then
   sign_args+=(--timestamp)
 fi
@@ -33,7 +36,7 @@ codesign "${sign_args[@]}" --generate-entitlement-der \
   --entitlements "$entitlements" "$app_path"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 
-actual_entitlements=$(codesign -d --entitlements :- "$app_path" 2>/dev/null)
+actual_entitlements=$(codesign -d --entitlements - --xml "$app_path" 2>/dev/null)
 audio_input=$(plutil -extract 'com\.apple\.security\.device\.audio-input' raw - \
   <<<"$actual_entitlements")
 if [[ "$audio_input" != "true" ]]; then

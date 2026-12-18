@@ -2,9 +2,18 @@
 
 The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow. The tag build assembles a draft only after the required assets are present. Review its files and `SHA256SUMS` before publishing it as the latest stable release.
 
-The Windows EXE and MSI packages and the iOS IPA are unsigned. The workflow uses the fork repository's platform signing secrets for macOS and adds an `-unsigned` suffix to the DMG and CLI ZIP when they are unavailable. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
+The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
 Built-in clients that check for updates on startup query the latest stable release in `tony-cloud/rustdesk`. The download button opens that release in a browser. Installing an updated package is a separate action. Older builds retain the update endpoint they were built with.
+
+## macOS signing and notarization
+
+The release workflow signs both Intel and Apple silicon builds with a Developer ID Application certificate for team `43FN6K7B4C`. Apple must accept the app, DMG and CLI ZIP before CI uploads the release assets. CI staples and verifies the tickets on the app and DMG. The standalone CLI relies on an online ticket lookup. Nightly builds use the `-unsigned` suffix and skip signing.
+
+Configure these Actions secrets in `tony-cloud/rustdesk` before running a release.
+
+- `TCDESK_MACOS_P12_BASE64` holds the base64-encoded PKCS#12 export of the signing certificate and private key. Store its password in `TCDESK_MACOS_P12_PASSWORD`.
+- `TCDESK_NOTARY_KEY_BASE64` holds the base64-encoded `.p8` private key for a dedicated App Store Connect team API key. Store the key ID in `TCDESK_NOTARY_KEY_ID` and the issuer UUID in `TCDESK_NOTARY_ISSUER_ID`.
 
 ## Interactive terminal
 

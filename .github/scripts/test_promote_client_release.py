@@ -391,12 +391,33 @@ class PromotionTests(unittest.TestCase):
         for arch in ("x86_64", "aarch64"):
             self.assertIn(f"rustdesk-cli-{VERSION}-windows-{arch}.exe", api.assets)
             self.assertIn(f"rustdesk-cli-{VERSION}-linux-{arch}.tar.gz", api.assets)
-            self.assertIn(f"rustdesk-cli-{VERSION}-macos-{arch}-unsigned.zip", api.assets)
+            self.assertIn(f"rustdesk-cli-{VERSION}-macos-{arch}.zip", api.assets)
         self.assertEqual(api.log_calls, [])
 
     def test_missing_cli_rejected_before_draft(self):
         api = FakeGitHub()
         api.set_archive("release-windows-x86_64", zip_bytes([f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]))
+        self.reject(api, "missing, unexpected or duplicate ZIP entries")
+
+    def test_macos_requires_notarization_before_upload(self):
+        for arch in ("x86_64", "aarch64"):
+            for fault in ("skipped", "late"):
+                with self.subTest(arch=arch, fault=fault):
+                    api = FakeGitHub()
+                    steps = api.producer(f"release-macos-{arch}")["steps"]
+                    notary = next(s for s in steps if s["name"] == "Notarize and verify macOS releases")
+                    if fault == "skipped":
+                        notary["conclusion"] = "skipped"
+                        self.reject(api, "must pass 'Notarize")
+                    else:
+                        notary["number"] = steps[-1]["number"] + 1
+                        self.reject(api, "must notarize macOS downloads before upload")
+
+    def test_unsigned_macos_downloads_rejected(self):
+        api = FakeGitHub()
+        api.set_archive("release-macos-aarch64", zip_bytes([
+            f"tcdesk-{VERSION}-aarch64-unsigned.dmg", f"rustdesk-cli-{VERSION}-macos-aarch64-unsigned.zip",
+        ]))
         self.reject(api, "missing, unexpected or duplicate ZIP entries")
 
     def test_upstream_riscv_job_must_be_skipped_if_listed(self):

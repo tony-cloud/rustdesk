@@ -173,6 +173,7 @@ jobs:
     secrets: inherit
     with:
       upload-artifact: true
+      sign-macos: true
 
   stage-release:
     needs: [validate, build]
@@ -214,16 +215,21 @@ jobs:
           for arch in x86_64 aarch64; do
             require "rustdesk-cli-$VERSION-windows-$arch.exe"
             require "rustdesk-cli-$VERSION-linux-$arch.tar.gz"
-            require "rustdesk-cli-$VERSION-macos-$arch*.zip"
+            require "rustdesk-cli-$VERSION-macos-$arch.zip"
             require "$prefix-$arch.exe"
             require "$prefix-$arch.msi"
-            require "$prefix-$arch*.dmg"
+            require "$prefix-$arch.dmg"
             require "$prefix-$arch.deb"
             require "$prefix-*.$arch.rpm"
             require "$prefix-*.$arch-suse.rpm"
             require "$prefix-$arch.AppImage"
             require "$prefix-$arch.flatpak"
           done
+          macos_assets=(*.dmg *-macos-*.zip)
+          if (( ${#macos_assets[@]} != 4 )); then
+            echo "::error::Unexpected macOS downloads alongside the notarized DMGs and CLI ZIPs."
+            exit 1
+          fi
           for arch in x86_64 aarch64 armv7 universal; do
             require "$prefix-$arch-signed.apk"
           done
@@ -258,7 +264,7 @@ jobs:
 
           For an interactive terminal, download rustdesk-cli for your OS and architecture. See the [CLI instructions](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_COMMIT/docs/client-release.md#interactive-terminal).
 
-          Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned. macOS downloads include an unsigned suffix when signing credentials were unavailable.
+          Apple notarized the signed macOS DMGs and terminal CLI binaries. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned.
 
           Check SHA256SUMS against the downloaded asset. The desktop and mobile update prompts open this repository's GitHub Releases page.
           EOF
