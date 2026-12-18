@@ -57,6 +57,20 @@ Please download Sciter dynamic library yourself.
 
 - run `cargo run`
 
+## Remote terminal
+
+Build the desktop CLI with `cargo build --release --bin rustdesk-cli`. In an
+interactive terminal, run `target/release/rustdesk-cli terminal <RustDesk-ID>`.
+Enter the RustDesk password when prompted, or press Enter to request approval
+on the host. Type `exit` to end the shell.
+
+Use a desktop host running RustDesk 1.4.1 or later with terminal access
+enabled. The CLI requests a fresh shell as the logged-in user without starting
+a desktop or audio stream. It requires a verified encrypted connection by ID.
+For a custom server, configure it in RustDesk first and pass the plain ID.
+Direct IP connections are unencrypted, so the CLI only accepts loopback
+addresses such as `127.0.0.1:22118` after confirmation.
+
 ## [Build](https://rustdesk.com/docs/en/dev/build/)
 
 ## How to Build on Linux

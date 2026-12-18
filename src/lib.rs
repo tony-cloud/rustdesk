@@ -19,6 +19,8 @@ mod server;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
 mod client;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use client::terminal_cli::run_terminal_cli;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;

@@ -98,6 +98,8 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) mod terminal_cli;
 mod peer_preferences;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod video_preferences;
