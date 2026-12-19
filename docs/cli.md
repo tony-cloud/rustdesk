@@ -55,6 +55,10 @@ in that profile and sign in again. Logout clears the local account session
 and cached address book and group data even when it reports that server
 revocation could not be confirmed.
 
+Signed-in CLI sessions, including `terminal`, require verified WebSocket TLS
+or a v1 rendezvous key exchange to send the account token. TCP servers that
+support only v0 cannot handle these sessions.
+
 Run `discover` while the peer is online to print LAN IDs and cache addresses.
 `wol` uses a cached MAC address in the same profile. Enable Wake-on-LAN on the
 target. Successful transmission does not confirm the target woke up.
