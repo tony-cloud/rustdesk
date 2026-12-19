@@ -5,7 +5,9 @@ use super::{
     Trust,
 };
 use crate::client::{hc_connection, PortForwardMode, LOGIN_MSG_NO_PASSWORD_ACCESS, REQUIRE_2FA};
-use base::message_proto::{login_response, message, Auth2FA, Message, Misc, PeerInfo};
+use base::message_proto::{
+    login_response, message, Auth2FA, Message, Misc, PeerInfo, PortForwardTarget,
+};
 use hbb_common::{
     anyhow::Context,
     bail,
@@ -65,10 +67,23 @@ fn login_config(id: &str, command: &Command) -> ResultType<LoginConfigHandler> {
     login.initialize(id.to_owned(), kind, None, false, None, None, None, "");
     match command {
         Command::Terminal | Command::Files(_) => {}
-        Command::Forward(mappings) => {
+        Command::Forward(rules) => {
+            let mappings = &rules.mappings;
+            login.port_forward_transport = rules.transport.clone();
             let first = mappings.first().context("Missing forwarding target")?;
             login.port_forward = (first.host.clone(), first.port);
-            login.port_forward_mode = if mappings.len() > 1 {
+            login.port_forward_mode = if mappings.len() > 1 || first.udp {
+                for mapping in mappings {
+                    let target = PortForwardTarget {
+                        host: mapping.host.clone(),
+                        port: mapping.port,
+                        udp: mapping.udp,
+                        ..Default::default()
+                    };
+                    if !login.port_forward_targets.contains(&target) {
+                        login.port_forward_targets.push(target);
+                    }
+                }
                 PortForwardMode::MultiTarget
             } else {
                 PortForwardMode::Multiplex
@@ -154,7 +169,7 @@ async fn authenticate(
 }
 
 pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8> {
-    let (mut peer, info, cli, _kcp, _heartbeat) = interruptible(async {
+    let (mut peer, info, cli, kcp, _heartbeat) = interruptible(async {
         if mode != Mode::Interactive {
             let id = id.to_owned();
             tokio::task::spawn_blocking(move || credentials::check_record(&id)).await??;
@@ -165,10 +180,13 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
         let cli = Cli(Arc::new(RwLock::new(login)));
         let key = crate::get_key(false).await;
         let token = LocalConfig::get_option("access_token");
-        let ((mut peer, direct, pk, kcp, _), (feedback, server)) =
+        let ((mut peer, direct, pk, kcp, transport), (feedback, server)) =
             Client::start(id, &key, &token, kind, cli.clone()).await?;
         if !peer.is_secured() || pk.is_none() {
             bail!("Could not establish a verified encrypted connection to the host");
+        }
+        if matches!(command, Command::Forward(_)) {
+            eprintln!("Forward transport: {transport}");
         }
         cli.update_direct(Some(direct));
         let heartbeat = hc_connection(feedback, server, &token).await;
@@ -209,7 +227,7 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
             return interruptible(super::shell(&mut peer)).await;
         }
         Command::Files(command) => interruptible(files::run(&mut peer, &info, command)).await,
-        Command::Forward(mappings) => interruptible(forward::run(peer, &info, mappings, cli)).await,
+        Command::Forward(rules) => interruptible(forward::run(peer, kcp, &info, rules, cli)).await,
         Command::Media(mode) => media::run(&mut peer, &info, mode).await,
     }?;
     Ok(0)
@@ -386,6 +404,37 @@ mod tests {
         let target = request.port_forward();
         assert_eq!((target.host.as_str(), target.port), ("localhost", 22));
         assert!(target.multiplex && target.multi_target);
+    }
+
+    #[test]
+    fn mixed_forward_login_keeps_protocols_distinct_and_disables_legacy_tcp_fallback() {
+        let args = [
+            "--transport",
+            "tcp",
+            "8053/udp",
+            "localhost",
+            "53",
+            "8053/tcp",
+            "localhost",
+            "53",
+            "8054",
+            "localhost",
+            "53",
+        ]
+        .map(String::from);
+        let command = Command::Forward(forward::parse(&args).unwrap());
+        let id = format!("cli-{}", uuid::Uuid::new_v4());
+        let mut login = login_config(&id, &command).unwrap();
+        assert_eq!(login.port_forward_transport, "tcp");
+        let message = login_message(&mut login, Vec::new(), Mode::Interactive);
+        let request = message.login_request().port_forward();
+        assert_eq!((request.host.as_str(), request.port), ("127.0.0.1", -1));
+        assert!(request.multiplex && request.multi_target);
+        assert_eq!(request.targets.len(), 2);
+        assert!(request.targets[0].udp && !request.targets[1].udp);
+        for target in &request.targets {
+            assert_eq!((target.host.as_str(), target.port), ("localhost", 53));
+        }
     }
 
     #[test]

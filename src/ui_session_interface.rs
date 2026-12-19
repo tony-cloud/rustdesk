@@ -1055,6 +1055,9 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn add_port_forward(&self, port: i32, remote_host: String, remote_port: i32) {
+        if !valid_forward_ports(port, remote_port) {
+            return;
+        }
         let mut config = self.load_config();
         if config
             .port_forwards
@@ -2639,7 +2642,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
             loop {
                 match receiver.recv().await {
                     Some(Data::AddPortForward((port, remote_host, remote_port))) => {
-                        if port <= 0 || remote_port <= 0 {
+                        if !valid_forward_ports(port, remote_port) {
                             continue;
                         }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
@@ -2687,10 +2690,11 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         } else {
             let port = handler.args[0].parse::<i32>().unwrap_or(0);
             if handler.args.len() != 3
-                || handler.args[2].parse::<i32>().unwrap_or(0) <= 0
                 || port <= 0
+                || !valid_forward_ports(port, handler.args[2].parse::<i32>().unwrap_or(0))
             {
                 handler.on_error("Invalid arguments, usage:<br><br> rustdesk --port-forward remote-id listen-port remote-host remote-port");
+                return;
             }
             let remote_host = handler.args[1].clone();
             let remote_port = handler.args[2].parse::<i32>().unwrap_or(0);
@@ -2713,6 +2717,11 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let mut remote = Remote::new(handler, receiver, ui_sender);
     remote.io_loop(&key, &token, round).await;
     let _ = remote.sync_jobs_status_to_local().await;
+}
+
+// The signed key keeps TCP and UDP on the same local port independently removable.
+pub(crate) fn valid_forward_ports(local: i32, remote: i32) -> bool {
+    (1..=65535).contains(&local.unsigned_abs()) && (1..=65535).contains(&remote)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2741,7 +2750,7 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     )
     .await
     {
-        handler.on_error(&format!("Failed to listen on {}: {}", port, err));
+        handler.on_error(&format!("Failed to listen on {}: {}", port.unsigned_abs(), err));
     }
     log::info!("port forward (:{}) exit", port);
 }

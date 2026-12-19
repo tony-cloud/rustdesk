@@ -8,7 +8,7 @@ pub fn cli_usage() -> String {
         "Usage: rustdesk-cli terminal <ID|127.0.0.1[:port]>\n\
          rustdesk-cli files <ID> list [REMOTE] | get REMOTE LOCAL | put LOCAL REMOTE\n\
          rustdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
-         rustdesk-cli forward <ID> LOCAL_PORT REMOTE_HOST REMOTE_PORT [more triples...]\n\
+         rustdesk-cli forward <ID> [--transport auto|tcp|udp] LOCAL_PORT[/tcp|/udp] REMOTE_HOST REMOTE_PORT [more triples...]\n\
          rustdesk-cli kvm <ID> [--input] > VIDEO\n\
          rustdesk-cli camera <ID> > VIDEO\n\
          {}\n{}\n\
@@ -21,6 +21,7 @@ pub fn cli_usage() -> String {
          Both require a plain ID. --saved stops if approval or two-factor authentication is required.\n\
          Enter the host password at the prompt or press Enter for host approval.\n\
          Type exit to disconnect a shell. Forwarding listens on 127.0.0.1.\n\
+         Local ports default to TCP. --transport selects the connection to the host.\n\
          Video output is IVF (VP8/VP9) or Annex B (H.264/H.265).\n\
          KVM is view-only unless --input is given. Send one command per line on stdin.\n\
          key down|up HID, move X Y, relative DX DY, button down|up left|right|middle X Y,\n\
@@ -33,7 +34,7 @@ pub fn cli_usage() -> String {
 pub(super) enum Command {
     Terminal,
     Files(files::Command),
-    Forward(Vec<forward::Mapping>),
+    Forward(forward::Rules),
     Media(Media),
 }
 

@@ -47,11 +47,20 @@ message DisplayInfo {
   double scale = 9;
 }
 
+message PortForwardTarget {
+  string host = 1;
+  int32 port = 2;
+  bool udp = 3;
+}
+
 message PortForward {
   string host = 1;
   int32 port = 2;
   bool multiplex = 3;
   bool multi_target = 4;
+  // Only the listed (host, port, protocol) tuples are authorized.
+  // An empty list uses the legacy TCP scope.
+  repeated PortForwardTarget targets = 5;
 }
 
 message FileTransfer {
@@ -113,6 +122,7 @@ message Features {
   bool terminal = 2;
   bool port_forward_mux = 3;
   bool port_forward_multi_target = 4;
+  bool port_forward_udp = 5;
 }
 
 message CodecAbility {
@@ -1024,6 +1034,8 @@ message PortForwardOpen {
   string host = 2;
   int32 port = 3;
   uint32 window = 4;
+  // Omitted or false selects TCP.
+  bool udp = 5;
 }
 
 message PortForwardOpened {
@@ -1035,6 +1047,7 @@ message PortForwardOpened {
 
 message PortForwardData {
   int32 channel_id = 1;
+  // Each UDP frame carries one complete datagram, including zero-length datagrams.
   bytes data = 2;
 }
 

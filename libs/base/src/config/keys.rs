@@ -107,6 +107,7 @@ pub const OPTION_AV1_TEST: &str = "av1-test";
 pub const OPTION_FILE_TRANSFER_MAX_FILES: &str = "file-transfer-max-files";
 pub const OPTION_DISABLE_UDP: &str = "disable-udp";
 pub const OPTION_TRANSPORT_PREFERENCE: &str = "transport-preference";
+pub const OPTION_PORT_FORWARD_TRANSPORT: &str = "port-forward-transport";
 pub const OPTION_INCOMING_TRANSPORT_PREFERENCE: &str = "incoming-transport-preference";
 pub const OPTION_TRANSPORT_V1_CONTROL_URL: &str = "transport-v1-control-url";
 pub const OPTION_TRANSPORT_V1_AUTHORITY_ID: &str = "transport-v1-authority-id";

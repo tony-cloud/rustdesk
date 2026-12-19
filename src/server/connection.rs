@@ -2297,7 +2297,12 @@ impl Connection<'_> {
             // `inner.tx` is set for the connection's whole life; `None` here is
             // unreachable, and refusing the login is the only honest answer.
             self.port_forward_mux = self.inner.tx.clone().map(|tx| {
-                super::port_forward_mux::PortForwardMux::new(tx, self.port_forward_address.clone())
+                use super::port_forward_mux::PortForwardMux;
+                if pf.targets.is_empty() {
+                    PortForwardMux::new(tx, self.port_forward_address.clone())
+                } else {
+                    PortForwardMux::with_targets(tx, pf.targets.clone())
+                }
             });
             return self.port_forward_mux.is_some();
         }
@@ -2541,8 +2546,12 @@ impl Connection<'_> {
         }
 
         if self.is_port_forward() {
+            let pf = self.lr.port_forward();
+            let typed = self.port_forward_mux.is_some() && !pf.targets.is_empty();
             pi.features = Some(Features {
                 port_forward_mux: self.port_forward_mux.is_some(),
+                port_forward_multi_target: typed && pf.multi_target,
+                port_forward_udp: typed && pf.targets.iter().any(|target| target.udp),
                 ..Default::default()
             })
             .into();
@@ -3523,13 +3532,21 @@ impl Connection<'_> {
                     host,
                     port,
                     multiplex,
-                    multi_target: _,
+                    multi_target,
+                    targets,
                     special_fields: _,
                 } = pf;
                 push(b"port_forward");
                 push(host.as_bytes());
                 push(&port.to_le_bytes());
                 push(&[*multiplex as u8]);
+                push(&[*multi_target as u8]);
+                for target in targets {
+                    let PortForwardTarget { host, port, udp, special_fields: _ } = target;
+                    push(host.as_bytes());
+                    push(&port.to_le_bytes());
+                    push(&[*udp as u8]);
+                }
             }
             // Variants this build does not know execute as remote, so they latch as remote.
             None | Some(_) => push(b"remote"),
@@ -3797,8 +3814,17 @@ impl Connection<'_> {
                         sleep(1.).await;
                         return false;
                     }
-                    let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
-                    self.port_forward_address = addr;
+                    if pf.targets.is_empty() {
+                        self.port_forward_address = Self::normalize_port_forward_target(&mut pf).0;
+                    } else if cfg!(any(windows, target_os = "linux", target_os = "macos"))
+                        && self.stream.is_secured()
+                        && base::port_forward::valid_targets(&pf)
+                    {
+                        self.port_forward_address = super::port_forward_mux::describe_targets(&pf.targets);
+                    } else {
+                        self.send_login_error_before_close("Invalid port forwarding request").await;
+                        return false;
+                    }
                 }
                 _ => {
                     if !self.check_privacy_mode_on().await {
@@ -8866,6 +8892,31 @@ mod test {
         let mut moved_port = port_forward("localhost");
         moved_port.mut_port_forward().port = 22;
         assert_ne!(scope(&first), scope(&moved_port));
+        let mut typed = first.clone();
+        let pf = typed.mut_port_forward();
+        pf.multiplex = true;
+        pf.targets.push(PortForwardTarget {
+            host: pf.host.clone(),
+            port: pf.port,
+            ..Default::default()
+        });
+        let single = scope(&typed);
+        typed.mut_port_forward().multi_target = true;
+        assert_ne!(single, scope(&typed));
+        let before_add = scope(&typed);
+        typed.mut_port_forward().targets.push(PortForwardTarget {
+            host: "localhost".into(),
+            port: 53,
+            udp: true,
+            ..Default::default()
+        });
+        let mixed = scope(&typed);
+        assert_ne!(before_add, mixed);
+        typed.mut_port_forward().targets[1].udp = false;
+        assert_ne!(mixed, scope(&typed));
+        typed.mut_port_forward().targets[1].udp = true;
+        typed.mut_port_forward().targets[1].host = "10.0.0.5".into();
+        assert_ne!(mixed, scope(&typed));
         let terminal = |service_id: &str| {
             let mut lr = LoginRequest::new();
             lr.my_id = "peer".to_owned();

@@ -1,21 +1,45 @@
 use super::connection::{Connection, Sender};
 use crate::port_forward_mux::{
-    charge, close_msg, effective_window, opened_msg, run_channel, FrameSink, Inbound, RecvWindow,
-    SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS,
+    charge, close_msg, effective_window, opened_msg, run_channel, run_udp_target, FrameSink, Inbound,
+    RecvWindow, SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS, MAX_DATAGRAM,
 };
 use hbb_common::{
     bytes::Bytes,
     log,
     timeout,
-    tokio::{self, net::TcpStream, sync::{mpsc, watch}},
+    tokio::{
+        self,
+        net::{lookup_host, TcpStream, UdpSocket},
+        sync::{mpsc, watch},
+    },
 };
 use base::message_proto::*;
 use std::{
     collections::HashMap,
+    io,
     sync::{Arc, Mutex},
 };
 
 const CONNECT_TIMEOUT_MS: u64 = 3000;
+
+fn target_address(target: &PortForwardTarget) -> String {
+    if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    }
+}
+
+pub(super) fn describe_targets(targets: &[PortForwardTarget]) -> String {
+    targets
+        .iter()
+        .map(|target| {
+            let protocol = if target.udp { "UDP" } else { "TCP" };
+            format!("{protocol} {}", target_address(target))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Before `opened` the controller may only have used `INITIAL_WINDOW`.
 /// `charged` is the running total of `charge(len)`, not of raw lengths.
@@ -24,6 +48,7 @@ fn pending_fits(charged: usize, add_len: usize) -> bool {
 }
 
 struct Entry {
+    udp: bool,
     inbound: mpsc::UnboundedSender<Inbound>,
     credit: Arc<SendCredit>,
     window: Arc<Mutex<RecvWindow>>,
@@ -35,6 +60,7 @@ pub struct PortForwardMux {
     channels: HashMap<i32, Entry>,
     tx: Sender,
     login_target: String,
+    targets: Vec<PortForwardTarget>,
     /// Raised once, by `close_all`, for the channels its `clear` cannot reach:
     /// one parked on its target socket is not on the inbound queue.
     teardown: watch::Sender<bool>,
@@ -46,7 +72,15 @@ impl PortForwardMux {
             channels: HashMap::new(),
             tx,
             login_target,
+            targets: Vec::new(),
             teardown: watch::channel(false).0,
+        }
+    }
+
+    pub(crate) fn with_targets(tx: Sender, targets: Vec<PortForwardTarget>) -> Self {
+        Self {
+            targets,
+            ..Self::new(tx, String::new())
         }
     }
 
@@ -64,7 +98,8 @@ impl PortForwardMux {
                     log::debug!("port forward data for unknown channel {}", d.channel_id);
                     return;
                 };
-                let accepted = entry.window.lock().unwrap().accept(len);
+                let accepted = (!entry.udp || len <= MAX_DATAGRAM)
+                    && entry.window.lock().unwrap().accept(len);
                 let delivered = accepted && entry.inbound.send(Inbound::Data(d.data)).is_ok();
                 if delivered {
                     return;
@@ -75,7 +110,7 @@ impl PortForwardMux {
                     return;
                 };
                 if !accepted {
-                    log::warn!("port forward channel {} overran its window", d.channel_id);
+                    log::trace!("port forward channel {} exceeded its receive limit", d.channel_id);
                     entry.inbound.send(Inbound::Violation).ok();
                 }
             }
@@ -117,30 +152,19 @@ impl PortForwardMux {
             log::debug!("ignoring open for live channel {}", id);
             return;
         }
-        let mut pf = PortForward {
-            host: open.host,
-            port: open.port,
-            ..Default::default()
-        };
-        let (addr, is_rdp) = Connection::normalize_port_forward_target(&mut pf);
-        // Approval and permission checks saw the login's target; a tunnel
-        // serves that one target and nothing else.
-        if addr != self.login_target {
-            log::warn!(
-                "port forward channel {} asked for {} on a tunnel logged in for {}",
-                id,
-                addr,
-                self.login_target
-            );
+        let udp = open.udp;
+        let peer_window = open.window;
+        let Some((addr, is_rdp)) = self.authorized_target(open) else {
             self.reply(opened_msg(id, false, "Port forward target not authorized", 0));
             return;
-        }
+        };
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        let credit = Arc::new(SendCredit::new(effective_window(open.window)));
+        let credit = Arc::new(SendCredit::new(effective_window(peer_window)));
         let window = Arc::new(Mutex::new(RecvWindow::new(INITIAL_WINDOW)));
         self.channels.insert(
             id,
             Entry {
+                udp,
                 inbound: inbound_tx,
                 credit: credit.clone(),
                 window: window.clone(),
@@ -150,12 +174,41 @@ impl PortForwardMux {
             id,
             addr,
             is_rdp,
+            udp,
             credit,
             window,
             inbound_rx,
             FrameSink::Direct(self.tx.clone()),
             self.teardown.subscribe(),
         ));
+    }
+
+    fn authorized_target(&self, open: PortForwardOpen) -> Option<(String, bool)> {
+        if !self.targets.is_empty() {
+            return self
+                .targets
+                .iter()
+                .find(|t| t.host == open.host && t.port == open.port && t.udp == open.udp)
+                .map(|t| {
+                    // UDP connect cannot detect an IPv4-only listener after choosing ::1.
+                    let addr = if t.udp && t.host == "localhost" {
+                        format!("127.0.0.1:{}", t.port)
+                    } else {
+                        target_address(t)
+                    };
+                    (addr, false)
+                });
+        }
+        if open.udp {
+            return None;
+        }
+        let mut pf = PortForward {
+            host: open.host,
+            port: open.port,
+            ..Default::default()
+        };
+        let (addr, is_rdp) = Connection::normalize_port_forward_target(&mut pf);
+        (addr == self.login_target).then_some((addr, is_rdp))
     }
 
     fn reply(&self, msg: Message) {
@@ -179,6 +232,29 @@ impl PortForwardMux {
     }
 }
 
+enum TargetSocket {
+    Tcp(TcpStream),
+    Udp(UdpSocket),
+}
+
+async fn connect_target(addr: &str, udp: bool) -> io::Result<TargetSocket> {
+    if !udp {
+        return TcpStream::connect(addr).await.map(TargetSocket::Tcp);
+    }
+    let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "No UDP target address");
+    for peer in lookup_host(addr).await? {
+        let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        match UdpSocket::bind(bind).await {
+            Ok(socket) => match socket.connect(peer).await {
+                Ok(()) => return Ok(TargetSocket::Udp(socket)),
+                Err(e) => error = e,
+            },
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
 /// Owns the whole channel lifecycle: connect under a `select!` in which a
 /// queued command always wins over the connect, buffer what arrives
 /// meanwhile, then relay.
@@ -186,6 +262,7 @@ async fn run_controlled_channel(
     id: i32,
     addr: String,
     is_rdp: bool,
+    udp: bool,
     credit: Arc<SendCredit>,
     window: Arc<Mutex<RecvWindow>>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
@@ -194,7 +271,7 @@ async fn run_controlled_channel(
 ) {
     let mut pending: Vec<Bytes> = Vec::new();
     let mut pending_len = 0usize;
-    let connect = timeout(CONNECT_TIMEOUT_MS, TcpStream::connect(&addr));
+    let connect = timeout(CONNECT_TIMEOUT_MS, connect_target(&addr, udp));
     tokio::pin!(connect);
     let socket = loop {
         tokio::select! {
@@ -239,8 +316,15 @@ async fn run_controlled_channel(
     {
         return;
     }
-    let (reader, writer) = socket.into_split();
-    run_channel(id, reader, writer, Vec::new(), pending, credit, window, inbound, sink, teardown).await;
+    match socket {
+        TargetSocket::Tcp(socket) => {
+            let (reader, writer) = socket.into_split();
+            run_channel(id, reader, writer, Vec::new(), pending, credit, window, inbound, sink, teardown).await;
+        }
+        TargetSocket::Udp(socket) => {
+            run_udp_target(id, socket, pending, credit, window, inbound, sink, teardown).await;
+        }
+    }
 }
 
 /// The same words the raw pipe puts in its login error, so one problem reads
@@ -343,6 +427,66 @@ mod tests {
             Some(port_forward_channel::Union::Data(d)) => (d.channel_id, d.data.to_vec()),
             other => panic!("expected data, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn udp_requires_an_approved_protocol_destination_and_live_permission() {
+        rt().block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut legacy = PortForwardMux::new(tx.clone(), "127.0.0.1:53".into());
+            let mut udp = open(1, 53);
+            udp.mut_open().udp = true;
+            legacy.handle(udp.clone(), || true);
+            assert_eq!(opened(&next_frame(&mut rx).await), (1, false));
+
+            let targets = vec![
+                PortForwardTarget { host: "::1".into(), port: 22, ..Default::default() },
+                PortForwardTarget {
+                    host: "127.0.0.1".into(),
+                    port: 53,
+                    udp: true,
+                    ..Default::default()
+                },
+            ];
+            assert_eq!(describe_targets(&targets), "TCP [::1]:22, UDP 127.0.0.1:53");
+            let mut mux = PortForwardMux::with_targets(tx, targets);
+            mux.handle(udp.clone(), || false);
+            assert_eq!(opened(&next_frame(&mut rx).await), (1, false));
+            mux.handle(open(2, 53), || true);
+            let denied = next_frame(&mut rx).await;
+            assert_eq!(opened(&denied), (2, false));
+            assert_eq!(denied.opened().message, "Port forward target not authorized");
+            udp.mut_open().port = 54;
+            mux.handle(udp, || true);
+            assert_eq!(opened(&next_frame(&mut rx).await), (1, false));
+        });
+    }
+
+    #[test]
+    fn udp_accepts_an_empty_initial_datagram_and_closes_on_oversize() {
+        rt().block_on(async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut mux = PortForwardMux::with_targets(tx, vec![PortForwardTarget {
+                host: "localhost".into(),
+                port: port.into(),
+                udp: true,
+                ..Default::default()
+            }]);
+            let mut udp = open(1, port);
+            udp.mut_open().udp = true;
+            udp.mut_open().host = "localhost".into();
+            mux.handle(udp, || true);
+            mux.handle(data(1, b""), || true);
+            assert_eq!(opened(&next_frame(&mut rx).await), (1, true));
+            let mut buf = [0; 1];
+            let (len, _) = timeout(2000, socket.recv_from(&mut buf)).await.unwrap().unwrap();
+            assert_eq!(len, 0);
+            assert!(next_frame(&mut rx).await.has_window_update());
+            mux.handle(data(1, &vec![0; MAX_DATAGRAM + 1]), || true);
+            assert_eq!(next_frame(&mut rx).await.close().channel_id, 1);
+        });
     }
 
     #[test]

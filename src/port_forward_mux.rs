@@ -12,6 +12,10 @@ use hbb_common::{
 use base::message_proto::*;
 use std::sync::{Arc, Mutex};
 
+mod udp;
+pub use base::port_forward::MAX_DATAGRAM;
+pub use udp::run_udp_target;
+
 /// On the wire and fixed forever: what the controller may have in flight on a
 /// channel before `opened` brings the peer's window.
 pub const INITIAL_WINDOW: u32 = 64 * 1024;
@@ -441,10 +445,13 @@ async fn relay_channel<R, W>(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use tunnel::{Claim, Tunnel};
+pub use tunnel::{Claim, Tunnel, TunnelHandle, UdpMapping};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod tunnel {
+    mod mapping;
+    pub use mapping::UdpMapping;
+
     use super::*;
     use crate::client::Interface;
     use hbb_common::{
@@ -505,11 +512,20 @@ mod tunnel {
             }
         }
 
-        pub fn set_muxed(&self, mut stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
+        pub fn set_muxed(&self, stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
+            self.start_mux(stream, kcp, interface, false)
+        }
+
+        pub fn set_muxed_udp(&self, stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
+            self.start_mux(stream, kcp, interface, true)
+        }
+
+        fn start_mux(&self, mut stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface, udp: bool) -> Arc<TunnelHandle> {
             cap_packet_size(&mut stream);
             let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
             let (control_tx, control_rx) = mpsc::channel(2 * MAX_CHANNELS);
             let handle = Arc::new(TunnelHandle {
+                udp,
                 sink: FrameSink::Queued { data: data_tx, control: control_tx },
                 channels: Mutex::new(HashMap::new()),
                 next_id: AtomicI32::new(1),
@@ -551,6 +567,7 @@ mod tunnel {
     }
 
     pub struct TunnelHandle {
+        udp: bool,
         sink: FrameSink,
         channels: Mutex<HashMap<i32, ChannelEntry>>,
         next_id: AtomicI32,
@@ -561,6 +578,10 @@ mod tunnel {
     }
 
     impl TunnelHandle {
+        pub fn supports_udp(&self) -> bool {
+            self.udp
+        }
+
         /// `open` leaves from inside the channel's own task, down the ordered
         /// data queue, ahead of the channel's first `data`. On the control
         /// queue it could be overtaken by that `data` whenever the tunnel loop
@@ -575,14 +596,9 @@ mod tunnel {
             self.open_for(host, port, socket, prebuf, None)
         }
 
-        pub fn open_for(
-            self: &Arc<Self>,
-            host: &str,
-            port: i32,
-            socket: TcpStream,
-            prebuf: Vec<u8>,
-            listener: Option<&Tunnel>,
-        ) -> ResultType<()> {
+        fn register_channel(&self) -> ResultType<(
+            i32, mpsc::UnboundedReceiver<Inbound>, Arc<SendCredit>, Arc<Mutex<RecvWindow>>,
+        )> {
             if self.sink.is_closed() {
                 hbb_common::bail!("port forward tunnel is gone");
             }
@@ -612,6 +628,18 @@ mod tunnel {
                 );
                 id
             };
+            Ok((id, inbound_rx, credit, window))
+        }
+
+        pub fn open_for(
+            self: &Arc<Self>,
+            host: &str,
+            port: i32,
+            socket: TcpStream,
+            prebuf: Vec<u8>,
+            listener: Option<&Tunnel>,
+        ) -> ResultType<()> {
+            let (id, inbound_rx, credit, window) = self.register_channel()?;
             let open = open_msg(id, host, port, CHANNEL_WINDOW);
             let (reader, writer) = socket.into_split();
             let sink = self.sink.clone();
@@ -1422,10 +1450,17 @@ mod tests {
 
         /// Stands in for `Connection`: one task owning the stream, draining
         /// `inner.tx` into it and dispatching inbound frames to the mux.
-        fn fake_controlled(mut stream: Stream, login_target: String) {
+        fn fake_controlled(stream: Stream, login_target: String) {
+            fake_server(stream, |tx| PortForwardMux::new(tx, login_target));
+        }
+
+        fn fake_server(
+            mut stream: Stream,
+            make_mux: impl FnOnce(mpsc::UnboundedSender<(Instant, Arc<Message>)>) -> PortForwardMux,
+        ) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut mux = make_mux(tx);
             tokio::spawn(async move {
-                let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
-                let mut mux = PortForwardMux::new(tx, login_target);
                 loop {
                     tokio::select! {
                         Some((_, m)) = rx.recv() => {
@@ -1444,6 +1479,8 @@ mod tests {
                 }
             });
         }
+
+        mod datagrams;
 
         async fn echo_target() -> u16 {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

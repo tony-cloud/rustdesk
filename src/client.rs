@@ -96,7 +96,9 @@ use crate::clipboard::{check_clipboard, ClipboardSide};
 use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
+use forward_transport::ForwardTransport;
 
+mod forward_transport;
 mod login_method;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod terminal_cli;
@@ -569,6 +571,7 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        let transport = ForwardTransport::for_connection(conn_type, peer, &interface)?;
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -628,7 +631,8 @@ impl Client {
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let allow_kcp = transport != ForwardTransport::Tcp;
+        if allow_kcp && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::test_ipv6().await;
         }
 
@@ -636,7 +640,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if allow_kcp && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -654,7 +658,7 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if allow_kcp && crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -662,7 +666,9 @@ impl Client {
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+        let webrtc_offerer = if !matches!(transport, ForwardTransport::Tcp | ForwardTransport::Udp)
+            && Self::should_create_webrtc_offerer(&interface)
+        {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -677,11 +683,13 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let prefer_ipv6 = transport == ForwardTransport::PreferUdp && ipv6.is_some();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
             token.to_owned(),
             conn_type,
+            transport,
             interface.clone(),
             udp.clone(),
             Some(stop_udp_tx),
@@ -694,8 +702,9 @@ impl Client {
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer)
+        if transport == ForwardTransport::Udp
+            || interface.is_force_relay()
+            || (udp.0.is_none() && !has_webrtc_offerer && !prefer_ipv6)
             || !tcp_punch_allowed()
         {
             return fut.await;
@@ -710,6 +719,7 @@ impl Client {
             key.to_owned(),
             token.to_owned(),
             conn_type,
+            transport,
             interface,
             (None, None),
             None,
@@ -720,12 +730,18 @@ impl Client {
             contained,
         )
         .boxed();
-        if has_webrtc_offerer {
+        if has_webrtc_offerer || transport.prefers_wire() {
             return race_transports_prefer_webrtc(
                 preferred_fut,
                 vec![fallback_fut],
                 Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
+                |result| match transport {
+                    ForwardTransport::PreferTcp => {
+                        matches!(result.0 .4, "TCP" | "Relay" | "WebSocket")
+                    }
+                    ForwardTransport::PreferUdp => result.0 .3.is_some(),
+                    _ => result.0 .1,
+                },
             )
             .await;
         }
@@ -939,6 +955,7 @@ impl Client {
         key: String,
         token: String,
         conn_type: ConnType,
+        transport: ForwardTransport,
         interface: impl Interface,
         mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<u16>>>),
         stop_udp_tx: Option<oneshot::Sender<()>>,
@@ -1034,11 +1051,11 @@ impl Client {
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
         }
-        // A token or switch code has always taken this socket straight to the punch without
-        // waiting for the UDP NAT test. The WebRTC exchange does not replace that wait, it only
-        // spends part of the same budget, so what is left of it is waited out here and a result
-        // that has already arrived is taken at once.
-        if let Some(udp) = udp.1.as_ref().filter(|_| !legacy_secure) {
+        // Token and switch-code logins normally skip this wait. When forwarding over UDP,
+        // keep the NAT test's remaining budget so the request can advertise a usable port.
+        let wait_for_udp = !legacy_secure
+            || matches!(transport, ForwardTransport::Udp | ForwardTransport::PreferUdp);
+        if let Some(udp) = udp.1.as_ref().filter(|_| wait_for_udp) {
             let tm = udp_nat_wait_from;
             // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
             // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
@@ -1072,7 +1089,10 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch = transport.allow_tcp_punch(udp_nat_port > 0 || ipv6.1.is_some())?
+            && !(transport == ForwardTransport::Tcp && interface.is_force_relay())
+            && tcp_punch_allowed()
+            && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1270,6 +1290,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let relay_access = transport.check_relay(&rr.relay_server);
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1280,6 +1301,7 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
+                                relay_access?;
                                 let conn = fut.await?;
                                 Ok((
                                     conn,
@@ -1525,6 +1547,7 @@ impl Client {
                 &key,
                 &token,
                 conn_type,
+                transport,
                 interface,
                 udp.0,
                 ipv6.0,
@@ -1554,6 +1577,7 @@ impl Client {
         key: &str,
         token: &str,
         conn_type: ConnType,
+        transport: ForwardTransport,
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
         udp_socket_v6: Option<Arc<UdpSocket>>,
@@ -1694,6 +1718,7 @@ impl Client {
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+            transport.check_relay(relay_server)?;
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
@@ -3037,6 +3062,7 @@ pub struct LoginConfigHandler {
     /// Set with the target under the login turn lock. Only the listener
     /// probing for the window's shared tunnel asks for multiple targets.
     pub(crate) port_forward_mode: PortForwardMode,
+    pub(crate) port_forward_targets: Vec<PortForwardTarget>,
     /// Set once per window, before its mappings start: every accept's claim
     /// reads it.
     pub(crate) port_forward_mux: bool,
@@ -3044,6 +3070,7 @@ pub struct LoginConfigHandler {
     /// until its login is built from them; a window's mappings log in
     /// concurrently.
     pub(crate) port_forward_login_turn: Arc<hbb_common::tokio::sync::Mutex<()>>,
+    pub(crate) port_forward_transport: String,
     pub version: i64,
     features: Option<Features>,
     pub session_id: u64, // used for local <-> server communication
@@ -4462,14 +4489,29 @@ impl LoginConfigHandler {
                     lr.option = lr.option.as_ref().map(hardware_kvm::video_option).into();
                 }
             }
-            ConnType::PORT_FORWARD | ConnType::RDP => lr.set_port_forward(PortForward {
-                host: self.port_forward.0.clone(),
-                port: self.port_forward.1,
-                multiplex: self.port_forward_mode != PortForwardMode::Raw,
-                multi_target: self.port_forward_mode == PortForwardMode::MultiTarget
-                    && self.conn_type == ConnType::PORT_FORWARD,
-                ..Default::default()
-            }),
+            ConnType::PORT_FORWARD | ConnType::RDP => {
+                let multi_target = self.port_forward_mode == PortForwardMode::MultiTarget
+                    && self.conn_type == ConnType::PORT_FORWARD;
+                let targets = if multi_target {
+                    self.port_forward_targets.clone()
+                } else {
+                    Vec::new()
+                };
+                let (host, port) = match targets.first() {
+                    // A legacy peer must never connect a UDP request to a TCP service.
+                    Some(first) if first.udp => ("127.0.0.1".to_owned(), -1),
+                    Some(first) => (first.host.clone(), first.port),
+                    None => self.port_forward.clone(),
+                };
+                lr.set_port_forward(PortForward {
+                    host,
+                    port,
+                    multiplex: self.port_forward_mode != PortForwardMode::Raw,
+                    multi_target,
+                    targets,
+                    ..Default::default()
+                });
+            }
             ConnType::TERMINAL => {
                 let mut terminal = Terminal::new();
                 terminal.service_id = self.get_option(self.get_key_terminal_service_id());

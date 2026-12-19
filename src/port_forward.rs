@@ -1,9 +1,13 @@
 use std::sync::{Arc, RwLock, Weak};
 
-use crate::client::*;
-use crate::port_forward_mux::{Claim, Tunnel, CHANNEL_WINDOW};
+use crate::{
+    client::*,
+    port_forward_mux::{Claim, Tunnel, TunnelHandle, UdpMapping, CHANNEL_WINDOW},
+    ui_session_interface::valid_forward_ports,
+};
 use hbb_common::{
     allow_err, bail,
+    bytes::Bytes,
     config::READ_TIMEOUT,
     futures::{SinkExt, StreamExt},
     log,
@@ -12,13 +16,13 @@ use hbb_common::{
     tcp, timeout,
     tokio::{
         self,
-        net::TcpStream,
+        net::{TcpStream, UdpSocket},
         sync::{mpsc, Semaphore, SemaphorePermit},
     },
     tokio_util::codec::{BytesCodec, Framed},
     ResultType, Stream,
 };
-use base::message_proto::*;
+use base::{message_proto::*, port_forward::{valid_host, MAX_DATAGRAM, MAX_TARGETS}};
 
 fn run_rdp(port: u16, name: &str) {
     std::process::Command::new("cmdkey")
@@ -77,6 +81,7 @@ fn rdp_display_name(lc: &Arc<RwLock<LoginConfigHandler>>, id: &str) -> String {
 pub(crate) struct TunnelPool {
     tunnel: Tunnel,
     negotiate: Semaphore,
+    targets: RwLock<Vec<PortForwardTarget>>,
 }
 
 impl TunnelPool {
@@ -85,6 +90,7 @@ impl TunnelPool {
             let pool = Arc::new(Self {
                 tunnel: Tunnel::new(),
                 negotiate: Semaphore::new(1),
+                targets: RwLock::default(),
             });
             *window = Arc::downgrade(&pool);
             pool
@@ -108,6 +114,53 @@ impl TunnelPool {
     }
 }
 
+fn target_host(host: &str) -> &str {
+    if host.is_empty() { "localhost" } else { host }
+}
+
+fn login_targets(
+    host: &str,
+    port: i32,
+    udp: bool,
+    rules: &[(i32, String, i32)],
+) -> ResultType<Vec<PortForwardTarget>> {
+    let mut targets = Vec::new();
+    let first = (target_host(host), port, udp);
+    let others = rules.iter().filter_map(|(local, host, port)| {
+        valid_forward_ports(*local, *port).then_some((target_host(host), *port, *local < 0))
+    });
+    for (host, port, udp) in std::iter::once(first).chain(others) {
+        if !valid_host(host) || !(1..=65535).contains(&port) {
+            bail!("Invalid port forwarding target");
+        }
+        let target = PortForwardTarget { host: host.to_owned(), port, udp, ..Default::default() };
+        if !targets.contains(&target) {
+            if targets.len() >= MAX_TARGETS {
+                bail!("Too many port forwarding targets");
+            }
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+fn shared_login(
+    host: &str,
+    port: i32,
+    udp: bool,
+    rules: &[(i32, String, i32)],
+) -> ResultType<(PortForwardMode, Vec<PortForwardTarget>)> {
+    match login_targets(host, port, udp, rules) {
+        Ok(targets) => Ok((PortForwardMode::MultiTarget, targets)),
+        // Legacy TCP rules can contain scoped IPv6 addresses outside the typed format.
+        Err(err) if !udp && rules.iter().all(|(local, _, _)| *local >= 0) => {
+            log::trace!("Using a single TCP target: {}", err);
+            Ok((PortForwardMode::Multiplex, Vec::new()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) async fn listen(
     id: String,
     password: String,
@@ -121,6 +174,40 @@ pub(crate) async fn listen(
     remote_port: i32,
     shared: Option<Arc<TunnelPool>>,
 ) -> ResultType<()> {
+    if port < 0 {
+        if !valid_forward_ports(port, remote_port) || !valid_host(target_host(&remote_host)) {
+            bail!("Invalid UDP forwarding rule");
+        }
+        if shared.is_none() || !lc.read().unwrap().port_forward_mux {
+            bail!("Enable multiplexing to forward UDP");
+        }
+        let socket = Arc::new(UdpSocket::bind(("127.0.0.1", port.unsigned_abs() as u16)).await?);
+        let mut buf = vec![0; MAX_DATAGRAM];
+        let mut mapping = UdpMapping::new();
+        let tunnel = Tunnel::new();
+        let mut ui_receiver = ui_receiver;
+        loop {
+            tokio::select! {
+                res = socket.recv_from(&mut buf) => {
+                    let (len, addr) = res?;
+                    let forward = LocalForward::Udp {
+                        socket: &socket,
+                        mapping: &mut mapping,
+                        bytes: Bytes::copy_from_slice(&buf[..len]),
+                    };
+                    if establish_tunnel(&tunnel, shared.as_deref(), &id, &password, &mut ui_receiver,
+                        &interface, forward, addr, key, token, false, &remote_host, remote_port).await {
+                        return Ok(());
+                    }
+                }
+                d = ui_receiver.recv() => {
+                    if matches!(d, Some(Data::Close) | None) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
     let addr = listener.local_addr()?;
     log::info!("listening on port {:?}", addr);
@@ -148,6 +235,7 @@ pub(crate) async fn listen(
                         continue;
                     }
                     Claim::Claimed => {
+                        let forward = LocalForward::Tcp(Framed::new(forward, BytesCodec::new()));
                         if establish_tunnel(&tunnel, shared.as_deref(), &id, &password, &mut ui_receiver, &interface, forward, addr, key, token, is_rdp, &remote_host, remote_port).await {
                             break;
                         }
@@ -247,7 +335,7 @@ async fn connect_and_login(
                     match msg_in.union {
                         Some(message::Union::Hash(hash)) => {
                             challenge = Some(hash.clone());
-                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, PortForwardMode::Raw, &mut trust, &mut stream).await {
+                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, PortForwardMode::Raw, &[], &mut trust, &mut stream).await {
                                 return Ok(None);
                             }
                         }
@@ -279,7 +367,7 @@ async fn connect_and_login(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, PortForwardMode::Raw, &mut trust, &mut stream).await,
+                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, PortForwardMode::Raw, &[], &mut trust, &mut stream).await,
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -324,14 +412,19 @@ async fn login_with_hash(
     remote_host: &str,
     remote_port: i32,
     mode: PortForwardMode,
+    targets: &[PortForwardTarget],
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) -> bool {
     let lc = interface.get_lch();
     let turn = lc.read().unwrap().port_forward_login_turn.clone();
     let _turn = turn.lock().await;
-    lc.write().unwrap().port_forward = (remote_host.to_owned(), remote_port);
-    lc.write().unwrap().port_forward_mode = mode;
+    {
+        let mut lc = lc.write().unwrap();
+        lc.port_forward = (remote_host.to_owned(), remote_port);
+        lc.port_forward_mode = mode;
+        lc.port_forward_targets = targets.to_vec();
+    }
     interface.handle_hash(password, hash, trust, stream).await
 }
 
@@ -350,15 +443,16 @@ async fn hash_arrived(
     remote_host: &str,
     remote_port: i32,
     mode: PortForwardMode,
+    targets: &[PortForwardTarget],
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) -> bool {
     match pending_login {
         Some(login) => {
-            login_from_ui(interface, &hash, login, remote_host, remote_port, mode, trust, stream).await;
+            login_from_ui(interface, &hash, login, remote_host, remote_port, mode, targets, trust, stream).await;
             true
         }
-        None => login_with_hash(interface, password, hash, remote_host, remote_port, mode, trust, stream).await,
+        None => login_with_hash(interface, password, hash, remote_host, remote_port, mode, targets, trust, stream).await,
     }
 }
 
@@ -371,6 +465,7 @@ async fn login_from_ui(
     remote_host: &str,
     remote_port: i32,
     mode: PortForwardMode,
+    targets: &[PortForwardTarget],
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
 ) {
@@ -381,6 +476,7 @@ async fn login_from_ui(
         let mut lc = lc.write().unwrap();
         lc.port_forward = (remote_host.to_owned(), remote_port);
         lc.port_forward_mode = mode;
+        lc.port_forward_targets = targets.to_vec();
         lc.set_hash(hash.clone());
     }
     let (os_username, os_password, password, remember) = login;
@@ -388,6 +484,42 @@ async fn login_from_ui(
         .handle_login_from_ui(os_username, os_password, password, remember, trust, stream)
         .await;
 }
+
+enum LocalForward<'a> {
+    Tcp(Framed<TcpStream, BytesCodec>),
+    Udp {
+        socket: &'a Arc<UdpSocket>,
+        mapping: &'a mut UdpMapping,
+        bytes: Bytes,
+    },
+}
+
+impl LocalForward<'_> {
+    fn open(
+        self,
+        handle: &Arc<TunnelHandle>,
+        host: &str,
+        port: i32,
+        addr: std::net::SocketAddr,
+        prebuf: Vec<u8>,
+        listener: Option<&Tunnel>,
+    ) {
+        let result = match self {
+            Self::Tcp(forward) => {
+                let (socket, prebuf) = take_socket(forward, prebuf);
+                handle.open_for(host, port, socket, prebuf, listener)
+            }
+            Self::Udp { socket, mapping, bytes } => {
+                mapping.forward(handle, socket, addr, host, port, bytes, listener)
+            }
+        };
+        if let Err(e) = result {
+            log::trace!("cannot open channel for {:?}: {}", addr, e);
+        }
+    }
+}
+
+const UDP_UNSUPPORTED: &str = "The peer did not negotiate UDP port forwarding";
 
 /// Join a negotiated tunnel or log in once to probe for one. A peer without
 /// multi-target support keeps the original per-listener mux or raw pipe.
@@ -399,7 +531,7 @@ async fn establish_tunnel(
     password: &str,
     ui_receiver: &mut mpsc::UnboundedReceiver<Data>,
     interface: &impl Interface,
-    forward: TcpStream,
+    mut forward: LocalForward<'_>,
     addr: std::net::SocketAddr,
     key: &str,
     token: &str,
@@ -407,6 +539,7 @@ async fn establish_tunnel(
     remote_host: &str,
     remote_port: i32,
 ) -> bool {
+    let udp = matches!(forward, LocalForward::Udp { .. });
     let mut pending_login = None;
     let mut negotiation = None;
     if let Some(pool) = shared {
@@ -421,10 +554,23 @@ async fn establish_tunnel(
                 },
                 (claim, permit) = &mut claim => {
                     if let Claim::Muxed(handle) = claim {
-                        if let Err(e) = handle.open_for(remote_host, remote_port, forward, Vec::new(), Some(tunnel)) {
-                            log::trace!("cannot open channel for {:?}: {}", addr, e);
+                        let host = target_host(remote_host);
+                        if !pool.targets.read().unwrap().iter().any(|t| {
+                            t.host == host && t.port == remote_port && t.udp == udp
+                        }) {
+                            interface.msgbox("error", "Error", "Reopen the port forwarding window to authorize this target", "");
+                            return true;
                         }
+                        if udp && !handle.supports_udp() {
+                            interface.msgbox("error", "Error", UDP_UNSUPPORTED, "");
+                            return true;
+                        }
+                        forward.open(&handle, host, remote_port, addr, Vec::new(), Some(tunnel));
                         return false;
+                    }
+                    if udp && permit.is_none() {
+                        interface.msgbox("error", "Error", UDP_UNSUPPORTED, "");
+                        return true;
                     }
                     negotiation = permit;
                     break;
@@ -432,7 +578,6 @@ async fn establish_tunnel(
             }
         }
     }
-    let mut forward = Framed::new(forward, BytesCodec::new());
     let mut close_port_forward = false;
     let outcome = connect_and_login_mux(id, password, ui_receiver, interface.clone(), &mut forward, key, token, is_rdp, &mut close_port_forward, remote_host, remote_port, pending_login, negotiation.is_some()).await;
     let mut owner = tunnel;
@@ -447,15 +592,25 @@ async fn establish_tunnel(
     }
     match outcome {
         Ok(Some(outcome)) if outcome.mux => {
-            let handle = owner.set_muxed(outcome.stream, outcome.kcp, interface.clone());
+            let mut host = remote_host;
+            if let Some(pool) = shared.filter(|_| outcome.multi_target) {
+                *pool.targets.write().unwrap() = outcome.targets;
+                host = target_host(host);
+            }
+            let handle = if outcome.udp {
+                owner.set_muxed_udp(outcome.stream, outcome.kcp, interface.clone())
+            } else {
+                owner.set_muxed(outcome.stream, outcome.kcp, interface.clone())
+            };
             if !outcome.local_eof {
-                let (socket, prebuf) = take_socket(forward, outcome.prebuf);
-                if let Err(e) = handle.open_for(remote_host, remote_port, socket, prebuf, listener) {
-                    log::debug!("cannot open channel for {:?}: {}", addr, e);
-                }
+                forward.open(&handle, host, remote_port, addr, outcome.prebuf, listener);
             }
         }
         Ok(Some(outcome)) => {
+            let LocalForward::Tcp(forward) = forward else {
+                interface.msgbox("error", "Error", UDP_UNSUPPORTED, "");
+                return true;
+            };
             tunnel.set_legacy();
             if outcome.local_eof {
                 log::debug!("legacy peer and local {:?} already gone", addr);
@@ -470,8 +625,12 @@ async fn establish_tunnel(
         Err(err) => {
             tunnel.set_failed();
             interface.on_establish_connection_error(err.to_string());
+            return udp;
         }
-        _ => tunnel.set_failed(),
+        _ => {
+            tunnel.set_failed();
+            return udp;
+        }
     }
     false
 }
@@ -487,7 +646,7 @@ async fn connect_and_login_mux(
     password: &str,
     ui_receiver: &mut mpsc::UnboundedReceiver<Data>,
     interface: impl Interface,
-    forward: &mut Framed<TcpStream, BytesCodec>,
+    forward: &mut LocalForward<'_>,
     key: &str,
     token: &str,
     is_rdp: bool,
@@ -507,6 +666,16 @@ async fn connect_and_login_mux(
     let mut trust = crate::trusted_devices::client::Session::new(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
     interface.update_direct(Some(direct));
+    let is_udp = matches!(forward, LocalForward::Udp { .. });
+    // KCP uses the same framed stream as TCP and keeps its own I/O driver.
+    // Keep the saved rules fixed across password retries.
+    let (mode, targets) = if probe_shared && !is_rdp && matches!(stream, Stream::Tcp(_)) && stream.is_secured() {
+        shared_login(remote_host, remote_port, is_udp, &interface.get_lch().read().unwrap().port_forwards)?
+    } else if is_udp {
+        bail!("UDP forwarding requires an encrypted TCP or KCP tunnel");
+    } else {
+        (PortForwardMode::Multiplex, Vec::new())
+    };
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
         if !confirm_insecure_connection(&interface, ui_receiver).await {
             *close_port_forward = true;
@@ -514,16 +683,10 @@ async fn connect_and_login_mux(
         }
     }
     let mut buffer = Vec::new();
-    let mode = if probe_shared && !is_rdp && kcp.is_none()
-        && matches!(stream, Stream::Tcp(_)) && stream.is_secured()
-    {
-        PortForwardMode::MultiTarget
-    } else {
-        PortForwardMode::Multiplex
-    };
     let mut local_eof = false;
     let mux;
     let multi_target;
+    let udp;
     let mut received = false;
     let mut challenge = None;
 
@@ -544,7 +707,7 @@ async fn connect_and_login_mux(
                     match msg_in.union {
                         Some(message::Union::Hash(hash)) => {
                             challenge = Some(hash.clone());
-                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, mode, &mut trust, &mut stream).await {
+                            if !hash_arrived(&interface, password, hash, pending_login.take(), remote_host, remote_port, mode, &targets, &mut trust, &mut stream).await {
                                 return Ok(None);
                             }
                         }
@@ -557,6 +720,10 @@ async fn connect_and_login_mux(
                             Some(login_response::Union::PeerInfo(pi)) => {
                                 mux = peer_supports_mux(&pi);
                                 multi_target = mode == PortForwardMode::MultiTarget && peer_supports_multi_target(&pi);
+                                udp = multi_target && pi.features.as_ref().is_some_and(|f| f.port_forward_udp);
+                                if is_udp && !udp {
+                                    bail!("{}", UDP_UNSUPPORTED);
+                                }
                                 interface.handle_peer_info(pi);
                                 break;
                             }
@@ -578,7 +745,7 @@ async fn connect_and_login_mux(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, mode, &mut trust, &mut stream).await,
+                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, mode, &targets, &mut trust, &mut stream).await,
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -597,7 +764,12 @@ async fn connect_and_login_mux(
             // Stop pulling once the pre-read buffer is a window deep; the
             // rest waits in the kernel until the channel opens. A local EOF
             // no longer aborts the login: the tunnel may still be wanted.
-            res = forward.next(), if !local_eof && buffer.len() < CHANNEL_WINDOW as usize => {
+            res = async {
+                match forward {
+                    LocalForward::Tcp(socket) => socket.next().await,
+                    LocalForward::Udp { .. } => std::future::pending().await,
+                }
+            }, if !local_eof && buffer.len() < CHANNEL_WINDOW as usize => {
                 if let Some(Ok(bytes)) = res {
                     buffer.extend(bytes);
                 } else {
@@ -611,6 +783,8 @@ async fn connect_and_login_mux(
         kcp,
         mux,
         multi_target,
+        udp,
+        targets,
         prebuf: buffer,
         local_eof,
     }))
@@ -645,6 +819,8 @@ struct LoginOutcome {
     kcp: Option<crate::kcp_stream::KcpStream>,
     mux: bool,
     multi_target: bool,
+    udp: bool,
+    targets: Vec<PortForwardTarget>,
     prebuf: Vec<u8>,
     local_eof: bool,
 }
@@ -842,8 +1018,8 @@ mod login_tests {
             let (mut b, mut b_peer) = loopback().await;
             let (mut a_trust, mut b_trust) = Default::default();
             tokio::join!(
-                login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &mut a_trust, &mut a),
-                login_with_hash(&ui, "pw", hash("b"), "b", 2, PortForwardMode::Raw, &mut b_trust, &mut b),
+                login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &[], &mut a_trust, &mut a),
+                login_with_hash(&ui, "pw", hash("b"), "b", 2, PortForwardMode::Raw, &[], &mut b_trust, &mut b),
             );
             assert_eq!(target(&login_at(&mut a_peer).await), ("a".to_owned(), 1));
             assert_eq!(target(&login_at(&mut b_peer).await), ("b".to_owned(), 2));
@@ -861,10 +1037,10 @@ mod login_tests {
             let (mut a, mut a_peer) = loopback().await;
             let (mut b, mut b_peer) = loopback().await;
             // A's hash arrived last, so it is the one the handler holds.
-            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &mut Default::default(), &mut a).await);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Raw, &[], &mut Default::default(), &mut a).await);
             login_at(&mut a_peer).await;
             let typed = (String::new(), String::new(), "pw".to_owned(), false);
-            login_from_ui(&ui, &hash("b"), typed, "b", 2, PortForwardMode::Raw, &mut Default::default(), &mut b).await;
+            login_from_ui(&ui, &hash("b"), typed, "b", 2, PortForwardMode::Raw, &[], &mut Default::default(), &mut b).await;
             let lr = login_at(&mut b_peer).await;
             assert_eq!(lr.password, digest("b"));
             assert_eq!(target(&lr), ("b".to_owned(), 2));
@@ -880,14 +1056,14 @@ mod login_tests {
         rt.block_on(async {
             let ui = window();
             let (mut a, mut a_peer) = loopback().await;
-            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::MultiTarget, &mut Default::default(), &mut a).await);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::MultiTarget, &[], &mut Default::default(), &mut a).await);
             let login = login_at(&mut a_peer).await;
             assert!(login.port_forward().multiplex && login.port_forward().multi_target);
-            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Multiplex, &mut Default::default(), &mut a).await);
+            assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, PortForwardMode::Multiplex, &[], &mut Default::default(), &mut a).await);
             let login = login_at(&mut a_peer).await;
             assert!(login.port_forward().multiplex && !login.port_forward().multi_target);
             ui.lc.write().unwrap().conn_type = ConnType::RDP;
-            assert!(login_with_hash(&ui, "pw", hash("b"), "", 3389, PortForwardMode::MultiTarget, &mut Default::default(), &mut a).await);
+            assert!(login_with_hash(&ui, "pw", hash("b"), "", 3389, PortForwardMode::MultiTarget, &[], &mut Default::default(), &mut a).await);
             assert!(!login_at(&mut a_peer).await.port_forward().multi_target);
         });
     }
@@ -906,12 +1082,61 @@ mod login_tests {
     }
 
     #[tokio::test]
-    async fn two_listeners_share_one_encrypted_tunnel_until_the_last_closes() {
+    async fn legacy_tcp_rule_keeps_other_tcp_listeners_single_target() {
+        let mut rules = vec![(8080, "[fe80::1%3]".to_owned(), 80)];
+        let (mode, targets) = shared_login("localhost", 443, false, &rules).unwrap();
+        let ui = window();
+        let (mut client, mut peer) = loopback().await;
+        assert!(login_with_hash(&ui, "pw", hash("a"), "localhost", 443, mode, &targets,
+            &mut Default::default(), &mut client).await);
+        let login = login_at(&mut peer).await;
+        assert_eq!(target(&login), ("localhost".into(), 443));
+        let pf = login.port_forward();
+        assert!(pf.multiplex && !pf.multi_target && pf.targets.is_empty());
+        rules.push((-5300, "localhost".to_owned(), 53));
+        assert!(shared_login("localhost", 443, false, &rules).is_err());
+        assert!(shared_login("localhost", 53, true, &rules).is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_login_and_password_retry_keep_the_same_mixed_targets() {
+        let ui = window();
+        let rules = vec![(5300, String::new(), 53), (-5300, "localhost".into(), 53)];
+        let targets = login_targets("", 53, true, &rules).unwrap();
+        let (mut client, mut peer) = loopback().await;
+        let mut trust = Default::default();
+        let mode = PortForwardMode::MultiTarget;
+        assert!(login_with_hash(&ui, "pw", hash("a"), "", 53, mode, &targets, &mut trust, &mut client).await);
+        let login = login_at(&mut peer).await;
+        assert_eq!(target(&login), ("127.0.0.1".into(), -1));
+        let pf = login.port_forward();
+        assert!(base::port_forward::valid_targets(pf));
+        assert_eq!(pf.targets.len(), 2);
+        assert!(pf.targets[0].udp && !pf.targets[1].udp);
+        assert!(pf.targets.iter().all(|t| t.host == "localhost" && t.port == 53));
+
+        let typed = (String::new(), String::new(), "pw".to_owned(), false);
+        login_from_ui(&ui, &hash("a"), typed, "", 53, mode, &targets, &mut trust, &mut client).await;
+        assert_eq!(login_at(&mut peer).await.port_forward(), pf);
+        let targets = login_targets("", 53, false, &rules).unwrap();
+        assert!(login_with_hash(&ui, "pw", hash("b"), "", 53, mode, &targets, &mut trust, &mut client).await);
+        let login = login_at(&mut peer).await;
+        assert_eq!(target(&login), ("localhost".into(), 53));
+        assert!(base::port_forward::valid_targets(login.port_forward()));
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_listeners_share_one_encrypted_tunnel_until_the_last_closes() {
         use crate::port_forward_mux::{data_msg, opened_msg};
 
         async fn frame(peer: &mut Stream) -> PortForwardChannel {
-            let bytes = peer.next().await.unwrap().unwrap();
-            Message::parse_from_bytes(&bytes).unwrap().port_forward_channel().clone()
+            loop {
+                let bytes = peer.next().await.unwrap().unwrap();
+                let msg = Message::parse_from_bytes(&bytes).unwrap();
+                if !msg.port_forward_channel().has_window_update() {
+                    return msg.port_forward_channel().clone();
+                }
+            }
         }
 
         timeout(5000, async {
@@ -943,7 +1168,10 @@ mod login_tests {
             let key = secretbox::gen_key();
             stream.set_key(key.clone());
             peer.set_key(key);
-            pool.tunnel.set_muxed(stream, None, ui);
+            *pool.targets.write().unwrap() = login_targets("", 80, false, &[
+                (8443, "localhost".into(), 443), (-8443, "localhost".into(), 443),
+            ]).unwrap();
+            pool.tunnel.set_muxed_udp(stream, None, ui.clone());
             drop(permit);
             drop(pool);
 
@@ -956,6 +1184,38 @@ mod login_tests {
                 peer.send(&opened_msg(open.channel_id, true, "", CHANNEL_WINDOW)).await.unwrap();
             }
             assert_ne!(ids[&80], ids[&443]);
+            let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = probe.local_addr().unwrap();
+            let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            drop(probe);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let listener = listen(
+                String::new(), String::new(), -i32::from(addr.port()), ui.clone(), rx,
+                "", "", ui.lc.clone(), String::new(), 443, Some(TunnelPool::join(&mut window)),
+            );
+            let id = tokio::select! {
+                biased;
+                result = listener => panic!("UDP listener stopped: {:?}", result),
+                id = async {
+                    app.send_to(b"hello", addr).await.unwrap();
+                    let msg = frame(&mut peer).await;
+                    let open = msg.open();
+                    assert!(open.udp && open.host == "localhost" && open.port == 443);
+                    assert_ne!(open.channel_id, ids[&443]);
+                    peer.send(&opened_msg(open.channel_id, true, "", CHANNEL_WINDOW)).await.unwrap();
+                    let data = frame(&mut peer).await;
+                    assert_eq!(data.data().channel_id, open.channel_id);
+                    assert_eq!(data.data().data.as_ref(), b"hello");
+                    peer.send(&data_msg(open.channel_id, Bytes::from_static(b"world"))).await.unwrap();
+                    let mut buf = [0; 16];
+                    let (n, sender) = app.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(sender, addr);
+                    assert_eq!(&buf[..n], b"world");
+                    open.channel_id
+                } => id
+            };
+            drop(tx);
+            assert_eq!(frame(&mut peer).await.close().channel_id, id);
             apps[0].0.send(Data::Close).unwrap();
             assert_eq!(frame(&mut peer).await.close().channel_id, ids[&80]);
             assert_eq!(apps[0].1.read(&mut [0]).await.unwrap(), 0);
