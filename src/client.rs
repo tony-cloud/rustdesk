@@ -640,7 +640,10 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if allow_kcp && crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if allow_kcp
+            && (transport == ForwardTransport::Udp || crate::get_udp_punch_enabled())
+            && !interface.is_force_relay()
+        {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -1089,10 +1092,13 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = transport.allow_tcp_punch(udp_nat_port > 0 || ipv6.1.is_some())?
-            && !(transport == ForwardTransport::Tcp && interface.is_force_relay())
-            && tcp_punch_allowed()
-            && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch = if transport == ForwardTransport::Tcp {
+            !interface.is_force_relay() && crate::get_tcp_punch_enabled()
+        } else {
+            transport.allow_tcp_punch(udp_nat_port > 0 || ipv6.1.is_some())?
+                && tcp_punch_allowed()
+                && request_allows_tcp_punch(&webrtc_sdp_offer)
+        };
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1124,7 +1130,8 @@ impl Client {
             version: crate::VERSION.to_owned(),
             udp_port: udp_nat_port as _,
             force_relay: interface.is_force_relay()
-                || (transports.is_empty() && !crate::tcp_punch_backstop_enabled()),
+                || (transports.is_empty()
+                    && (transport == ForwardTransport::Tcp || !crate::tcp_punch_backstop_enabled())),
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under

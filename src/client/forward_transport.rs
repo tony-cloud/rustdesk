@@ -1,6 +1,11 @@
 use super::{ConnType, Interface, LoginConfigHandler};
 use base::config::{keys, transport::Preference};
-use hbb_common::{bail, config::Config, webrtc::is_webrtc_endpoint, ResultType};
+use hbb_common::{
+    bail,
+    config::{self, Config, LocalConfig},
+    webrtc::is_webrtc_endpoint,
+    ResultType,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ForwardTransport {
@@ -24,8 +29,8 @@ impl ForwardTransport {
         if choice == Self::Udp {
             Self::check_udp(
                 peer,
-                interface.is_force_relay() || Config::is_proxy(),
-                crate::get_udp_punch_enabled() && !crate::is_udp_disabled(),
+                interface.is_force_relay() || Config::is_proxy() || crate::is_udp_disabled(),
+                &Self::udp_punch_setting(),
             )?;
         }
         Ok(choice)
@@ -55,8 +60,21 @@ impl ForwardTransport {
         })
     }
 
-    fn check_udp(peer: &str, relay_only: bool, enabled: bool) -> ResultType<()> {
-        if relay_only || !enabled {
+    // Explicit UDP opts in for this tunnel before get_local_option supplies the
+    // private-server default. Keep the same policy and user-setting precedence.
+    fn udp_punch_setting() -> String {
+        let key = keys::OPTION_ENABLE_UDP_PUNCH;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(value) = crate::managed_policy::local_value(key)
+            .or_else(|| crate::managed_policy::desktop::local_value(key))
+        {
+            return value;
+        }
+        LocalConfig::get_option(key)
+    }
+
+    fn check_udp(peer: &str, blocked: bool, setting: &str) -> ResultType<()> {
+        if blocked || !config::option2bool(keys::OPTION_ENABLE_UDP_PUNCH, setting) {
             bail!("UDP port forwarding requires a direct KCP connection and UDP punching");
         }
         if hbb_common::is_ip_str(peer) || hbb_common::is_domain_port_str(peer) {
@@ -110,7 +128,6 @@ mod tests {
         );
         let tcp = choice(&login).unwrap();
         assert_eq!(tcp, ForwardTransport::Tcp);
-        assert!(tcp.allow_tcp_punch(false).unwrap());
         assert!(tcp.check_relay("relay.example:21117").is_ok());
         assert!(tcp.check_relay("webrtc://relay").is_err());
         login.port_forward_transport = "auto".into();
@@ -130,11 +147,17 @@ mod tests {
         assert!(udp.allow_tcp_punch(false).is_err());
         assert!(!udp.allow_tcp_punch(true).unwrap());
         let check = ForwardTransport::check_udp;
-        assert!(check("123456", false, true).is_ok());
-        assert!(check("123456", true, true).is_err());
-        assert!(check("123456", false, false).is_err());
-        assert!(check("127.0.0.1", false, true).is_err());
-        assert!(check("peer.example:21118", false, true).is_err());
+        assert!(check("123456", false, "Y").is_ok());
+        assert!(check("123456", true, "Y").is_err());
+        assert!(check("127.0.0.1", false, "Y").is_err());
+        assert!(check("peer.example:21118", false, "Y").is_err());
         assert!(udp.check_relay("relay.example:21117").is_err());
+    }
+
+    #[test]
+    fn explicit_udp_opts_in_only_when_punching_is_unset_or_enabled() {
+        assert!(ForwardTransport::check_udp("123456", false, "").is_ok());
+        assert!(ForwardTransport::check_udp("123456", false, "N").is_err());
+        assert!(ForwardTransport::check_udp("123456", true, "").is_err());
     }
 }

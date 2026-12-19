@@ -1055,7 +1055,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn add_port_forward(&self, port: i32, remote_host: String, remote_port: i32) {
-        if !valid_forward_ports(port, remote_port) {
+        if !valid_forward_rule(port, &remote_host, remote_port) {
             return;
         }
         let mut config = self.load_config();
@@ -2642,7 +2642,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
             loop {
                 match receiver.recv().await {
                     Some(Data::AddPortForward((port, remote_host, remote_port))) => {
-                        if !valid_forward_ports(port, remote_port) {
+                        if !valid_forward_rule(port, &remote_host, remote_port) {
                             continue;
                         }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
@@ -2691,7 +2691,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
             let port = handler.args[0].parse::<i32>().unwrap_or(0);
             if handler.args.len() != 3
                 || port <= 0
-                || !valid_forward_ports(port, handler.args[2].parse::<i32>().unwrap_or(0))
+                || !valid_forward_rule(port, &handler.args[1], handler.args[2].parse::<i32>().unwrap_or(0))
             {
                 handler.on_error("Invalid arguments, usage:<br><br> rustdesk --port-forward remote-id listen-port remote-host remote-port");
                 return;
@@ -2720,8 +2720,10 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
 }
 
 // The signed key keeps TCP and UDP on the same local port independently removable.
-pub(crate) fn valid_forward_ports(local: i32, remote: i32) -> bool {
-    (1..=65535).contains(&local.unsigned_abs()) && (1..=65535).contains(&remote)
+pub(crate) fn valid_forward_rule(local: i32, host: &str, remote: i32) -> bool {
+    (1..=65535).contains(&local.unsigned_abs())
+        && (1..=65535).contains(&remote)
+        && (local > 0 || host.is_empty() || base::port_forward::valid_host(host))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

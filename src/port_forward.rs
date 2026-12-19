@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock, Weak};
 use crate::{
     client::*,
     port_forward_mux::{Claim, Tunnel, TunnelHandle, UdpMapping, CHANNEL_WINDOW},
-    ui_session_interface::valid_forward_ports,
+    ui_session_interface::valid_forward_rule,
 };
 use hbb_common::{
     allow_err, bail,
@@ -118,6 +118,10 @@ fn target_host(host: &str) -> &str {
     if host.is_empty() { "localhost" } else { host }
 }
 
+fn has_udp_rule(rules: &[(i32, String, i32)]) -> bool {
+    rules.iter().any(|(local, host, port)| *local < 0 && valid_forward_rule(*local, host, *port))
+}
+
 fn login_targets(
     host: &str,
     port: i32,
@@ -127,7 +131,7 @@ fn login_targets(
     let mut targets = Vec::new();
     let first = (target_host(host), port, udp);
     let others = rules.iter().filter_map(|(local, host, port)| {
-        valid_forward_ports(*local, *port).then_some((target_host(host), *port, *local < 0))
+        valid_forward_rule(*local, host, *port).then_some((target_host(host), *port, *local < 0))
     });
     for (host, port, udp) in std::iter::once(first).chain(others) {
         if !valid_host(host) || !(1..=65535).contains(&port) {
@@ -153,7 +157,7 @@ fn shared_login(
     match login_targets(host, port, udp, rules) {
         Ok(targets) => Ok((PortForwardMode::MultiTarget, targets)),
         // Legacy TCP rules can contain scoped IPv6 addresses outside the typed format.
-        Err(err) if !udp && rules.iter().all(|(local, _, _)| *local >= 0) => {
+        Err(err) if !udp && !has_udp_rule(rules) => {
             log::trace!("Using a single TCP target: {}", err);
             Ok((PortForwardMode::Multiplex, Vec::new()))
         }
@@ -175,7 +179,7 @@ pub(crate) async fn listen(
     shared: Option<Arc<TunnelPool>>,
 ) -> ResultType<()> {
     if port < 0 {
-        if !valid_forward_ports(port, remote_port) || !valid_host(target_host(&remote_host)) {
+        if !valid_forward_rule(port, &remote_host, remote_port) {
             bail!("Invalid UDP forwarding rule");
         }
         if shared.is_none() || !lc.read().unwrap().port_forward_mux {
@@ -667,12 +671,18 @@ async fn connect_and_login_mux(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
     interface.update_direct(Some(direct));
     let is_udp = matches!(forward, LocalForward::Udp { .. });
-    // KCP uses the same framed stream as TCP and keeps its own I/O driver.
     // Keep the saved rules fixed across password retries.
-    let (mode, targets) = if probe_shared && !is_rdp && matches!(stream, Stream::Tcp(_)) && stream.is_secured() {
-        shared_login(remote_host, remote_port, is_udp, &interface.get_lch().read().unwrap().port_forwards)?
+    let (mode, targets) = if probe_shared && !is_rdp && stream.is_secured() {
+        let lc = interface.get_lch();
+        let lc = lc.read().unwrap();
+        // Auto can select WebSocket or WebRTC even when TCP starts a mixed window.
+        if matches!(stream, Stream::Tcp(_)) || is_udp || has_udp_rule(&lc.port_forwards) {
+            shared_login(remote_host, remote_port, is_udp, &lc.port_forwards)?
+        } else {
+            (PortForwardMode::Multiplex, Vec::new())
+        }
     } else if is_udp {
-        bail!("UDP forwarding requires an encrypted TCP or KCP tunnel");
+        bail!("UDP forwarding requires an encrypted multiplexed tunnel");
     } else {
         (PortForwardMode::Multiplex, Vec::new())
     };
@@ -1101,7 +1111,11 @@ mod login_tests {
     #[tokio::test]
     async fn udp_login_and_password_retry_keep_the_same_mixed_targets() {
         let ui = window();
-        let rules = vec![(5300, String::new(), 53), (-5300, "localhost".into(), 53)];
+        let rules = vec![
+            (5300, String::new(), 53),
+            (-5300, String::new(), 53),
+            (-5301, "bad host".into(), 53),
+        ];
         let targets = login_targets("", 53, true, &rules).unwrap();
         let (mut client, mut peer) = loopback().await;
         let mut trust = Default::default();

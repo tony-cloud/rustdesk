@@ -155,9 +155,12 @@ desktop client's standard transport over UDP, and exposes the
 gateway's IP address to peers. The gateway uses a temporary UDP socket to
 contact the rendezvous server on its configured port and punch through to
 the controller. It needs UDP access to both. No fixed UDP listener is required.
-With the controller's default Auto setting, relay remains available when
-direct connection fails. A controller using `--transport udp` requires a
-successful direct connection.
+
+On private servers, the controller's Auto setting skips UDP punching by
+default and allows relay. When `enable-udp-punch` is unset, `--transport udp`
+opts in to punching for that forwarding session only and requires a direct
+connection. An explicit disable, managed restriction, `disable-udp=Y`, proxy,
+WebSocket or forced relay still blocks direct UDP.
 
 ## Build on Linux
 

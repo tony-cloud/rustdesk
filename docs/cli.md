@@ -172,12 +172,16 @@ can carry both TCP and UDP services. Omit it to use the peer's saved setting.
 - `auto` uses the desktop client's usual connection race and relay fallback.
 - `tcp` allows direct TCP and TCP relay connections.
 - `udp` requires a direct connection using KCP, the desktop client's
-  standard transport over UDP. If punching fails, the
-  command stops without falling back to TCP or relay. Use a peer ID, keep
-  `enable-udp-punch` on (the default) and `disable-udp` off, and disable
-  proxies, WebSocket and forced relay. IPv6 punching also requires
+  standard transport over UDP. Use a peer ID. If punching fails, the command
+  stops without falling back to TCP or relay. IPv6 punching also requires
   `enable-ipv6-punch` and peer support. Rendezvous signaling still uses TCP.
   QUIC is not used.
+
+On private servers, `auto` skips UDP punching by default. If
+`enable-udp-punch` is unset, choosing `--transport udp` or selecting UDP
+for the peer enables punching for that forwarding session only. An explicit
+disable, managed restriction, `disable-udp=Y`, proxy, WebSocket or forced
+relay still blocks direct UDP.
 
 In the desktop tunneling window, select TCP or UDP for each mapping.
 The separate **Next connection** setting chooses the session transport.

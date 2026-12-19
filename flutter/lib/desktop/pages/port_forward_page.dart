@@ -256,11 +256,15 @@ class _PortForwardPageState extends State<PortForwardPage>
             inputFormatters: portInputFormatter),
         ElevatedButton(
           onPressed: () async {
-            final rule = PortForwardRule.tryParse(localPortController.text,
-                remoteHostController.text, remotePortController.text,
-                udp: _udp.value);
-            if (rule == null) {
-              showToast('${translate('Invalid port')} (1-65535)');
+            final PortForwardRule rule;
+            try {
+              rule = PortForwardRule.parse(localPortController.text,
+                  remoteHostController.text, remotePortController.text,
+                  udp: _udp.value, existing: pfs);
+            } on FormatException catch (error) {
+              showToast(error.source == null
+                  ? '${translate(error.message)} (1-65535)'
+                  : '${translate('Remote Host')} · ${translate(error.message)} (${error.source})');
               return;
             }
             if (pfs.any((pf) => pf.signedLocalPort == rule.signedLocalPort)) {
