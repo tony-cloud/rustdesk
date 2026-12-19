@@ -117,9 +117,9 @@ explicit confirmation of unencrypted loopback traffic. Use a plain ID for
 remote connections. Files, forwarding and video require a verified encrypted
 connection by ID.
 
-## Transfer files and forward TCP ports
+## Transfer files
 
-Enable file transfer or TCP tunneling on the host. Relative remote paths
+Enable file transfer on the host. Relative remote paths
 start at the directory returned by `list`. On a gateway this is the configured
 file root. Use a new destination for each file or directory transfer.
 
@@ -131,18 +131,58 @@ rustdesk-cli --profile lab files 123456789 list incoming
 rustdesk-cli --profile lab files 123456789 get incoming/report.txt copy.txt
 rustdesk-cli --profile lab files 123456789 rename incoming/report.txt old.txt
 rustdesk-cli --profile lab files 123456789 remove incoming/old.txt
-rustdesk-cli --profile lab forward 123456789 18080 127.0.0.1 8080 18443 127.0.0.1 8443
 ```
 
 Listings are JSON on stdout. Progress goes to stderr. Transfers reject links
 and overwrites. On supporting desktop hosts, `rename` takes a new basename
 and `remove` deletes a file or empty directory. The gateway rejects both.
 
-Repeat `LOCAL_PORT REMOTE_HOST REMOTE_PORT` with distinct local ports. The
-example binds 127.0.0.1 ports 18080 and 18443 on the controller. Both targets
-are loopback services on the host. Keep the command running and stop it with
-Ctrl+C. The host must support multiplexing and, for distinct destinations,
-multiple targets per connection. Allow each destination on the gateway.
+## Forward TCP and UDP ports
+
+Enable tunneling on the host. Use a host from this revision for UDP.
+Repeat the three mapping arguments for up to 256 services. For more than
+one mapping, the host must support multiple targets per session.
+
+```text
+rustdesk-cli forward ID [--transport auto|tcp|udp] LOCAL[/tcp|/udp] HOST PORT ...
+```
+
+```sh
+rustdesk-cli --profile lab forward 123456789 18080 127.0.0.1 8080 18443 127.0.0.1 8443
+rustdesk-cli --profile lab --saved forward 123456789 --transport tcp 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
+```
+
+The first command listens on TCP ports 18080 and 18443 on the controller's
+`127.0.0.1`. TCP is the default when you omit the suffix. The second command
+uses a saved host password and listens on port 1053 for both TCP and UDP.
+Each protocol can use a local port once. Both mappings reach port 53 on
+the host's loopback interface. Stop the command with Ctrl+C.
+
+Each forwarding window or `forward` command opens its own authenticated,
+encrypted session, separate from file transfer and remote desktop sessions.
+All mappings in that window or command share the session. The host must
+support multiplexing and authorize each requested protocol, host and port.
+Each UDP source address and port pair gets a separate channel per mapping.
+UDP channels expire after 60 seconds of inactivity. Datagram boundaries are
+preserved, including empty datagrams. The maximum payload is 65,507 bytes.
+
+`--transport` chooses how the session travels between peers. Either transport
+can carry both TCP and UDP services. Omit it to use the peer's saved setting.
+
+- `auto` uses the desktop client's usual connection race and relay fallback.
+- `tcp` allows direct TCP and TCP relay connections.
+- `udp` requires a direct connection using KCP, the desktop client's
+  standard transport over UDP. If punching fails, the
+  command stops without falling back to TCP or relay. Use a peer ID, keep
+  `enable-udp-punch` on (the default) and `disable-udp` off, and disable
+  proxies, WebSocket and forced relay. IPv6 punching also requires
+  `enable-ipv6-punch` and peer support. Rendezvous signaling still uses TCP.
+  QUIC is not used.
+
+In the desktop tunneling window, select TCP or UDP for each mapping.
+The separate **Next connection** setting chooses the session transport.
+Reopen the window to apply it or request authorization for a changed set
+of destinations.
 
 ## Stream a camera or hardware KVM
 
@@ -192,6 +232,11 @@ package, password and server key. Choose services together at initialization.
 For example, add `--terminal --forward 127.0.0.1:8080 --forward 127.0.0.1:8443`
 to the file service example only if you need those privileges. A terminal
 runs as the service account, root by default, outside file and tunnel limits.
+
+For the port 1053 example above, include both `--forward 127.0.0.1:53` and
+`--forward-udp 127.0.0.1:53` at initialization. Add `--direct-udp` only if
+you want direct KCP connections and accept exposing the gateway's IP address
+to peers. UDP services also work over the default relay.
 
 For KVM, follow the [Linux build prerequisites](../tcdesk-host/README.md#build-on-linux)
 including packaging tools and environment variables. From the repository root,

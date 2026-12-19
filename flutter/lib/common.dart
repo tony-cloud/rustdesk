@@ -4025,6 +4025,10 @@ bool isTerminalMenuHidden() =>
 bool isTcpTunnelingMenuHidden() =>
     bind.mainGetBuildinOption(key: kOptionHideTcpTunnelingMenu) == 'Y';
 
+String tcpUdpTunnelingLabel({bool enable = false}) =>
+    translate(enable ? 'Enable TCP tunneling' : 'TCP tunneling')
+        .replaceFirst('TCP', 'TCP/UDP');
+
 bool isChangePermanentPasswordDisabled() =>
     bind.mainGetBuildinOption(key: kOptionDisableChangePermanentPassword) ==
     'Y';

@@ -634,7 +634,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         !isTcpTunnelingMenuHidden()) {
       v.add(
         TTextMenu(
-            child: Text(translate('TCP tunneling')),
+            child: Text(tcpUdpTunnelingLabel()),
             onPressed: () => connectWithToken(isTcpTunneling: true)),
       );
     }

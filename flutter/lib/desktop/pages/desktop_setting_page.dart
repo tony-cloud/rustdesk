@@ -1421,7 +1421,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(context, 'Enable terminal', kOptionEnableTerminal,
                 enabled: enabled, fakeValue: permissionValue(kOptionEnableTerminal)),
             _OptionCheckBox(
-                context, 'Enable TCP tunneling', kOptionEnableTunnel,
+                context, tcpUdpTunnelingLabel(enable: true), kOptionEnableTunnel,
                 enabled: enabled, fakeValue: permissionValue(kOptionEnableTunnel)),
             _OptionCheckBox(
                 context, 'Enable remote restart', kOptionEnableRemoteRestart,

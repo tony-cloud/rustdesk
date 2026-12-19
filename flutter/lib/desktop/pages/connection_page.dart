@@ -373,7 +373,7 @@ class _ConnectionPageState extends State<ConnectionPage>
         if (!isTerminalMenuHidden())
           action('${translate('Terminal')} (beta)', isTerminal: true),
         if (isDesktop && !isTcpTunnelingMenuHidden())
-          action('TCP tunneling', isTcpTunneling: true),
+          action(tcpUdpTunnelingLabel(), isTcpTunneling: true),
       ],
     );
   }
@@ -615,7 +615,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                                     // it the same way.
                                     if (isDesktop && !isTcpTunnelingMenuHidden())
                                       (
-                                        'TCP tunneling',
+                                        tcpUdpTunnelingLabel(),
                                         () => onConnect(isTcpTunneling: true)
                                       ),
                                   ]

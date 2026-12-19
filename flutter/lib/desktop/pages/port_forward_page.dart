@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/pages/port_forward_rule.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -12,17 +13,8 @@ const double _kColumn1Width = 30;
 const double _kColumn4Width = 100;
 const double _kRowHeight = 60;
 const double _kTextLeftMargin = 20;
-
-class _PortForward {
-  int localPort;
-  String remoteHost;
-  int remotePort;
-
-  _PortForward.fromJson(List<dynamic> json)
-      : localPort = json[0] as int,
-        remoteHost = json[1] as String,
-        remotePort = json[2] as int;
-}
+const double _kProtocolWidth = 80;
+const _transportKey = 'port-forward-transport';
 
 class PortForwardPage extends StatefulWidget {
   PortForwardPage({
@@ -61,12 +53,19 @@ class _PortForwardPageState extends State<PortForwardPage>
   final TextEditingController localPortController = TextEditingController();
   final TextEditingController remoteHostController = TextEditingController();
   final TextEditingController remotePortController = TextEditingController();
-  RxList<_PortForward> pfs = RxList.empty(growable: true);
+  RxList<PortForwardRule> pfs = RxList.empty(growable: true);
+  final _udp = false.obs;
+  final _transport = 'auto'.obs;
   late FFI _ffi;
 
   @override
   void initState() {
     super.initState();
+    if (!widget.isRDP) {
+      final saved =
+          bind.mainGetPeerOptionSync(id: widget.id, key: _transportKey);
+      if (saved == 'tcp' || saved == 'udp') _transport.value = saved;
+    }
     _ffi = FFI(null);
     _ffi.start(widget.id,
         isPortForward: true,
@@ -156,19 +155,25 @@ class _PortForwardPageState extends State<PortForwardPage>
     text(String label) => Expanded(
         child: Text(translate(label)).marginOnly(left: _kTextLeftMargin));
 
-    return Theme(
+    final table = Theme(
       data: Theme.of(context).copyWith(
         colorScheme: Theme.of(context).colorScheme,
       ),
       child: Obx(() => ListView.builder(
           controller: ScrollController(),
-          itemCount: pfs.length + 2,
+          itemCount: pfs.length + 3,
           itemBuilder: ((context, index) {
             if (index == 0) {
+              return buildTransportSelector();
+            } else if (index == 1) {
               return Container(
                 height: 25,
                 color: Theme.of(context).scaffoldBackgroundColor,
                 child: Row(children: [
+                  SizedBox(
+                    width: _kProtocolWidth,
+                    child: Center(child: Text(translate('Type'))),
+                  ),
                   text('Local Port'),
                   const SizedBox(width: _kColumn1Width),
                   text('Remote Host'),
@@ -177,13 +182,40 @@ class _PortForwardPageState extends State<PortForwardPage>
                       width: _kColumn4Width, child: Text(translate('Action')))
                 ]),
               );
-            } else if (index == 1) {
+            } else if (index == 2) {
               return buildTunnelAddRow(context);
             } else {
-              return buildTunnelDataRow(context, pfs[index - 2], index - 2);
+              return buildTunnelDataRow(context, pfs[index - 3], index - 3);
             }
           }))),
     );
+    return LayoutBuilder(builder: (context, constraints) {
+      if (constraints.maxWidth >= 600) return table;
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SizedBox(width: 600, child: table),
+      );
+    });
+  }
+
+  Widget buildTransportSelector() {
+    return Row(children: [
+      Text(translate('Next connection')).marginSymmetric(horizontal: 12),
+      Obx(() => DropdownButton<String>(
+            value: _transport.value,
+            items: [
+              DropdownMenuItem(value: 'auto', child: Text(translate('Auto'))),
+              const DropdownMenuItem(value: 'tcp', child: Text('TCP')),
+              const DropdownMenuItem(value: 'udp', child: Text('UDP (KCP)')),
+            ],
+            onChanged: (value) async {
+              if (value == null) return;
+              await bind.sessionPeerOption(
+                  sessionId: _ffi.sessionId, name: _transportKey, value: value);
+              _transport.value = value;
+            },
+          )),
+    ]);
   }
 
   buildTunnelAddRow(BuildContext context) {
@@ -197,6 +229,21 @@ class _PortForwardPageState extends State<PortForwardPage>
       decoration:
           BoxDecoration(color: Theme.of(context).colorScheme.background),
       child: Row(children: [
+        SizedBox(
+          width: _kProtocolWidth,
+          child: Center(
+            child: Obx(() => DropdownButton<bool>(
+                  value: _udp.value,
+                  items: const [
+                    DropdownMenuItem(value: false, child: Text('TCP')),
+                    DropdownMenuItem(value: true, child: Text('UDP')),
+                  ],
+                  onChanged: (udp) {
+                    if (udp != null) _udp.value = udp;
+                  },
+                )),
+          ),
+        ),
         buildTunnelInputCell(context,
             controller: localPortController,
             inputFormatters: portInputFormatter),
@@ -209,24 +256,27 @@ class _PortForwardPageState extends State<PortForwardPage>
             inputFormatters: portInputFormatter),
         ElevatedButton(
           onPressed: () async {
-            int? localPort = int.tryParse(localPortController.text);
-            int? remotePort = int.tryParse(remotePortController.text);
-            if (localPort != null &&
-                remotePort != null &&
-                (remoteHostController.text.isEmpty ||
-                    remoteHostController.text.trim().isNotEmpty)) {
-              await bind.sessionAddPortForward(
-                  sessionId: _ffi.sessionId,
-                  localPort: localPort,
-                  remoteHost: remoteHostController.text.trim().isEmpty
-                      ? 'localhost'
-                      : remoteHostController.text.trim(),
-                  remotePort: remotePort);
-              localPortController.clear();
-              remoteHostController.clear();
-              remotePortController.clear();
-              refreshTunnelConfig();
+            final rule = PortForwardRule.tryParse(localPortController.text,
+                remoteHostController.text, remotePortController.text,
+                udp: _udp.value);
+            if (rule == null) {
+              showToast('${translate('Invalid port')} (1-65535)');
+              return;
             }
+            if (pfs.any((pf) => pf.signedLocalPort == rule.signedLocalPort)) {
+              showToast(
+                  '${rule.protocol} ${rule.localPort} · ${translate('Already exists')}');
+              return;
+            }
+            await bind.sessionAddPortForward(
+                sessionId: _ffi.sessionId,
+                localPort: rule.signedLocalPort,
+                remoteHost: rule.remoteHost,
+                remotePort: rule.remotePort);
+            localPortController.clear();
+            remoteHostController.clear();
+            remotePortController.clear();
+            refreshTunnelConfig();
           },
           child: Text(
             translate('Add'),
@@ -252,10 +302,16 @@ class _PortForwardPageState extends State<PortForwardPage>
     );
   }
 
-  Widget buildTunnelDataRow(BuildContext context, _PortForward pf, int index) {
+  Widget buildTunnelDataRow(
+      BuildContext context, PortForwardRule pf, int index) {
     text(String label) => Expanded(
-        child: Text(label, style: const TextStyle(fontSize: 20))
-            .marginOnly(left: _kTextLeftMargin));
+            child: Tooltip(
+          message: label,
+          child: Text(label,
+              style: const TextStyle(fontSize: 20),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis),
+        ).marginOnly(left: _kTextLeftMargin));
 
     return Container(
       height: _kRowHeight,
@@ -266,6 +322,8 @@ class _PortForwardPageState extends State<PortForwardPage>
                   : const Color(0xFFF4F5F6)
               : Theme.of(context).colorScheme.background),
       child: Row(children: [
+        SizedBox(
+            width: _kProtocolWidth, child: Center(child: Text(pf.protocol))),
         text(pf.localPort.toString()),
         const SizedBox(width: _kColumn1Width),
         text(pf.remoteHost),
@@ -276,7 +334,7 @@ class _PortForwardPageState extends State<PortForwardPage>
             icon: const Icon(Icons.close),
             onPressed: () async {
               await bind.sessionRemovePortForward(
-                  sessionId: _ffi.sessionId, localPort: pf.localPort);
+                  sessionId: _ffi.sessionId, localPort: pf.signedLocalPort);
               refreshTunnelConfig();
             },
           ),
@@ -289,9 +347,9 @@ class _PortForwardPageState extends State<PortForwardPage>
     String peer = bind.mainGetPeerSync(id: widget.id);
     Map<String, dynamic> config = jsonDecode(peer);
     List<dynamic> infos = config['port_forwards'] as List;
-    List<_PortForward> result = List.empty(growable: true);
+    List<PortForwardRule> result = List.empty(growable: true);
     for (var e in infos) {
-      result.add(_PortForward.fromJson(e));
+      result.add(PortForwardRule.fromJson(e));
     }
     pfs.value = result;
   }

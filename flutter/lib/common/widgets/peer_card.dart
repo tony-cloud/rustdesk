@@ -704,7 +704,7 @@ abstract class BasePeerCard extends StatelessWidget {
         if (isDesktop &&
             peer.platform != kPeerPlatformAndroid &&
             !isTcpTunnelingMenuHidden())
-          action('TCP tunneling', isTcpTunneling: true),
+          action(tcpUdpTunnelingLabel(), isTcpTunneling: true),
         if (isWindows &&
             peer.platform == kPeerPlatformWindows &&
             !isTcpTunnelingMenuHidden())
@@ -763,7 +763,7 @@ abstract class BasePeerCard extends StatelessWidget {
   MenuEntryBase<String> _tcpTunnelingAction(BuildContext context) {
     return _connectCommonAction(
       context,
-      translate('TCP tunneling'),
+      tcpUdpTunnelingLabel(),
       isTcpTunneling: true,
     );
   }

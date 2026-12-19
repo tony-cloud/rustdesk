@@ -10,7 +10,7 @@ import 'package:flutter_hbb/common.dart' show SessionID;
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_constants.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -300,10 +300,10 @@ void main() {
     (kOptionHideToolbarSendClipboardKeystrokes, 'Send clipboard keystrokes'),
     (kOptionHideToolbarViewCamera, 'View camera'),
     (kOptionHideToolbarTerminal, 'Terminal (beta)'),
-    (kOptionHideToolbarTcpTunneling, 'TCP tunneling'),
+    (kOptionHideToolbarTcpTunneling, 'TCP/UDP tunneling'),
     (kOptionHideViewCameraMenu, 'View camera'),
     (kOptionHideTerminalMenu, 'Terminal (beta)'),
-    (kOptionHideTcpTunnelingMenu, 'TCP tunneling'),
+    (kOptionHideTcpTunnelingMenu, 'TCP/UDP tunneling'),
   ]) {
     testWidgets('$option hides $label', (tester) async {
       final binding = _ToolbarBinding();

@@ -587,7 +587,10 @@ class _CmHeaderState extends State<_CmHeader>
                       style: TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                   ),
-                if (client.portForward.isNotEmpty)
+                if (client.portForward.startsWith('TCP ') ||
+                    client.portForward.startsWith('UDP '))
+                  _buildForwardTargets()
+                else if (client.portForward.isNotEmpty)
                   FittedBox(
                     child: Text(
                       "Port Forward: ${client.portForward}",
@@ -647,6 +650,25 @@ class _CmHeaderState extends State<_CmHeader>
 
   @override
   bool get wantKeepAlive => true;
+
+  Widget _buildForwardTargets() {
+    final targets = client.portForward.split(', ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('${tcpUdpTunnelingLabel()} (${targets.length})',
+            style: const TextStyle(color: Colors.white70, fontSize: 12)),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 96),
+          child: SingleChildScrollView(
+            child: Text(targets.join('\n'),
+                textDirection: TextDirection.ltr,
+                style: const TextStyle(color: Colors.white, fontSize: 13)),
+          ),
+        ),
+      ],
+    );
+  }
 
   Widget _buildClientAvatar() {
     return buildAvatarWidget(
