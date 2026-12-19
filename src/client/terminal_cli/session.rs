@@ -36,14 +36,21 @@ pub(super) async fn terminated() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-pub(super) async fn interruptible<T>(job: impl Future<Output = ResultType<T>>) -> ResultType<T> {
-    tokio::select! {
-        biased;
-        result = terminated() => {
-            result?;
-            bail!("Interrupted");
+pub(super) fn interruptible<T>(
+    job: impl Future<Output = ResultType<T>>,
+) -> impl Future<Output = ResultType<T>> {
+    // Box before the async block captures the session. Keeping it inline in
+    // the dispatcher and select! can overflow the Windows main thread stack.
+    let job = Box::pin(job);
+    async move {
+        tokio::select! {
+            biased;
+            result = terminated() => {
+                result?;
+                bail!("Interrupted");
+            }
+            result = job => result,
         }
-        result = job => result,
     }
 }
 
