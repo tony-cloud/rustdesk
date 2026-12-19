@@ -12,6 +12,7 @@ kvm = ["dep:cc", "dep:pkg-config", "dep:jpeg-decoder", "dep:nix", "dep:v4l"]
 [dependencies]
 base = { path = "../libs/base" }
 hbb_common = { path = "../libs/hbb_common" }
+kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", rev = "938eda3e5e9757a612385503af7a6cb1189b2cdd" }
 libc = "0.2"
 rpassword = "2.1"
 serde = { version = "1", features = ["derive"] }

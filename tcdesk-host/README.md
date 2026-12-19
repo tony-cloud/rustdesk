@@ -1,9 +1,9 @@
 # tcdesk-host
 
-`tcdesk-host` accepts up to two concurrent encrypted relay sessions on Linux,
-including connections still logging in. You choose which services to enable
-at initialization. There is no GUI, remote desktop, direct IP listener or
-local approval prompt.
+`tcdesk-host` accepts up to two concurrent encrypted sessions on Linux,
+including connections still logging in. Sessions use a relay by default.
+You choose which services to enable at initialization. There is no GUI,
+remote desktop, direct IP listener or local approval prompt.
 
 The Debian package runs the systemd service as root by default. Running the
 binary directly keeps the current user. **Enabling `--terminal` as root
@@ -31,8 +31,8 @@ in `id_ed25519.pub`. The host pins this key to verify the server's signed
 key exchange. Both the server and controller must support KX v1.
 
 This example enables only file transfer. Replace the example server address.
-Choose at least one of `--file-root DIR`, `--terminal` or `--forward IP:PORT`
-in the same `init` command.
+Choose at least one of `--file-root DIR`, `--terminal`, `--forward IP:PORT`
+or `--forward-udp IP:PORT` in the same `init` command.
 
 ```sh
 sudo mkdir -m 700 /srv/tcdesk-transfers
@@ -110,21 +110,54 @@ Server permissions can further restrict enabled services.
   From an interactive terminal on the configured controller, you can also
   run `rustdesk-cli terminal <ID>`, enter the password and type `exit` to
   disconnect.
-- **TCP tunneling** requires one `--forward IP:PORT` per allowed destination.
-  For example, with `--forward 127.0.0.1:8080`, choose a free local port
-  on the controller and set the remote host to `127.0.0.1` and remote port
-  to `8080`. Only exact loopback addresses and ports are accepted, including
-  IPv6 such as `[::1]:8080`. A blank remote host or `localhost` selects
-  `127.0.0.1`. Multiplexing is enabled by default and required. Raw
-  forwarding and RDP are unsupported.
+- **TCP/UDP tunneling** requires a separate grant for each protocol and
+  destination. Multiplexing is required. Raw forwarding and RDP are unsupported.
 
-Build both the controller and host from this revision to negotiate support
-for multiple destinations. All mappings in one TCP tunneling window then
-share one encrypted relay connection, with up to 32 concurrent streams.
-Repeat `--forward` at initialization to allow each
-destination. Older controllers such as 1.5.5 share a connection only within
-each mapping. In both cases concurrent HTTP requests reuse the active
-tunnel. An interruption can require a new connection.
+## Allow TCP and UDP services
+
+At initialization, repeat `--forward IP:PORT` for TCP services and
+`--forward-udp IP:PORT` for UDP services. Each grant requires an exact
+loopback IP and a nonzero port, for example `127.0.0.1:8080` or
+`[::1]:8080`. A blank remote host or `localhost` on the controller selects
+`127.0.0.1`. A TCP grant alone cannot authorize UDP on the same port.
+
+For a fresh gateway running a DNS service on loopback, use this command
+instead of the file transfer example. `init` refuses to replace an existing
+configuration.
+
+```sh
+sudo env XDG_CONFIG_HOME=/etc tcdesk-host init --server desk.example.org:21116 \
+  --key "$(cat id_ed25519.pub)" --forward 127.0.0.1:53 --forward-udp 127.0.0.1:53
+sudo systemctl start tcdesk-host
+```
+
+Build both peers from this revision for UDP. On the controller, replace
+`123456789` with the gateway ID and choose a free local port.
+
+```sh
+rustdesk-cli forward 123456789 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
+```
+
+Each forwarding window or `forward` command opens its own authenticated
+session, separate from file transfer and remote desktop sessions. All
+mappings in that window or command share the session. The gateway checks
+each requested destination against its grants. A tunnel supports up to 32
+active channels across TCP connections and UDP sources. Each UDP source
+has its own channel per mapping, which closes after 60 seconds of inactivity.
+UDP payloads can contain 0 to 65,507 bytes. Older TCP controllers such as
+1.5.5 share a connection only within each mapping.
+
+## Enable direct connections
+
+Both TCP and UDP services work over the relay. To allow direct connections
+for all enabled services, add `--direct-udp` to `init`. This uses KCP, the
+desktop client's standard transport over UDP, and exposes the
+gateway's IP address to peers. The gateway uses a temporary UDP socket to
+contact the rendezvous server on its configured port and punch through to
+the controller. It needs UDP access to both. No fixed UDP listener is required.
+With the controller's default Auto setting, relay remains available when
+direct connection fails. A controller using `--transport udp` requires a
+successful direct connection.
 
 ## Build on Linux
 
@@ -132,7 +165,7 @@ Use Rust 1.90 and Cargo. From the repository root on Debian or Ubuntu,
 install the native build dependencies and build the standalone workspace.
 
 ```sh
-sudo apt-get install build-essential pkg-config libsodium-dev libzstd-dev libssl-dev
+sudo apt-get install build-essential clang libclang-dev pkg-config libsodium-dev libzstd-dev libssl-dev
 git submodule update --init libs/hbb_common
 export SODIUM_USE_PKG_CONFIG=1 ZSTD_SYS_USE_PKG_CONFIG=1
 cargo build --release --locked --manifest-path tcdesk-host/Cargo.toml

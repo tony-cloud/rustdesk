@@ -1,5 +1,8 @@
 use crate::Settings;
-use base::message_proto::{port_forward_channel::Union as Frame, *};
+use base::{
+    message_proto::{port_forward_channel::Union as Frame, *},
+    port_forward::valid_targets,
+};
 use hbb_common::{
     anyhow::ensure,
     bail,
@@ -21,6 +24,8 @@ use tokio::{
     sync::{mpsc, oneshot, Semaphore},
 };
 
+mod udp;
+
 // INITIAL_WINDOW and MIN_CHARGE are wire constants shared with src/port_forward_mux.rs.
 // Keep the initial grant after Opened, returning it in half-window increments.
 const INITIAL_WINDOW: usize = 64 * 1024;
@@ -33,22 +38,49 @@ fn endpoint(host: &str, port: i32) -> Option<SocketAddr> {
     let port = u16::try_from(port).ok()?;
     let ip = match host {
         "" | "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        _ if host.starts_with('[') && host.ends_with(']') => {
+            IpAddr::V6(host[1..host.len() - 1].parse().ok()?)
+        }
         _ => host.parse::<IpAddr>().ok()?,
     };
     (ip.is_loopback() && port != 0).then_some(SocketAddr::new(ip, port))
 }
 
-fn target(request: &LoginRequest, settings: &Settings) -> ResultType<SocketAddr> {
+fn targets(request: &LoginRequest, settings: &Settings) -> ResultType<Vec<(SocketAddr, bool)>> {
     let pf = request.port_forward();
     ensure!(pf.multiplex, "Multiplexed forwarding required");
+    if !pf.targets.is_empty() {
+        ensure!(valid_targets(pf), "Invalid port forward targets");
+        return pf
+            .targets
+            .iter()
+            .map(|target| {
+                let allowed = if target.udp {
+                    &settings.forward_udp
+                } else {
+                    &settings.forward
+                };
+                match endpoint(&target.host, target.port) {
+                    Some(addr) if allowed.contains(&addr) => Ok((addr, target.udp)),
+                    _ => bail!("Port forward target not authorized"),
+                }
+            })
+            .collect();
+    }
     match endpoint(&pf.host, pf.port) {
-        Some(addr) if settings.forward.contains(&addr) => Ok(addr),
+        Some(addr) if settings.forward.contains(&addr) => {
+            if pf.multi_target {
+                Ok(settings.forward.iter().map(|&addr| (addr, false)).collect())
+            } else {
+                Ok(vec![(addr, false)])
+            }
+        }
         _ => bail!("Port forward target not authorized"),
     }
 }
 
 pub fn validate(request: &LoginRequest, settings: &Settings) -> ResultType<()> {
-    target(request, settings).map(drop)
+    targets(request, settings).map(drop)
 }
 
 fn message(frame: Frame) -> Message {
@@ -169,7 +201,7 @@ async fn relay(
 
 async fn receive(
     reader: &mut FramedStream,
-    allowed: &[SocketAddr],
+    allowed: &[(SocketAddr, bool)],
     output: mpsc::Sender<Message>,
 ) -> ResultType<()> {
     // The futures own their sockets and stop as soon as the tunnel is dropped.
@@ -219,7 +251,8 @@ async fn receive(
                 if channels.contains_key(&id) {
                     continue;
                 }
-                let Some(addr) = endpoint(&o.host, o.port).filter(|addr| allowed.contains(addr))
+                let Some(addr) =
+                    endpoint(&o.host, o.port).filter(|&addr| allowed.contains(&(addr, o.udp)))
                 else {
                     output
                         .send(opened(id, "Port forward target not authorized"))
@@ -247,7 +280,14 @@ async fn receive(
                     }),
                 );
                 let sender = output.clone();
-                jobs.push(async move { (id, relay(id, addr, flow, rx, cancelled, sender).await) });
+                jobs.push(async move {
+                    let result = if o.udp {
+                        udp::relay(id, addr, flow, rx, cancelled, sender).await
+                    } else {
+                        relay(id, addr, flow, rx, cancelled, sender).await
+                    };
+                    (id, result)
+                });
             }
             Some(Frame::Data(data)) => {
                 let id = data.channel_id;
@@ -288,12 +328,7 @@ pub async fn run(
     request: &LoginRequest,
     settings: &Settings,
 ) -> ResultType<()> {
-    let addr = target(request, settings)?;
-    let allowed = if request.port_forward().multi_target {
-        settings.forward.as_slice()
-    } else {
-        std::slice::from_ref(&addr)
-    };
+    let allowed = targets(request, settings)?;
     ensure!(stream.is_secured(), "Encrypted forwarding required");
     let Stream::Tcp(reader) = stream else {
         bail!("TCP forwarding requires a framed TCP stream")
@@ -324,7 +359,7 @@ pub async fn run(
         }
     };
     tokio::select! {
-        result = receive(reader, allowed, output) => result,
+        result = receive(reader, &allowed, output) => result,
         result = send => result,
     }
 }

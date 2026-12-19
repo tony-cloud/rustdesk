@@ -28,12 +28,16 @@ pub struct Settings {
     pub identity: sign::SecretKey,
     pub server: String,
     pub relay: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_udp: bool,
     pub key: [u8; 32],
     pub salt: String,
     pub password_h1: [u8; 32],
     pub file_root: Option<PathBuf>,
     pub terminal: bool,
     pub forward: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_udp: Vec<SocketAddr>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kvm: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -153,14 +157,17 @@ impl Settings {
 
     fn new(mut args: impl Iterator<Item = String>) -> ResultType<Self> {
         let (mut server, mut key, mut relay, mut file_root) = (None, None, None, None);
+        let mut direct_udp = false;
         let mut terminal = false;
         let mut forward = Vec::new();
+        let mut forward_udp = Vec::new();
         let (mut kvm, mut kvm_input) = (false, false);
         while let Some(arg) = args.next() {
             let mut value = || args.next().context("Missing option value");
             match arg.as_str() {
                 "--server" if server.is_none() => server = Some(value()?),
                 "--relay" if relay.is_none() => relay = Some(value()?),
+                "--direct-udp" if !direct_udp => direct_udp = true,
                 "--key" if key.is_none() => {
                     key = Some(
                         STANDARD
@@ -172,6 +179,7 @@ impl Settings {
                 "--file-root" if file_root.is_none() => file_root = Some(PathBuf::from(value()?)),
                 "--terminal" if !terminal => terminal = true,
                 "--forward" => forward.push(value()?.parse()?),
+                "--forward-udp" => forward_udp.push(value()?.parse()?),
                 "--kvm" if !kvm => kvm = true,
                 "--kvm-input" if !kvm_input => kvm_input = true,
                 _ => bail!("Unexpected option. See tcdesk-host --help"),
@@ -193,12 +201,14 @@ impl Settings {
             identity: sign::gen_keypair().1,
             server,
             relay,
+            direct_udp,
             key: key.context("Missing --key")?,
             salt: Uuid::new_v4().simple().to_string(),
             password_h1: [0; 32],
             file_root,
             terminal,
             forward,
+            forward_udp,
             kvm,
             kvm_input,
         })
@@ -224,14 +234,19 @@ impl Settings {
             "This host was built without hardware KVM support"
         );
         ensure!(
-            self.terminal || self.file_root.is_some() || !self.forward.is_empty() || self.kvm,
+            self.terminal
+                || self.file_root.is_some()
+                || !self.forward.is_empty()
+                || !self.forward_udp.is_empty()
+                || self.kvm,
             "Enable at least one service. See tcdesk-host --help"
         );
         ensure!(
             self.forward
                 .iter()
+                .chain(&self.forward_udp)
                 .all(|a| a.ip().is_loopback() && a.port() != 0),
-            "Use a loopback IP address and a nonzero port for --forward"
+            "Use a loopback IP address and a nonzero port for --forward and --forward-udp"
         );
         if let Some(root) = &self.file_root {
             // A file upload could create a trusted profile before KVM is enabled.
@@ -348,7 +363,39 @@ mod tests {
         assert_eq!(loaded.password_h1, settings.password_h1);
         assert_eq!(loaded.relay, "127.0.0.1:21117");
         assert!(loaded.terminal && loaded.file_root.is_none() && loaded.forward.is_empty());
+        assert!(loaded.forward_udp.is_empty());
+        assert!(!loaded.direct_udp);
         assert!(!loaded.kvm && !loaded.kvm_input);
+    }
+
+    #[test]
+    fn udp_only_hosts_require_explicit_loopback_destinations() {
+        let key = STANDARD.encode(test_settings().key);
+        let settings = Settings::new(
+            [
+                "--server",
+                "127.0.0.1:21116",
+                "--key",
+                &key,
+                "--direct-udp",
+                "--forward-udp",
+                "127.0.0.1:53",
+                "--forward-udp",
+                "[::1]:123",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let mut loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        loaded.validate(Path::new("/unused")).unwrap();
+        assert!(loaded.forward.is_empty());
+        assert!(loaded.direct_udp);
+        assert_eq!(loaded.forward_udp.len(), 2);
+        for invalid in ["0.0.0.0:53", "[::1]:0"] {
+            loaded.forward_udp[0] = invalid.parse().unwrap();
+            assert!(loaded.validate(Path::new("/unused")).is_err());
+        }
     }
 
     #[test]

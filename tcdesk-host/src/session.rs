@@ -83,7 +83,10 @@ fn mode_for(
     let mode = match login.union.as_ref()? {
         login_request::Union::FileTransfer(_) if settings.file_root.is_some() => Permission::file,
         login_request::Union::Terminal(_) if settings.terminal => Permission::terminal,
-        login_request::Union::PortForward(pf) if pf.multiplex && !settings.forward.is_empty() => {
+        login_request::Union::PortForward(pf)
+            if pf.multiplex
+                && (!settings.forward.is_empty() || !settings.forward_udp.is_empty()) =>
+        {
             Permission::tunnel
         }
         #[cfg(all(feature = "kvm", target_os = "linux"))]
@@ -197,6 +200,8 @@ pub async fn serve(
             port_forward_mux: mode == Permission::tunnel,
             port_forward_multi_target: mode == Permission::tunnel
                 && request.port_forward().multi_target,
+            port_forward_udp: mode == Permission::tunnel
+                && request.port_forward().targets.iter().any(|t| t.udp),
             ..Default::default()
         })
         .into(),
@@ -216,7 +221,7 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::settings::test_settings;
-    use base::message_proto::{PortForward, Terminal};
+    use base::message_proto::{PortForward, PortForwardTarget, Terminal};
     use hbb_common::sodiumoxide::crypto::secretbox;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -233,11 +238,31 @@ mod tests {
             }))
             .await;
         }
+        check_login(login_request::Union::PortForward(PortForward {
+            host: "127.0.0.1".into(),
+            port: -1,
+            multiplex: true,
+            multi_target: true,
+            targets: vec![PortForwardTarget {
+                host: "127.0.0.1".into(),
+                port: 8080,
+                udp: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await;
     }
 
     async fn check_login(mode: login_request::Union) {
         let mut settings = test_settings();
-        settings.forward.push("127.0.0.1:8080".parse().unwrap());
+        let udp = matches!(&mode, login_request::Union::PortForward(pf) if !pf.targets.is_empty());
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        if udp {
+            settings.forward_udp.push(addr);
+        } else {
+            settings.forward.push(addr);
+        }
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
         let mut viewer = Stream::from(TcpStream::connect(addr).await.unwrap(), addr);
@@ -283,6 +308,7 @@ mod tests {
             assert_eq!(features.terminal, is_terminal);
             assert_eq!(features.port_forward_mux, !is_terminal);
             assert_eq!(features.port_forward_multi_target, multi_target);
+            assert_eq!(features.port_forward_udp, udp);
             drop(viewer);
         };
         timeout(Duration::from_secs(5), async {

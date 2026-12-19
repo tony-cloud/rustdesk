@@ -1,5 +1,8 @@
 mod files;
 mod forward;
+#[allow(dead_code)]
+#[path = "../../src/kcp_stream.rs"]
+mod kcp_stream;
 #[cfg(all(feature = "kvm", target_os = "linux"))]
 mod kvm;
 mod session;
@@ -12,18 +15,26 @@ use settings::Settings;
 use std::{env, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
 
-const HELP: &str = "tcdesk-host runs an encrypted, relay-only Linux host as the current user.
+// The headless host uses the desktop driver's default turbo profile.
+fn get_kcp_cc_enabled() -> bool {
+    false
+}
 
-  tcdesk-host init --server HOST:PORT --key BASE64 [--relay HOST:PORT]
+const HELP: &str = "tcdesk-host runs an encrypted Linux host as the current user.
+
+  tcdesk-host init --server HOST:PORT --key BASE64 [--relay HOST:PORT] [--direct-udp]
                    [--file-root DIR] [--terminal] [--forward IP:PORT]...
+                   [--forward-udp IP:PORT]...
   tcdesk-host id
   tcdesk-host password
   tcdesk-host run
 
 Enable at least one service. Use a private, absolute directory for file transfer.
 Enabling --terminal as root grants a root shell to authenticated viewers.
-Forwarding accepts explicit loopback destinations only. The relay defaults to
-the server's next port. Configuration is stored in tcdesk-host/host.toml under
+Use --forward for TCP and --forward-udp for UDP. Both require loopback IPs.
+Connections use the relay by default on the server's next port.
+Use --direct-udp to allow direct peer connections by UDP hole punching.
+Configuration is stored in tcdesk-host/host.toml under
 XDG_CONFIG_HOME, which defaults to /etc for root and ~/.config for other users.
 The server key is the public key from hbbs. Enter a unique, random password
 of 16 to 128 bytes at the hidden prompt or pipe one line to init or password.
