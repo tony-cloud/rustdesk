@@ -1,4 +1,4 @@
-use super::{files, forward, media::Media, session};
+use super::{credentials::Mode, files, forward, media::Media, session, tty};
 use crate::common::{is_direct_ip_access, is_valid_untrusted_peer_id};
 use hbb_common::{bail, ResultType};
 use std::io::{self, IsTerminal};
@@ -16,6 +16,9 @@ pub fn cli_usage() -> String {
          Put --profile NAME before a command to use separate CLI settings.\n\
          NAME is 1 to 32 ASCII letters or digits. Names are case-insensitive.\n\
          Example: rustdesk-cli --profile lab kvm 123456789 > video.bin\n\
+         Put --remember or --saved before terminal, files, forward, camera or kvm (after --profile NAME).\n\
+         --remember saves a password after login. --saved uses the saved password without prompts.\n\
+         Both require a plain ID. --saved stops if approval or two-factor authentication is required.\n\
          Enter the host password at the prompt or press Enter for host approval.\n\
          Type exit to disconnect a shell. Forwarding listens on 127.0.0.1.\n\
          Video output is IVF (VP8/VP9) or Annex B (H.264/H.265).\n\
@@ -28,12 +31,18 @@ pub fn cli_usage() -> String {
 }
 
 pub(super) enum Command {
+    Terminal,
     Files(files::Command),
     Forward(Vec<forward::Mapping>),
     Media(Media),
 }
 
-fn parse(args: &[String]) -> ResultType<(&str, Command)> {
+fn parse(args: &[String]) -> ResultType<(&str, Command, Mode)> {
+    let (mode, args) = match args {
+        [flag, args @ ..] if flag == "--remember" => (Mode::Remember, args),
+        [flag, args @ ..] if flag == "--saved" => (Mode::Saved, args),
+        _ => (Mode::Interactive, args),
+    };
     let [name, id, rest @ ..] = args else {
         bail!("Expected a command and a RustDesk ID");
     };
@@ -41,10 +50,14 @@ fn parse(args: &[String]) -> ResultType<(&str, Command)> {
         || id.contains(['@', ':'])
         || !is_valid_untrusted_peer_id(id)
         || is_direct_ip_access(id)
+        || (mode != Mode::Interactive
+            && (files::validate_name(id, cfg!(windows)).is_err()
+                || id.to_ascii_lowercase().starts_with("base64_")))
     {
         bail!("Use a plain RustDesk ID for a verified encrypted connection");
     }
     let command = match name.as_str() {
+        "terminal" if mode != Mode::Interactive && rest.is_empty() => Command::Terminal,
         "files" => Command::Files(files::Command::parse(rest)?),
         "forward" => Command::Forward(forward::parse(rest)?),
         "camera" if rest.is_empty() => Command::Media(Media::Camera),
@@ -53,7 +66,7 @@ fn parse(args: &[String]) -> ResultType<(&str, Command)> {
         }),
         _ => bail!("Unknown command or invalid arguments"),
     };
-    Ok((id, command))
+    Ok((id, command, mode))
 }
 
 pub async fn run_cli(args: &[String]) -> ResultType<u8> {
@@ -74,19 +87,21 @@ pub async fn run_cli(args: &[String]) -> ResultType<u8> {
             return super::run_terminal_cli(id).await;
         }
     }
-    let (id, command) = match parse(args) {
+    let (id, command, mode) = match parse(args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("rustdesk-cli: {error}\n{}", cli_usage());
             return Ok(2);
         }
     };
+    if matches!(command, Command::Terminal) {
+        tty::size()?;
+    }
     if matches!(command, Command::Media(_)) && io::stdout().is_terminal() {
         bail!("Redirect binary video output to a file or pipe");
     }
     crate::cli_admin::init_cli_config();
-    session::run(id, command).await?;
-    Ok(0)
+    session::run(id, command, mode).await
 }
 
 #[cfg(test)]
@@ -106,12 +121,28 @@ mod tests {
             "camera 123@server",
             "kvm 123 --password test",
             "camera 123 --input",
+            "--saved terminal 127.0.0.1",
+            "--remember files 123@host list",
+            "--remember --saved kvm 123",
+            "--saved --remember camera 123",
+            "--saved account login",
+            "--saved kvm .",
+            "--remember terminal ..",
+            "--saved files BaSe64_YTpi list",
         ] {
             assert!(parse(&args(invalid)).is_err(), "{invalid}");
         }
+        assert!(matches!(
+            parse(&args("--saved terminal 123")),
+            Ok(("123", Command::Terminal, Mode::Saved))
+        ));
+        assert!(matches!(
+            parse(&args("--remember files 123 list")),
+            Ok(("123", Command::Files(_), Mode::Remember))
+        ));
         for (line, expected) in [("kvm 123", false), ("kvm 123 --input", true)] {
             assert!(
-                matches!(parse(&args(line)), Ok((_, Command::Media(Media::Kvm { input }))) if input == expected)
+                matches!(parse(&args(line)), Ok((_, Command::Media(Media::Kvm { input }), Mode::Interactive)) if input == expected)
             );
         }
     }

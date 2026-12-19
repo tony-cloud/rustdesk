@@ -1,21 +1,28 @@
 use base::config::keys;
 use hbb_common::{
     anyhow::{anyhow, ensure, Context},
-    config::{self, Config, LocalConfig},
+    config::{self, Config, Config2, LocalConfig},
     ResultType,
 };
-use std::sync::{Once, OnceLock};
+use std::{
+    fs::{self, File, OpenOptions},
+    sync::{Once, OnceLock},
+};
 
 pub const CLI_ADMIN_USAGE: &str = "rustdesk-cli --build-date | --get-id
 rustdesk-cli discover | wol ID
 rustdesk-cli --profile NAME --config 'host=HOST[:PORT],key=PUBLIC_KEY,api=https://HOST,relay=HOST'
 rustdesk-cli --option custom-rendezvous-server | api-server | relay-server
-rustdesk-cli --policy status | identity | enroll https://AUTHORITY | sync | unenroll
-rustdesk-cli --policy enable-device-password [TENANT_GUID] | disable-device-password
-Server settings are writable only in a separate CLI profile. API and relay are optional.
-Desktop option reads and policy changes require the installed app and OS administrator privileges.";
+rustdesk-cli --policy status
+API and relay are optional. Use a new profile to change the server host or public key.
+Use the installed TcDesk application as an OS administrator to inspect desktop options,
+show the machine identity or change machine policy.";
 
 static PROFILE: OnceLock<Option<String>> = OnceLock::new();
+
+pub(crate) fn is_cli() -> bool {
+    PROFILE.get().is_some()
+}
 
 fn profile_app_name(name: &str) -> ResultType<String> {
     ensure!(
@@ -25,12 +32,120 @@ fn profile_app_name(name: &str) -> ResultType<String> {
     Ok(format!("TcDesk-CLI-{}", name.to_ascii_lowercase()))
 }
 
-pub fn init_cli_profile(name: &str) -> ResultType<()> {
+pub fn init_cli_profile(name: &str, args: &[String]) -> ResultType<Option<File>> {
     PROFILE
         .set(Some(profile_app_name(name)?))
         .map_err(|_| anyhow!("The CLI profile is already selected"))?;
     init_cli_config();
+    #[cfg(windows)]
+    if let Ok(server) = crate::platform::get_license_from_exe_name() {
+        ensure!(
+            server == crate::custom_server::CustomServer::default(),
+            "Use a CLI executable without embedded server settings for a separate profile"
+        );
+    }
+    let lock = match args {
+        [command, action]
+            if command == "--config"
+                || (command == "account" && matches!(action.as_str(), "login" | "logout")) =>
+        {
+            let path = Config::path("account.lock");
+            ensure!(path.is_absolute(), "Could not locate the CLI profile");
+            fs::create_dir_all(path.parent().context("Invalid profile directory")?)?;
+            Some(lock_profile(&path)
+                .context("Cannot lock this profile. Wait for other account or server changes to finish and try again")?)
+        }
+        _ => None,
+    };
+    let login = matches!(args, [command, action] if command == "account" && action == "login");
+    let (session, saved_credentials) = match args {
+        [flag, rest @ ..] if matches!(flag.as_str(), "--remember" | "--saved") => (rest, true),
+        _ => (args, false),
+    };
+    if login
+        || matches!(session, [command, id, ..]
+            if matches!(command.as_str(), "terminal" | "--terminal" | "files" | "forward" | "kvm" | "camera")
+                && !crate::is_direct_ip_access(id))
+    {
+        verify_profile_servers(login || saved_credentials)?;
+    }
+    Ok(lock)
+}
+
+fn verify_profile_servers(require_config: bool) -> ResultType<()> {
+    const SERVERS: [&str; 4] = [
+        keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
+        keys::OPTION_KEY,
+        keys::OPTION_API_SERVER,
+        keys::OPTION_RELAY_SERVER,
+    ];
+    let saved = Config2::get().options;
+    let token = LocalConfig::get_option("access_token");
+    if !require_config
+        && token.is_empty()
+        && !saved.contains_key(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER)
+    {
+        return Ok(());
+    }
+    if !token.is_empty() {
+        crate::cli_account::verify_account_issuer()?;
+        // Sessions cache the server and account in separate files. Refuse a
+        // server change between those reads without locking a live session.
+        let current = config::load_path::<Config2>(Config2::file()).options;
+        ensure!(
+            SERVERS
+                .iter()
+                .all(|&key| saved.get(key) == current.get(key)),
+            "The profile changed during startup. Try again"
+        );
+    }
+    ensure!(
+        SERVERS.iter().all(
+            |&key| saved.get(key).map(String::as_str).unwrap_or_default()
+                == Config::get_option(key)
+        ),
+        "A preset overrides the server configured for this profile"
+    );
+    ensure!(
+        saved
+            .get(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER)
+            .is_some_and(|host| !host.is_empty())
+            && saved
+                .get(keys::OPTION_KEY)
+                .and_then(|key| crate::get_rs_pk(key))
+                .is_some(),
+        "Use --profile NAME --config to set a server and public key"
+    );
     Ok(())
+}
+
+// Keep this file in place. Removing a locked file would allow a second process
+// to create and lock a different file at the same path.
+fn lock_profile(path: &std::path::Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(hbb_common::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use hbb_common::libc;
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
 }
 
 pub(crate) fn init_cli_config() {
@@ -49,7 +164,7 @@ pub(crate) fn init_cli_config() {
     });
 }
 
-fn isolated() -> bool {
+pub(crate) fn isolated() -> bool {
     PROFILE.get().is_some_and(|name| name.is_some())
 }
 
@@ -236,29 +351,44 @@ fn parse_server(input: &str) -> ResultType<crate::custom_server::CustomServer> {
 
 fn configure(input: &str) -> ResultType<()> {
     let server = parse_server(input)?;
-    ensure!(
-        LocalConfig::get_option("access_token").is_empty()
-            && LocalConfig::get_option("user_info").is_empty(),
-        "Log out of this profile before changing servers"
-    );
-    let mut options = Config::get_options();
+    for key in ["access_token", "user_info"] {
+        LocalConfig::reload_explicit_option(key)?;
+        ensure!(
+            LocalConfig::get_option(key).is_empty()
+                && LocalConfig::get_cached_explicit_option(key)
+                    .unwrap_or_default()
+                    .is_empty(),
+            "Log out of this profile before changing servers"
+        );
+    }
+    let mut profile = Config2::get();
     for (key, value) in [
         (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, server.host),
         (keys::OPTION_KEY, server.key),
         (keys::OPTION_API_SERVER, server.api),
         (keys::OPTION_RELAY_SERVER, server.relay),
     ] {
+        if matches!(
+            key,
+            keys::OPTION_CUSTOM_RENDEZVOUS_SERVER | keys::OPTION_KEY
+        ) {
+            ensure!(
+                profile
+                    .options
+                    .get(key)
+                    .map_or(true, |stored| stored == &value),
+                "Use a new --profile NAME for a different server host or public key"
+            );
+        }
         ensure!(
             !crate::ui_interface::is_option_fixed(key),
             "Server settings are locked"
         );
-        if value.is_empty() {
-            options.remove(key);
-        } else {
-            options.insert(key.to_owned(), value);
-        }
+        // Keep explicit values even if they match a default in this build.
+        profile.options.insert(key.to_owned(), value);
     }
-    Config::set_options_preserving_stored_keys(options, &[], &[])
+    Config2::set_preserving_stored_keys(profile, &[], &[])?;
+    Ok(())
 }
 
 fn wake(id: &str) -> ResultType<()> {
@@ -339,5 +469,15 @@ mod tests {
                 run_cli_admin(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_none()
             );
         }
+    }
+
+    #[test]
+    fn account_updates_exclude_concurrent_server_changes_until_exit() {
+        let path = std::env::temp_dir().join(format!("tcdesk-account-{}", uuid::Uuid::new_v4()));
+        let first = lock_profile(&path).unwrap();
+        assert!(lock_profile(&path).is_err());
+        drop(first);
+        drop(lock_profile(&path).unwrap());
+        fs::remove_file(path).unwrap();
     }
 }

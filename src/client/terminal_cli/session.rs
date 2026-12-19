@@ -1,15 +1,16 @@
 use super::{
-    commands::Command, files, forward, media, receive, tty, two_factor_code, Cli, Client,
-    Interface, LoginConfigHandler, Trust,
+    commands::Command,
+    credentials::{self, Credential, Mode},
+    files, forward, media, receive, two_factor_code, Cli, Client, Interface, LoginConfigHandler,
+    Trust,
 };
 use crate::client::{hc_connection, PortForwardMode, LOGIN_MSG_NO_PASSWORD_ACCESS, REQUIRE_2FA};
-use base::message_proto::{login_response, message, Auth2FA, Hash, Message, Misc, PeerInfo};
+use base::message_proto::{login_response, message, Auth2FA, Message, Misc, PeerInfo};
 use hbb_common::{
     anyhow::Context,
     bail,
     config::{LocalConfig, READ_TIMEOUT},
     rendezvous_proto::ConnType,
-    sha2::{Digest, Sha256},
     tokio, ResultType, Stream,
 };
 use std::{
@@ -46,25 +47,17 @@ pub(super) async fn interruptible<T>(job: impl Future<Output = ResultType<T>>) -
     }
 }
 
-fn login_config(id: &str, command: &Command, approval: bool) -> ResultType<LoginConfigHandler> {
+fn login_config(id: &str, command: &Command) -> ResultType<LoginConfigHandler> {
     let kind = match command {
+        Command::Terminal => return Ok(super::login_config(id, false)),
         Command::Files(_) => ConnType::FILE_TRANSFER,
         Command::Forward(_) => ConnType::PORT_FORWARD,
         Command::Media(_) => ConnType::VIEW_CAMERA,
     };
     let mut login = LoginConfigHandler::default();
     login.initialize(id.to_owned(), kind, None, false, None, None, None, "");
-    if approval {
-        login.config.options.remove("trust-this-device");
-    }
     match command {
-        Command::Files(_) => {
-            login.config.options.remove("remote_dir");
-            login
-                .config
-                .options
-                .insert("remote_show_hidden".into(), "Y".into());
-        }
+        Command::Terminal | Command::Files(_) => {}
         Command::Forward(mappings) => {
             let first = mappings.first().context("Missing forwarding target")?;
             login.port_forward = (first.host.clone(), first.port);
@@ -79,25 +72,22 @@ fn login_config(id: &str, command: &Command, approval: bool) -> ResultType<Login
     Ok(login)
 }
 
-fn login_message(login: &LoginConfigHandler, password: &str, hash: Hash) -> Message {
+fn login_message(login: &mut LoginConfigHandler, response: Vec<u8>, mode: Mode) -> Message {
     // KVM uses the login method to select the hardware target. Approval must keep
     // that method and must never fall back to a saved password.
-    let response = if password.is_empty() {
-        Vec::new()
-    } else {
-        let salted = Sha256::new()
-            .chain_update(password)
-            .chain_update(hash.salt)
-            .finalize();
-        Sha256::new()
-            .chain_update(salted)
-            .chain_update(hash.challenge)
-            .finalize()
-            .to_vec()
-    };
+    if response.is_empty() || mode == Mode::Saved {
+        login.config.options.remove("trust-this-device");
+    }
     let mut message = login.create_login_msg(String::new(), String::new(), response);
-    if login.conn_type == ConnType::VIEW_CAMERA {
-        media::configure(message.mut_login_request());
+    // Client::start may reload the GUI's saved directory while updating direct failures.
+    match login.conn_type {
+        ConnType::FILE_TRANSFER => {
+            let transfer = message.mut_login_request().mut_file_transfer();
+            transfer.dir.clear();
+            transfer.show_hidden = true;
+        }
+        ConnType::VIEW_CAMERA => media::configure(message.mut_login_request()),
+        _ => {}
     }
     message
 }
@@ -106,21 +96,38 @@ async fn authenticate(
     peer: &mut Stream,
     cli: &Cli,
     mut trust: Trust,
-    password: String,
+    mode: Mode,
+    password: Credential,
 ) -> ResultType<PeerInfo> {
     let mut password = Some(password);
+    let mut remember = None;
     loop {
         match receive(peer).await? {
             Some(message::Union::Hash(hash)) => {
                 let pass = password.take().context("Repeated login challenge")?;
-                let message = login_message(&cli.0.read().unwrap(), &pass, hash);
+                let (response, verifier) = pass.answer(hash);
+                if mode == Mode::Remember {
+                    remember = Some(verifier);
+                }
+                let message = login_message(&mut cli.0.write().unwrap(), response, mode);
                 peer.send(&trust.login(message).await?).await?;
             }
             Some(message::Union::LoginResponse(response)) if password.is_none() => {
                 match trust.respond(response, cli).await.union {
-                    Some(login_response::Union::PeerInfo(info)) => return Ok(info),
+                    Some(login_response::Union::PeerInfo(info)) => {
+                        if let Some(verifier) = remember {
+                            credentials::remember(cli.get_id(), verifier, &info).await?;
+                        }
+                        return Ok(info);
+                    }
                     Some(login_response::Union::Error(error)) => match error.as_str() {
-                        LOGIN_MSG_NO_PASSWORD_ACCESS => eprintln!("Waiting for host approval..."),
+                        LOGIN_MSG_NO_PASSWORD_ACCESS if mode == Mode::Interactive => {
+                            eprintln!("Waiting for host approval...")
+                        }
+                        LOGIN_MSG_NO_PASSWORD_ACCESS => bail!("Host approval is required"),
+                        REQUIRE_2FA if mode == Mode::Saved => {
+                            bail!("Two-factor authentication is required")
+                        }
                         REQUIRE_2FA => {
                             let mut message = Message::new();
                             message.set_auth_2fa(Auth2FA {
@@ -139,10 +146,14 @@ async fn authenticate(
     }
 }
 
-pub(super) async fn run(id: &str, command: Command) -> ResultType<()> {
+pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8> {
     let (mut peer, info, cli, _kcp, _heartbeat) = interruptible(async {
-        let password = tty::prompt("RustDesk password (Enter to request approval): ").await?;
-        let login = login_config(id, &command, password.is_empty())?;
+        if mode != Mode::Interactive {
+            let id = id.to_owned();
+            tokio::task::spawn_blocking(move || credentials::check_record(&id)).await??;
+        }
+        let login = login_config(id, &command)?;
+        let password = mode.credential(&login).await?;
         let kind = login.conn_type;
         let cli = Cli(Arc::new(RwLock::new(login)));
         let key = crate::get_key(false).await;
@@ -155,12 +166,18 @@ pub(super) async fn run(id: &str, command: Command) -> ResultType<()> {
         cli.update_direct(Some(direct));
         let heartbeat = hc_connection(feedback, server, &token).await;
         peer.set_send_timeout(READ_TIMEOUT);
-        let trust = if password.is_empty() {
+        let trust = if matches!(command, Command::Terminal) {
+            super::prepare_login(
+                &mut cli.0.write().unwrap(),
+                mode == Mode::Saved,
+                pk.as_deref(),
+            )?
+        } else if password.approval() || mode == Mode::Saved {
             Trust::default()
         } else {
             Trust::new(&cli.0.read().unwrap(), true, pk.as_deref())?
         };
-        let info = authenticate(&mut peer, &cli, trust, password).await?;
+        let info = authenticate(&mut peer, &cli, trust, mode, password).await?;
         if matches!(
             &command,
             Command::Files(_) | Command::Media(media::Media::Camera)
@@ -178,22 +195,176 @@ pub(super) async fn run(id: &str, command: Command) -> ResultType<()> {
     .await?;
 
     match command {
+        Command::Terminal => {
+            if !info.features.terminal {
+                bail!("The host does not support terminals. Use RustDesk 1.4.1 or later with terminal access enabled");
+            }
+            return interruptible(super::shell(&mut peer)).await;
+        }
         Command::Files(command) => interruptible(files::run(&mut peer, &info, command)).await,
         Command::Forward(mappings) => interruptible(forward::run(peer, &info, mappings, cli)).await,
         Command::Media(mode) => media::run(&mut peer, &info, mode).await,
-    }
+    }?;
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn saved_login_shares_only_the_active_peer_store() {
+        use base::message_proto::{Hash, LoginResponse};
+        use hbb_common::{
+            config::{Config, PeerConfig},
+            protobuf::Message as _,
+            sha2::{Digest, Sha256},
+            tcp::FramedStream,
+        };
+        use std::{env, fs, path::PathBuf, process};
+
+        // Profile selection and config caches are process-wide.
+        const TEMP: &str = "RUSTDESK_CLI_TEST_HOME";
+        let Some(dir) = env::var_os(TEMP).map(PathBuf::from) else {
+            let test = std::thread::current().name().unwrap().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+                fs::create_dir(&dir).unwrap();
+                let result = process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", &test])
+                    .env(TEMP, &dir)
+                    .env("HOME", &dir)
+                    .env("XDG_CONFIG_HOME", &dir)
+                    .status();
+                fs::remove_dir_all(dir).unwrap();
+                assert!(result.unwrap().success());
+            })
+            .await
+            .unwrap();
+            return;
+        };
+        #[cfg(windows)]
+        {
+            *hbb_common::config::APP_NAME.write().unwrap() =
+                dir.join("desktop").to_string_lossy().into_owned();
+        }
+        assert!(Config::path("peers").starts_with(&dir));
+        crate::common::init_sodium();
+        let id = "123456789";
+        let login = || login_config(id, &Command::Terminal).unwrap();
+        credentials::check_record(id).unwrap();
+        let mut invalid = login();
+        assert!(Mode::Saved.credential(&invalid).await.is_err());
+        invalid.config.password = vec![1; 31];
+        assert!(Mode::Saved.credential(&invalid).await.is_err());
+        let mut gui = PeerConfig::default();
+        gui.password = vec![9; 32];
+        gui.options.insert("trust-this-device".into(), "Y".into());
+        gui.view_style = "adaptive".into();
+        gui.store(id);
+        PeerConfig::set_trusted_device_v2(id, "opaque".into(), Default::default()).unwrap();
+        for (mode, error) in [
+            (Mode::Saved, REQUIRE_2FA),
+            (Mode::Saved, LOGIN_MSG_NO_PASSWORD_ACCESS),
+            (Mode::Saved, "Wrong Password"),
+            (Mode::Remember, LOGIN_MSG_NO_PASSWORD_ACCESS),
+            (Mode::Remember, "Wrong Password"),
+            (Mode::Remember, ""),
+            (Mode::Saved, ""),
+        ] {
+            let login = login();
+            let password = match mode {
+                Mode::Saved => mode.credential(&login).await.unwrap(),
+                _ => Credential::Prompted("synthetic".into()),
+            };
+            let cli = Cli(Arc::new(RwLock::new(login)));
+            let (a, b) = tokio::io::duplex(8192);
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let mut peer = Stream::Tcp(FramedStream::from(a, addr));
+            let mut host = FramedStream::from(b, addr);
+            let challenge = uuid::Uuid::new_v4().to_string();
+            let mut packet = Message::new();
+            packet.set_hash(Hash {
+                salt: "salt".into(),
+                challenge: challenge.clone(),
+                ..Default::default()
+            });
+            host.send(&packet).await.unwrap();
+            let mut response = LoginResponse::new();
+            if !error.is_empty() {
+                response.set_error(error.into());
+                packet.set_login_response(response.clone());
+                host.send(&packet).await.unwrap();
+            }
+            response.set_peer_info(PeerInfo {
+                platform: "Linux".into(),
+                ..Default::default()
+            });
+            packet.set_login_response(response);
+            host.send(&packet).await.unwrap();
+            let result = authenticate(&mut peer, &cli, Trust::default(), mode, password).await;
+            assert_eq!(result.is_ok(), error.is_empty());
+            let bytes = host.next_timeout(3000).await.unwrap().unwrap();
+            let request = Message::parse_from_bytes(&bytes).unwrap();
+            let request = request.login_request();
+            let entered = Sha256::digest(b"syntheticsalt").to_vec();
+            let verifier = if mode == Mode::Saved && !error.is_empty() {
+                &gui.password
+            } else {
+                &entered
+            };
+            let expected = Sha256::new()
+                .chain_update(verifier)
+                .chain_update(challenge)
+                .finalize();
+            assert!(request.password.as_ref() == &expected[..]);
+            if mode == Mode::Saved {
+                assert!(request.hwid.is_empty() && request.trusted_device_v2_token.is_empty());
+            }
+            let stored = PeerConfig::load(id);
+            assert!(
+                stored.password
+                    == if error.is_empty() {
+                        entered
+                    } else {
+                        gui.password.clone()
+                    }
+            );
+            assert_eq!(stored.view_style, "adaptive");
+            assert!(PeerConfig::get_trusted_device_v2(id).unwrap() == "opaque");
+        }
+        assert_eq!(PeerConfig::peers(Some(vec![id.into()])).len(), 1);
+        let peers = Config::path("peers");
+        fs::write(peers.join("Mixed.toml"), "").unwrap();
+        assert_eq!(
+            credentials::check_record("mixed").is_err(),
+            peers.join("mixed.toml").exists()
+        );
+        fs::write(peers.join("broken.toml"), "trusted_device_v2 = 1").unwrap();
+        assert!(credentials::check_record("broken").is_err());
+        #[cfg(unix)]
+        crate::cli_admin::init_cli_profile("isolated", &[]).unwrap();
+        #[cfg(windows)]
+        {
+            *hbb_common::config::APP_NAME.write().unwrap() =
+                dir.join("isolated").to_string_lossy().into_owned();
+        }
+        assert!(Config::path("peers").starts_with(&dir));
+        assert!(Mode::Saved.credential(&login()).await.is_err());
+    }
+
     #[test]
     fn file_and_forward_logins_request_only_the_selected_service() {
         let id = format!("cli-{}", uuid::Uuid::new_v4());
         let files = Command::Files(files::Command::List(String::new()));
-        let login = login_config(&id, &files, false).unwrap();
-        let message = login_message(&login, "test", Hash::new());
+        let mut login = login_config(&id, &files).unwrap();
+        login.config.info.username = "user".into();
+        login
+            .config
+            .options
+            .insert("remote_dir".into(), r#"{"user":"/saved"}"#.into());
+        login.config.options.remove("remote_show_hidden");
+        let message = login_message(&mut login, vec![1; 32], Mode::Interactive);
         let request = message.login_request();
         assert!(request.has_file_transfer() && request.file_transfer().dir.is_empty());
         assert!(request.file_transfer().show_hidden && request.option.is_none());
@@ -201,8 +372,8 @@ mod tests {
 
         let mappings = ["10001", "localhost", "22", "10002", "localhost", "80"];
         let command = Command::Forward(forward::parse(&mappings.map(String::from)).unwrap());
-        let login = login_config(&id, &command, true).unwrap();
-        let message = login_message(&login, "", Hash::new());
+        let mut login = login_config(&id, &command).unwrap();
+        let message = login_message(&mut login, Vec::new(), Mode::Interactive);
         let request = message.login_request();
         assert!(request.has_port_forward() && request.password.is_empty());
         let target = request.port_forward();
@@ -215,9 +386,13 @@ mod tests {
         let id = format!("cli-{}", uuid::Uuid::new_v4());
         for input in [false, true] {
             let command = Command::Media(media::Media::Kvm { input });
-            let mut login = login_config(&id, &command, true).unwrap();
+            let mut login = login_config(&id, &command).unwrap();
+            login
+                .config
+                .options
+                .insert("trust-this-device".into(), "Y".into());
             login.config.password = vec![1; 32];
-            let message = login_message(&login, "", Hash::new());
+            let message = login_message(&mut login, Vec::new(), Mode::Interactive);
             let request = message.login_request();
             assert!(request.has_view_camera());
             let kvm = request.view_camera().hardware_kvm.as_ref().unwrap();

@@ -837,6 +837,13 @@ fn get_rendezvous_server_(_ms_timeout: u64) -> (String, Vec<String>) {
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn get_rendezvous_server_(ms_timeout: u64) -> (String, Vec<String>) {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::cli_admin::isolated() {
+        return (
+            Config::get_rendezvous_server(),
+            Config::get_rendezvous_servers(),
+        );
+    }
     crate::ipc::get_rendezvous_server(ms_timeout).await
 }
 
@@ -2121,6 +2128,8 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let sync = sync || crate::cli_admin::isolated();
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.key.is_empty() {

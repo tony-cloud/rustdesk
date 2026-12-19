@@ -1,4 +1,4 @@
-use crate::{client::terminal_cli::tty, common, hbbs_http, ui_interface};
+use crate::{cli_admin, client::terminal_cli::tty, common, hbbs_http, ui_interface};
 use base::config::keys;
 use hbb_common::{
     anyhow::{anyhow, Context},
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 pub const CLI_ACCOUNT_USAGE: &str = "rustdesk-cli account login|logout|status";
+const ISSUER: &str = "cli_account_issuer";
 
 pub async fn run_cli_account(args: &[String]) -> Option<ResultType<u8>> {
     if args.first()?.as_str() != "account" {
@@ -35,11 +36,54 @@ pub async fn run_cli_account(args: &[String]) -> Option<ResultType<u8>> {
 }
 
 fn endpoint(action: &str) -> ResultType<Url> {
+    let api = Config::get_option(keys::OPTION_API_SERVER);
+    if cli_admin::isolated() {
+        if Config::no_register_device() {
+            bail!("Account access is disabled by this profile");
+        }
+        // A profile's rendezvous server must never receive a token from a built-in API.
+        return profile_url(
+            Config::get_explicit_option(keys::OPTION_API_SERVER).as_deref(),
+            &api,
+            action,
+        );
+    }
     let server = common::get_api_server(
-        Config::get_option(keys::OPTION_API_SERVER),
+        api,
         Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
     );
     account_url(&server, action)
+}
+
+fn profile_url(saved: Option<&str>, effective: &str, action: &str) -> ResultType<Url> {
+    let server = saved
+        .filter(|url| !url.is_empty() && *url == effective)
+        .context(
+            "Set an explicit HTTPS API server with --profile NAME --config before signing in",
+        )?;
+    account_url(server, action)
+}
+
+pub(crate) fn verify_account_issuer() -> ResultType<Url> {
+    let token = LocalConfig::get_option("access_token");
+    let api = Config::get_option(keys::OPTION_API_SERVER);
+    let invalid = || {
+        anyhow!("Cannot verify the saved session's server. Run account logout for this profile and sign in again")
+    };
+    if Config::no_register_device()
+        || token.is_empty()
+        || LocalConfig::get_cached_explicit_option("access_token").as_ref() != Some(&token)
+        || Config::get_explicit_option(keys::OPTION_API_SERVER).as_ref() != Some(&api)
+        || LocalConfig::get_option(ISSUER) != api
+    {
+        return Err(invalid());
+    }
+    profile_url(
+        LocalConfig::get_cached_explicit_option(ISSUER).as_deref(),
+        &api,
+        "logout",
+    )
+    .map_err(|_| invalid())
 }
 
 fn account_url(server: &str, action: &str) -> ResultType<Url> {
@@ -70,7 +114,10 @@ fn client() -> ResultType<Client> {
 fn save(key: &str, value: &str) -> ResultType<()> {
     LocalConfig::set_explicit_option(key.into(), value.into())
         .map_err(|_| anyhow!("Could not save the local account settings"))?;
-    if LocalConfig::get_option(key) != value {
+    if LocalConfig::get_option(key) != value
+        || (cli_admin::isolated()
+            && LocalConfig::get_cached_explicit_option(key).as_deref() != Some(value))
+    {
         bail!("The profile prevents changes to account settings");
     }
     Ok(())
@@ -136,6 +183,16 @@ async fn login() -> ResultType<u8> {
     {
         bail!("Account password sign-in is disabled by this profile");
     }
+    if cli_admin::isolated() {
+        LocalConfig::reload_explicit_option("access_token")
+            .map_err(|_| anyhow!("Could not read the local account settings"))?;
+        if !LocalConfig::get_option("access_token").is_empty()
+            || LocalConfig::get_cached_explicit_option("access_token")
+                .is_some_and(|v| !v.is_empty())
+        {
+            bail!("Run account logout for this profile before signing in again");
+        }
+    }
     let url = endpoint("login")?;
     let client = client()?;
     tty::size()?;
@@ -184,13 +241,16 @@ async fn login() -> ResultType<u8> {
     }
     let (token, user) = session(&reply)?;
     save("user_info", &user.to_string())?;
+    if cli_admin::isolated() {
+        // Write the issuer before publishing the token so an interrupted login fails closed.
+        save(ISSUER, &Config::get_option(keys::OPTION_API_SERVER))?;
+    }
     save("access_token", token)?;
     println!("Signed in");
     Ok(0)
 }
 
-async fn revoke(token: &str) -> ResultType<()> {
-    let url = endpoint("logout")?;
+async fn revoke(token: &str, url: Url) -> ResultType<()> {
     let response = client()?
         .post(url)
         .bearer_auth(token)
@@ -205,12 +265,26 @@ async fn revoke(token: &str) -> ResultType<()> {
 
 async fn logout() -> ResultType<u8> {
     let token = LocalConfig::get_option("access_token");
+    let url = if cli_admin::isolated() {
+        verify_account_issuer()
+    } else {
+        endpoint("logout")
+    };
     save("access_token", "")?;
+    if cli_admin::isolated() {
+        save(ISSUER, "")?;
+    }
     save("user_info", "")?;
     config::Ab::remove();
     config::Group::remove();
-    if !token.is_empty() && (config::is_disable_account() || revoke(&token).await.is_err()) {
-        bail!("Signed out locally. Could not confirm session revocation on the server");
+    if !token.is_empty() {
+        let revoked = match url {
+            Ok(url) if !config::is_disable_account() => revoke(&token, url).await.is_ok(),
+            _ => false,
+        };
+        if !revoked {
+            bail!("Signed out locally. Could not confirm session revocation on the server");
+        }
     }
     println!("Signed out");
     Ok(0)
@@ -219,6 +293,21 @@ async fn logout() -> ResultType<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_profiles_only_use_the_explicit_api_including_its_port() {
+        let api = "https://example.org:21114";
+        assert!(profile_url(None, api, "login").is_err());
+        assert!(profile_url(None, api, "logout").is_err());
+        assert!(profile_url(Some("https://example.org"), api, "logout").is_err());
+        assert!(profile_url(Some(api), "https://other.example.org", "logout").is_err());
+        for action in ["login", "logout"] {
+            assert_eq!(
+                profile_url(Some(api), api, action).unwrap().as_str(),
+                format!("{api}/api/{action}")
+            );
+        }
+    }
 
     #[test]
     fn account_requests_require_https_and_preserve_the_api_prefix() {

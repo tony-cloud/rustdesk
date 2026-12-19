@@ -24,6 +24,7 @@ use std::{
 };
 
 mod commands;
+mod credentials;
 mod files;
 mod forward;
 mod media;
@@ -96,7 +97,7 @@ fn login_config(id: &str, approval: bool) -> LoginConfigHandler {
 
 fn prepare_login(
     login: &mut LoginConfigHandler,
-    local: bool,
+    without_trust: bool,
     pk: Option<&[u8]>,
 ) -> ResultType<Trust> {
     // Do not resume a GUI shell or leave a new shell behind on disconnect.
@@ -106,7 +107,7 @@ fn prepare_login(
     if login.get_toggle_option(keys::OPTION_TERMINAL_PERSISTENT) {
         bail!("The profile requires persistent terminals. Use the RustDesk app");
     }
-    if local || login.skips_saved_password() {
+    if without_trust || login.skips_saved_password() {
         login.config.options.remove("trust-this-device");
         Ok(Trust::default())
     } else {

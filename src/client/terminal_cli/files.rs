@@ -48,7 +48,7 @@ impl Command {
     }
 }
 
-fn validate_name(name: &str, windows: bool) -> ResultType<()> {
+pub(super) fn validate_name(name: &str, windows: bool) -> ResultType<()> {
     if matches!(name, "" | "." | "..")
         || name.contains(['/', '\\', ':'])
         || name.contains(char::is_control)
@@ -216,13 +216,24 @@ fn lookup<'a>(dir: &'a FileDirectory, name: &str, windows: bool) -> Option<&'a F
         .find(|e| e.name == name || (windows && e.name.eq_ignore_ascii_case(name)))
 }
 
-fn absent(dir: &FileDirectory, name: &str, windows: bool) -> ResultType<()> {
+fn absent(dir: &FileDirectory, name: &str, platform: &str) -> ResultType<()> {
+    // The protocol reports the OS, but not whether the destination volume folds case.
+    let ignore_case = ["Windows", "Mac OS", "macOS"]
+        .iter()
+        .any(|os| platform.eq_ignore_ascii_case(os));
+    fn fold(name: &str) -> impl Iterator<Item = char> + '_ {
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .flat_map(char::to_uppercase)
+    }
     for candidate in [
         name.to_owned(),
         format!("{name}.download"),
         format!("{name}.digest"),
     ] {
-        if lookup(dir, &candidate, windows).is_some() {
+        if dir.entries.iter().any(|entry| {
+            entry.name == candidate || (ignore_case && fold(&candidate).eq(fold(&entry.name)))
+        }) {
             bail!("Remote destination or staging file already exists: {candidate:?}");
         }
     }
@@ -318,17 +329,17 @@ pub(super) async fn run(peer: &mut Stream, info: &PeerInfo, command: Command) ->
         Command::Mkdir(_) => return mkdir(peer, &path).await,
         Command::Get(_, local) => {
             let kind = kind.context("Remote source does not exist")?;
-            return transfer(peer, windows, local, path, kind, false).await;
+            return transfer(peer, &info.platform, local, path, kind, false).await;
         }
         Command::Put(local, _) => {
-            absent(&dir, name, windows)?;
+            absent(&dir, name, &info.platform)?;
             let kind = check_local(&local)?.context("Local source does not exist")?;
-            return transfer(peer, windows, local, path, kind, true).await;
+            return transfer(peer, &info.platform, local, path, kind, true).await;
         }
         Command::Rename(_, new_name) => {
             kind.context("Remote source does not exist")?;
             validate_name(&new_name, windows)?;
-            absent(&dir, &new_name, windows)?;
+            absent(&dir, &new_name, &info.platform)?;
             Action::Rename(FileRename {
                 id,
                 path,
@@ -356,12 +367,13 @@ pub(super) async fn run(peer: &mut Stream, info: &PeerInfo, command: Command) ->
 
 async fn transfer(
     peer: &mut Stream,
-    windows: bool,
+    platform: &str,
     local: PathBuf,
     remote: String,
     kind: FileType,
     upload: bool,
 ) -> ResultType<()> {
+    let windows = platform.eq_ignore_ascii_case("Windows");
     // Use one regular-file job at a time. This also preserves empty directories and
     // keeps peer-supplied manifest paths out of local filesystem operations.
     let mut pending = vec![(local, remote, kind)];
@@ -378,7 +390,7 @@ async fn transfer(
         }
         if kind == FileType::File {
             if upload {
-                upload_file(peer, &local, &remote, windows).await?;
+                upload_file(peer, &local, &remote, platform).await?;
             } else {
                 download_file(peer, &local, &remote).await?;
             }
@@ -550,13 +562,14 @@ async fn upload_file(
     peer: &mut Stream,
     local: &Path,
     remote: &str,
-    windows: bool,
+    platform: &str,
 ) -> ResultType<()> {
+    let windows = platform.eq_ignore_ascii_case("Windows");
     let id = fs::get_next_job_id();
     let (parent, name) = remote.rsplit_once('/').context("Invalid remote target")?;
     let parent = format!("{parent}/");
     let dir = listing(peer, Some(&parent), windows).await?;
-    absent(&dir, name, windows)?;
+    absent(&dir, name, platform)?;
     let mut job = TransferJob::new_windowed_read(id, fs::get_string(local), true).await?;
     let size = job.total_size();
     peer.send(&fs::new_receive(
@@ -724,8 +737,29 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (result, ()) = tokio::join!(upload_file(&mut client, &source, "/empty", false), serve);
+        let (result, ()) =
+            tokio::join!(upload_file(&mut client, &source, "/empty", "Linux"), serve);
         assert!(result.unwrap_err().to_string().contains("Upload denied"));
+    }
+
+    #[test]
+    fn destinations_and_staging_names_reject_case_aliases_on_mac_and_windows() {
+        for (name, existing) in [
+            ("report", "REPORT"),
+            ("résumé", "RÉSUMÉ.DOWNLOAD"),
+            ("straße", "STRASSE.DIGEST"),
+        ] {
+            let dir = FileDirectory {
+                entries: vec![FileEntry {
+                    name: existing.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(absent(&dir, name, "Mac OS").is_err());
+            assert!(absent(&dir, name, "Windows").is_err());
+            assert!(absent(&dir, name, "Linux").is_ok());
+        }
     }
 
     #[test]

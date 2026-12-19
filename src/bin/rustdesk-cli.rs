@@ -3,15 +3,17 @@ use std::process::ExitCode;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let args = match args.as_slice() {
+    let (args, _profile_lock) = match args.as_slice() {
         [flag, name, rest @ ..] if flag == "--profile" => {
-            if let Err(error) = librustdesk::init_cli_profile(name) {
-                eprintln!("rustdesk-cli: {error}");
-                return ExitCode::from(2);
+            match librustdesk::init_cli_profile(name, rest) {
+                Ok(lock) => (rest, lock),
+                Err(error) => {
+                    eprintln!("rustdesk-cli: {error}");
+                    return ExitCode::from(2);
+                }
             }
-            rest
         }
-        args => args,
+        args => (args, None),
     };
     if matches!(args, [help] if matches!(help.as_str(), "--help" | "-h")) {
         println!("{}", librustdesk::cli_usage());

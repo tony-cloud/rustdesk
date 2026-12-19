@@ -373,6 +373,42 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
     webrtc_sdp_offer.is_empty()
 }
 
+fn has_cli_token(token: &str) -> bool {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let cli = crate::cli_admin::is_cli();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let cli = false;
+    cli && !token.is_empty()
+}
+
+// The peer handshake cannot protect a token sent to the rendezvous server.
+async fn secure_cli_signaling(conn: &mut Stream, key: &str) -> ResultType<()> {
+    if key.is_empty() || !crate::common::secure_rendezvous_signaling(conn, key).await? {
+        bail!("CLI sign-in requires a protected rendezvous connection");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_signaling_tests {
+    use super::*;
+    use hbb_common::tcp::FramedStream;
+
+    #[tokio::test]
+    async fn cli_sign_in_refuses_a_server_without_a_key_exchange() {
+        let (client, server) = tokio::io::duplex(1024);
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut conn = Stream::Tcp(FramedStream::from(client, addr));
+        let mut server = FramedStream::from(server, addr);
+        let mut reply = RendezvousMessage::new();
+        reply.set_register_peer_response(RegisterPeerResponse::new());
+        server.send(&reply).await.unwrap();
+        let key = crate::encode64([1u8; 32]);
+        let err = secure_cli_signaling(&mut conn, &key).await.unwrap_err();
+        assert!(err.to_string().contains("protected rendezvous connection"));
+    }
+}
+
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
 /// with every direct transport switched off it can backstop an unmanaged TCP setting.
 /// Only the switches decide that — a transport that is enabled but fails to
@@ -969,7 +1005,10 @@ impl Client {
         // wait rather than replacing it: the test runs beside both.
         let udp_nat_wait_from = Instant::now();
         let mut exchanged = false;
-        if carries_offer || !switch_code.is_empty() {
+        if has_cli_token(&token) {
+            secure_cli_signaling(&mut socket, &key).await?;
+            exchanged = true;
+        } else if carries_offer || !switch_code.is_empty() {
             // ICE candidates expose interface addresses. Withhold the offer and its trickle
             // unless the rendezvous stream uses split keys or verified TLS.
             match crate::common::secure_rendezvous_signaling(&mut socket, &key).await {
@@ -1912,7 +1951,9 @@ impl Client {
                 .await
                 .with_context(|| "Failed to connect to rendezvous server")?;
 
-            if !switch_code.is_empty() {
+            if has_cli_token(token) {
+                secure_cli_signaling(&mut socket, key).await?;
+            } else if !switch_code.is_empty() {
                 if !crate::common::secure_rendezvous_signaling(&mut socket, key).await? {
                     bail!("Switching sides requires a protected rendezvous connection");
                 }
@@ -5894,7 +5935,11 @@ async fn hc_connection_(
     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
     let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
     let key = crate::get_key(true).await;
-    crate::secure_tcp(&mut conn, &key).await?;
+    if has_cli_token(&token) {
+        secure_cli_signaling(&mut conn, &key).await?;
+    } else {
+        crate::secure_tcp(&mut conn, &key).await?;
+    }
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_hc(HealthCheck {
         token,
