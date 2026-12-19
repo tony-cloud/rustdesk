@@ -17,6 +17,8 @@ Configure these Actions secrets in `tony-cloud/rustdesk` before running a releas
 
 ## Interactive terminal
 
+See the [CLI guide](cli.md) for profiles, accounts, file transfers, forwarding and video commands available in builds from this revision.
+
 Download the `rustdesk-cli` file for your system and CPU (`x86_64` or `aarch64`) and verify its hash against `SHA256SUMS`. The CLI uses the same built-in server settings as the app.
 
 - On Windows, rename the downloaded EXE to `rustdesk-cli.exe` and run `.\rustdesk-cli.exe --help` in PowerShell.

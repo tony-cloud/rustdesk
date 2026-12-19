@@ -1,0 +1,249 @@
+# TcDesk command line
+
+Use a native `rustdesk-cli` build from this revision on macOS, Windows or Linux.
+See [release packaging](client-release.md#interactive-terminal) for archive names
+and dependencies. Check `--help` before using these examples. Published 1.5.5
+binaries predate the expanded command set.
+
+On macOS or Linux, run `./rustdesk-cli --help` in a terminal. On Windows, run
+`.\rustdesk-cli.exe --help` in PowerShell. The examples assume the executable
+is on PATH. Use Command Prompt for binary redirection on Windows to avoid text
+conversion. Replace `123456789` with the remote ID.
+
+## Choose a profile
+
+By default the CLI uses the desktop configuration. Put `--profile NAME` first
+on every command to keep settings and account data separate. Names accept 1 to
+32 ASCII letters or digits and ignore case. For a private server, verify its
+base64 public key with the administrator and replace `PUBLIC_KEY` below.
+Keep `host` first. Named profiles require an explicit `api=https://HOST` for
+account login. You can omit it for host connections. The relay is optional.
+Only named profiles accept `--config`. Once set, the host and public key
+are fixed. Choose a new profile name to change either. To update the API or
+relay, log out and repeat `--config` with the same host and key. Omitting
+the API or relay clears that field.
+
+```sh
+rustdesk-cli --version
+rustdesk-cli --build-date
+rustdesk-cli --profile lab --config 'host=desk.example.org:21116,key=PUBLIC_KEY,api=https://api.example.org,relay=desk.example.org:21117'
+rustdesk-cli --profile lab --option custom-rendezvous-server
+rustdesk-cli --profile lab --option api-server
+rustdesk-cli --profile lab --option relay-server
+rustdesk-cli --profile lab --get-id
+```
+
+`--get-id` reports the local ID. The three `--option` examples read the
+named profile. Use the installed desktop application as an administrator to
+inspect desktop settings. Managed settings can restrict these commands.
+
+## Sign in and find a host
+
+```sh
+rustdesk-cli --profile lab account login
+rustdesk-cli --profile lab account status
+rustdesk-cli --profile lab discover
+rustdesk-cli --profile lab wol 123456789
+rustdesk-cli --profile lab account logout
+```
+
+Account login requires an interactive terminal and HTTPS. Check the displayed
+server before entering your username, password and any requested email or
+authenticator code. Status checks only for a locally saved session. If an
+older named profile lacks a verified account issuer, run `account logout`
+in that profile and sign in again. Logout clears the local account session
+and cached address book and group data even when it reports that server
+revocation could not be confirmed.
+
+Run `discover` while the peer is online to print LAN IDs and cache addresses.
+`wol` uses a cached MAC address in the same profile. Enable Wake-on-LAN on the
+target. Successful transmission does not confirm the target woke up.
+
+## Reuse a saved host password
+
+To reuse a GUI password, use the same OS user and application identity
+(for example, TcDesk for both builds) and omit `--profile`. Anyone with
+access to that OS profile can use its saved credentials. If the GUI already
+saved the password for this ID, start with the second command.
+
+```sh
+rustdesk-cli --remember files 123456789 list
+rustdesk-cli --saved files 123456789 list
+rustdesk-cli --saved terminal 123456789
+rustdesk-cli --profile lab --remember files 123456789 list
+rustdesk-cli --profile lab --saved files 123456789 list
+```
+
+Choose one flag before `files`, `terminal`, `forward`, `camera` or `kvm`.
+Both flags require a plain ID and a verified encrypted connection. A named
+profile keeps its saved passwords separate from the desktop app. Before
+using either flag in a named profile, set its host and public key explicitly
+with `--config` as shown above.
+
+- `--remember` prompts for a nonempty host password and any required 2FA
+  code. It saves the credential after the host reports a successful login.
+  If the host explicitly requests approval, the command stops. Older hosts
+  may report success without distinguishing approval from password acceptance.
+- `--saved` uses only the saved password for that ID. It fails without
+  prompting if the password is missing or rejected, or if the host requests
+  approval or 2FA. It never falls back to the address book or trusted-device
+  login. An interactive shell still requires a terminal (PTY).
+
+Neither command displays the password. Without either flag, enter the host
+password when prompted or press Enter for desktop approval. A headless
+gateway requires its password. Host authorization is separate from account
+login. Keep a controlling terminal for interactive prompts, including 2FA.
+When stdin is redirected, prompts read from `/dev/tty` or `CONIN$`.
+
+## Connect to a shell
+
+Run the desktop host on macOS or Windows with terminal access enabled
+(version 1.4.1 or later). Windows hosts require ConPTY (Windows 10 version
+1809 or newer) and a signed-in console user for this session. The CLI opens
+a fresh shell without requesting administrator access, OS login or persistence.
+
+```sh
+rustdesk-cli --profile lab terminal 123456789
+rustdesk-cli --profile lab terminal 127.0.0.1:21118
+```
+
+Keep stdin and stdout attached to the terminal. Type `exit` to disconnect.
+The second example requires direct access on a local host, no proxy and
+explicit confirmation of unencrypted loopback traffic. Use a plain ID for
+remote connections. Files, forwarding and video require a verified encrypted
+connection by ID.
+
+## Transfer files and forward TCP ports
+
+Enable file transfer or TCP tunneling on the host. Relative remote paths
+start at the directory returned by `list`. On a gateway this is the configured
+file root. Use a new destination for each file or directory transfer.
+
+```sh
+rustdesk-cli --profile lab files 123456789 list
+rustdesk-cli --profile lab files 123456789 mkdir incoming
+rustdesk-cli --profile lab files 123456789 put report.txt incoming/report.txt
+rustdesk-cli --profile lab files 123456789 list incoming
+rustdesk-cli --profile lab files 123456789 get incoming/report.txt copy.txt
+rustdesk-cli --profile lab files 123456789 rename incoming/report.txt old.txt
+rustdesk-cli --profile lab files 123456789 remove incoming/old.txt
+rustdesk-cli --profile lab forward 123456789 18080 127.0.0.1 8080 18443 127.0.0.1 8443
+```
+
+Listings are JSON on stdout. Progress goes to stderr. Transfers reject links
+and overwrites. On supporting desktop hosts, `rename` takes a new basename
+and `remove` deletes a file or empty directory. The gateway rejects both.
+
+Repeat `LOCAL_PORT REMOTE_HOST REMOTE_PORT` with distinct local ports. The
+example binds 127.0.0.1 ports 18080 and 18443 on the controller. Both targets
+are loopback services on the host. Keep the command running and stop it with
+Ctrl+C. The host must support multiplexing and, for distinct destinations,
+multiple targets per connection. Allow each destination on the gateway.
+
+## Stream a camera or hardware KVM
+
+Enable camera access on the host. For hardware KVM, connect to the gateway's
+ID. Redirect stdout to a fresh file or a binary-safe player pipe.
+
+```sh
+rustdesk-cli --profile lab camera 123456789 > camera.bin
+rustdesk-cli --profile lab kvm 123456789 > view.bin
+rustdesk-cli --profile lab kvm 123456789 --input > control.bin
+```
+
+The CLI writes encoded video only, in IVF for VP8/VP9 or Annex B for
+H.264/H.265. Read the codec, dimensions and status on stderr. If the codec
+changes, reconnect and start a new file. Stop a view-only stream with Ctrl+C.
+
+KVM defaults to viewing. Control requires `--input`, host keyboard/mouse
+permission, live capture, a ready serial adapter and the exclusive control
+lease. If control is unavailable, reconnect without `--input` to watch.
+Wait for `KVM input ready`, then send one newline-terminated command per line
+on stdin (128 bytes maximum including the newline). For example, these commands
+move the pointer, click, type the USB A key, scroll and disconnect.
+
+```text
+move 100 80
+button down left 100 80
+button up left 100 80
+relative 10 -5
+key down 0x04
+key up 0x04
+wheel 1
+release
+quit
+```
+
+Use zero-based video pixels inside the frame and `left`, `middle` or `right`.
+Relative deltas range from -1016 to 1016 per axis. Wheel steps range from
+-127 to 127 excluding zero. Keys take USB HID keyboard usage IDs in decimal
+or hexadecimal (0x04 through 0xA4, 0xB0 through 0xDD, 0xE0 through 0xE7).
+`release` releases held input. Both `quit` and stdin EOF end a control session.
+View-only streams ignore stdin.
+
+## Set up a headless Linux gateway
+
+Follow the [gateway setup](../tcdesk-host/README.md) for the regular Debian
+package, password and server key. Choose services together at initialization.
+For example, add `--terminal --forward 127.0.0.1:8080 --forward 127.0.0.1:8443`
+to the file service example only if you need those privileges. A terminal
+runs as the service account, root by default, outside file and tunnel limits.
+
+For KVM, follow the [Linux build prerequisites](../tcdesk-host/README.md#build-on-linux)
+including packaging tools and environment variables. From the repository root,
+build the separate amd64 or arm64 package on the matching architecture.
+
+```sh
+sudo apt-get install libavcodec-dev libavutil-dev libswscale-dev
+cargo build --release --locked --manifest-path tcdesk-host/Cargo.toml --features kvm
+tcdesk-host/packaging/build-deb.sh
+sudo apt install --reinstall ./tcdesk-host/target/debian/tcdesk-host-kvm_*_"$(dpkg --print-architecture)".deb
+```
+
+Select exactly one file. Both variants use the same Debian package name
+and version. Use `--reinstall` to switch variants at the same version.
+Configure the [hardware profile](design-hardware-kvm.md) at
+`/etc/tcdesk/hardware-kvm.toml`. Verify the capture device, serial pairing
+and CH9329 protocol mode before enabling it. Give the service account access
+to both devices. No desktop or `DISPLAY` is required.
+
+For a fresh system service, use the verified public key file from gateway setup.
+
+```sh
+sudo env XDG_CONFIG_HOME=/etc tcdesk-host init --server desk.example.org:21116 --key "$(cat id_ed25519.pub)" --kvm
+sudo systemctl start tcdesk-host
+```
+
+Add `--kvm-input` alongside `--kvm` at initialization to permit control.
+Installing the KVM binary alone leaves access disabled. `init` refuses to
+replace an existing identity.
+
+CPU encoding requires FFmpeg with `libvpx-vp9`. Rockchip acceleration requires
+board FFmpeg libraries with RKMPP encoders, compatible drivers and device
+access. The gateway tries permitted H.264 and HEVC RKMPP encoders, V4L2 M2M
+H.264, then software VP9. Check the service log for the encoder actually used.
+The first viewer's decoder capabilities constrain the shared encoder. Later
+viewers must decode the active stream. Support VP9 for software fallback.
+Verify capture, input and memory on the target board. Regular host measurements
+at 128 MiB do not cover KVM.
+
+## Manage desktop policy
+
+`rustdesk-cli --policy status` prints a JSON summary for the CLI's own scope
+only. It also works with a named profile.
+
+For machine policy on Windows or Linux, run the installed desktop executable
+(`TcDesk.exe` on Windows, `tcdesk` on Linux) as an OS administrator. These
+are individual examples. Enrollment and device password actions change
+machine settings. Use your own authority and supply a tenant GUID after
+`enable-device-password` if required. See the [managed service guide](tcdesk-managed-service.md).
+
+```sh
+tcdesk --policy status
+tcdesk --policy identity
+tcdesk --policy enroll https://policy.example.org
+tcdesk --policy sync
+tcdesk --policy enable-device-password
+tcdesk --policy disable-device-password
+tcdesk --policy unenroll
+```

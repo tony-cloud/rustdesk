@@ -85,6 +85,9 @@ change its password.
 
 ## Connect from a controller
 
+See the [CLI guide](https://github.com/tony-cloud/rustdesk/blob/tonycloud/web-policy-rkmpp-20261201/docs/cli.md) for controller examples and the
+[optional KVM package](https://github.com/tony-cloud/rustdesk/blob/tonycloud/web-policy-rkmpp-20261201/docs/cli.md#set-up-a-headless-linux-gateway).
+
 Configure the current desktop client with the same rendezvous server and
 public key. Select the host by ID, choose a service from the peer menu and
 enter the host password. OS login and managed credentials are unsupported.
