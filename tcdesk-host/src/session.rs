@@ -49,19 +49,19 @@ pub async fn next(stream: &mut Stream) -> ResultType<Message> {
     }
 }
 
-async fn respond(stream: &mut Stream, response: LoginResponse) -> ResultType<()> {
+pub(crate) async fn respond(stream: &mut Stream, response: LoginResponse) -> ResultType<()> {
     let mut msg = Message::new();
     msg.set_login_response(response);
     stream.send(&msg).await
 }
 
-async fn deny(stream: &mut Stream, reason: &str) -> ResultType<()> {
+pub(crate) async fn deny(stream: &mut Stream, reason: &str) -> ResultType<()> {
     let mut response = LoginResponse::new();
     response.set_error(reason.to_owned());
     respond(stream, response).await
 }
 
-fn permitted(permissions: Option<&ControlPermissions>, mode: Permission) -> bool {
+pub(crate) fn permitted(permissions: Option<&ControlPermissions>, mode: Permission) -> bool {
     // An unset role inherits the local choice. A role cannot enable a disabled service.
     permissions.map_or(true, |p| {
         matches!((p.permissions >> (2 * mode as u32)) & 3, 0 | 2)
@@ -85,6 +85,16 @@ fn mode_for(
         login_request::Union::Terminal(_) if settings.terminal => Permission::terminal,
         login_request::Union::PortForward(pf) if pf.multiplex && !settings.forward.is_empty() => {
             Permission::tunnel
+        }
+        #[cfg(all(feature = "kvm", target_os = "linux"))]
+        login_request::Union::ViewCamera(camera)
+            if settings.kvm
+                && camera
+                    .hardware_kvm
+                    .as_ref()
+                    .is_some_and(|request| request.version == crate::kvm::VERSION) =>
+        {
+            Permission::camera
         }
         _ => return None,
     };
@@ -167,6 +177,11 @@ pub async fn serve(
         authenticate(stream, permissions.as_ref(), settings),
     )
     .await??;
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    if mode == Permission::camera {
+        stream.set_max_packet_length(1024 * 1024);
+        return crate::kvm::run(stream, &request, permissions, settings).await;
+    }
     if mode == Permission::tunnel && forward::validate(&request, settings).is_err() {
         deny(stream, "No permission for this tunnel destination").await?;
         bail!("Tunnel refused");
@@ -275,6 +290,35 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    fn only_versioned_hardware_kvm_logins_with_camera_permission_are_allowed() {
+        use base::message_proto::{HardwareKvmRequest, ViewCamera};
+
+        let mut settings = test_settings();
+        settings.kvm = true;
+        let mut login = LoginRequest {
+            username: settings.id.clone(),
+            my_id: "123456789".into(),
+            ..Default::default()
+        };
+        login.set_view_camera(ViewCamera::new());
+        assert!(mode_for(&login, None, &settings).is_none());
+        login.mut_view_camera().hardware_kvm = Some(HardwareKvmRequest::new()).into();
+        assert!(mode_for(&login, None, &settings).is_none());
+        login
+            .mut_view_camera()
+            .hardware_kvm
+            .mut_or_insert_default()
+            .version = crate::kvm::VERSION;
+        assert_eq!(mode_for(&login, None, &settings), Some(Permission::camera));
+        let mut policy = ControlPermissions::new();
+        policy.permissions = 1 << (2 * Permission::camera as u32);
+        assert!(mode_for(&login, Some(&policy), &settings).is_none());
+        settings.kvm = false;
+        assert!(mode_for(&login, None, &settings).is_none());
     }
 
     #[test]

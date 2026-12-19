@@ -10,6 +10,7 @@ on:
       - 'tcdesk-host/**'
       - 'libs/base/**'
       - 'libs/hbb_common'
+      - 'src/server/hardware_kvm/**'
   pull_request:
     paths:
       - '.github/workflows/tcdesk-host.yml'
@@ -17,6 +18,7 @@ on:
       - 'tcdesk-host/**'
       - 'libs/base/**'
       - 'libs/hbb_common'
+      - 'src/server/hardware_kvm/**'
 
 permissions:
   contents: read
@@ -36,6 +38,7 @@ jobs:
       SODIUM_USE_PKG_CONFIG: '1'
       ZSTD_SYS_USE_PKG_CONFIG: '1'
       ARCHIVE: tcdesk-host-linux-${{ matrix.arch }}
+      KVM_ARCHIVE: tcdesk-host-kvm-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -48,33 +51,58 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.90.0
-      - name: Test and build
+      - name: Test and build the minimal host
         working-directory: tcdesk-host
         run: |
           cargo test --release --locked
           cargo build --release --locked
-      - name: Check headless binary and package
+          install -Ds target/release/tcdesk-host "../$ARCHIVE/tcdesk-host"
+      - name: Test and build the hardware KVM host
+        working-directory: tcdesk-host
+        run: |
+          sudo apt-get install -y clang libclang-dev linux-libc-dev libavcodec-dev libavutil-dev libswscale-dev
+          cargo test --release --locked --features kvm
+          cargo build --release --locked --features kvm
+          install -Ds target/release/tcdesk-host "../$KVM_ARCHIVE/tcdesk-host"
+      - name: Check headless binaries and package
         shell: bash
         run: |
-          mkdir dist
-          install -s tcdesk-host/target/release/tcdesk-host dist/
-          cp tcdesk-host/README.md dist/
-          cd dist
-          env -u DISPLAY -u WAYLAND_DISPLAY ./tcdesk-host --help
-          deps=$(readelf -d tcdesk-host)
-          echo "$deps"
-          if grep -Ei 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter)' <<< "$deps"; then
-            echo 'Unexpected GUI dependency' >&2
-            exit 1
-          fi
-          tar -czf "$ARCHIVE.tar.gz" tcdesk-host README.md
-          ../tcdesk-host/packaging/build-deb.sh "$PWD/tcdesk-host" "$PWD"
-          sha256sum -- "$ARCHIVE.tar.gz" *.deb > SHA256SUMS
+          for archive in "$ARCHIVE" "$KVM_ARCHIVE"; do
+            cd "$archive"
+            cp ../tcdesk-host/README.md .
+            env -u DISPLAY -u WAYLAND_DISPLAY ./tcdesk-host --help
+            deps=$(readelf -d tcdesk-host)
+            echo "$deps"
+            if grep -Ei 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter)' <<< "$deps"; then
+              echo 'Unexpected GUI dependency' >&2
+              exit 1
+            fi
+            tar -czf "$archive.tar.gz" tcdesk-host README.md
+            ../tcdesk-host/packaging/build-deb.sh "$PWD/tcdesk-host" "$PWD"
+            if [[ "$archive" == "$ARCHIVE" ]]; then
+              if grep -E 'NEEDED.*lib(avcodec|avutil|swscale)' <<< "$deps"; then
+                echo 'Unexpected FFmpeg dependency in minimal host' >&2
+                exit 1
+              fi
+            else
+              dpkg-deb -f tcdesk-host-kvm_*.deb Depends | grep -F libavcodec
+            fi
+            sha256sum -- "$archive.tar.gz" *.deb > SHA256SUMS
+            cd ..
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ${{ env.ARCHIVE }}
           path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/SHA256SUMS
+            ${{ env.ARCHIVE }}/*.tar.gz
+            ${{ env.ARCHIVE }}/*.deb
+            ${{ env.ARCHIVE }}/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ env.KVM_ARCHIVE }}
+          path: |
+            ${{ env.KVM_ARCHIVE }}/*.tar.gz
+            ${{ env.KVM_ARCHIVE }}/*.deb
+            ${{ env.KVM_ARCHIVE }}/SHA256SUMS
           if-no-files-found: error

@@ -1,7 +1,6 @@
 use super::config::{Profile, VideoMode};
 use hbb_common::{anyhow::Context, bail, libc, log, ResultType};
 use jpeg_decoder::{ColorTransform, Decoder, PixelFormat};
-use scrap::{Frame, PixelBuffer, Pixfmt, TraitCapturer};
 use std::{
     fs::File,
     io, mem,
@@ -165,8 +164,8 @@ fn lock_device(fd: RawFd) -> ResultType<()> {
     }
 }
 
-impl TraitCapturer for Capturer {
-    fn frame(&mut self, timeout: Duration) -> io::Result<Frame<'_>> {
+impl Capturer {
+    pub(super) fn frame_rgba(&mut self, timeout: Duration) -> io::Result<&[u8]> {
         wait_for_frame(self.fd, timeout.min(MAX_WAIT))?;
         let mut buffer = buffer_desc(0);
         match ioctl(self.fd, vidioc::VIDIOC_DQBUF, &mut buffer) {
@@ -195,21 +194,8 @@ impl TraitCapturer for Capturer {
         let queued = ioctl(self.fd, vidioc::VIDIOC_QBUF, &mut buffer_desc(buffer.index));
         queued?;
         converted?;
-        Ok(Frame::PixelBuffer(PixelBuffer::new(
-            &self.rgba,
-            Pixfmt::RGBA,
-            self.format.width,
-            self.format.height,
-        )))
+        Ok(&self.rgba)
     }
-
-    #[cfg(feature = "vram")]
-    fn device(&self) -> scrap::AdapterDevice {
-        scrap::AdapterDevice::default()
-    }
-
-    #[cfg(feature = "vram")]
-    fn set_output_texture(&mut self, _texture: bool) {}
 }
 
 impl Drop for Capturer {

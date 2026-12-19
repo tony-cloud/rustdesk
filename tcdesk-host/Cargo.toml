@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+kvm = ["dep:cc", "dep:pkg-config", "dep:jpeg-decoder", "dep:nix", "dep:v4l"]
+
 [dependencies]
 base = { path = "../libs/base" }
 hbb_common = { path = "../libs/hbb_common" }
@@ -14,6 +17,15 @@ rpassword = "2.1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.44", features = ["full"] }
 zstd = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jpeg-decoder = { version = "0.3", default-features = false, optional = true }
+nix = { version = "0.28", features = ["term"], optional = true }
+v4l = { version = "0.14", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [patch.crates-io]
 # Keep the WebSocket receive limit in sync with the desktop workspace.

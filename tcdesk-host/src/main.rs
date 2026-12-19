@@ -1,5 +1,7 @@
 mod files;
 mod forward;
+#[cfg(all(feature = "kvm", target_os = "linux"))]
+mod kvm;
 mod session;
 mod settings;
 mod terminal;
@@ -34,6 +36,11 @@ async fn main() -> ResultType<()> {
     match command.as_str() {
         "" | "-h" | "--help" => {
             println!("{HELP}");
+            #[cfg(all(feature = "kvm", target_os = "linux"))]
+            println!(
+                "\nAdd --kvm to init for view-only access to the hardware KVM target in\n\
+                 /etc/tcdesk/hardware-kvm.toml. Add --kvm-input to also allow keyboard and mouse control."
+            );
             return Ok(());
         }
         "-V" | "--version" => {
@@ -67,9 +74,12 @@ async fn main() -> ResultType<()> {
         .filter_level(hbb_common::log::LevelFilter::Info)
         .init();
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
+    let result = tokio::select! {
         _ = terminate.recv() => Ok(()),
-        result = tokio::signal::ctrl_c() => Ok(result?),
+        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         result = transport::run(Arc::new(settings)) => result,
-    }
+    };
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    kvm::shutdown();
+    result
 }

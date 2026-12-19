@@ -34,6 +34,10 @@ pub struct Settings {
     pub file_root: Option<PathBuf>,
     pub terminal: bool,
     pub forward: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kvm: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kvm_input: bool,
 }
 
 fn address(value: &str) -> ResultType<(&str, u16)> {
@@ -151,6 +155,7 @@ impl Settings {
         let (mut server, mut key, mut relay, mut file_root) = (None, None, None, None);
         let mut terminal = false;
         let mut forward = Vec::new();
+        let (mut kvm, mut kvm_input) = (false, false);
         while let Some(arg) = args.next() {
             let mut value = || args.next().context("Missing option value");
             match arg.as_str() {
@@ -167,6 +172,8 @@ impl Settings {
                 "--file-root" if file_root.is_none() => file_root = Some(PathBuf::from(value()?)),
                 "--terminal" if !terminal => terminal = true,
                 "--forward" => forward.push(value()?.parse()?),
+                "--kvm" if !kvm => kvm = true,
+                "--kvm-input" if !kvm_input => kvm_input = true,
                 _ => bail!("Unexpected option. See tcdesk-host --help"),
             }
         }
@@ -192,6 +199,8 @@ impl Settings {
             file_root,
             terminal,
             forward,
+            kvm,
+            kvm_input,
         })
     }
 
@@ -209,9 +218,14 @@ impl Settings {
                 && self.salt.len() == 32,
             "Invalid host identity or server key"
         );
+        ensure!(!self.kvm_input || self.kvm, "--kvm-input requires --kvm");
         ensure!(
-            self.terminal || self.file_root.is_some() || !self.forward.is_empty(),
-            "Enable --file-root, --terminal or --forward"
+            !self.kvm || cfg!(all(feature = "kvm", target_os = "linux")),
+            "This host was built without hardware KVM support"
+        );
+        ensure!(
+            self.terminal || self.file_root.is_some() || !self.forward.is_empty() || self.kvm,
+            "Enable at least one service. See tcdesk-host --help"
         );
         ensure!(
             self.forward
@@ -220,6 +234,11 @@ impl Settings {
             "Use a loopback IP address and a nonzero port for --forward"
         );
         if let Some(root) = &self.file_root {
+            // A file upload could create a trusted profile before KVM is enabled.
+            ensure!(
+                !Path::new("/etc/tcdesk/hardware-kvm.toml").starts_with(root),
+                "Choose a file directory outside the hardware KVM configuration"
+            );
             if unsafe { libc::geteuid() } == 0 {
                 check_root_tree(root, false)?;
             }
@@ -329,5 +348,34 @@ mod tests {
         assert_eq!(loaded.password_h1, settings.password_h1);
         assert_eq!(loaded.relay, "127.0.0.1:21117");
         assert!(loaded.terminal && loaded.file_root.is_none() && loaded.forward.is_empty());
+        assert!(!loaded.kvm && !loaded.kvm_input);
+    }
+
+    #[test]
+    fn file_transfer_cannot_expose_or_create_the_hardware_kvm_profile() {
+        let mut settings = test_settings();
+        settings.file_root = Some("/etc/tcdesk".into());
+        let err = settings.validate(Path::new("/unused")).unwrap_err();
+        assert!(err.to_string().contains("hardware KVM configuration"));
+    }
+
+    #[test]
+    fn hardware_kvm_requires_separate_view_and_input_opt_ins() {
+        let key = STANDARD.encode(test_settings().key);
+        let parse = |flags: &[&str]| -> ResultType<Settings> {
+            let args = ["--server", "127.0.0.1:21116", "--key", &key];
+            let settings = Settings::new(args.iter().chain(flags).map(|s| s.to_string()))?;
+            settings.validate(Path::new("/unused"))?;
+            Ok(settings)
+        };
+        assert!(parse(&["--terminal", "--kvm-input"]).is_err());
+        if cfg!(all(feature = "kvm", target_os = "linux")) {
+            assert!(!parse(&["--kvm"]).unwrap().kvm_input);
+            let enabled = parse(&["--kvm", "--kvm-input"]).unwrap();
+            let loaded: Settings = toml::from_str(&toml::to_string(&enabled).unwrap()).unwrap();
+            assert!(loaded.kvm && loaded.kvm_input);
+        } else {
+            assert!(parse(&["--kvm"]).is_err());
+        }
     }
 }

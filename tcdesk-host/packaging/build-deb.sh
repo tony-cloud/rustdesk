@@ -10,6 +10,10 @@ version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$host/Cargo.toml")
 dpkg --validate-version "$version"
 
 arch=$(dpkg --print-architecture)
+name=tcdesk-host
+if readelf -d "$binary" | grep -q 'NEEDED.*libavcodec'; then
+    name=tcdesk-host-kvm
+fi
 machine=$(readelf -h "$binary" | sed -n 's/^ *Machine: *//p')
 case "$arch:$machine" in
     amd64:"Advanced Micro Devices X86-64"|arm64:AArch64) ;;
@@ -24,6 +28,9 @@ install -Dm755 "$binary" "$stage/debian/tcdesk-host/usr/bin/tcdesk-host"
 install -Dm644 "$host/../LICENCE" "$stage/debian/tcdesk-host/usr/share/doc/tcdesk-host/copyright"
 cp "$host/packaging/control" "$host/packaging/tcdesk-host.service" "$stage/debian/"
 cd "$stage"
+if [ "$name" = tcdesk-host-kvm ]; then
+    echo ' This build also supports optional hardware KVM access.' >> debian/control
+fi
 cat > debian/changelog <<EOF
 tcdesk-host ($version) unstable; urgency=medium
 
@@ -39,4 +46,4 @@ dh_shlibdeps
 dh_installdeb
 dh_gencontrol
 dh_md5sums
-dpkg-deb --root-owner-group --build debian/tcdesk-host "$output"
+dpkg-deb --root-owner-group --build debian/tcdesk-host "$output/${name}_${version}_${arch}.deb"

@@ -94,29 +94,13 @@ impl Target {
     pub fn same_profile(&self, other: &Self) -> bool {
         self.profile == other.profile
     }
-
-    pub fn consent(
-        &self,
-        request_input: bool,
-        session: Option<&Session>,
-    ) -> crate::ipc::HardwareKvmConsent {
-        let status = session.map(|session| *session.status.borrow());
-        crate::ipc::HardwareKvmConsent {
-            target: self.profile.target.clone(),
-            request_input,
-            video_device: self.profile.video_device.to_string_lossy().into_owned(),
-            serial_device: self.profile.serial_device.to_string_lossy().into_owned(),
-            capture: status.map_or(0, |status| status.capture as i32),
-            input: status.map_or(0, |status| status.input as i32),
-        }
-    }
 }
 
 pub(crate) struct Session {
     id: i32,
     generation: usize,
     owner: &'static Owner,
-    status: watch::Receiver<Status>,
+    pub(super) status: watch::Receiver<Status>,
 }
 
 impl Session {
@@ -542,13 +526,13 @@ impl Owner {
                 false
             }
         };
-        let denials = crate::managed_policy::Denials::current();
+        let (camera_blocked, keyboard_blocked) = super::blocked_switches();
         let mut state = self.state.lock().unwrap();
         if state.generation != generation {
             return;
         }
         if !unchanged
-            || denials.blocks_switch("camera")
+            || camera_blocked
             || state
                 .last_frame
                 .is_some_and(|last| last.elapsed() >= CAPTURE_LIVENESS)
@@ -556,12 +540,11 @@ impl Owner {
             state.close(Capture::Offline);
             return;
         }
-        use crate::server::Connection;
         let camera_revoked: Vec<i32> = state
             .sessions
             .iter()
             .filter_map(|(&id, viewer)| {
-                (!Connection::permission(keys::OPTION_ENABLE_CAMERA, &viewer.role)).then_some(id)
+                (!super::permission(keys::OPTION_ENABLE_CAMERA, &viewer.role)).then_some(id)
             })
             .collect();
         for id in camera_revoked {
@@ -569,9 +552,9 @@ impl Owner {
         }
         if let Some(id) = state.candidate.or_else(|| state.lease.owner()) {
             let keyboard_allowed = state.sessions.get(&id).is_some_and(|viewer| {
-                Connection::permission(keys::OPTION_ENABLE_KEYBOARD, &viewer.role)
+                super::permission(keys::OPTION_ENABLE_KEYBOARD, &viewer.role)
             });
-            if !keyboard_allowed || denials.blocks_switch("keyboard") {
+            if !keyboard_allowed || keyboard_blocked {
                 state.revoke(id, InputStatus::Denied);
             }
         }

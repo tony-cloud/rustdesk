@@ -3,10 +3,11 @@ use super::{
         AbsolutePointer, AbsolutePosition, Ch9329, KeyboardReport, RelativePointer, POINTER_MAX,
     },
     config::ActiveRect,
-};
-use crate::common::input::{
-    MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_WHEEL, MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK,
-    MOUSE_TYPE_MOVE, MOUSE_TYPE_MOVE_RELATIVE, MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
+    mouse::{
+        MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_WHEEL, MOUSE_TYPE_DOWN,
+        MOUSE_TYPE_MASK, MOUSE_TYPE_MOVE, MOUSE_TYPE_MOVE_RELATIVE, MOUSE_TYPE_UP,
+        MOUSE_TYPE_WHEEL,
+    },
 };
 use base::message_proto::MouseEvent;
 use hbb_common::{bail, ResultType};
