@@ -20,7 +20,13 @@ mod server;
 pub use self::server::*;
 mod client;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use client::terminal_cli::run_terminal_cli;
+mod cli_account;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod cli_admin;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use cli_admin::{init_cli_profile, run_cli_admin};
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use client::terminal_cli::{cli_usage, run_cli, run_terminal_cli};
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;

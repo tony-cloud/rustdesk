@@ -1,0 +1,118 @@
+use super::{files, forward, media::Media, session};
+use crate::common::{is_direct_ip_access, is_valid_untrusted_peer_id};
+use hbb_common::{bail, ResultType};
+use std::io::{self, IsTerminal};
+
+pub fn cli_usage() -> String {
+    format!(
+        "Usage: rustdesk-cli terminal <ID|127.0.0.1[:port]>\n\
+         rustdesk-cli files <ID> list [REMOTE] | get REMOTE LOCAL | put LOCAL REMOTE\n\
+         rustdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
+         rustdesk-cli forward <ID> LOCAL_PORT REMOTE_HOST REMOTE_PORT [more triples...]\n\
+         rustdesk-cli kvm <ID> [--input] > VIDEO\n\
+         rustdesk-cli camera <ID> > VIDEO\n\
+         {}\n{}\n\
+         rustdesk-cli --version\n\n\
+         Put --profile NAME before a command to use separate CLI settings.\n\
+         NAME is 1 to 32 ASCII letters or digits. Names are case-insensitive.\n\
+         Example: rustdesk-cli --profile lab kvm 123456789 > video.bin\n\
+         Enter the host password at the prompt or press Enter for host approval.\n\
+         Type exit to disconnect a shell. Forwarding listens on 127.0.0.1.\n\
+         Video output is IVF (VP8/VP9) or Annex B (H.264/H.265).\n\
+         KVM is view-only unless --input is given. Send one command per line on stdin.\n\
+         key down|up HID, move X Y, relative DX DY, button down|up left|right|middle X Y,\n\
+         wheel N, release, quit",
+        crate::cli_account::CLI_ACCOUNT_USAGE,
+        crate::cli_admin::CLI_ADMIN_USAGE
+    )
+}
+
+pub(super) enum Command {
+    Files(files::Command),
+    Forward(Vec<forward::Mapping>),
+    Media(Media),
+}
+
+fn parse(args: &[String]) -> ResultType<(&str, Command)> {
+    let [name, id, rest @ ..] = args else {
+        bail!("Expected a command and a RustDesk ID");
+    };
+    if id.starts_with('-')
+        || id.contains(['@', ':'])
+        || !is_valid_untrusted_peer_id(id)
+        || is_direct_ip_access(id)
+    {
+        bail!("Use a plain RustDesk ID for a verified encrypted connection");
+    }
+    let command = match name.as_str() {
+        "files" => Command::Files(files::Command::parse(rest)?),
+        "forward" => Command::Forward(forward::parse(rest)?),
+        "camera" if rest.is_empty() => Command::Media(Media::Camera),
+        "kvm" if rest.is_empty() || rest == ["--input"] => Command::Media(Media::Kvm {
+            input: !rest.is_empty(),
+        }),
+        _ => bail!("Unknown command or invalid arguments"),
+    };
+    Ok((id, command))
+}
+
+pub async fn run_cli(args: &[String]) -> ResultType<u8> {
+    if matches!(args.first(), Some(name) if name == "account") {
+        crate::cli_admin::init_cli_config();
+        return session::interruptible(async {
+            crate::cli_account::run_cli_account(args)
+                .await
+                .unwrap_or(Ok(2))
+        })
+        .await;
+    }
+    if let [name, id] = args {
+        if matches!(name.as_str(), "terminal" | "--terminal")
+            && !id.starts_with('-')
+            && is_valid_untrusted_peer_id(id)
+        {
+            return super::run_terminal_cli(id).await;
+        }
+    }
+    let (id, command) = match parse(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("rustdesk-cli: {error}\n{}", cli_usage());
+            return Ok(2);
+        }
+    };
+    if matches!(command, Command::Media(_)) && io::stdout().is_terminal() {
+        bail!("Redirect binary video output to a file or pipe");
+    }
+    crate::cli_admin::init_cli_config();
+    session::run(id, command).await?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_arguments_require_a_plain_id_and_explicit_kvm_control() {
+        let args = |line: &str| {
+            line.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for invalid in [
+            "files 127.0.0.1 list",
+            "forward host:123 22 localhost 22",
+            "camera 123@server",
+            "kvm 123 --password test",
+            "camera 123 --input",
+        ] {
+            assert!(parse(&args(invalid)).is_err(), "{invalid}");
+        }
+        for (line, expected) in [("kvm 123", false), ("kvm 123 --input", true)] {
+            assert!(
+                matches!(parse(&args(line)), Ok((_, Command::Media(Media::Kvm { input }))) if input == expected)
+            );
+        }
+    }
+}

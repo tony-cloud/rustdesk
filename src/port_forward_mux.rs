@@ -733,6 +733,12 @@ mod tunnel {
             Some(message)
         }
 
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        pub(crate) async fn closed(&self) {
+            let mut teardown = self.teardown.subscribe();
+            let _ = teardown.wait_for(|closed| *closed).await;
+        }
+
         fn close_all(&self) {
             self.channels.lock().unwrap().clear();
             // Not `send`: with no channel live it stores nothing, and one

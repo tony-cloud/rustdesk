@@ -4,20 +4,28 @@ use hbb_common::{
     tokio::sync::{mpsc, oneshot},
     ResultType,
 };
-use std::io::{self, IsTerminal, Read, Write};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+};
 
 #[cfg(unix)]
 mod platform {
     use hbb_common::libc;
-    use std::io;
+    use std::{
+        fs::File,
+        io,
+        os::fd::{AsRawFd, RawFd},
+    };
 
-    pub struct Mode(libc::termios);
+    pub struct Mode(libc::termios, RawFd);
 
     impl Mode {
-        pub fn enter(raw: bool) -> io::Result<Self> {
+        pub fn enter(raw: bool, device: Option<&File>) -> io::Result<Self> {
+            let fd = device.map_or(libc::STDIN_FILENO, AsRawFd::as_raw_fd);
             unsafe {
                 let mut original = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+                if libc::tcgetattr(fd, &mut original) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 let mut mode = original;
@@ -26,17 +34,17 @@ mod platform {
                 } else {
                     mode.c_lflag &= !(libc::ECHO | libc::ECHONL);
                 }
-                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &mode) != 0 {
+                if libc::tcsetattr(fd, libc::TCSAFLUSH, &mode) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(Self(original))
+                Ok(Self(original, fd))
             }
         }
     }
 
     impl Drop for Mode {
         fn drop(&mut self) {
-            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) } != 0 {
+            if unsafe { libc::tcsetattr(self.1, libc::TCSANOW, &self.0) } != 0 {
                 eprintln!("Failed to restore terminal: {}", io::Error::last_os_error());
             }
         }
@@ -56,24 +64,34 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use hbb_common::ResultType;
-    use windows::Win32::System::Console::*;
+    use std::{fs::File, os::windows::io::AsRawHandle};
+    use windows::Win32::{Foundation::HANDLE, System::Console::*};
 
     pub struct Mode {
         input: CONSOLE_MODE,
-        output: CONSOLE_MODE,
+        stdin: HANDLE,
+        output: Option<(HANDLE, CONSOLE_MODE)>,
     }
 
     impl Mode {
-        pub fn enter(raw: bool) -> ResultType<Self> {
+        pub fn enter(raw: bool, device: Option<&File>) -> ResultType<Self> {
             unsafe {
-                let stdin = GetStdHandle(STD_INPUT_HANDLE)?;
-                let stdout = GetStdHandle(STD_OUTPUT_HANDLE)?;
+                let stdin = match device {
+                    Some(file) => HANDLE(file.as_raw_handle()),
+                    None => GetStdHandle(STD_INPUT_HANDLE)?,
+                };
                 let mut input = CONSOLE_MODE::default();
-                let mut output = CONSOLE_MODE::default();
                 GetConsoleMode(stdin, &mut input)?;
-                GetConsoleMode(stdout, &mut output)?;
-                let guard = Self { input, output };
+                let mut guard = Self {
+                    input,
+                    stdin,
+                    output: None,
+                };
                 if raw {
+                    let stdout = GetStdHandle(STD_OUTPUT_HANDLE)?;
+                    let mut output = CONSOLE_MODE::default();
+                    GetConsoleMode(stdout, &mut output)?;
+                    guard.output = Some((stdout, output));
                     SetConsoleMode(stdin, ENABLE_VIRTUAL_TERMINAL_INPUT)?;
                     SetConsoleMode(stdout, output | ENABLE_VIRTUAL_TERMINAL_PROCESSING)?;
                 } else {
@@ -86,14 +104,9 @@ mod platform {
 
     impl Drop for Mode {
         fn drop(&mut self) {
-            unsafe {
-                for (handle, mode) in [
-                    (STD_INPUT_HANDLE, self.input),
-                    (STD_OUTPUT_HANDLE, self.output),
-                ] {
-                    if let Err(error) = GetStdHandle(handle).and_then(|h| SetConsoleMode(h, mode)) {
-                        eprintln!("Failed to restore terminal: {error}");
-                    }
+            for (handle, mode) in std::iter::once((self.stdin, self.input)).chain(self.output) {
+                if let Err(error) = unsafe { SetConsoleMode(handle, mode) } {
+                    eprintln!("Failed to restore terminal: {error}");
                 }
             }
         }
@@ -125,13 +138,31 @@ pub fn size() -> ResultType<(u32, u32)> {
 }
 
 pub async fn prompt(label: &str) -> ResultType<String> {
-    let _mode = Mode::enter(false)?;
+    // A pipe on stdin carries KVM input commands. Never read credentials from it.
+    let device = if io::stdin().is_terminal() {
+        None
+    } else {
+        let path = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+        Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .context("An interactive console is required for authentication")?,
+        )
+    };
+    let reader = device.as_ref().map(File::try_clone).transpose()?;
+    let _mode = Mode::enter(false, device.as_ref())?;
     eprint!("{label}");
     io::stderr().flush()?;
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new().spawn(move || {
         let mut line = String::new();
-        let result = io::stdin().read_line(&mut line).map(|_| line);
+        let result = match reader {
+            Some(file) => BufReader::new(file).read_line(&mut line),
+            None => io::stdin().read_line(&mut line),
+        }
+        .map(|_| line);
         let _ = tx.send(result);
     })?;
     let line = rx.await.context("Terminal input stopped")??;

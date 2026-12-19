@@ -23,7 +23,14 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-mod tty;
+mod commands;
+mod files;
+mod forward;
+mod media;
+mod session;
+pub(crate) mod tty;
+
+pub use commands::{cli_usage, run_cli};
 
 #[derive(Clone)]
 struct Cli(Arc<RwLock<LoginConfigHandler>>);
@@ -112,29 +119,8 @@ pub async fn run_terminal_cli(id: &str) -> ResultType<u8> {
         bail!("Use a plain RustDesk ID. Configure the server in RustDesk first");
     }
     tty::size()?;
-    crate::load_custom_client();
-    crate::managed_policy::overlay::initialize();
-    #[cfg(unix)]
-    let terminated = async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate())?;
-        let mut hup = signal(SignalKind::hangup())?;
-        tokio::select! {
-            _ = term.recv() => Ok(()),
-            _ = hup.recv() => Ok(()),
-            result = tokio::signal::ctrl_c() => result,
-        }
-    };
-    #[cfg(windows)]
-    let terminated = tokio::signal::ctrl_c();
-    tokio::select! {
-        biased;
-        result = terminated => {
-            result?;
-            bail!("Interrupted");
-        }
-        result = connect(id) => result,
-    }
+    crate::cli_admin::init_cli_config();
+    session::interruptible(connect(id)).await
 }
 
 async fn connect(id: &str) -> ResultType<u8> {
@@ -251,7 +237,7 @@ async fn handle_message(peer: &mut Stream, bytes: &[u8]) -> ResultType<Option<me
             bail!("Host closed the session: {:?}", misc.close_reason());
         }
         Some(message::Union::VideoFrame(_) | message::Union::AudioFrame(_)) => {
-            bail!("Unexpected media in a terminal session");
+            bail!("Unexpected media during login or a non-video session");
         }
         other => Ok(other),
     }
@@ -290,7 +276,7 @@ async fn shell(peer: &mut Stream) -> ResultType<u8> {
         }
     }
 
-    let _raw = tty::Mode::enter(true)?;
+    let _raw = tty::Mode::enter(true, None)?;
     let mut input = tty::input()?;
     let mut output = tokio::io::stdout();
     let mut resize = time::interval(Duration::from_millis(250));
