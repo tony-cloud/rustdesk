@@ -589,7 +589,7 @@ test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-
   '%s waits for OS credentials, sends the separate terminal service ID and preserves the remembered peer hash', async (method, prompt) => {
     await cryptoReady;
     const login = jest.fn<void, [LoginRequest]>();
-    const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false, port_forward_multi_target: false } });
+    const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false, port_forward_multi_target: false, port_forward_udp: false } });
     const password = saltedPassword('correct', salt);
     const saved = { password: sodium.to_base64(password, sodium.base64_variants.ORIGINAL), password_salt: salt,
       'terminal-service-id': 'regular', 'terminal-admin-service-id': 'admin' };
