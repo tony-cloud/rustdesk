@@ -69,7 +69,7 @@ class QualityMonitorSettings extends StatelessWidget {
               style.opacity, (v) => style.opacity = v),
           slider('Size', QualityMonitorStyle.sizeKey, style.size,
               (v) => style.size = v,
-              min: 75, max: 150),
+              min: 20, max: 150),
           slider('Horizontal offset from right', QualityMonitorStyle.offsetKey,
               style.offset, (v) => style.offset = v),
           Text(translate('Preview'),

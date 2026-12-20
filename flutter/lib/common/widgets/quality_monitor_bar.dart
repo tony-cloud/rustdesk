@@ -23,7 +23,7 @@ class QualityMonitorStyle {
     int percent(String key, int fallback, int min, int max) =>
         (int.tryParse(read(key)) ?? fallback).clamp(min, max).toInt();
     style.opacity = percent(opacityKey, style.opacity, 0, 100);
-    style.size = percent(sizeKey, style.size, 75, 150);
+    style.size = percent(sizeKey, style.size, 20, 150);
     style.offset = percent(offsetKey, style.offset, 0, 100);
     style.horizontal = read(horizontalKey) == 'Y';
     return style;

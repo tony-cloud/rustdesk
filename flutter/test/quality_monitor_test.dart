@@ -101,7 +101,7 @@ void main() {
     expect(horizontal.width, greaterThan(original.width));
   });
 
-  test('Invalid saved settings stay within control bounds', () {
+  test('Saved settings stay within control bounds', () {
     final values = {
       QualityMonitorStyle.sizeKey: '999',
       QualityMonitorStyle.opacityKey: 'bad',
@@ -113,5 +113,10 @@ void main() {
     expect(style.opacity, 60);
     expect(style.offset, 0);
     expect(style.horizontal, isTrue);
+    for (final size in [15, 20, 25]) {
+      values[QualityMonitorStyle.sizeKey] = '$size';
+      final saved = QualityMonitorStyle.read((key) => values[key] ?? '');
+      expect(saved.size, size < 20 ? 20 : size);
+    }
   });
 }
