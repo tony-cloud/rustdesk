@@ -101,16 +101,42 @@ void main() {
     expect(horizontal.width, greaterThan(original.width));
   });
 
+  testWidgets('Background and text opacity default and save independently',
+      (tester) async {
+    final values = <String, String>{};
+    Future<void> check(int background, int text) async {
+      final style = QualityMonitorStyle.read((key) => values[key] ?? '');
+      await tester.pumpWidget(monitor(style));
+      final panel = tester.widget<DecoratedBox>(find.byType(DecoratedBox));
+      expect((panel.decoration as BoxDecoration).color,
+          const Color(0xff0b1220).withAlpha(background));
+      final route = tester.widget<Text>(find.text('QUIC · Direct'));
+      expect(route.style!.color, const Color(0xff86efcf).withAlpha(text));
+      final speed = tester.widget<Text>(find.text('Speed 100 kB/s'));
+      final label = speed.textSpan! as TextSpan;
+      expect(label.style!.color, const Color(0xffcbd5e1).withAlpha(text));
+      expect(label.children!.single.style!.color, Colors.white.withAlpha(text));
+    }
+
+    await check(64, 128);
+    values[QualityMonitorStyle.opacityKey] = '60';
+    await check(153, 128);
+    values[QualityMonitorStyle.textOpacityKey] = '80';
+    await check(153, 204);
+  });
+
   test('Saved settings stay within control bounds', () {
     final values = {
       QualityMonitorStyle.sizeKey: '999',
       QualityMonitorStyle.opacityKey: 'bad',
+      QualityMonitorStyle.textOpacityKey: '120',
       QualityMonitorStyle.offsetKey: '-10',
       QualityMonitorStyle.horizontalKey: 'Y',
     };
     final style = QualityMonitorStyle.read((key) => values[key] ?? '');
     expect(style.size, 150);
-    expect(style.opacity, 60);
+    expect(style.opacity, 25);
+    expect(style.textOpacity, 100);
     expect(style.offset, 0);
     expect(style.horizontal, isTrue);
     for (final size in [15, 20, 25]) {

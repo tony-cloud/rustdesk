@@ -43,7 +43,7 @@ Desktop hosts enable UDP and IPv6 hole punching and WebRTC by default, including
 
 On desktop or native mobile, enter a peer ID and open **Connection protocol** to save a choice for that peer's next remote desktop connection. **Auto** tries available TCP, UDP (KCP, including IPv6) and WebRTC paths in parallel and allows relay fallback. Selecting UDP or WebRTC prevents fallback to a classic relay. Direct IP and hostname-with-port connections offer only Auto and TCP. QUIC requires a build with `transport-v1` and a configured QUIC relay.
 
-Enable **Show quality monitor** to see the active transport and whether the session is direct or relayed. In **Settings > Display > Quality monitor** (**Display Settings** on mobile), preview horizontal or vertical layout, background opacity, size and offset from the right edge. The monitor shows the peer IP only for direct connections when available. Hide it before sharing screenshots that could expose that address.
+Enable **Show quality monitor** to see the active transport and whether the session is direct or relayed. In **Settings > Display > Quality monitor** (**Display Settings** on mobile), choose a horizontal or vertical layout and preview the offset from the right edge. Set **Size** from 20% to 150%. You can adjust background and text opacity separately. The defaults are 25% for the background and 50% for the text. The monitor shows the peer IP only for direct connections when available. Hide it before sharing screenshots that could expose that address.
 
 Port forwarding has its own transport setting. On private servers, forwarding in Auto skips UDP punching by default. See [gateway direct connections and relay](../tcdesk-host/README.md#direct-connections-and-relay) for headless host settings.
 

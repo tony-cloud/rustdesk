@@ -403,10 +403,8 @@ Map<String, dynamic> _managedPolicy() {
   return raw.isEmpty ? {} : jsonDecode(raw) as Map<String, dynamic>;
 }
 
-String? managedServiceInstallAuthority() {
-  final policy = _managedPolicy();
-  return policy['auto_enrollment'] == 'ready' ? policy['authority'] : null;
-}
+bool managedServiceRequestsEnrollment() =>
+    _managedPolicy()['auto_enrollment'] == 'ready';
 
 bool _isManagedBackendLocalOption(String key) {
   final managed = _managedPolicy()['managed_backend_local_options'];
@@ -562,6 +560,19 @@ class _GeneralState extends State<_General> {
         if (effect != null) translate(effect),
         "${scope['kind']} ${scope['id']}",
       ].join(', ');
+      const addressKeys = {
+        'custom-rendezvous-server',
+        'rendezvous-server',
+        'id-server',
+        'relay-server',
+        'api-server',
+        'proxy-url',
+      };
+      if (addressKeys.contains(item['key']) ||
+          effective.toString().contains('://') ||
+          item['local_value'].toString().contains('://')) {
+        return "${item['key']} ($details)";
+      }
       final lines = [
         "${item['key']}: $effective ($details)",
         if (item.containsKey('local_value'))
@@ -572,9 +583,6 @@ class _GeneralState extends State<_General> {
     }
     final lastSync = policy['last_sync'];
     final unsupported = policy['unsupported'] as List? ?? const [];
-    final executable = isMacOS
-        ? '/Applications/TcDesk.app/Contents/MacOS/TcDesk'
-        : (isWindows ? 'TcDesk.exe' : 'tcdesk');
     return _Card(title: 'Managed settings', children: [
       if (state == 'unsupported')
         Text(translate(isWeb
@@ -582,20 +590,17 @@ class _GeneralState extends State<_General> {
             : 'Machine policy requires an installed desktop client.'))
       else ...[
         Text(translate(states[state] ?? 'Status')),
-        if (policy['authority'] != null)
-          SelectableText("${translate('Policy authority')}: ${policy['authority']}"),
         if (policy['revision'] != null)
           SelectableText("${translate(unsupported.isEmpty ? 'Applied revision' : 'Received revision')}: "
               "${policy['revision']}"),
         if (lastSync is int)
           Text("${translate('Last successful sync')}: "
               "${DateTime.fromMillisecondsSinceEpoch(lastSync * 1000).toLocal()}"),
-        if (policy['error'] != null) SelectableText(policy['error'].toString()),
         for (final item in policy['settings'] ?? const [])
           SelectableText(settingLabel(item)),
         for (final key in unsupported)
           Text("${translate('Unsupported on this device')}: $key"),
-        ...managedEnrollmentInstructions(policy, executable, translate),
+        ...managedEnrollmentInstructions(policy, translate),
         TextButton(
             onPressed: () => setState(() {}),
             child: Text(translate('Refresh'))),

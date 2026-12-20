@@ -86,7 +86,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         bind.mainIsInstalled() &&
         !bind.mainIsInstalledDaemon(prompt: false) &&
         !mainGetBoolOptionSync(kOptionStopService);
-    final authority = needsMacService ? managedServiceInstallAuthority() : null;
+    final requestEnrollment =
+        needsMacService && managedServiceRequestsEnrollment();
     final children = <Widget>[
       if (!isOutgoingOnly) buildPresetPasswordWarning(),
       if (bind.isCustomClient())
@@ -101,14 +102,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
-      if (authority != null)
+      if (requestEnrollment)
         buildInstallCard('Managed settings', 'install_daemon_tip', 'Install', () {
           bind.mainIsInstalledDaemon(prompt: true);
-        }, policyAuthority: authority),
+        }, requestEnrollment: true),
       FutureBuilder<Widget>(
         future: Future.value(Obx(() => buildHelpCards(
               stateGlobal.updateUrl.value,
-              offerMacService: needsMacService && authority == null,
+              offerMacService: needsMacService && !requestEnrollment,
             ))),
         builder: (_, data) {
           if (data.hasData) {
@@ -154,7 +155,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           children: [
             Column(
               children: [
-                if (authority != null)
+                if (requestEnrollment)
                   Expanded(child: scrollView)
                 else ...[
                   scrollView,
@@ -597,7 +598,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       {double marginTop = 20.0,
       String? help,
       String? link,
-      String? policyAuthority,
+      bool requestEnrollment = false,
       bool? closeButton,
       String? closeOption}) {
     if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y' &&
@@ -653,10 +654,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       <Widget>[
                         if (content.isNotEmpty)
                           Text(
-                            policyAuthority == null
-                                ? translate(content)
-                                : translate(
-                                    'Installing the system service automatically requests enrollment with {$policyAuthority}.'),
+                            requestEnrollment
+                                ? translate(
+                                    'Installing the system service automatically requests enrollment. Your administrator must approve the request.')
+                                : translate(content),
                             style: TextStyle(
                                 height: 1.5,
                                 color: Colors.white,

@@ -36,7 +36,7 @@ A new verified snapshot replaces the saved settings. The device clears its saved
 
 ### Approve automatic enrollment
 
-On first startup, the installed service in a [managed desktop build](client-release.md#host-access-and-release-settings) requests enrollment from its built-in HTTPS authority. Automatic enrollment requires no commands, URL entry or ticket. Changing the API server in Settings cannot redirect the request.
+On first startup, the installed service in a [managed desktop build](client-release.md#host-access-and-release-settings) requests enrollment from its built-in HTTPS authority. Automatic enrollment requires no commands, URL entry or ticket. Manually configured servers remain visible in **Settings > Network**. Changing the API server there cannot redirect the request.
 
 Let the service start before running `TcDesk --policy identity`. Running that command first creates a legacy identity that requires manual enrollment.
 
@@ -44,7 +44,11 @@ Let the service start before running `TcDesk --policy identity`. Running that co
 2. On the host, open **Settings > General > Managed settings**. Send the displayed SHA-256 fingerprint to the policy administrator through a trusted channel.
 3. In the admin console, compare the pending request's fingerprint with the one from the host. Approve only a match. The service then verifies and applies the signed settings automatically. Check the applied revision and last successful sync in **Managed settings**.
 
-Approval leaves managed passwords disabled and grants no tenant access. Running `TcDesk --policy unenroll` clears managed settings locally and stops automatic enrollment across restarts. On the server, a pending request or approval remains until it expires or an administrator cancels it. An administrator must revoke an active enrollment separately in the console.
+Approval leaves managed passwords disabled and grants no tenant access.
+
+**Managed settings** shows enrollment status and the device fingerprint. It omits the built-in authority URL and unenrollment instructions. From an administrator terminal, run `TcDesk --policy status` to inspect the authority, applied revision, last successful sync and setting sources.
+
+Running `TcDesk --policy unenroll` clears managed settings locally and stops automatic enrollment across restarts. On the server, a pending request or approval remains until it expires or an administrator cancels it. An administrator must revoke an active enrollment separately in the console.
 
 ### Enroll manually with a ticket
 
@@ -52,7 +56,7 @@ The ticket procedure remains available for existing device identities and builds
 
 1. Run `TcDesk --policy identity`. The first run creates a dedicated device policy signing key. Give the displayed device GUID, public key and SHA-256 fingerprint to the policy administrator through a trusted channel. The administrator checks the fingerprint before issuing a device enrollment ticket.
 2. Run `TcDesk --policy enroll https://policy.example.org` with your actual HTTPS authority. Verify the printed authority and device fingerprint and enter the ticket at the hidden terminal prompt. Enrollment completes when the device verifies and stores its first signed snapshot.
-3. Open **Settings > General > Managed settings**, or run `TcDesk --policy status`, to inspect the authority, applied revision, last successful sync and setting sources. The service checks for changes every 30 seconds and waits longer after failures, up to ten minutes. An administrator can request an immediate check with `TcDesk --policy sync`. On connection failure the device retains its verified settings. Permission changes take effect on the next connection.
+3. Check the applied revision and last successful sync in **Settings > General > Managed settings**. Run `TcDesk --policy status` to inspect the authority and setting sources. The service checks for changes every 30 seconds and waits longer after failures, up to ten minutes. An administrator can request an immediate check with `TcDesk --policy sync`. On connection failure the device retains its verified settings. Permission changes take effect on the next connection.
 4. To leave the authority offline or cancel pending enrollment, run `TcDesk --policy unenroll` as an OS administrator. Local preferences become effective again. A policy authority change or signing-key rotation requires a new ticket and local enrollment. Revocation by the authority releases managed settings once the signed revocation reaches the device.
 
 The desktop settings page shows the saved preference in the current profile. The policy server receives the stored snapshot revision and the source of each observed managed setting. The device reports any accepted settings that its desktop build cannot apply. A service can report an enforced value or a permission ceiling directly. On macOS and Linux it can also ask the authenticated active desktop process whether a user choice overrides a policy default. A missing desktop report leaves that source unknown. The acknowledgment contains source labels only.

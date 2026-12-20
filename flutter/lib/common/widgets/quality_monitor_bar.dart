@@ -2,17 +2,20 @@ import 'package:flutter/material.dart';
 
 class QualityMonitorStyle {
   static const opacityKey = 'quality-monitor-opacity';
+  static const textOpacityKey = 'quality-monitor-text-opacity';
   static const sizeKey = 'quality-monitor-size';
   static const offsetKey = 'quality-monitor-offset';
   static const horizontalKey = 'quality-monitor-horizontal';
 
   int opacity;
+  int textOpacity;
   int size;
   int offset;
   bool horizontal;
 
   QualityMonitorStyle({
-    this.opacity = 60,
+    this.opacity = 25,
+    this.textOpacity = 50,
     this.size = 100,
     this.offset = 0,
     this.horizontal = false,
@@ -23,6 +26,7 @@ class QualityMonitorStyle {
     int percent(String key, int fallback, int min, int max) =>
         (int.tryParse(read(key)) ?? fallback).clamp(min, max).toInt();
     style.opacity = percent(opacityKey, style.opacity, 0, 100);
+    style.textOpacity = percent(textOpacityKey, style.textOpacity, 0, 100);
     style.size = percent(sizeKey, style.size, 20, 150);
     style.offset = percent(offsetKey, style.offset, 0, 100);
     style.horizontal = read(horizontalKey) == 'Y';
@@ -65,8 +69,9 @@ class QualityMonitorBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scale = style.size / 100;
+    final textAlpha = (255 * style.textOpacity / 100).round();
     final valueStyle = TextStyle(
-      color: Colors.white,
+      color: Colors.white.withAlpha(textAlpha),
       fontSize: 12 * scale,
       height: 1.25,
       fontWeight: FontWeight.w600,
@@ -74,7 +79,7 @@ class QualityMonitorBar extends StatelessWidget {
     );
     final labelStyle = valueStyle.copyWith(
       fontSize: 11 * scale,
-      color: const Color(0xffcbd5e1),
+      color: const Color(0xffcbd5e1).withAlpha(textAlpha),
       fontWeight: FontWeight.w400,
     );
 
@@ -91,7 +96,9 @@ class QualityMonitorBar extends StatelessWidget {
     final idle = (fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
     final items = [
       if (path.isNotEmpty)
-        Text(path, style: valueStyle.copyWith(color: const Color(0xff86efcf))),
+        Text(path,
+            style: valueStyle.copyWith(
+                color: const Color(0xff86efcf).withAlpha(textAlpha))),
       if (targetIp != null) metric('IP', targetIp),
       metric(translate('Speed'), speed),
       metric('FPS', fps),

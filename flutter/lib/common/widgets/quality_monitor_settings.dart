@@ -67,6 +67,8 @@ class QualityMonitorSettings extends StatelessWidget {
           ),
           slider('Background opacity', QualityMonitorStyle.opacityKey,
               style.opacity, (v) => style.opacity = v),
+          slider('Text opacity', QualityMonitorStyle.textOpacityKey,
+              style.textOpacity, (v) => style.textOpacity = v),
           slider('Size', QualityMonitorStyle.sizeKey, style.size,
               (v) => style.size = v,
               min: 20, max: 150),

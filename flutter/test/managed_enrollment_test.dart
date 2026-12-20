@@ -6,12 +6,12 @@ void main() {
   Widget instructions(Map<String, dynamic> policy) => MaterialApp(
         home: Scaffold(
           body: Column(
-            children: managedEnrollmentInstructions(policy, 'tcdesk', (s) => s),
+            children: managedEnrollmentInstructions(policy, (s) => s),
           ),
         ),
       );
 
-  testWidgets('pending enrollment shows the fingerprint and how to opt out',
+  testWidgets('pending enrollment shows the fingerprint for approval',
       (tester) async {
     final fingerprint = 'ab' * 32;
     await tester.pumpWidget(instructions({
@@ -21,36 +21,33 @@ void main() {
     }));
     expect(find.textContaining(fingerprint), findsOneWidget);
     expect(find.textContaining('before approving enrollment'), findsOneWidget);
-    expect(find.textContaining('--policy unenroll'), findsOneWidget);
-    expect(find.textContaining('--policy identity'), findsNothing);
-    expect(find.textContaining('--policy enroll'), findsNothing);
+    expect(find.textContaining('--policy'), findsNothing);
+    expect(find.textContaining('To stop automatic enrollment'), findsNothing);
   });
 
-  testWidgets('manual enrollment uses the packaged authority when available',
+  testWidgets('disabled enrollment hides the server and raw errors',
       (tester) async {
-    await tester.pumpWidget(instructions({'state': 'unenrolled'}));
-    expect(find.textContaining('--policy identity'), findsOneWidget);
-    expect(find.textContaining('--policy enroll <https-origin>'), findsOneWidget);
-    expect(find.textContaining('--policy unenroll'), findsOneWidget);
-
     await tester.pumpWidget(instructions({
       'state': 'unenrolled',
       'auto_enrollment': 'disabled',
       'authority': 'https://policy.example.org',
+      'error': 'Failed to fetch https://policy.example.org/status',
     }));
     expect(find.text('Automatic enrollment is disabled.'), findsOneWidget);
-    expect(find.textContaining('--policy enroll https://policy.example.org'),
-        findsOneWidget);
+    expect(find.text('Unable to sync managed settings.'), findsOneWidget);
+    expect(find.textContaining('policy.example.org'), findsNothing);
+    expect(find.textContaining('--policy'), findsNothing);
   });
 
-  testWidgets('managed devices only need the unenroll command after approval',
+  testWidgets('approved devices show the fingerprint without an unenroll guide',
       (tester) async {
+    final fingerprint = 'ab' * 32;
     await tester.pumpWidget(instructions({
       'state': 'active',
-      'fingerprint': 'ab' * 32,
+      'fingerprint': fingerprint,
     }));
-    expect(find.textContaining('--policy unenroll'), findsOneWidget);
-    expect(find.textContaining('--policy identity'), findsNothing);
-    expect(find.textContaining('--policy enroll'), findsNothing);
+    expect(find.textContaining(fingerprint), findsOneWidget);
+    expect(find.textContaining('To unenroll'), findsNothing);
+    expect(find.textContaining('--policy'), findsNothing);
   });
 }
