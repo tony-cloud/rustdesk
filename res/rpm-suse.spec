@@ -26,6 +26,7 @@ mkdir -p %{buildroot}/usr/share/tcdesk/files/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps/
 install -m 755 $HBB/target/release/rustdesk %{buildroot}/usr/bin/tcdesk
+ln -s ../../bin/tcdesk %{buildroot}/usr/share/tcdesk/tcdesk
 install $HBB/libsciter-gtk.so %{buildroot}/usr/share/tcdesk/libsciter-gtk.so
 install $HBB/res/tcdesk.service %{buildroot}/usr/share/tcdesk/files/
 install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/tcdesk.png
@@ -35,6 +36,7 @@ install $HBB/res/tcdesk-link.desktop %{buildroot}/usr/share/tcdesk/files/
 
 %files
 /usr/bin/tcdesk
+/usr/share/tcdesk/tcdesk
 /usr/share/tcdesk/libsciter-gtk.so
 /usr/share/tcdesk/files/tcdesk.service
 /usr/share/icons/hicolor/256x256/apps/tcdesk.png

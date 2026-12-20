@@ -78,6 +78,7 @@ async fn delegated_read_survives_stale_cancellation_and_retires_on_flush() {
             include_hidden: false,
             conn_id: listing.connection(),
             overwrite_detection: true,
+            pipelined: false,
         };
         let old = host.request(&read).await;
         assert!(matches!(result(&mut host, old, ResultKind::Directory).await, Some(FileReply::Dir(_))));

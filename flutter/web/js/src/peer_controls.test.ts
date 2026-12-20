@@ -75,6 +75,21 @@ describe('Web peer controls', () => {
     expect(legacy.misc()).toEqual([{ $case: 'change_resolution', value: sizes[1] }]);
   });
 
+  it('allows only advertised Linux privacy mode across displays', () => {
+    const linux = 'privacy_mode_impl_linux';
+    const peer = fixture({ platform: 'Linux' });
+    peer.authenticate();
+    peer.controls.togglePrivacy(mag, true);
+    peer.controls.togglePrivacy(linux, true);
+    expect(peer.misc()).toEqual([]);
+
+    peer.controls.syncPeer(PeerInfo.fromPartial({ displays,
+      platform_additions: JSON.stringify({ supported_privacy_mode_impl: [[linux, 'Privacy']] }) }));
+    peer.controls.selectDisplays([0, 1]);
+    peer.controls.togglePrivacy(linux, true);
+    expect(peer.misc()).toEqual([{ $case: 'toggle_privacy_mode', value: { impl_key: linux, on: true } }]);
+  });
+
   it('requires matching privacy feedback and uses the advertised IDD state', () => {
     const peer = fixture();
     peer.authenticate();

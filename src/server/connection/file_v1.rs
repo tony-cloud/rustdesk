@@ -1502,6 +1502,7 @@ impl FileIo {
                                 file_num: req.file_num,
                                 include_hidden: req.include_hidden,
                                 overwrite_detection,
+                                pipelined: false,
                             }
                         } else {
                             return self.scan(None, Some(req), conn_id, overwrite_detection);

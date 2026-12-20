@@ -4963,6 +4963,10 @@ pub fn start_video_thread<F, T>(
             }
         }
         log::info!("Video decoder loop exits");
+        // The decoder and its frame buffers are freed before the heap is trimmed.
+        drop(video_handler);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        crate::platform::linux::trim_heap_after_decoder_exit();
     });
 }
 
@@ -5301,10 +5305,44 @@ pub fn auto_login(p: String, pi: &PeerInfo, interface: impl Interface) {
     });
 }
 
-/// Windows and macOS peers from the 1.5.1 release handle `os_login`.
 fn is_peer_handling_os_login(pi: &PeerInfo) -> bool {
+    if pi.platform == crate::common::PLATFORM_LINUX {
+        let version = get_version_number(&pi.version);
+        let first = get_version_number("1.5.6");
+        if version != first {
+            return version > first;
+        }
+        // TcDesk 1.5.6 shipped before Linux handled OsLogin. It advertised camera support
+        // but omitted the privacy list that newer hosts send even when empty. Keep the
+        // lock-screen check when the peer's metadata is missing or unreadable.
+        return !serde_json::from_str::<serde_json::Value>(&pi.platform_additions).is_ok_and(|info| {
+            info["support_view_camera"] == true && info.get("supported_privacy_mode_impl").is_none()
+        });
+    }
     (pi.platform == crate::common::PLATFORM_WINDOWS || pi.platform == crate::common::PLATFORM_MACOS)
         && hbb_common::get_version_number(&pi.version) >= hbb_common::get_version_number("1.5.1")
+}
+
+#[cfg(test)]
+mod os_login_tests {
+    use super::*;
+
+    #[test]
+    fn linux_auto_login_distinguishes_the_two_1_5_6_hosts() {
+        let peer = |version: &str, additions: &str| PeerInfo {
+            platform: crate::common::PLATFORM_LINUX.to_owned(),
+            version: version.to_owned(),
+            platform_additions: additions.to_owned(),
+            ..Default::default()
+        };
+        let earlier = r#"{"support_view_camera":true}"#;
+        let current = r#"{"support_view_camera":true,"supported_privacy_mode_impl":[]}"#;
+        assert!(!is_peer_handling_os_login(&peer("1.5.5", "")));
+        assert!(!is_peer_handling_os_login(&peer("1.5.6", earlier)));
+        assert!(is_peer_handling_os_login(&peer("1.5.6", current)));
+        assert!(is_peer_handling_os_login(&peer("1.5.6", "")));
+        assert!(is_peer_handling_os_login(&peer("1.5.7", earlier)));
+    }
 }
 
 #[derive(Copy, Clone)]

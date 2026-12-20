@@ -187,11 +187,20 @@ pub fn get_option<T: AsRef<str>>(key: T) -> String {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        // The standalone server receives config updates over IPC but never syncs the UI cache.
+        let server = crate::is_server();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(value) = crate::managed_policy::host::ui_value(key.as_ref(), |k| {
-            OPTIONS.lock().unwrap().get(k).cloned()
+            if server {
+                Config::get_explicit_option(k)
+            } else {
+                OPTIONS.lock().unwrap().get(k).cloned()
+            }
         }) {
             return value;
+        }
+        if server {
+            return Config::get_option(key.as_ref());
         }
         let map = OPTIONS.lock().unwrap();
         if let Some(v) = map.get(key.as_ref()) {
@@ -986,7 +995,7 @@ pub fn is_can_input_monitoring(_prompt: bool) -> bool {
 pub fn get_error() -> String {
     #[cfg(target_os = "linux")]
     {
-        let dtype = crate::platform::linux::get_display_server();
+        let dtype = crate::platform::linux::get_display_server_cached();
         if crate::platform::linux::DISPLAY_SERVER_WAYLAND == dtype {
             return crate::server::wayland::common_get_error();
         }

@@ -11,6 +11,8 @@ ExecStop=pkill -f "tcdesk --"
 # below two lines do not work, have to use above one line
 #ExecStop=pkill -f "tcdesk --tray"
 #ExecStop=pkill -f "tcdesk --server"
+# Debian removes /usr/bin/tcdesk before stopping the service.
+ExecStopPost=-/usr/share/tcdesk/tcdesk --repair-privacy-mode
 PIDFile=/run/tcdesk.pid
 KillMode=mixed
 TimeoutStopSec=30

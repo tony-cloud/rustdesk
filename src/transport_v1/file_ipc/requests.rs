@@ -133,6 +133,7 @@ fn encode(
             include_hidden,
             conn_id,
             overwrite_detection,
+            ..
         } => {
             linked(*conn_id)?;
             encoder.string(path)?;
@@ -360,6 +361,7 @@ impl CmRequest {
                 file_num,
                 include_hidden: input.flag()?,
                 overwrite_detection: input.flag()?,
+                pipelined: false,
                 conn_id,
             },
             #[cfg(windows)]

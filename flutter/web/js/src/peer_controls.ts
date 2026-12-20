@@ -182,8 +182,9 @@ export class BrowserPeerControls {
     if (!this.remote || this.io.option('view-only') === 'Y' || this.privacyRequest) return;
     const modern = this.capabilitiesVersion >= modernControls;
     if (on) {
+      const linuxPrivacy = this.peer?.platform === 'Linux' && impl === 'privacy_mode_impl_linux';
       if (!this.keyboard || !this.io.permission('privacy_mode') || !this.peer?.features?.privacy_mode ||
-        (!this.windows && this.peer.platform !== 'Mac OS')) return;
+        (!this.windows && this.peer.platform !== 'Mac OS' && !linuxPrivacy)) return;
       const advertised = this.additions.supported_privacy_mode_impl;
       if (Array.isArray(advertised)) {
         if (!impl || !advertised.some((value: unknown) => Array.isArray(value) && value[0] === impl)) return;
@@ -191,7 +192,7 @@ export class BrowserPeerControls {
       if (!modern && impl && impl !== legacyPrivacy) return;
       if (impl === 'privacy_mode_impl_virtual_display' && this.idd !== 'rustdesk_idd' && this.idd !== 'amyuni_idd') return;
       const selected = impl || legacyPrivacy;
-      const multipleDisplays = this.peer.platform === 'Mac OS' || (this.windows &&
+      const multipleDisplays = linuxPrivacy || this.peer.platform === 'Mac OS' || (this.windows &&
         this.capabilitiesVersion >= multiDisplayPrivacy &&
         (selected === legacyPrivacy || selected === captureExclusionPrivacy));
       if (!multipleDisplays && (this.selectedDisplays.length !== 1 || this.selectedDisplays[0] !== 0)) return;
