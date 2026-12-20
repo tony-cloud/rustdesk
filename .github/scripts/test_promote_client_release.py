@@ -431,6 +431,40 @@ class PromotionTests(unittest.TestCase):
                 else:
                     self.promote(api)
 
+    def test_skipped_flatpak_matrix_requires_all_later_producers(self):
+        api = FakeGitHub()
+        skipped = next(job for job in api.jobs if job["name"] == "stage-release")
+        matrix = skipped | {"id": 999, "name": "build / Build flatpak ${{ matrix.job.target }}${{ matrix.job.suffix }}"}
+        flatpaks = [job for job in api.jobs if job["name"].startswith("build / Build flatpak ")]
+        api.attempts[1] = api.run | {"conclusion": "failure", "run_started_at": "2026-01-01T09:00:00Z"}
+        api.attempts[2] = api.run | {"conclusion": "failure", "run_attempt": 2}
+        api.attempts[3] = api.run | {"run_attempt": 3, "run_started_at": RETRY_START}
+        api.rosters[1] = [job for job in api.jobs if job not in flatpaks] + [matrix]
+        api.rosters[2] = [matrix | {"id": 998, "run_attempt": 2}]
+        api.rosters[3] = [api.rerun(job) | {"run_attempt": 3} for job in flatpaks]
+        args = (api, RUN_ID, 3, 10, 20, SOURCE, BRANCH)
+        _, selected = promoter.verify_job_history(*args)
+        self.assertEqual(set(selected), promoter.REQUIRED_JOBS | {"stage-release"})
+        api.rosters[3].pop()
+        with self.assertRaisesRegex(promoter.PromotionError, "Missing build jobs"):
+            promoter.verify_job_history(*args)
+        api.rosters[1].append(flatpaks[-1])
+        with self.assertRaisesRegex(promoter.PromotionError, "must run after"):
+            promoter.verify_job_history(*args)
+
+    def test_invalid_flatpak_matrix_rejected(self):
+        for change in ({"runner_id": 1}, {"runner_name": "host"}, {"steps": [{}]},
+                       {"conclusion": "success"}, {"run_attempt": RETRY}, {}):
+            with self.subTest(change=change):
+                api = FakeGitHub()
+                api.retry_universal()
+                skipped = next(job for job in api.jobs if job["name"] == "stage-release")
+                matrix = skipped | {"id": 999, "name": promoter.FLATPAK_MATRIX} | change
+                api.rosters[matrix["run_attempt"]].append(matrix)
+                if not change:
+                    api.jobs.append(matrix | {"id": 998})
+                self.reject(api, "Invalid skipped Flatpak matrix" if change else "Duplicate execution")
+
     def test_retry_accepts_exact_prior_job_echoes(self):
         api = FakeGitHub()
         api.retry_universal()

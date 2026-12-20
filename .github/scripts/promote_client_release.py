@@ -28,7 +28,7 @@ PROMOTER_SCRIPTS = {
     ".github/scripts/test_promote_client_release.py",
 }
 PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
-RETRY_SOURCE = "e9a66be8a3616950a6afb32869b407f4f86ddf9d"
+RETRY_SOURCE = "285b0dd8da8ba04dc3d7341c3ce9c6bb646244ab"
 ARCHES = ("x86_64", "aarch64")
 UPSTREAM_RISCV_JOB = "build / build rustdesk linux riscv64"
 MACOS_NOTARY_STEP = "Notarize and verify macOS releases"
@@ -37,6 +37,12 @@ ANDROID_JOBS = (
     "build / build rustdesk android apk aarch64-linux-android",
     "build / build rustdesk android apk armv7-linux-androideabi",
     "build / build rustdesk android universal apk",
+)
+FLATPAK_MATRIX = "build / Build flatpak ${{ matrix.job.target }}${{ matrix.job.suffix }}"
+FLATPAK_JOBS = (
+    "build / Build flatpak x86_64-unknown-linux-gnu",
+    "build / Build flatpak x86_64-unknown-linux-gnu-sciter",
+    "build / Build flatpak aarch64-unknown-linux-gnu",
 )
 REQUIRED_JOBS = {
     "validate",
@@ -59,9 +65,7 @@ REQUIRED_JOBS = {
     "build / build-rustdesk-linux-sciter armv7-unknown-linux-gnueabihf",
     "build / Build appimage x86_64-unknown-linux-gnu",
     "build / Build appimage aarch64-unknown-linux-gnu",
-    "build / Build flatpak x86_64-unknown-linux-gnu",
-    "build / Build flatpak x86_64-unknown-linux-gnu-sciter",
-    "build / Build flatpak aarch64-unknown-linux-gnu",
+    *FLATPAK_JOBS,
     *ANDROID_JOBS,
 }
 REQUIRED_STEPS = {
@@ -363,6 +367,7 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
     expected_jobs = REQUIRED_JOBS | {"stage-release"}
     executions = {}
     selected = {}
+    last_skipped_matrix = 0
     for number in range(1, attempt + 1):
         path = f"{run_path}/attempts/{number}"
         attempt_run = api.get(path)
@@ -374,7 +379,7 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
         seen_names = set()
         for job in api.pages(f"{path}/jobs", "jobs"):
             name, job_id, origin = job.get("name"), job.get("id"), job.get("run_attempt")
-            require((name in expected_jobs or name == UPSTREAM_RISCV_JOB)
+            require((name in expected_jobs or name in (UPSTREAM_RISCV_JOB, FLATPAK_MATRIX))
                     and type(job_id) is int and job_id > 0 and job_id not in seen,
                     f"Unexpected or duplicate job {name!r} in build attempt {number}")
             seen.add(job_id)
@@ -382,6 +387,11 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     and job.get("head_branch") == branch and type(origin) is int and 0 < origin <= number
                     and job.get("status") == "completed" and job.get("conclusion"),
                     f"Invalid job {name!r} in build attempt {number}")
+            if name == FLATPAK_MATRIX:
+                require(origin == number < attempt and attempt_run["conclusion"] == "failure"
+                        and job["conclusion"] == "skipped" and job.get("steps") == []
+                        and job.get("runner_id", 0) is None and job.get("runner_name", "") is None,
+                        "Invalid skipped Flatpak matrix")
             if origin < number:
                 require(executions.get(job_id) == job, f"Inconsistent prior job {name!r} in build attempt {number}")
                 continue
@@ -389,6 +399,10 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     f"Duplicate execution for job {name!r} in build attempt {number}")
             seen_names.add(name)
             executions[job_id] = job
+            if name == FLATPAK_MATRIX:
+                # A failed dependency can skip the matrix before GitHub expands it.
+                last_skipped_matrix = number
+                continue
             if name == UPSTREAM_RISCV_JOB:
                 require(job["conclusion"] == "skipped" and job.get("steps") == []
                         and job.get("runner_id") is None and job.get("runner_name") is None,
@@ -400,6 +414,8 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
 
     require(set(selected) == expected_jobs,
             f"Missing build jobs: {', '.join(sorted(expected_jobs - selected.keys()))}")
+    require(all(selected[name]["run_attempt"] > last_skipped_matrix for name in FLATPAK_JOBS),
+            "All Flatpak jobs must run after the skipped matrix")
     for name, job in selected.items():
         conclusion = "skipped" if name == "stage-release" else "success"
         require(
