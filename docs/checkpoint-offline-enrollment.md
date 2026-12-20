@@ -17,16 +17,22 @@ The released TcDesk 1.5.7 build 76 (`8a2d0a5af`) loaded the expected machine pol
 
 Revision 3 returned an empty settings list. The tester staged that revocation locally before reboot. An offline host cannot receive a new server decision.
 
-## Client changes since the tested release
+## Client changes since 1.5.7
 
 - `783d9af9b` updates `flutter/lib/common/widgets/quality_monitor_settings.dart` and `quality_monitor_bar.dart` so the preview and session overlay use independent horizontal and vertical offsets. The labels live in `src/lang/*.rs`. See `flutter/test/quality_monitor_test.dart` and the [release guide](client-release.md#remote-desktop-connections-and-quality-monitor).
 - `04d9a0f23` hides packaged API, ID and relay hosts in custom client diagnostics. The display paths span `flutter/lib/common.dart`, `flutter/lib/web/bridge.dart`, `src/{flutter_ffi,ui,ui_interface,ui_session_interface}.rs` and `src/ui/{ab,common,index}.tis`. See `flutter/test/account_password_login_test.dart`. Check display text separately from the addresses used to connect.
 
 Flutter reported 255 passed and 2 skipped. The 16 focused Rust tests passed. Sciter coverage was compile-only.
 
-## Automatic enrollment
+## Production enrollment on 1.5.8 build 77
 
-Automatic enrollment requires a registered, enabled host and [administrator approval of the verified device fingerprint](tcdesk-managed-service.md#approve-automatic-enrollment). Open **Managed settings > Devices and groups > Known device > Load status**. Production returned the device status. There was no pending request, so approval and policy changes remain untested in production. Wait for a request and verify the fingerprint before approving it.
+TcDesk 1.5.8 build 77 (`285b0dd8d`) was tested against the production `v1.1.16-tony.3-dev` server. On the Mac, the signed client was installed and the background service was running, but enrollment kept retrying. The **Devices** page showed four records with the same hostname, while **Known device** showed two. The picker groups records with identical UUIDs. The interface does not show which records share a UUID, so a collision remains an unconfirmed explanation for the retries. No Mac request was approved.
+
+An isolated Debian 12 ARM64 VM with user approval ran the ARM64 DEB from CI run `50615981348`. After registration, an automatic request appeared under **Managed settings > Devices and groups > Known device > Load status**. The tester independently compared the full fingerprint on Linux with the pending request and [approved only the matching guest](tcdesk-managed-service.md#approve-automatic-enrollment).
+
+Revision 5 was active with no overrides. Revision 6 enforced `show-monitors-toolbar=false` for the guest alone. The target, delivered and applied revisions all matched (`6/6/6`). After a full OS reboot with no network adapter, the effective value remained `false`. The signed snapshot, enrollment and `last_sync` were unchanged. The HTTPS refresh failed as expected. The guest reconnected successfully when networking returned.
+
+The guest acknowledged revision 7 after the setting returned to **Inherit** with zero overrides, then acknowledged revocation at revision 8. The tester destroyed the VM, deleted only its peer record and verified its absence. The server retained the revocation and audit history.
 
 ## Server deployment and rollback
 
