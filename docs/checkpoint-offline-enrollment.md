@@ -26,7 +26,13 @@ Flutter reported 255 passed and 2 skipped. The 16 focused Rust tests passed. Sci
 
 ## Production enrollment on 1.5.8 build 77
 
-TcDesk 1.5.8 build 77 (`285b0dd8d`) was tested against the production `v1.1.16-tony.3-dev` server. On the Mac, the signed client was installed and the background service was running, but enrollment kept retrying. The **Devices** page showed four records with the same hostname, while **Known device** showed two. The picker groups records with identical UUIDs. The interface does not show which records share a UUID, so a collision remains an unconfirmed explanation for the retries. No Mac request was approved.
+### Mac enrollment
+
+The installed, signed TcDesk 1.5.8 build 77 (`285b0dd8d`) enrolled successfully without a client update. Three enabled registrations shared one UUID. Two belonged to the same team and one was unassigned. The original server rejected all duplicate UUIDs. Server `242ae3c` added verification and exposed the mixed assignment. For a mix of assigned and unassigned registrations, `5a1ea09` allows enrollment only if all assigned registrations belong to one team. All three registrations remained enabled. No peers or team assignments changed.
+
+After the automatic request arrived, the operator independently matched the local TcDesk ID, the host public key fingerprint in **About** and the policy SHA-256 fingerprint before approving the request interactively. The server showed one active macOS enrollment with target, delivered and applied revisions of `10/10/10`. Two machine policy checks 40 seconds apart both reported active status, no errors, zero settings and zero unsupported settings. The Mac was not rebooted.
+
+### Debian offline reboot and revocation
 
 An isolated Debian 12 ARM64 VM with user approval ran the ARM64 DEB from CI run `50615981348`. After registration, an automatic request appeared under **Managed settings > Devices and groups > Known device > Load status**. The tester independently compared the full fingerprint on Linux with the pending request and [approved only the matching guest](tcdesk-managed-service.md#approve-automatic-enrollment).
 
@@ -36,10 +42,23 @@ The guest acknowledged revision 7 after the setting returned to **Inherit** with
 
 ## Server deployment and rollback
 
+Both Linux amd64 production deployments used signed self-updates on the Development channel. Before each update, an isolated readiness check passed on the previous binary, the new binary and the previous binary again using the same SQLite database.
+
+| Server build | Release run | CI run |
+| --- | --- | --- |
+| `242ae3cae192` | `50648986740` | `50648926313` |
+| `v1.1.16-tony.3-dev.20261220171146.g5a1ea0910435` | `50655020301` | `50654975156` |
+
+The final ZIP SHA-256 was `d132de490b0c7df4f0c7ccff28559b9bdcbbffbc498dd6987138efd6c42bd1a0`. At 128 seconds after the update, HTTPS readiness and version checks passed and TCP ports `21116` and `21117` accepted connections. The updater had `g242ae3cae192` ready for rollback.
+
+On server build `5a1ea09`, the browser check for `227607a` confirmed that the default `Asia/Shanghai` zone displayed December 20 at 16:23:13 UTC as December 21 at 00:23:13 GMT+8. Users can select a time zone per browser. Exports and filters use UTC.
+
+### Earlier deployment and database compatibility check
+
 Production installed Linux amd64 `v1.1.16-tony.3-dev.20261220091203.g5fff10412634` through the existing Development channel's signed self-update. Release run `50606056785` built server commit `5fff104`. The ZIP SHA-256 was `984c53e41c142f5c16219fa550c9d58f9cda34162ab2998530db964d5fd34f4b`. All six server CI jobs passed in run `50606716725` on `d21ee94`, which only reformatted imports in `crates/api-server/src/policy.rs`.
 
 After 135 seconds, the HTTPS readiness and version endpoints returned HTTP 200. Both `hbbs` and `hbbr` accepted TCP connections. The updater was idle with `v1.1.16-tony.2` available for rollback. The server still advertised client version 1.5.5.
 
 Server startup now initializes `crates/api-server/db_v2/create/policy_bootstrap.sql` transactionally from `crates/api-state/src/database.rs`, outside SQLx migration history so the previous release can reopen the database. Initialization failure stops startup. Triggers clear stale approvals on peer deletion and manual ticket issuance or renewal. Regression tests live in `crates/api-state/src/policy/protocol/tests.rs`.
 
-In an isolated x86_64 VM, `/readyz` passed on `v1.1.16-tony.2`, the deployed build and then `v1.1.16-tony.2` again using the same SQLite database. This tested manual binary replacement. Production stayed on the new build.
+In an isolated x86_64 VM, `/readyz` passed on `v1.1.16-tony.2`, `g5fff10412634` and then `v1.1.16-tony.2` again using the same SQLite database. This tested manual binary replacement in the VM only.
