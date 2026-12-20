@@ -74,9 +74,13 @@ class QualityMonitorSettings extends StatelessWidget {
               min: 20, max: 150),
           slider('Horizontal offset from right', QualityMonitorStyle.offsetKey,
               style.offset, (v) => style.offset = v),
+          slider('Vertical offset from top',
+              QualityMonitorStyle.verticalOffsetKey, style.verticalOffset,
+              (v) => style.verticalOffset = v),
           Text(translate('Preview'),
               style: Theme.of(context).textTheme.bodySmall),
-          ColoredBox(
+          Container(
+            height: 260,
             color: const Color(0xff64748b),
             child: QualityMonitorBar(
               style: style,

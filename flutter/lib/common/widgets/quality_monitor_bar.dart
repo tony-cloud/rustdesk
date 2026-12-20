@@ -5,12 +5,14 @@ class QualityMonitorStyle {
   static const textOpacityKey = 'quality-monitor-text-opacity';
   static const sizeKey = 'quality-monitor-size';
   static const offsetKey = 'quality-monitor-offset';
+  static const verticalOffsetKey = 'quality-monitor-vertical-offset';
   static const horizontalKey = 'quality-monitor-horizontal';
 
   int opacity;
   int textOpacity;
   int size;
   int offset;
+  int verticalOffset;
   bool horizontal;
 
   QualityMonitorStyle({
@@ -18,6 +20,7 @@ class QualityMonitorStyle {
     this.textOpacity = 50,
     this.size = 100,
     this.offset = 0,
+    this.verticalOffset = 0,
     this.horizontal = false,
   });
 
@@ -29,6 +32,8 @@ class QualityMonitorStyle {
     style.textOpacity = percent(textOpacityKey, style.textOpacity, 0, 100);
     style.size = percent(sizeKey, style.size, 20, 150);
     style.offset = percent(offsetKey, style.offset, 0, 100);
+    style.verticalOffset =
+        percent(verticalOffsetKey, style.verticalOffset, 0, 100);
     style.horizontal = read(horizontalKey) == 'Y';
     return style;
   }
@@ -138,7 +143,8 @@ class QualityMonitorBar extends StatelessWidget {
             ? constraints.maxWidth
             : constraints.loosen().constrainWidth(184 * scale);
         return Align(
-          alignment: Alignment(1 - style.offset / 50, -1),
+          alignment:
+              Alignment(1 - style.offset / 50, style.verticalOffset / 50 - 1),
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: ConstrainedBox(

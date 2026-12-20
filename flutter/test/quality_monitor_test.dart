@@ -101,6 +101,31 @@ void main() {
     expect(horizontal.width, greaterThan(original.width));
   });
 
+  testWidgets('Both layouts use saved offsets from the right and top',
+      (tester) async {
+    for (final horizontal in ['Y', 'N']) {
+      final values = {
+        QualityMonitorStyle.horizontalKey: horizontal,
+        QualityMonitorStyle.sizeKey: '50',
+        QualityMonitorStyle.offsetKey: '25',
+        QualityMonitorStyle.verticalOffsetKey: '50',
+      };
+      Future<Rect> position() async {
+        final style = QualityMonitorStyle.read((key) => values[key] ?? '');
+        await tester.pumpWidget(monitor(style, desktopToolbar: true));
+        return tester.getRect(find.byKey(region));
+      }
+
+      final middle = await position();
+      expect(middle.right, closeTo(750 - (740 - middle.width) / 4, 0.01));
+      expect(middle.center.dy, closeTo((72 + 390) / 2, 0.01));
+      values[QualityMonitorStyle.verticalOffsetKey] = '100';
+      final bottom = await position();
+      expect(bottom.bottom, closeTo(390, 0.01));
+      expect(bottom.right, middle.right);
+    }
+  });
+
   testWidgets('Background and text opacity default and save independently',
       (tester) async {
     final values = <String, String>{};
@@ -131,6 +156,7 @@ void main() {
       QualityMonitorStyle.opacityKey: 'bad',
       QualityMonitorStyle.textOpacityKey: '120',
       QualityMonitorStyle.offsetKey: '-10',
+      QualityMonitorStyle.verticalOffsetKey: '110',
       QualityMonitorStyle.horizontalKey: 'Y',
     };
     final style = QualityMonitorStyle.read((key) => values[key] ?? '');
@@ -138,6 +164,7 @@ void main() {
     expect(style.opacity, 25);
     expect(style.textOpacity, 100);
     expect(style.offset, 0);
+    expect(style.verticalOffset, 100);
     expect(style.horizontal, isTrue);
     for (final size in [15, 20, 25]) {
       values[QualityMonitorStyle.sizeKey] = '$size';

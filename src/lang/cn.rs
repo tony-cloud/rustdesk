@@ -909,5 +909,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Text opacity", "文字不透明度"),
         ("Installing the system service automatically requests enrollment. Your administrator must approve the request.", "安装系统服务后，设备将自动申请注册。此申请须经管理员批准。"),
         ("Unable to sync managed settings.", "无法同步受管设置。"),
+        ("Vertical offset from top", "距顶部的垂直偏移量"),
     ].iter().cloned().collect();
 }
