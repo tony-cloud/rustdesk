@@ -898,5 +898,17 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Device policy key fingerprint (SHA-256)", ""),
         ("To stop automatic enrollment, run this command as an OS administrator.", ""),
         ("To unenroll, run this command as an OS administrator.", ""),
+        ("Quality monitor", ""),
+        ("Background opacity", ""),
+        ("Horizontal offset from right", ""),
+        ("Horizontal layout", ""),
+        ("Direct", ""),
+        ("Relay", ""),
+        ("Delay", ""),
+        ("Chroma", ""),
+        ("Target bitrate", ""),
+        ("Preview", ""),
+        ("Connection protocol", ""),
+        ("Auto tries direct connections in parallel and falls back to relay.", ""),
    ].iter().cloned().collect();
 }

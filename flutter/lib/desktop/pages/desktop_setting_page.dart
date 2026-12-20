@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/quality_monitor_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
@@ -2190,6 +2191,9 @@ class _DisplayState extends State<_Display> {
       if (isDesktop) trackpadSpeed(context),
       if (shouldShowKeyboardModeSetting()) keyboardMode(),
       if (!isWeb) privacyModeImpl(context),
+      _Card(title: 'Quality monitor', children: [
+        const QualityMonitorSettings().marginOnly(left: _kContentHMargin),
+      ]),
       other(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
   }

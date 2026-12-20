@@ -897,5 +897,17 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Device policy key fingerprint (SHA-256)", ""),
         ("To stop automatic enrollment, run this command as an OS administrator.", ""),
         ("To unenroll, run this command as an OS administrator.", ""),
+        ("Quality monitor", "品質監測"),
+        ("Background opacity", "背景不透明度"),
+        ("Horizontal offset from right", "距右側的水平偏移量"),
+        ("Horizontal layout", "水平配置"),
+        ("Direct", "直連"),
+        ("Relay", "中繼"),
+        ("Delay", "延遲"),
+        ("Chroma", "色度"),
+        ("Target bitrate", "目標位元速率"),
+        ("Preview", "預覽"),
+        ("Connection protocol", "連線通訊協定"),
+        ("Auto tries direct connections in parallel and falls back to relay.", "自動模式會同時嘗試多種直連方式，若都失敗則改用中繼。"),
     ].iter().cloned().collect();
 }

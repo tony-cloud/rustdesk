@@ -2296,6 +2296,15 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
+    fn set_connection_type_with_ip(
+        &self,
+        is_secured: bool,
+        direct: bool,
+        stream_type: &str,
+        _target_ip: Option<std::net::IpAddr>,
+    ) {
+        self.set_connection_type(is_secured, direct, stream_type);
+    }
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);

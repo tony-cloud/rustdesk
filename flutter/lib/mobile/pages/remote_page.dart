@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/connection_protocol.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
@@ -740,9 +741,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Stack(children: () {
           final paints = [
             ImagePaint(ffiModel: gFFI.ffiModel),
-            Positioned(
-              top: 10,
-              right: 10,
+            Positioned.fill(
               child: QualityMonitor(gFFI.qualityMonitorModel),
             ),
             SizedBox(
@@ -1358,6 +1357,10 @@ void showOptions(
       await toolbarViewStyle(context, id, gFFI);
   List<TRadioMenu<String>> imageQualityRadios =
       await toolbarImageQuality(context, id, gFFI);
+  final protocols = gFFI.connType == ConnType.defaultConn
+      ? ConnectionProtocols.read(id)
+      : null;
+  final protocol = (protocols?.selected ?? '').obs;
   List<TRadioMenu<String>> codecRadios = await toolbarCodec(context, id, gFFI);
   List<TToggleMenu> cursorToggles = await toolbarCursor(context, id, gFFI);
   List<TToggleMenu> displayToggles =
@@ -1416,6 +1419,21 @@ void showOptions(
                   }
                 : null)),
       const Divider(color: MyTheme.border),
+      if (protocols != null) ...[
+        Text('${translate('Connection protocol')} (${translate('Next connection')})'),
+        for (final value in protocols.choices)
+          Obx(() => getRadio<String>(
+              protocols.label(value),
+              value,
+              protocol.value,
+              protocols.available.contains(value)
+                  ? (_) {
+                      protocols.saveForSession(gFFI, value);
+                      protocol.value = value;
+                    }
+                  : null)),
+        const Divider(color: MyTheme.border),
+      ],
       for (var e in codecRadios)
         Obx(() => getRadio<String>(
             e.child,

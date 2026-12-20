@@ -4,6 +4,7 @@ import 'package:auto_size_text_field/auto_size_text_field.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
+import 'package:flutter_hbb/common/widgets/connection_protocol.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -335,6 +336,28 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         },
                         icon: Icon(Icons.clear, color: MyTheme.darkGray)),
                   )),
+              if (isMobile && !isWeb)
+                Obx(() => _idEmpty.value
+                    ? const SizedBox.shrink()
+                    : PopupMenuButton<VoidCallback>(
+                        icon: const Icon(Icons.tune, color: MyTheme.darkGray),
+                        tooltip: translate('Connection protocol'),
+                        onSelected: (save) => save(),
+                        itemBuilder: (_) {
+                          final protocols =
+                              ConnectionProtocols.read(_idController.id);
+                          if (protocols == null) return [];
+                          return [
+                            for (final value in protocols.choices)
+                              CheckedPopupMenuItem<VoidCallback>(
+                                value: () => protocols.saveForPeer(value),
+                                checked: value == protocols.selected,
+                                enabled: protocols.available.contains(value),
+                                child: protocols.label(value),
+                              ),
+                          ];
+                        },
+                      )),
               if (isWebDesktop)
                 Obx(() => PopupMenuButton<String>(
                       enabled: !_idEmpty.value,

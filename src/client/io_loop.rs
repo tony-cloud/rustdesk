@@ -333,16 +333,29 @@ impl<T: InvokeUiSession> Remote<T> {
                         return;
                     }
                 }
-                // Only WebRTC needs refining: its label names the transport that won the race,
-                // not the family ICE ended up nominating, and it is the one path where the two
-                // can disagree with the address the rendezvous observed.
-                let stream_type = if peer.webrtc_remote_ipv6().await.unwrap_or(false) {
+                // An explicit wss:// relay uses WebSocket even when the global option is off.
+                let stream_type = if matches!(&peer, Stream::WebSocket(_)) {
+                    "WebSocket"
+                } else if peer.webrtc_remote_ipv6().await.unwrap_or(false) {
                     "WebRTC/IPv6"
+                } else if peer.is_webrtc() {
+                    "WebRTC"
                 } else {
                     stream_type
                 };
-                self.handler
-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                let target_ip = if !direct {
+                    None
+                } else if let Some(kcp) = &kcp {
+                    kcp.peer_ip
+                } else {
+                    peer.direct_peer_ip().await
+                };
+                self.handler.set_connection_type_with_ip(
+                    is_secured,
+                    direct,
+                    stream_type,
+                    target_ip,
+                );
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !self.confirm_insecure_connection().await

@@ -46,15 +46,21 @@ const WEBRTC_SIGNALING_TICKET_LEN: usize = 16;
 #[derive(PartialEq, Eq)]
 enum PunchRequestKey {
     Legacy(SocketAddr),
+    Udp(SocketAddr),
+    WebRtc(SocketAddr),
     Ticket(bytes::Bytes),
 }
 
 impl PunchRequestKey {
-    fn for_peer(addr: SocketAddr, ticket: &bytes::Bytes) -> Self {
-        if ticket.is_empty() {
-            Self::Legacy(addr)
+    fn for_peer(addr: SocketAddr, punch: &PunchHole) -> Self {
+        if !punch.webrtc_signaling_ticket.is_empty() {
+            Self::Ticket(punch.webrtc_signaling_ticket.clone())
+        } else if punch.udp_port > 0 {
+            Self::Udp(addr)
+        } else if !punch.webrtc_sdp_offer.is_empty() {
+            Self::WebRtc(addr)
         } else {
-            Self::Ticket(ticket.clone())
+            Self::Legacy(addr)
         }
     }
 }
@@ -71,12 +77,67 @@ fn duplicate_punch_request(
     duplicate
 }
 
-fn accepts_webrtc_punch(punch: &PunchHole, protected: bool) -> bool {
-    punch.webrtc_signaling_ticket.is_empty()
-        || (protected
-            && punch.webrtc_signaling_ticket.len() == WEBRTC_SIGNALING_TICKET_LEN
-            && !punch.webrtc_sdp_offer.is_empty()
-            && punch.udp_port == 0)
+fn prepare_punch(punch: &mut PunchHole, protected: bool, allow_webrtc: bool) -> bool {
+    if !punch.webrtc_signaling_ticket.is_empty()
+        && (!protected
+            || punch.webrtc_signaling_ticket.len() != WEBRTC_SIGNALING_TICKET_LEN
+            || punch.webrtc_sdp_offer.is_empty()
+            || punch.udp_port != 0)
+    {
+        return false;
+    }
+    if !protected || !allow_webrtc {
+        // Keep a validated ticket so the viewer can receive a protected reply without SDP.
+        punch.webrtc_sdp_offer.clear();
+    }
+    true
+}
+
+async fn host_punch_enabled(key: &'static str) -> bool {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        // The UI writes the local profile in another process. Its cached copy here
+        // can predate a switch change for the lifetime of the service.
+        tokio::task::spawn_blocking(move || {
+            let value = crate::managed_policy::local_value(key)
+                .or_else(|| crate::managed_policy::desktop::local_value(key))
+                .unwrap_or_else(|| config::LocalConfig::get_option_from_file(key));
+            option2bool(key, &value)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Cannot read {key}: {err}");
+            false
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = key;
+        true
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn protected_registration(host: &str, key: &str) -> ResultType<Option<Stream>> {
+    if key.is_empty() || key == config::PUBLIC_RS_PUB_KEY || crate::is_public(host) {
+        return Ok(None);
+    }
+    // Older servers may wait for a UDP registration without sending a key exchange.
+    // Only the initial probe may fall back. Authentication errors propagate.
+    let probe = async {
+        let mut conn = match connect_tcp(host, FAST_RETRY_TIMEOUT).await {
+            Ok(conn) => conn,
+            Err(err) => {
+                log::debug!("TCP registration unavailable on {host}: {err}");
+                return Ok(None);
+            }
+        };
+        let protected = crate::common::secure_rendezvous_signaling(&mut conn, key).await?;
+        Ok(protected.then_some(conn))
+    };
+    hbb_common::timeout(FAST_RETRY_TIMEOUT, probe)
+        .await
+        .unwrap_or(Ok(None))
 }
 
 async fn secure_webrtc_reply(stream: &mut Stream, key: &str) -> ResultType<()> {
@@ -674,8 +735,12 @@ impl RendezvousMediator {
                     log::info!("keep_alive: {}ms", self.keep_alive);
                 }
             }
-            Some(rendezvous_message::Union::PunchHole(ph)) => {
-                if !accepts_webrtc_punch(&ph, sink.is_protected()) {
+            Some(rendezvous_message::Union::PunchHole(mut ph)) => {
+                let allow_webrtc = !ph.webrtc_sdp_offer.is_empty()
+                    && sink.is_protected()
+                    && !Config::is_proxy()
+                    && host_punch_enabled(OPTION_ENABLE_WEBRTC).await;
+                if !prepare_punch(&mut ph, sink.is_protected(), allow_webrtc) {
                     return Ok(());
                 }
                 let rz = self.clone();
@@ -698,7 +763,7 @@ impl RendezvousMediator {
                     allow_err!(rz.handle_intranet(fla, server).await);
                 });
             }
-            Some(rendezvous_message::Union::IceCandidate(ice)) => {
+            Some(rendezvous_message::Union::IceCandidate(ice)) if sink.is_protected() => {
                 let queued = {
                     let mut txs = WEBRTC_ICE_TXS.lock().await;
                     txs.get_mut(&ice.session_key)
@@ -733,6 +798,15 @@ impl RendezvousMediator {
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
         let protected = crate::common::secure_rendezvous_signaling(&mut conn, &key).await?;
+        Self::run_tcp(server, host, conn, protected).await
+    }
+
+    async fn run_tcp(
+        server: ServerPtr,
+        host: String,
+        mut conn: Stream,
+        protected: bool,
+    ) -> ResultType<()> {
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
@@ -798,6 +872,16 @@ impl RendezvousMediator {
         {
             Self::start_tcp(server, host).await
         } else {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            {
+                let host = check_port(&host, RENDEZVOUS_PORT);
+                let key = crate::get_key(true).await;
+                if let Some(conn) = protected_registration(&host, &key).await? {
+                    // The same registration receives classic punches. A UDP heartbeat
+                    // would replace the server's route to this stream.
+                    return Self::run_tcp(server, host, conn, true).await;
+                }
+            }
             Self::start_udp(server, host).await
         }
     }
@@ -918,7 +1002,7 @@ impl RendezvousMediator {
             fla.control_permissions.clone().into_option(),
             fla.controlled_context.clone().into_option(),
         );
-        if peer_addr_v6.port() > 0 && !relay {
+        if peer_addr_v6.port() > 0 && !relay && host_punch_enabled(OPTION_ENABLE_IPV6_PUNCH).await {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
                 addr,
@@ -1074,13 +1158,7 @@ impl RendezvousMediator {
             let session_key_for_ice = session_key.clone();
             let webrtc_signaling_ticket = ph.webrtc_signaling_ticket.clone();
             tokio::spawn(async move {
-                // Candidates ride a dedicated TCP connection to the rendezvous server, like
-                // the answer, NOT the mediator channel: that channel is UDP in the default
-                // setup, and target deployments front hbbs with websocket/TCP only, where
-                // its UDP port is unreachable. The server keeps candidate-carrying TCP
-                // connections open, so one lazily-opened connection serves the whole
-                // trickle, and TCP reliability replaces the old 400ms duplicate re-send
-                // (the controller keeps its own re-send for the server->peer UDP downlink).
+                // hbbs keeps the protected candidate connection open for the entire trickle.
                 let mut conn = None;
                 let key = crate::get_key(true).await;
                 while let Some(candidate) = local_ice_rx.recv().await {
@@ -1195,7 +1273,7 @@ impl RendezvousMediator {
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
-        let request_key = PunchRequestKey::for_peer(peer_addr, &ph.webrtc_signaling_ticket);
+        let request_key = PunchRequestKey::for_peer(peer_addr, &ph);
         if duplicate_punch_request(&mut *LAST_MSG.lock().await, request_key, Instant::now()) {
             return Ok(());
         }
@@ -1210,6 +1288,7 @@ impl RendezvousMediator {
         let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
             || Config::get_nat_type() == NatType::SYMMETRIC as i32
             || relay
+            || (ph.udp_port > 0 && !host_punch_enabled(OPTION_ENABLE_UDP_PUNCH).await)
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
         let punch_udp = !relay_v4 && ph.udp_port > 0;
         // The controller's force_relay alone does not say whether ICE must be Relay-only; its
@@ -1217,10 +1296,6 @@ impl RendezvousMediator {
         // (ws), so answer with full ICE and let a direct pair form.
         let webrtc_relay_only =
             ph.force_relay && !WebRTCStream::endpoint_declares_all_ice(&ph.webrtc_sdp_offer);
-        // No enable-webrtc check here: it is LocalConfig, which the UI process writes and never
-        // syncs over IPC, so this (server) process would read the private-server default of "N"
-        // and refuse to answer in exactly the self-hosted deployments the transport is for.
-        // A proxy still rules it out — ICE would bypass it and leak the real IP.
         // A legacy UDP punch response cannot carry a protected SDP answer.
         let webrtc_viable = !punch_udp
             && !ph.webrtc_sdp_offer.is_empty()
@@ -1247,8 +1322,11 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
-        let punch_v6 = peer_addr_v6.port() > 0 && !relay;
+        let protected_reply =
+            !ph.webrtc_sdp_offer.is_empty() || !ph.webrtc_signaling_ticket.is_empty();
+        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && !protected_reply;
+        let punch_v6 =
+            peer_addr_v6.port() > 0 && !relay && host_punch_enabled(OPTION_ENABLE_IPV6_PUNCH).await;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
         if punch_v6 {
@@ -1304,11 +1382,9 @@ impl RendezvousMediator {
                 .await?;
             return Ok(());
         }
-        if !ph.webrtc_sdp_offer.is_empty() {
-            // Return the answer over its own short-lived TCP connection rather than the mediator
-            // channel: that channel is UDP by default, and hbbs applies UDP-punch semantics
-            // (source-address observation) to a PunchHoleSent that arrives on it. No TCP punch
-            // is made — the controller keeps its request socket for trickled ICE.
+        if protected_reply {
+            // hbbs uses the source address of a UDP reply for hole punching. The answer
+            // needs its own protected connection so the controller can keep trickling ICE.
             let mut msg_out = Message::new();
             msg_out.set_punch_hole_sent(msg_punch);
             let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
@@ -1422,7 +1498,8 @@ impl RendezvousMediator {
             uuid: uuid.into(),
             pk: pk.into(),
             no_register_device: Config::no_register_device(),
-            supports_webrtc_signaling_ticket: socket.is_protected(),
+            // A later UI change can enable answering without replacing this registration.
+            supports_webrtc_signaling_ticket: socket.is_protected() && !Config::is_proxy(),
             ..Default::default()
         });
         socket.send(&msg_out).await?;
@@ -1895,7 +1972,7 @@ impl Drop for CheckIfResendPk {
 #[cfg(test)]
 mod tests {
     use super::{
-        accepts_webrtc_punch, connection_meta, duplicate_punch_request, mpsc, tokio, wait_for_retry,
+        connection_meta, duplicate_punch_request, mpsc, prepare_punch, tokio, wait_for_retry,
         AnswererSlot, Duration, IceRoute, Instant, IntoTargetAddr, Ordering, PunchHole,
         PunchHoleSent, PunchRequestKey, RendezvousMediator, RendezvousMessage, CONNECT_TIMEOUT, MANUAL_RESTARTED,
         MANUAL_RESTART_NOTIFY, MAX_WEBRTC_ANSWERERS, SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
@@ -1921,40 +1998,112 @@ mod tests {
         assert!(classic_has_transport_v1(&[protected, legacy].concat()).unwrap());
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn private_registration_falls_back_for_legacy_servers_but_not_bad_signatures() {
+        use hbb_common::{
+            rendezvous_proto::{KeyExchange, RegisterPeerResponse},
+            sodiumoxide::crypto::{box_, sign},
+            tcp::{new_listener, FramedStream},
+        };
+
+        let listener = new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (pk, sk) = sign::gen_keypair();
+        let key = crate::encode64(pk.0);
+        let (other_pk, _) = sign::gen_keypair();
+        let wrong_key = crate::encode64(other_pk.0);
+        let ephemeral = box_::gen_keypair().0;
+        for (version, valid) in [
+            (None, true),
+            (Some(0), true),
+            (Some(1), true),
+            (Some(1), false),
+        ] {
+            let mut reply = RendezvousMessage::new();
+            if let Some(version) = version {
+                reply.set_key_exchange(KeyExchange {
+                    keys: vec![sign::sign(&ephemeral.0, &sk).into()],
+                    version,
+                    ..Default::default()
+                });
+            } else {
+                reply.set_register_peer_response(RegisterPeerResponse::new());
+            }
+            let serve = async {
+                let (stream, addr) = hbb_common::timeout(3000, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut server = FramedStream::from(stream, addr);
+                server.send(&reply).await.unwrap();
+                server.next_timeout(3000).await
+            };
+            let server_key = if valid { &key } else { &wrong_key };
+            let (result, _) = tokio::join!(super::protected_registration(&host, server_key), serve);
+            if valid {
+                assert_eq!(result.unwrap().is_some(), version == Some(1));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
     #[test]
     fn accepts_signaling_tickets_only_for_protected_webrtc_offers() {
         let mut punch = PunchHole {
             webrtc_sdp_offer: "offer".to_owned(),
             ..Default::default()
         };
-        assert!(accepts_webrtc_punch(&punch, false));
+        let mut legacy = punch.clone();
+        legacy.udp_port = 12345;
+        assert!(prepare_punch(&mut legacy, false, true));
+        assert!(legacy.webrtc_sdp_offer.is_empty());
+        assert_eq!(legacy.udp_port, 12345);
+        assert!(prepare_punch(&mut punch, true, true));
+        assert_eq!(punch.webrtc_sdp_offer, "offer");
 
         punch.webrtc_signaling_ticket = vec![1; WEBRTC_SIGNALING_TICKET_LEN].into();
-        assert!(accepts_webrtc_punch(&punch, true));
-        assert!(!accepts_webrtc_punch(&punch, false));
+        assert!(prepare_punch(&mut punch, true, true));
+        assert!(!prepare_punch(&mut punch, false, true));
+
+        let mut disabled = punch.clone();
+        assert!(prepare_punch(&mut disabled, true, false));
+        assert!(disabled.webrtc_sdp_offer.is_empty());
+        assert_eq!(disabled.webrtc_signaling_ticket, punch.webrtc_signaling_ticket);
+        assert!(!prepare_punch(&mut disabled, true, false));
 
         punch.udp_port = 12345;
-        assert!(!accepts_webrtc_punch(&punch, true));
+        assert!(!prepare_punch(&mut punch, true, true));
         punch.udp_port = 0;
         punch.webrtc_signaling_ticket = vec![1; WEBRTC_SIGNALING_TICKET_LEN - 1].into();
-        assert!(!accepts_webrtc_punch(&punch, true));
+        assert!(!prepare_punch(&mut punch, true, true));
     }
 
     #[test]
-    fn distinct_signaling_tickets_at_the_same_address_are_not_duplicates() {
+    fn separate_transports_and_signaling_tickets_are_not_duplicates() {
         let addr = "192.0.2.10:0".parse().unwrap();
-        let first = vec![1; WEBRTC_SIGNALING_TICKET_LEN].into();
-        let second = vec![2; WEBRTC_SIGNALING_TICKET_LEN].into();
         let now = Instant::now();
         let mut last = None;
 
-        let mut record = |ticket| {
-            duplicate_punch_request(&mut last, PunchRequestKey::for_peer(addr, ticket), now)
+        let mut check = |punch: &PunchHole| {
+            let mut record = || {
+                duplicate_punch_request(&mut last, PunchRequestKey::for_peer(addr, punch), now)
+            };
+            assert!(!record());
+            assert!(record());
         };
-        assert!(!record(&first));
-        assert!(record(&first));
-        assert!(!record(&second));
-        assert!(record(&second));
+        let mut punch = PunchHole::new();
+        check(&punch);
+        punch.udp_port = 12345;
+        check(&punch);
+        punch.udp_port = 0;
+        punch.webrtc_sdp_offer = "offer".to_owned();
+        check(&punch);
+        punch.webrtc_signaling_ticket = vec![1; WEBRTC_SIGNALING_TICKET_LEN].into();
+        check(&punch);
+        punch.webrtc_signaling_ticket = vec![2; WEBRTC_SIGNALING_TICKET_LEN].into();
+        check(&punch);
     }
 
     #[tokio::test]

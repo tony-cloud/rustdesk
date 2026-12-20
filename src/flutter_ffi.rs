@@ -1484,6 +1484,12 @@ pub fn main_set_peer_flutter_option_sync(id: String, k: String, v: String) -> Sy
 }
 
 pub fn main_set_peer_option(id: String, key: String, value: String) {
+    if key == keys::OPTION_CONNECTION_PROTOCOL {
+        // An open desktop session can save its cached preferences after the peer menu closes.
+        if let Some(session) = sessions::get_session_by_peer_id(id.clone(), ConnType::DEFAULT_CONN) {
+            return session.set_option(key, value);
+        }
+    }
     set_peer_option(id, key, value)
 }
 
@@ -2924,6 +2930,12 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    if let Some(peer) = key.strip_prefix("desktop-protocols:") {
+        if !crate::common::is_valid_untrusted_peer_id(handle_relay_id(peer)) {
+            return SyncReturn(String::new());
+        }
+        return SyncReturn(crate::client::desktop_protocols(peer).join(","));
+    }
     if let Some(args) = key.strip_prefix("resolve-api-server:") {
         let response = match serde_json::from_str::<(String, String)>(args) {
             Ok((api, custom)) => serde_json::json!({"url": crate::get_api_server(api, custom)}),

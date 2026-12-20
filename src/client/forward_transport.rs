@@ -3,7 +3,7 @@ use base::config::{keys, transport::Preference};
 use hbb_common::{
     bail,
     config::{self, Config, LocalConfig},
-    webrtc::is_webrtc_endpoint,
+    webrtc::{is_webrtc_endpoint, WebRTCStream},
     ResultType,
 };
 
@@ -12,6 +12,9 @@ pub(super) enum ForwardTransport {
     Auto,
     Tcp,
     Udp,
+    DesktopUdp,
+    WebRtc,
+    Quic,
     PreferTcp,
     PreferUdp,
 }
@@ -22,6 +25,12 @@ impl ForwardTransport {
         peer: &str,
         interface: &impl Interface,
     ) -> ResultType<Self> {
+        if conn_type == ConnType::DEFAULT_CONN {
+            // Another window can change this option between connection rounds.
+            let config = interface.get_lch().read().unwrap().load_config();
+            let setting = config.options.get(keys::OPTION_CONNECTION_PROTOCOL);
+            return Self::desktop_protocol(setting.map(String::as_str).unwrap_or_default(), peer);
+        }
         if conn_type != ConnType::PORT_FORWARD {
             return Ok(Self::Auto);
         }
@@ -34,6 +43,43 @@ impl ForwardTransport {
             )?;
         }
         Ok(choice)
+    }
+
+    fn desktop_protocol(setting: &str, peer: &str) -> ResultType<Self> {
+        let choice = match setting {
+            "" | "auto" => Self::Auto,
+            "tcp" => Self::Tcp,
+            "udp" => Self::DesktopUdp,
+            "webrtc" => Self::WebRtc,
+            "quic" => Self::Quic,
+            _ => bail!("Unknown connection protocol"),
+        };
+        if !matches!(choice, Self::Auto | Self::Tcp)
+            && (hbb_common::is_ip_str(peer) || hbb_common::is_domain_port_str(peer))
+        {
+            bail!("The selected protocol requires a peer ID");
+        }
+        Ok(choice)
+    }
+
+    pub(super) fn desktop_attempts(self, kcp: bool, webrtc: bool) -> ResultType<Vec<Self>> {
+        match self {
+            Self::Auto => {
+                // Only the offerless TCP request may fall back to the RustDesk relay.
+                let mut attempts = vec![Self::Tcp];
+                if kcp {
+                    attempts.push(Self::DesktopUdp);
+                }
+                if webrtc {
+                    attempts.push(Self::WebRtc);
+                }
+                Ok(attempts)
+            }
+            Self::DesktopUdp if !kcp => bail!("UDP requires direct UDP or IPv6 punching"),
+            Self::WebRtc if !webrtc => bail!("WebRTC is unavailable with these network settings"),
+            Self::Quic => bail!("QUIC requires a configured Transport V1 relay"),
+            _ => Ok(vec![self]),
+        }
     }
 
     fn from_login(login: &LoginConfigHandler) -> ResultType<Self> {
@@ -85,6 +131,8 @@ impl ForwardTransport {
 
     pub(super) fn allow_tcp_punch(self, has_kcp: bool) -> ResultType<bool> {
         match self {
+            Self::DesktopUdp if !has_kcp => bail!("No direct UDP or IPv6 connection available"),
+            Self::DesktopUdp | Self::WebRtc => Ok(false),
             Self::Udp if !has_kcp => bail!("UDP port forwarding requires a direct KCP connection"),
             Self::Udp => Ok(false),
             // The other rendezvous request still handles the TCP punch.
@@ -94,6 +142,12 @@ impl ForwardTransport {
     }
 
     pub(super) fn check_relay(self, server: &str) -> ResultType<()> {
+        if self == Self::DesktopUdp {
+            bail!("UDP requires a direct KCP connection");
+        }
+        if self == Self::WebRtc {
+            bail!("No WebRTC connection available");
+        }
         if self == Self::Udp {
             bail!("UDP port forwarding requires a direct KCP connection");
         }
@@ -109,9 +163,102 @@ impl ForwardTransport {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DesktopPunch {
+    pub udp: bool,
+    pub ipv6: bool,
+    pub webrtc: bool,
+}
+
+impl DesktopPunch {
+    pub(super) fn enabled(force_relay: bool, policy_relay: bool) -> Self {
+        // disable-udp selects the host registration channel. Viewer probes have their own switches.
+        let datagrams = !Config::is_proxy();
+        Self {
+            udp: datagrams && !force_relay && crate::get_udp_punch_enabled(),
+            ipv6: datagrams && !force_relay && crate::get_ipv6_punch_enabled(),
+            webrtc: datagrams
+                && crate::get_webrtc_enabled()
+                && (!policy_relay || WebRTCStream::has_turn_server()),
+        }
+    }
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn desktop_protocols(peer: &str) -> Vec<&'static str> {
+    let id = crate::ui_interface::handle_relay_id(peer);
+    let mut options = vec!["auto", "tcp"];
+    if hbb_common::is_ip_str(id) || hbb_common::is_domain_port_str(id) {
+        return options;
+    }
+    #[cfg(feature = "transport-v1")]
+    if crate::transport_v1::policy::viewer_purpose(
+        id,
+        ConnType::DEFAULT_CONN,
+        ConnType::DEFAULT_CONN,
+        false,
+        false,
+        false,
+    )
+    .is_some()
+    {
+        if let Some(available) = crate::transport_v1::viewer::quic_configured() {
+            return if available {
+                vec!["auto", "quic"]
+            } else {
+                vec!["auto"]
+            };
+        }
+    }
+    let relay = peer != id
+        || crate::ui_interface::get_peer_option(id.to_owned(), "force-always-relay".into()) == "Y";
+    let enabled = DesktopPunch::enabled(relay || config::use_ws(), relay);
+    if enabled.udp || enabled.ipv6 {
+        options.push("udp");
+    }
+    if enabled.webrtc {
+        options.push("webrtc");
+    }
+    options
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_auto_races_separate_requests_with_one_classic_relay() {
+        let auto = ForwardTransport::desktop_protocol("", "123456").unwrap();
+        let attempts = auto.desktop_attempts(true, true).unwrap();
+        assert!(attempts.contains(&ForwardTransport::DesktopUdp));
+        assert!(attempts.contains(&ForwardTransport::WebRtc));
+        let relays: Vec<_> = attempts
+            .into_iter()
+            .filter(|leg| leg.check_relay("relay.example:21117").is_ok())
+            .collect();
+        assert_eq!(relays, [ForwardTransport::Tcp]);
+        assert_eq!(auto.desktop_attempts(false, false).unwrap(), relays);
+    }
+
+    #[test]
+    fn explicit_desktop_protocol_never_downgrades() {
+        let select = |setting| ForwardTransport::desktop_protocol(setting, "123456").unwrap();
+        for setting in ["udp", "webrtc"] {
+            let leg = select(setting);
+            assert_eq!(leg.desktop_attempts(true, true).unwrap(), [leg]);
+            assert!(leg.desktop_attempts(false, false).is_err());
+            assert!(!leg.allow_tcp_punch(true).unwrap());
+            assert!(leg.check_relay("relay.example:21117").is_err());
+            assert!(ForwardTransport::desktop_protocol(setting, "127.0.0.1").is_err());
+        }
+        assert!(select("udp").allow_tcp_punch(false).is_err());
+        assert_eq!(
+            select("tcp").desktop_attempts(true, true).unwrap(),
+            [ForwardTransport::Tcp]
+        );
+        assert!(select("quic").desktop_attempts(true, true).is_err());
+        assert!(ForwardTransport::desktop_protocol("unknown", "123456").is_err());
+    }
 
     #[test]
     fn explicit_forward_transport_overrides_soft_preferences() {

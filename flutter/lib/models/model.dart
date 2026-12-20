@@ -67,8 +67,9 @@ class CachedPeerData {
   Map<String, bool> permissions = {};
 
   bool secure = false;
-  bool direct = false;
+  bool? direct;
   String streamType = '';
+  String? targetIp;
 
   CachedPeerData();
 
@@ -82,6 +83,7 @@ class CachedPeerData {
       'secure': secure,
       'direct': direct,
       'streamType': streamType,
+      'targetIp': targetIp,
     });
   }
 
@@ -98,6 +100,7 @@ class CachedPeerData {
       data.secure = map['secure'];
       data.direct = map['direct'];
       data.streamType = map['streamType'];
+      data.targetIp = map['targetIp'];
       return data;
     } catch (e) {
       debugPrint('Failed to parse CachedPeerData: $e');
@@ -370,8 +373,7 @@ class FfiModel with ChangeNotifier {
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
-    _secure = null;
-    _direct = null;
+    _clearConnectionType();
     _inputBlocked = false;
     _timer?.cancel();
     _timer = null;
@@ -383,13 +385,26 @@ class FfiModel with ChangeNotifier {
     timerScreenshot?.cancel();
   }
 
-  setConnectionType(
-      String peerId, bool secure, bool direct, String streamType) {
+  void _clearConnectionType() {
+    if (_direct == null) return;
+    _secure = null;
+    _direct = null;
+    cachedPeerData.secure = false;
+    cachedPeerData.direct = null;
+    cachedPeerData.streamType = '';
+    cachedPeerData.targetIp = null;
+    parent.target?.qualityMonitorModel.connectionChanged();
+  }
+
+  setConnectionType(String peerId, bool secure, bool direct, String streamType,
+      {String? targetIp}) {
     cachedPeerData.secure = secure;
     cachedPeerData.direct = direct;
     cachedPeerData.streamType = streamType;
+    cachedPeerData.targetIp = targetIp?.isEmpty == true ? null : targetIp;
     _secure = secure;
     _direct = direct;
+    parent.target?.qualityMonitorModel.connectionChanged();
     try {
       var connectionType = ConnectionTypeState.find(peerId);
       connectionType.setSecure(secure);
@@ -438,7 +453,13 @@ class FfiModel with ChangeNotifier {
       'link': '',
     }, sessionId, peerId);
     updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
-    setConnectionType(peerId, data.secure, data.direct, data.streamType);
+    final direct = data.direct;
+    if (direct != null) {
+      setConnectionType(peerId, data.secure, direct, data.streamType,
+          targetIp: data.targetIp);
+    } else {
+      _clearConnectionType();
+    }
     await handlePeerInfo(data.peerInfo, peerId, true);
     if (data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
@@ -475,7 +496,8 @@ class FfiModel with ChangeNotifier {
           _hardwareKvmRound = null;
         }
         setConnectionType(peerId, evt['secure'] == 'true',
-            evt['direct'] == 'true', evt['stream_type'] ?? '');
+            evt['direct'] == 'true', evt['stream_type'] ?? '',
+            targetIp: evt['target_ip']);
         resetRestartReconnectState();
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
@@ -1096,6 +1118,7 @@ class FfiModel with ChangeNotifier {
       if (_restartReconnectDelayTimer == null) {
         parent.target?.inputModel.setRelativeMouseMode(false);
         _cancelPendingMonitorRestore();
+        _clearConnectionType();
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
@@ -1286,6 +1309,7 @@ class FfiModel with ChangeNotifier {
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
+    _clearConnectionType();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
@@ -4141,17 +4165,21 @@ class QualityMonitorModel with ChangeNotifier {
   bool get show => _show;
   QualityMonitorData get data => _data;
 
-  // Only a WebRTC session on the web names its transport here: web has no
-  // session tab to show it on (the desktop tab's tooltip already does), and
-  // WebRTC is the one path that can be direct or TURN.
-  String? get webrtcTransport {
-    if (!isWeb) return null;
-    final ffiModel = parent.target?.ffiModel;
-    if (ffiModel == null) return null;
-    final streamType = ffiModel.cachedPeerData.streamType;
-    if (!streamType.startsWith('WebRTC')) return null;
-    return ffiModel.direct == false ? '$streamType (TURN)' : streamType;
+  bool? get direct => parent.target?.ffiModel.direct;
+  String? get targetIp => parent.target?.ffiModel.cachedPeerData.targetIp;
+
+  String? get transport {
+    final streamType = parent.target?.ffiModel.cachedPeerData.streamType;
+    if (streamType == null || streamType.isEmpty) return null;
+    if (streamType == 'Relay') return 'TCP';
+    if (streamType == 'IPv6') return 'UDP/IPv6';
+    if (streamType.startsWith('WebRTC') && direct == false) {
+      return '$streamType (TURN)';
+    }
+    return streamType;
   }
+
+  void connectionChanged() => notifyListeners();
 
   checkShowQualityMonitor(SessionID sessionId) async {
     final show = await bind.sessionGetToggleOption(

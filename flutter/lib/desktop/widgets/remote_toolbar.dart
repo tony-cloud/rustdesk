@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/connection_protocol.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
@@ -1800,6 +1801,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
         imageQuality(),
+        if (!isWeb && ffi.connType == ConnType.defaultConn)
+          Builder(builder: (_) => connectionProtocol()),
         codec(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
@@ -2033,6 +2036,32 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                 .toList(),
           );
         });
+  }
+
+  Widget connectionProtocol() {
+    final protocols = ConnectionProtocols.read(id);
+    if (protocols == null) return const SizedBox.shrink();
+    return _SubmenuButton(
+      ffi: ffi,
+      child: Text(translate('Connection protocol')),
+      menuChildren: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Text(translate('Next connection'),
+              style: Theme.of(context).textTheme.bodySmall),
+        ),
+        for (final value in protocols.choices)
+          RdoMenuButton<String>(
+            ffi: ffi,
+            value: value,
+            groupValue: protocols.selected,
+            child: protocols.label(value),
+            onChanged: protocols.available.contains(value)
+                ? (_) => protocols.saveForSession(ffi, value)
+                : null,
+          ),
+      ],
+    );
   }
 
   codec() {

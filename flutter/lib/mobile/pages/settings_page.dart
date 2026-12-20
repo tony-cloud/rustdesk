@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/quality_monitor_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
@@ -1330,6 +1331,17 @@ class __DisplayPageState extends State<_DisplayPage> {
                       await bind.mainSetUserDefaultOption(
                           key: kOptionCodecPreference, value: value);
                     },
+            ),
+          ],
+        ),
+        SettingsSection(
+          title: Text(translate('Quality monitor')),
+          tiles: const [
+            CustomSettingsTile(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                child: QualityMonitorSettings(),
+              ),
             ),
           ],
         ),

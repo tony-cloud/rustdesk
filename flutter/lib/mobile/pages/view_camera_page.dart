@@ -372,9 +372,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         child: Stack(children: () {
           final paints = [
             ImagePaint(),
-            Positioned(
-              top: 10,
-              right: 10,
+            Positioned.fill(
               child: QualityMonitor(gFFI.qualityMonitorModel),
             ),
             SizedBox(

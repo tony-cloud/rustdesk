@@ -12,11 +12,15 @@ use kcp_sys::{
     packet_def::{KcpPacket, KcpPacketHeader},
     stream,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
+    pub(crate) peer_ip: Option<IpAddr>,
     stop_sender: Option<oneshot::Sender<()>>,
 }
 
@@ -88,6 +92,7 @@ impl KcpStream {
                 Self {
                     endpoint,
                     conn_id,
+                    peer_ip: udp_socket.peer_addr().ok().map(|addr| addr.ip()),
                     stop_sender: Some(stop_sender),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
@@ -120,6 +125,7 @@ impl KcpStream {
                 Self {
                     endpoint,
                     conn_id,
+                    peer_ip: udp_socket.peer_addr().ok().map(|addr| addr.ip()),
                     stop_sender: Some(stop_sender),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
@@ -223,7 +229,8 @@ pub(crate) mod tests {
     // stream must end (BrokenPipe from the kcp reader) instead of hanging.
     #[tokio::test]
     async fn test_kcp_stream_loopback_roundtrip_and_close() {
-        let ((_guard_a, mut stream_a), (_guard_b, mut stream_b)) = establish().await;
+        let ((guard_a, mut stream_a), (_guard_b, mut stream_b)) = establish().await;
+        assert_eq!(guard_a.peer_ip, Some(stream_b.local_addr().ip()));
 
         stream_a
             .send_bytes(Bytes::from_static(b"ping"))

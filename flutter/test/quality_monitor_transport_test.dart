@@ -1,4 +1,3 @@
-import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
@@ -13,16 +12,51 @@ class _FakeFFI implements FFI {
   late final FfiModel ffiModel = FfiModel(WeakReference(this));
 
   @override
+  late final QualityMonitorModel qualityMonitorModel =
+      QualityMonitorModel(WeakReference(this));
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
-  test('the quality monitor names the WebRTC transport only on web', () {
+  test('a new route replaces the old transport and address', () async {
     final ffi = _FakeFFI();
-    ffi.ffiModel.cachedPeerData.streamType = 'WebRTC';
-    final model = QualityMonitorModel(WeakReference(ffi));
-    // Off the web the session tab's tooltip already names the transport.
-    expect(isWeb, isFalse);
-    expect(model.webrtcTransport, isNull);
+    final event = ffi.ffiModel.startEventListener(_sessionId, 'peer');
+    final model = ffi.qualityMonitorModel;
+    final routes = <String?>[];
+    model.addListener(() => routes.add(model.transport));
+
+    await event({
+      'name': 'connection_ready',
+      'direct': 'true',
+      'stream_type': 'IPv6',
+      'target_ip': '2001:db8::1',
+    });
+    expect(model.direct, isTrue);
+    expect(model.targetIp, '2001:db8::1');
+    final moved =
+        CachedPeerData.fromString(ffi.ffiModel.cachedPeerData.toString());
+    expect(moved?.targetIp, '2001:db8::1');
+
+    await event({
+      'name': 'connection_ready',
+      'direct': 'false',
+      'stream_type': 'Relay',
+    });
+    expect(model.direct, isFalse);
+    expect(model.targetIp, isNull);
+
+    ffi.ffiModel.clear();
+    expect(model.direct, isNull);
+    expect(routes, ['UDP/IPv6', 'TCP', null]);
+  });
+
+  test('only relayed WebRTC connections show TURN', () {
+    final ffi = _FakeFFI();
+    ffi.ffiModel.setConnectionType('peer', true, false, 'WebRTC/IPv6');
+    expect(ffi.qualityMonitorModel.transport, 'WebRTC/IPv6 (TURN)');
+    ffi.ffiModel.setConnectionType('peer', true, true, 'WebRTC');
+    expect(ffi.qualityMonitorModel.transport, 'WebRTC');
   });
 }

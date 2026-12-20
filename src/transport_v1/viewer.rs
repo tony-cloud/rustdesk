@@ -53,6 +53,7 @@ const QUIC_LEG: TransportLegKind = TransportLegKind::TRANSPORT_LEG_KIND_QUIC;
 
 pub(crate) struct ViewerIntent {
     pub(crate) purpose: Purpose,
+    pub(crate) allow_quic: bool,
     pub(crate) saved_preference: String,
     pub(crate) relay_only: bool,
 }
@@ -63,6 +64,14 @@ pub(crate) struct ViewerSetup<'a> {
     pub(crate) cancellation: watch::Receiver<bool>,
     pub(crate) desktop_sender_ready: bool,
     pub(crate) file_sender_ready: bool,
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn quic_configured() -> Option<bool> {
+    // The picker can inspect local configuration. Only start() can verify the service profile.
+    let snapshot = ServiceSnapshot::read_local().ok()?;
+    snapshot.profile().ok()??;
+    Some(!snapshot.socks_required && !snapshot.websocket_required)
 }
 
 pub(crate) fn may_offer_desktop_recovery() -> bool {
@@ -194,6 +203,9 @@ fn check_policy(
     relay: Option<SocketAddr>,
 ) -> Result<(RoutePolicy, Option<Preference>), StartFailure> {
     let intent = intent.ok_or(StartFailure::Policy)?;
+    if !intent.allow_quic {
+        return Err(StartFailure::Policy);
+    }
     let saved_peer = Preference::parse(&intent.saved_preference)
         .map_err(|error| StartFailure::Settings(error.into()))?;
     let policy = RoutePolicy {
@@ -907,6 +919,20 @@ mod tests {
         };
         let result = during_setup(&cancellation, async { Ok(()) }).await;
         assert!(matches!(result, Err(StartFailure::Cancelled)));
+    }
+
+    #[test]
+    fn desktop_classic_protocol_cannot_use_a_required_quic_relay() {
+        let intent = ViewerIntent {
+            purpose: Purpose::Desktop,
+            allow_quic: false,
+            saved_preference: String::new(),
+            relay_only: false,
+        };
+        assert!(matches!(
+            check_policy(&ServiceSnapshot::default(), Some(intent), None, None),
+            Err(StartFailure::Policy)
+        ));
     }
 
     #[test]

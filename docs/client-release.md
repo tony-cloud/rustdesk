@@ -37,6 +37,16 @@ Release and nightly desktop packages built in `tony-cloud/rustdesk` embed `API_S
 
 Disclose automatic enrollment in the release notes. On first startup, the installed service requests management from the embedded authority, even when the **Managed service** switch is off. The host must be registered and enabled. An administrator must [verify the device fingerprint and approve the request](tcdesk-managed-service.md#approve-automatic-enrollment) before the service applies signed settings. Approval grants neither a managed password nor tenant access.
 
+## Remote desktop connections and quality monitor
+
+Desktop hosts enable UDP and IPv6 hole punching and WebRTC by default, including on private servers. WebRTC requires protected signaling. Direct negotiation can reveal network addresses to the peer even if the session ultimately uses a relay. Use **Always connect via relay** to avoid direct negotiation. Local opt-outs, managed restrictions and proxy settings still apply.
+
+On desktop or native mobile, enter a peer ID and open **Connection protocol** to save a choice for that peer's next remote desktop connection. **Auto** tries available TCP, UDP (KCP, including IPv6) and WebRTC paths in parallel and allows relay fallback. Selecting UDP or WebRTC prevents fallback to a classic relay. Direct IP and hostname-with-port connections offer only Auto and TCP. QUIC requires a build with `transport-v1` and a configured QUIC relay.
+
+Enable **Show quality monitor** to see the active transport and whether the session is direct or relayed. In **Settings > Display > Quality monitor** (**Display Settings** on mobile), preview horizontal or vertical layout, background opacity, size and offset from the right edge. The monitor shows the peer IP only for direct connections when available. Hide it before sharing screenshots that could expose that address.
+
+Port forwarding has its own transport setting. On private servers, forwarding in Auto skips UDP punching by default. See [gateway direct connections and relay](../tcdesk-host/README.md#direct-connections-and-relay) for headless host settings.
+
 ## Web client
 
 The current release packages native clients. The last tracked Web V1 sources are available in the archive branch. The archived README marks V1 incompatible with the current Flutter sources. [Archived Web V1 source](https://github.com/tony-cloud/rustdesk/tree/tonycloud/archive-web-v1-source/flutter/web/v1)

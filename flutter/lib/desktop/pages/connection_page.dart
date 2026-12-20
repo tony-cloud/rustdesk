@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
+import 'package:flutter_hbb/common/widgets/connection_protocol.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -654,6 +655,10 @@ class _ConnectionPageState extends State<ConnectionPage>
                                             ],
                                           ),
                                         MenuEntryDivider<String>(),
+                                        if (ConnectionProtocols.read(_idController.id)
+                                            case final protocols?)
+                                          protocols.peerMenu(EdgeInsets.symmetric(
+                                              horizontal: kDesktopMenuPadding.left)),
                                         _requestApprovalMenu(context),
                                       ])
                                       .map((e) => e.build(

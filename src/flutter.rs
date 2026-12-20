@@ -917,6 +917,28 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn set_connection_type_with_ip(
+        &self,
+        is_secured: bool,
+        direct: bool,
+        stream_type: &str,
+        target_ip: Option<std::net::IpAddr>,
+    ) {
+        let Some(ip) = target_ip.filter(|ip| direct && !ip.is_unspecified()) else {
+            return self.set_connection_type(is_secured, direct, stream_type);
+        };
+        self.push_event(
+            "connection_ready",
+            &[
+                ("secure", &is_secured.to_string()),
+                ("direct", &direct.to_string()),
+                ("stream_type", &stream_type.to_string()),
+                ("target_ip", &ip.to_string()),
+            ],
+            &[],
+        );
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }

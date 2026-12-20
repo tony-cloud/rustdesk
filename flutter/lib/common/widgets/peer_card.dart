@@ -2,6 +2,7 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/widgets/connection_protocol.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -623,6 +624,9 @@ abstract class BasePeerCard extends StatelessWidget {
     menuItems.add(_requestApprovalAction(context));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
+      if (ConnectionProtocols.read(peer.id) case final protocols?) {
+        menuItems.add(protocols.peerMenu(menuPadding));
+      }
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     return menuItems;

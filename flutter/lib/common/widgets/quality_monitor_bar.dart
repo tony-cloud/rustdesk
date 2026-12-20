@@ -1,0 +1,146 @@
+import 'package:flutter/material.dart';
+
+class QualityMonitorStyle {
+  static const opacityKey = 'quality-monitor-opacity';
+  static const sizeKey = 'quality-monitor-size';
+  static const offsetKey = 'quality-monitor-offset';
+  static const horizontalKey = 'quality-monitor-horizontal';
+
+  int opacity;
+  int size;
+  int offset;
+  bool horizontal;
+
+  QualityMonitorStyle({
+    this.opacity = 60,
+    this.size = 100,
+    this.offset = 0,
+    this.horizontal = false,
+  });
+
+  factory QualityMonitorStyle.read(String Function(String) read) {
+    final style = QualityMonitorStyle();
+    int percent(String key, int fallback, int min, int max) =>
+        (int.tryParse(read(key)) ?? fallback).clamp(min, max).toInt();
+    style.opacity = percent(opacityKey, style.opacity, 0, 100);
+    style.size = percent(sizeKey, style.size, 75, 150);
+    style.offset = percent(offsetKey, style.offset, 0, 100);
+    style.horizontal = read(horizontalKey) == 'Y';
+    return style;
+  }
+}
+
+class QualityMonitorBar extends StatelessWidget {
+  const QualityMonitorBar({
+    super.key,
+    required this.style,
+    required this.translate,
+    this.desktopToolbar = false,
+    this.regionBuilder,
+    this.transport,
+    this.direct,
+    this.targetIp,
+    this.speed,
+    this.fps,
+    this.delay,
+    this.targetBitrate,
+    this.codec,
+    this.chroma,
+  });
+
+  final QualityMonitorStyle style;
+  final String Function(String) translate;
+  final bool desktopToolbar;
+  final Widget Function(Widget)? regionBuilder;
+  final String? transport,
+      targetIp,
+      speed,
+      fps,
+      delay,
+      targetBitrate,
+      codec,
+      chroma;
+  final bool? direct;
+
+  @override
+  Widget build(BuildContext context) {
+    final scale = style.size / 100;
+    final valueStyle = TextStyle(
+      color: Colors.white,
+      fontSize: 12 * scale,
+      height: 1.25,
+      fontWeight: FontWeight.w600,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final labelStyle = valueStyle.copyWith(
+      fontSize: 11 * scale,
+      color: const Color(0xffcbd5e1),
+      fontWeight: FontWeight.w400,
+    );
+
+    Widget metric(String label, String? value) => Text.rich(
+          TextSpan(text: '$label ', style: labelStyle, children: [
+            TextSpan(text: value ?? '-', style: valueStyle),
+          ]),
+        );
+
+    final path = [
+      if (transport != null) transport!,
+      if (direct != null) translate(direct! ? 'Direct' : 'Relay'),
+    ].join(' · ');
+    final idle = (fps ?? '').replaceAll(' ', '').replaceAll('0', '').isEmpty;
+    final items = [
+      if (path.isNotEmpty)
+        Text(path, style: valueStyle.copyWith(color: const Color(0xff86efcf))),
+      if (targetIp != null) metric('IP', targetIp),
+      metric(translate('Speed'), speed),
+      metric('FPS', fps),
+      metric(
+          translate('Delay'), delay == null ? null : '${idle ? 0 : delay} ms'),
+      metric(translate('Target bitrate'),
+          targetBitrate == null ? null : '$targetBitrate kb'),
+      metric(translate('Codec'), codec),
+      metric(translate('Chroma'), chroma),
+    ];
+    final panel = DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xff0b1220)
+            .withAlpha((255 * style.opacity / 100).round()),
+        borderRadius: BorderRadius.circular(7 * scale),
+      ),
+      child: Padding(
+        padding:
+            EdgeInsets.symmetric(horizontal: 9 * scale, vertical: 6 * scale),
+        child: style.horizontal
+            ? Wrap(spacing: 12 * scale, runSpacing: 3 * scale, children: items)
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: items,
+              ),
+      ),
+    );
+    // The expanded desktop toolbar and its handle occupy 46 + 22 pixels.
+    final clearToolbar = desktopToolbar &&
+        (style.horizontal || (style.offset > 0 && style.offset < 100));
+    return SafeArea(
+      minimum: EdgeInsets.fromLTRB(10, clearToolbar ? 72 : 10, 10, 10),
+      child: LayoutBuilder(builder: (context, constraints) {
+        // Limit line length before scaling down for unusually short windows.
+        final width = style.horizontal
+            ? constraints.maxWidth
+            : constraints.loosen().constrainWidth(184 * scale);
+        return Align(
+          alignment: Alignment(1 - style.offset / 50, -1),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: width),
+              child: regionBuilder?.call(panel) ?? panel,
+            ),
+          ),
+        );
+      }),
+    );
+  }
+}
