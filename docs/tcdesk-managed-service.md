@@ -28,6 +28,12 @@ The unattended-access password is a remote session credential. Service maintenan
 
 Machine enrollment and the **Managed service** switch are independent. Background delivery requires the installed service. On macOS, authorize service installation through the operating system. Run the commands below from an administrator terminal using `tcdesk` on Linux, `TcDesk.exe` on Windows, or `/Applications/TcDesk.app/Contents/MacOS/TcDesk` on macOS.
 
+### Managed settings while offline
+
+After enrollment, TcDesk saves the last verified settings on the machine. The installed app and service verify and apply them at startup, even when the authority is unreachable. Managed settings have no offline time limit. The seven-day offline limit applies to the managed device password.
+
+A new verified snapshot replaces the saved settings. The device clears its saved settings when it receives a signed revocation from the server. To clear managed settings while offline, run `TcDesk --policy unenroll` as an OS administrator. After unenrollment or revocation, restart both the app and the service to release settings that apply only at startup.
+
 ### Approve automatic enrollment
 
 On first startup, the installed service in a [managed desktop build](client-release.md#host-access-and-release-settings) requests enrollment from its built-in HTTPS authority. Automatic enrollment requires no commands, URL entry or ticket. Changing the API server in Settings cannot redirect the request.

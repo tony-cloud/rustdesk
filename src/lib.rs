@@ -8,6 +8,12 @@ pub use platform::{
     clip_cursor, get_cursor, get_cursor_data, get_cursor_pos, get_focused_display,
     set_cursor_pos,
 };
+#[cfg(target_os = "macos")]
+pub fn start_standalone_service() {
+    // The standalone service skips core_main, which normally restores saved policy.
+    managed_policy::overlay::initialize();
+    start_os_service();
+}
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn start_os_service() {
     managed_policy::delivery::start_polling();
