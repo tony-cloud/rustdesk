@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/managed_enrollment.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -401,6 +402,11 @@ Map<String, dynamic> _managedPolicy() {
   return raw.isEmpty ? {} : jsonDecode(raw) as Map<String, dynamic>;
 }
 
+String? managedServiceInstallAuthority() {
+  final policy = _managedPolicy();
+  return policy['auto_enrollment'] == 'ready' ? policy['authority'] : null;
+}
+
 bool _isManagedBackendLocalOption(String key) {
   final managed = _managedPolicy()['managed_backend_local_options'];
   return managed is List && managed.contains(key);
@@ -588,10 +594,7 @@ class _GeneralState extends State<_General> {
           SelectableText(settingLabel(item)),
         for (final key in unsupported)
           Text("${translate('Unsupported on this device')}: $key"),
-        Text(translate('Run these commands as an OS administrator.')),
-        SelectableText('$executable --policy identity\n'
-            '$executable --policy enroll <https-origin>\n'
-            '$executable --policy unenroll'),
+        ...managedEnrollmentInstructions(policy, executable, translate),
         TextButton(
             onPressed: () => setState(() {}),
             child: Text(translate('Refresh'))),

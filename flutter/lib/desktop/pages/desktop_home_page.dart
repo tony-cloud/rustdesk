@@ -79,6 +79,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget buildLeftPane(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     final isOutgoingOnly = bind.isOutgoingOnly();
+    final needsMacService = isMacOS &&
+        !isOutgoingOnly &&
+        !_managedService &&
+        !svcStopped.value &&
+        bind.mainIsInstalled() &&
+        !bind.mainIsInstalledDaemon(prompt: false) &&
+        !mainGetBoolOptionSync(kOptionStopService);
+    final authority = needsMacService ? managedServiceInstallAuthority() : null;
     final children = <Widget>[
       if (!isOutgoingOnly) buildPresetPasswordWarning(),
       if (bind.isCustomClient())
@@ -93,9 +101,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      if (authority != null)
+        buildInstallCard('Managed settings', 'install_daemon_tip', 'Install', () {
+          bind.mainIsInstalledDaemon(prompt: true);
+        }, policyAuthority: authority),
       FutureBuilder<Widget>(
-        future: Future.value(
-            Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
+        future: Future.value(Obx(() => buildHelpCards(
+              stateGlobal.updateUrl.value,
+              offerMacService: needsMacService && authority == null,
+            ))),
         builder: (_, data) {
           if (data.hasData) {
             if (isIncomingOnly) {
@@ -126,6 +140,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ).marginOnly(bottom: 6, right: 6)
       ]);
     }
+    final scrollView = SingleChildScrollView(
+      controller: _leftPaneScrollController,
+      child: Column(key: _childKey, children: children),
+    );
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
@@ -136,14 +154,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           children: [
             Column(
               children: [
-                SingleChildScrollView(
-                  controller: _leftPaneScrollController,
-                  child: Column(
-                    key: _childKey,
-                    children: children,
-                  ),
-                ),
-                Expanded(child: Container())
+                if (authority != null)
+                  Expanded(child: scrollView)
+                else ...[
+                  scrollView,
+                  Expanded(child: Container()),
+                ],
               ],
             ),
             if (isOutgoingOnly)
@@ -428,7 +444,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Widget buildHelpCards(String updateUrl) {
+  Widget buildHelpCards(String updateUrl, {required bool offerMacService}) {
     if (isWindows &&
         !_managedService &&
         !bind.isDisableInstallation() &&
@@ -496,11 +512,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           bind.mainIsCanInputMonitoring(prompt: true);
           watchIsInputMonitoring = true;
         }, help: 'Help', link: translate("doc_mac_permission"));
-      } else if (!isOutgoingOnly &&
-          !_managedService &&
-          !svcStopped.value &&
-          bind.mainIsInstalled() &&
-          !bind.mainIsInstalledDaemon(prompt: false)) {
+      } else if (offerMacService) {
         return buildInstallCard("", "install_daemon_tip", "Install", () async {
           bind.mainIsInstalledDaemon(prompt: true);
         });
@@ -585,6 +597,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       {double marginTop = 20.0,
       String? help,
       String? link,
+      String? policyAuthority,
       bool? closeButton,
       String? closeOption}) {
     if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y' &&
@@ -640,7 +653,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       <Widget>[
                         if (content.isNotEmpty)
                           Text(
-                            translate(content),
+                            policyAuthority == null
+                                ? translate(content)
+                                : translate(
+                                    'Installing the system service automatically requests enrollment with {$policyAuthority}.'),
                             style: TextStyle(
                                 height: 1.5,
                                 color: Colors.white,

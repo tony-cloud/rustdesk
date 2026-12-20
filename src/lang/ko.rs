@@ -888,5 +888,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode 입력 사용함"),
         ("unicode-input-tip", "KeePassXC Auto-Type 같은 도구가 보내는 Unicode 텍스트를 캡처합니다. 입력 소스 1이 필요합니다."),
         ("Remote terminal access requires an active desktop session", "터미널에 원격으로 접속하려면 활성 데스크톱 세션이 필요합니다"),
+        ("Installing the system service automatically requests enrollment with {}.", ""),
+        ("The system service will request enrollment when it starts.", ""),
+        ("The system service is requesting enrollment.", ""),
+        ("Ask your administrator to verify this fingerprint before approving enrollment.", ""),
+        ("Enrollment failed. The system service will retry automatically.", ""),
+        ("Automatic enrollment is disabled.", ""),
+        ("Device policy key fingerprint (SHA-256)", ""),
+        ("To stop automatic enrollment, run this command as an OS administrator.", ""),
+        ("To unenroll, run this command as an OS administrator.", ""),
     ].iter().cloned().collect();
 }

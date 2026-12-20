@@ -888,5 +888,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Habilitar entrada Unicode"),
         ("unicode-input-tip", "Captura texto Unicode enviado por ferramentas como o KeePassXC Auto-Type. Requer a fonte de entrada 1."),
         ("Remote terminal access requires an active desktop session", "O acesso remoto ao terminal requer uma sessão ativa da área de trabalho"),
+        ("Installing the system service automatically requests enrollment with {}.", ""),
+        ("The system service will request enrollment when it starts.", ""),
+        ("The system service is requesting enrollment.", ""),
+        ("Ask your administrator to verify this fingerprint before approving enrollment.", ""),
+        ("Enrollment failed. The system service will retry automatically.", ""),
+        ("Automatic enrollment is disabled.", ""),
+        ("Device policy key fingerprint (SHA-256)", ""),
+        ("To stop automatic enrollment, run this command as an OS administrator.", ""),
+        ("To unenroll, run this command as an OS administrator.", ""),
     ].iter().cloned().collect();
 }
