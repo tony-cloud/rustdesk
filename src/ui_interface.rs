@@ -495,13 +495,105 @@ fn network_dialog_options(
         if matches!(
             k.as_str(),
             OPTION_CUSTOM_RENDEZVOUS_SERVER | OPTION_RELAY_SERVER | OPTION_API_SERVER
-        ) && (fixed.contains_key(k) || (defaults.get(k) == Some(v) && stored.get(k) != Some(v)))
+        ) && inherited_address(k, v, stored.get(k).map(String::as_str), fixed, defaults)
         {
             continue;
         }
         m.insert(k.into(), v.to_owned().into());
     }
     serde_json::to_string(&m).unwrap_or_default()
+}
+
+fn inherited_address(
+    key: &str,
+    value: &str,
+    stored: Option<&str>,
+    fixed: &HashMap<String, String>,
+    defaults: &HashMap<String, String>,
+) -> bool {
+    fixed.contains_key(key)
+        || (defaults.get(key).is_some_and(|v| v == value) && stored != Some(value))
+}
+
+pub(crate) fn is_inherited_address(key: &str, value: &str) -> bool {
+    inherited_address(
+        key,
+        value,
+        Config::get_explicit_option(key).as_deref(),
+        &config::OVERWRITE_SETTINGS.read().unwrap(),
+        &config::DEFAULT_SETTINGS.read().unwrap(),
+    )
+}
+
+// Only send hostnames to the display filter. API paths and query parameters
+// can contain credentials and are not needed to match a diagnostic.
+pub(crate) fn integrated_server_hosts() -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut add = |address: &str| {
+        let address = address.trim();
+        if address.is_empty() {
+            return;
+        }
+        let url = if address.contains("://") {
+            url::Url::parse(address)
+        } else {
+            let address = crate::check_port(address, RENDEZVOUS_PORT);
+            url::Url::parse(&format!("http://{address}"))
+        };
+        if let Some(host) = url.as_ref().ok().and_then(url::Url::host_str) {
+            let host = host.trim_matches(['[', ']']).to_owned();
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    };
+    add(&crate::get_api_server(String::new(), String::new()));
+    add(&config::EXE_RENDEZVOUS_SERVER.read().unwrap());
+    add(&config::PROD_RENDEZVOUS_SERVER.read().unwrap());
+    add(option_env!("TCDESK_POLICY_AUTHORITY").unwrap_or_default());
+    for key in [
+        OPTION_API_SERVER,
+        OPTION_CUSTOM_RENDEZVOUS_SERVER,
+        OPTION_RELAY_SERVER,
+    ] {
+        let value = get_option(key);
+        if !value.is_empty() && is_inherited_address(key, &value) {
+            add(&value);
+        }
+    }
+    hosts
+}
+
+#[cfg(any(not(feature = "flutter"), test))]
+pub(crate) fn account_display_error(error: &str, hosts: &[String]) -> String {
+    use hbb_common::regex::{self, Captures, Regex};
+
+    if hosts.is_empty() {
+        return error.to_owned();
+    }
+    let mut names: Vec<_> = hosts.iter().map(|host| regex::escape(host)).collect();
+    names.sort_by_key(|host| std::cmp::Reverse(host.len()));
+    // Match only packaged hosts so a manual URL cannot swallow its redirect.
+    let pattern = format!(
+        r#"(?i)(^|[^\w.-])(?:https?://)?\[?(?:{})\]?(?:([\w-]|\.[\w-])|(?::\d+)?(?:[/?#][^\s"'()<>]*)?)"#,
+        names.join("|")
+    );
+    let endpoint = match Regex::new(&pattern) {
+        Ok(regex) => regex,
+        Err(err) => {
+            log::trace!("Invalid account display pattern: {err}");
+            return "Network error".to_owned();
+        }
+    };
+    endpoint
+        .replace_all(error, |m: &Captures| {
+            if m.get(2).is_some() {
+                m[0].to_owned()
+            } else {
+                format!("{}…", &m[1])
+            }
+        })
+        .into_owned()
 }
 
 #[inline]
@@ -2033,6 +2125,20 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{network_dialog_options, validate_windows_service_video_save_directory, HashMap};
+
+    #[test]
+    fn account_error_keeps_the_reason_and_manual_address() {
+        let error = "Account locked at https://managed.test/api (https://my.managed.test), [::1]:21116";
+        let hosts = ["managed.test".into(), "::1".into()];
+        assert_eq!(
+            super::account_display_error(error, &hosts),
+            "Account locked at … (https://my.managed.test), …"
+        );
+        assert_eq!(
+            super::account_display_error("https://idp.test/?next=https://managed.test/login", &hosts),
+            "https://idp.test/?next=…"
+        );
+    }
 
     #[test]
     fn network_dialog_shows_only_manual_server_addresses() {

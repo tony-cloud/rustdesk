@@ -3316,37 +3316,35 @@ String toCapitalized(String s) {
   return s.substring(0, 1).toUpperCase() + s.substring(1);
 }
 
-// Resolve without Network overrides so errors still identify a server the
-// user entered. Keep the original sign-in link for the browser and clipboard.
+// Keep the original sign-in link for the browser and clipboard.
 String accountDisplayText(String text, {bool isAuthUrl = false}) {
   if (text.isEmpty) return text;
-  final String host;
+  final List<String> hosts;
   try {
     final result =
-        jsonDecode(bind.mainGetCommonSync(key: 'resolve-api-server:["",""]'));
-    host = Uri.parse(result['url'] as String).host;
+        jsonDecode(bind.mainGetCommonSync(key: 'integrated-server-hosts'));
+    hosts = List<String>.from(result)..removeWhere((host) => host.isEmpty);
   } catch (_) {
     if (isAuthUrl) return '';
     return text.contains('://') || text.contains('host lookup')
         ? translate('Connection Error')
         : text;
   }
-  if (host.isEmpty) return text;
+  if (hosts.isEmpty) return text;
   final endpoint = RegExp(
-      r'(^|[^\w.-])(?:https?://)?\[?' +
-          RegExp.escape(host) +
-          r'''\]?(?![\w-]|\.[\w-])(?::\d+)?(?:[/?#][^\s"'()<>]*)?''',
+      r'(^|[^\w.-])(?:https?://)?\[?(?:' +
+          hosts.map(RegExp.escape).join('|') +
+          r''')\]?(?![\w-]|\.[\w-])(?::\d+)?(?:[/?#][^\s"'()<>]*)?''',
       caseSensitive: false);
   final visible = text.replaceAllMapped(endpoint, (match) => '${match[1]}…');
   if (isAuthUrl && visible != text) return '';
-  if (visible.contains('%')) {
-    try {
-      if (endpoint.hasMatch(Uri.decodeComponent(visible))) {
-        return isAuthUrl ? '' : translate('Connection Error');
-      }
-    } catch (_) {
-      // A diagnostic can contain a literal percent sign.
-      if (isAuthUrl) return '';
+  // Redirects may be nested, and diagnostics can contain a literal percent.
+  var decoded = visible;
+  for (var i = 0; i < 2 && decoded.contains('%'); i++) {
+    decoded = decoded.replaceAllMapped(RegExp(r'%([0-9a-fA-F]{2})'),
+        (m) => String.fromCharCode(int.parse(m[1]!, radix: 16)));
+    if (endpoint.hasMatch(decoded)) {
+      return isAuthUrl ? '' : translate('Connection Error');
     }
   }
   return visible;

@@ -620,6 +620,10 @@ impl UI {
         get_api_server()
     }
 
+    fn account_display_error(&self, error: String) -> String {
+        account_display_error(&error, &integrated_server_hosts())
+    }
+
     fn has_hwcodec(&self) -> bool {
         has_hwcodec()
     }
@@ -708,6 +712,7 @@ impl sciter::EventHandler for UI {
     sciter::dispatch_script_call! {
         fn t(String);
         fn get_api_server();
+        fn account_display_error(String);
         fn is_xfce();
         fn using_public_server();
         fn is_custom_client();

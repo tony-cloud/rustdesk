@@ -2073,6 +2073,10 @@ class RustdeskImpl {
       return '{"state":"unsupported","scope":"browser-session"}';
     }
     const prefix = 'resolve-api-server:';
+    if (key == 'integrated-server-hosts') {
+      final preview = jsonDecode(mainGetCommonSync(key: '$prefix["",""]'));
+      return jsonEncode([Uri.parse(preview['url'] as String).host]);
+    }
     if (key.startsWith(prefix)) {
       return js.context.callMethod(
           'getByName', ['preview_api_server', key.substring(prefix.length)]);

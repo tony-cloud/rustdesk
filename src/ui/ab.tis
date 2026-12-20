@@ -639,7 +639,7 @@ function handleAbError(err) {
     abLoading = false;
     err = translate(err);
     stderr.println(err);
-    abError = err;
+    abError = accountDisplayError(err);
     app.update();
 }
 

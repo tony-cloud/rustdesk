@@ -2399,38 +2399,53 @@ impl<T: InvokeUiSession> DerefMut for Session<T> {
 impl<T: InvokeUiSession> FileManager for Session<T> {}
 
 fn connection_error_display(title: &str, text: &str) -> Option<String> {
+    use crate::ui_interface::is_inherited_address;
     use base::config::keys::{OPTION_CUSTOM_RENDEZVOUS_SERVER, OPTION_RELAY_SERVER};
     use hbb_common::config::{EXE_RENDEZVOUS_SERVER, PROD_RENDEZVOUS_SERVER};
 
-    if title != "Connection Error" || !text.contains("Failed to connect to ") {
+    if title != "Connection Error" {
         return None;
     }
     let mut server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
     if server.is_empty() {
-        if !Config::get_option(OPTION_CUSTOM_RENDEZVOUS_SERVER).is_empty() {
-            return None;
+        let custom = Config::get_option(OPTION_CUSTOM_RENDEZVOUS_SERVER);
+        if custom.is_empty() {
+            server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+        } else if is_inherited_address(OPTION_CUSTOM_RENDEZVOUS_SERVER, &custom) {
+            server = custom;
         }
-        server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
     }
-    if server.is_empty() {
-        return None;
-    }
-    let default_relay = Config::get_option(OPTION_RELAY_SERVER).is_empty();
-    embedded_server_error(text, &server, default_relay)
+    let relay = Config::get_option(OPTION_RELAY_SERVER);
+    let inherited_relay = if relay.is_empty() && !server.is_empty() {
+        let id = crate::check_port(&server, hbb_common::config::RENDEZVOUS_PORT);
+        crate::increase_port(id, 1)
+    } else if is_inherited_address(OPTION_RELAY_SERVER, &relay) {
+        relay
+    } else {
+        String::new()
+    };
+    embedded_server_error(text, &server, &inherited_relay)
 }
 
-fn embedded_server_error(text: &str, server: &str, default_relay: bool) -> Option<String> {
-    let (_, detail) = text.split_once("Failed to connect to ")?;
+fn embedded_server_error(text: &str, server: &str, relay: &str) -> Option<String> {
+    let (_, detail) = text
+        .split_once("Failed to connect to ")
+        .or_else(|| text.split_once("Failed to look up host for "))
+        .or_else(|| text.split_once("Invalid server address: "))?;
     let target = detail.split(": ").next()?;
-    let id = crate::check_port(server, hbb_common::config::RENDEZVOUS_PORT);
-    let label = if target == id || target == server {
+    let matches = |address: &str, port| {
+        !address.is_empty()
+            && (target.eq_ignore_ascii_case(address)
+                || target.eq_ignore_ascii_case(&crate::check_port(address, port)))
+    };
+    let label = if matches(server, hbb_common::config::RENDEZVOUS_PORT) {
         "rendezvous server"
-    } else if default_relay && target == crate::increase_port(&id, 1) {
+    } else if matches(relay, hbb_common::config::RELAY_PORT) {
         "relay server"
     } else {
         return None;
     };
-    Some(text.replacen(target, label, 1))
+    Some(text.replace(target, label))
 }
 
 #[cfg(test)]
@@ -2441,16 +2456,31 @@ mod connection_error_tests {
     fn embedded_server_errors_keep_the_diagnostic() {
         let error = "Failed to connect to id.example:21116: refused: Please try later";
         assert_eq!(
-            embedded_server_error(error, "id.example", true).as_deref(),
+            embedded_server_error(error, "id.example", "").as_deref(),
             Some("Failed to connect to rendezvous server: refused: Please try later")
         );
         let relay = "Failed to connect to id.example:21117";
         assert_eq!(
-            embedded_server_error(relay, "id.example:21116", true).as_deref(),
+            embedded_server_error(relay, "id.example:21116", "id.example:21117").as_deref(),
             Some("Failed to connect to relay server")
         );
-        assert_eq!(embedded_server_error(relay, "id.example", false), None);
-        assert_eq!(embedded_server_error(error, "other.example", true), None);
+        assert_eq!(embedded_server_error(relay, "id.example", ""), None);
+        assert_eq!(embedded_server_error(error, "other.example", ""), None);
+    }
+
+    #[test]
+    fn inherited_relay_is_hidden_even_with_a_manual_id_server() {
+        let error = "Failed to connect to relay.example:21117: refused";
+        assert_eq!(
+            embedded_server_error(error, "", "relay.example").as_deref(),
+            Some("Failed to connect to relay server: refused")
+        );
+        assert_eq!(embedded_server_error(error, "", ""), None);
+        assert_eq!(
+            embedded_server_error("Failed to look up host for relay.example", "", "relay.example")
+                .as_deref(),
+            Some("Failed to look up host for relay server")
+        );
     }
 }
 

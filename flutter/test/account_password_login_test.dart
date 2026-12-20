@@ -18,7 +18,9 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String mainGetCommonSync({required String key, dynamic hint}) =>
-      key == 'resolve-api-server:["",""]' ? '{"url":"https://example.com"}' : '';
+      key == 'integrated-server-hosts'
+          ? '["example.com","managed.test","id.test","relay.test"]'
+          : '';
 
   @override
   String translate(
@@ -145,10 +147,25 @@ void main() {
     expect(find.textContaining('https://custom.example.com/api'), findsOneWidget);
   });
 
+  testWidgets('account errors hide packaged hosts and leave manual URLs visible',
+      (tester) async {
+    gFFI.userModel.networkError.value =
+        'Failed host lookup: id.test, relay.test:21117, '
+        'https://managed.test/api, https://mine.test/api';
+    addTearDown(() => gFFI.userModel.networkError.value = '');
+    await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: netWorkErrorWidget())));
+    expect(find.textContaining('Failed host lookup'), findsOneWidget);
+    expect(find.textContaining('https://mine.test/api'), findsOneWidget);
+    for (final host in ['id.test', 'relay.test', 'managed.test']) {
+      expect(find.textContaining(host), findsNothing);
+    }
+  });
+
   testWidgets('OIDC copies the original link without showing its built-in redirect',
       (tester) async {
     const link =
-        'https://idp.test/?redirect_uri=https%3A%2F%2Fexample.com%2Fcallback';
+        'https://idp.test/?redirect_uri=https%253A%252F%252Fmanaged.test%252Fcallback';
     binding.authResult = jsonEncode({
       'state_msg': 'Waiting',
       'failed_msg': '',
@@ -168,7 +185,7 @@ void main() {
     await openLogin(tester);
     await tester.tap(find.text('Continue with Microsoft'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('example.com'), findsNothing);
+    expect(find.textContaining('managed.test'), findsNothing);
     await tester.tap(find.text('Copy to clipboard'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 4));

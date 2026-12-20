@@ -418,16 +418,32 @@ class PasswordComponent: Reactor.Component {
 function apiHost(url) {
     var parts = url.split("/");
     if (parts.length < 3) return "";
-    return parts[2].replace(/:\d+$/, "").toLowerCase();
+    return parts[2].replace(/:\d+$/, "").replace(/[\[\]]/g, "").toLowerCase();
 }
 
 function isManualApi(url) {
     var options = handler.get_options();
     var host = apiHost(url);
-    if (!host) return false;
+    if (!host || handler.account_display_error(url) != url) return false;
     var api = options["api-server"] || "";
     if (api) return host == apiHost(api);
+    if (handler.get_option("api-server")) return false;
     return host == apiHost("http://" + (options["custom-rendezvous-server"] || ""));
+}
+
+function accountDisplayError(error) {
+    if (!error || typeof error != "string") return error;
+    var visible = handler.account_display_error(error);
+    var decoded = visible;
+    for (var i = 0; i < 2 && decoded.indexOf("%") >= 0; ++i) {
+        try {
+            decoded = decoded.urlUnescape();
+            if (handler.account_display_error(decoded) != decoded) return translate("Network error");
+        } catch (_) {
+            return translate("Network error");
+        }
+    }
+    return visible;
 }
 
 // type: #post, #get, #delete, #put
@@ -444,11 +460,7 @@ function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
                 var data = JSON.parse(status || "{}");
                 _onSuccess(data);
             } catch (e) {
-                var host = apiHost(url);
-                if (host && status && status.toLowerCase().indexOf(host) >= 0 && !isManualApi(url)) {
-                    status = translate("Network error");
-                }
-                _onError(status, 0);
+                _onError(accountDisplayError(status), 0);
             }
         }
     }

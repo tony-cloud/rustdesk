@@ -2938,6 +2938,9 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    if key == "integrated-server-hosts" {
+        return SyncReturn(serde_json::json!(integrated_server_hosts()).to_string());
+    }
     if let Some(peer) = key.strip_prefix("desktop-protocols:") {
         if !crate::common::is_valid_untrusted_peer_id(handle_relay_id(peer)) {
             return SyncReturn(String::new());
