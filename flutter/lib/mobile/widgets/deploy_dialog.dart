@@ -92,7 +92,7 @@ void showDeployDialog() {
             Align(
               alignment: Alignment.centerLeft,
               child: SelectableText(
-                errorText,
+                accountDisplayText(errorText),
                 style: TextStyle(
                   color: Theme.of(context).colorScheme.error,
                   fontSize: 12,

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -13,6 +14,11 @@ class _Binding extends Fake implements RustdeskImpl {
   String hidePasswordLogin = '';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
+  String authResult = '';
+
+  @override
+  String mainGetCommonSync({required String key, dynamic hint}) =>
+      key == 'resolve-api-server:["",""]' ? '{"url":"https://example.com"}' : '';
 
   @override
   String translate(
@@ -69,7 +75,7 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainAccountAuthCancel({dynamic hint}) async {}
 
   @override
-  Future<String> mainAccountAuthResult({dynamic hint}) async => '';
+  Future<String> mainAccountAuthResult({dynamic hint}) async => authResult;
 }
 
 void main() {
@@ -84,6 +90,7 @@ void main() {
   Future<void> openLogin(WidgetTester tester) async {
     await tester.pumpWidget(MaterialApp(
       navigatorKey: globalKey,
+      theme: MyTheme.lightTheme,
       home: const Scaffold(),
     ));
     loginDialog();
@@ -113,6 +120,62 @@ void main() {
       await tester.pumpAndSettle();
     });
   }
+
+  testWidgets('login errors hide the built-in API but keep the failure reason',
+      (tester) async {
+    binding.loginOptionsResponse = Future.value(
+        'Connection refused for url (https://example.com:8443/api/login-options)');
+    addTearDown(() => binding.loginOptionsResponse = null);
+    await openLogin(tester);
+    expect(find.textContaining('Connection refused'), findsOneWidget);
+    expect(find.textContaining('example.com'), findsNothing);
+    expect(find.text('Retry'), findsOneWidget);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('account refresh hides the built-in host but keeps a custom address',
+      (tester) async {
+    gFFI.userModel.networkError.value =
+        "Failed host lookup: 'EXAMPLE.COM', uri=https://custom.example.com/api";
+    addTearDown(() => gFFI.userModel.networkError.value = '');
+    await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: netWorkErrorWidget())));
+    expect(find.textContaining('EXAMPLE.COM'), findsNothing);
+    expect(find.textContaining('https://custom.example.com/api'), findsOneWidget);
+  });
+
+  testWidgets('OIDC copies the original link without showing its built-in redirect',
+      (tester) async {
+    const link =
+        'https://idp.test/?redirect_uri=https%3A%2F%2Fexample.com%2Fcallback';
+    binding.authResult = jsonEncode({
+      'state_msg': 'Waiting',
+      'failed_msg': '',
+      'url': link,
+      'url_launched': true,
+    });
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+      return null;
+    });
+    addTearDown(() {
+      binding.authResult = '';
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+    await openLogin(tester);
+    await tester.tap(find.text('Continue with Microsoft'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('example.com'), findsNothing);
+    await tester.tap(find.text('Copy to clipboard'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    expect(copied, link);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('OIDC-only login shows loading before an empty provider response',
       (tester) async {

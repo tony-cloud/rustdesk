@@ -50,6 +50,29 @@ void main() {
     expect(find.text('HTTP warning'), findsNothing);
   });
 
+  testWidgets('warns about inherited HTTP without displaying its address',
+      (tester) async {
+    final api = TextEditingController();
+    final id = TextEditingController();
+    addTearDown(api.dispose);
+    addTearDown(id.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: ApiServerWarning(
+        controller: api,
+        idController: id,
+        inheritedApi: 'http://built-in.example',
+        message: 'HTTP warning',
+        emptyMessage: 'Default HTTP warning',
+        resolveApiServer: ({required api, required custom}) => api,
+      ),
+    ));
+    expect(find.text('Default HTTP warning'), findsOneWidget);
+    expect(find.textContaining('built-in.example'), findsNothing);
+    api.text = 'https://mine.example';
+    await tester.pump();
+    expect(find.text('Default HTTP warning'), findsNothing);
+  });
+
   testWidgets('resolver failures are reported without breaking the server form',
       (tester) async {
     final api = TextEditingController();

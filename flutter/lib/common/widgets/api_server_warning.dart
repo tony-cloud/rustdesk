@@ -23,6 +23,8 @@ bool shouldWarnApiServer(String? apiServer) {
 class ApiServerWarning extends StatelessWidget {
   final TextEditingController controller;
   final TextEditingController idController;
+  final String inheritedId;
+  final String inheritedApi;
   final String message;
   final String emptyMessage;
   final String Function({required String api, required String custom})
@@ -32,6 +34,8 @@ class ApiServerWarning extends StatelessWidget {
     super.key,
     required this.controller,
     required this.idController,
+    this.inheritedId = '',
+    this.inheritedApi = '',
     required this.message,
     required this.emptyMessage,
     this.resolveApiServer = _resolveApiServer,
@@ -42,12 +46,14 @@ class ApiServerWarning extends StatelessWidget {
     return ListenableBuilder(
       listenable: Listenable.merge([controller, idController]),
       builder: (context, child) {
-        final apiServer = controller.text;
-        final idServer = idController.text;
+        final apiServer = controller.text.trim();
+        final idServer = idController.text.trim();
         final String effectiveApiServer;
         try {
-          effectiveApiServer =
-              resolveApiServer(api: apiServer.trim(), custom: idServer.trim());
+          effectiveApiServer = resolveApiServer(
+            api: apiServer.isEmpty ? inheritedApi : apiServer,
+            custom: idServer.isEmpty ? inheritedId : idServer,
+          );
         } catch (error, stack) {
           FlutterError.reportError(FlutterErrorDetails(
             exception: error,

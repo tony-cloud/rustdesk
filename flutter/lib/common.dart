@@ -3316,12 +3316,50 @@ String toCapitalized(String s) {
   return s.substring(0, 1).toUpperCase() + s.substring(1);
 }
 
+// Resolve without Network overrides so errors still identify a server the
+// user entered. Keep the original sign-in link for the browser and clipboard.
+String accountDisplayText(String text, {bool isAuthUrl = false}) {
+  if (text.isEmpty) return text;
+  final String host;
+  try {
+    final result =
+        jsonDecode(bind.mainGetCommonSync(key: 'resolve-api-server:["",""]'));
+    host = Uri.parse(result['url'] as String).host;
+  } catch (_) {
+    if (isAuthUrl) return '';
+    return text.contains('://') || text.contains('host lookup')
+        ? translate('Connection Error')
+        : text;
+  }
+  if (host.isEmpty) return text;
+  final endpoint = RegExp(
+      r'(^|[^\w.-])(?:https?://)?\[?' +
+          RegExp.escape(host) +
+          r'''\]?(?![\w-]|\.[\w-])(?::\d+)?(?:[/?#][^\s"'()<>]*)?''',
+      caseSensitive: false);
+  final visible = text.replaceAllMapped(endpoint, (match) => '${match[1]}…');
+  if (isAuthUrl && visible != text) return '';
+  if (visible.contains('%')) {
+    try {
+      if (endpoint.hasMatch(Uri.decodeComponent(visible))) {
+        return isAuthUrl ? '' : translate('Connection Error');
+      }
+    } catch (_) {
+      // A diagnostic can contain a literal percent sign.
+      if (isAuthUrl) return '';
+    }
+  }
+  return visible;
+}
+
 Widget buildErrorBanner(BuildContext context,
     {required RxBool loading,
     required RxString err,
     required Function? retry,
     required Function close}) {
-  return Obx(() => Offstage(
+  return Obx(() {
+    final message = accountDisplayText(translate(err.value));
+    return Offstage(
         offstage: !(!loading.value && err.value.isNotEmpty),
         child: Center(
             child: Container(
@@ -3340,9 +3378,9 @@ Widget buildErrorBanner(BuildContext context,
                 child: Align(
                     alignment: Alignment.centerLeft,
                     child: Tooltip(
-                      message: translate(err.value),
+                      message: message,
                       child: SelectableText(
-                        translate(err.value),
+                        message,
                       ),
                     )).marginSymmetric(vertical: 2),
               ),
@@ -3366,7 +3404,8 @@ Widget buildErrorBanner(BuildContext context,
             ],
           ),
         )).marginOnly(bottom: 14),
-      ));
+      );
+  });
 }
 
 String getDesktopTabLabel(String peerId, String alias) {
@@ -3662,9 +3701,12 @@ Future<bool> setServerConfig(
     return input;
   }
 
-  config.idServer = removeEndSlash(config.idServer.trim());
-  config.relayServer = removeEndSlash(config.relayServer.trim());
-  config.apiServer = removeEndSlash(config.apiServer.trim());
+  String address(String key, String value) =>
+      isOptionFixed(key) ? '' : removeEndSlash(value.trim());
+
+  config.idServer = address('custom-rendezvous-server', config.idServer);
+  config.relayServer = address('relay-server', config.relayServer);
+  config.apiServer = address('api-server', config.apiServer);
   config.key = config.key.trim();
   if (controllers != null) {
     controllers[0].text = config.idServer;
@@ -3699,11 +3741,19 @@ Future<bool> setServerConfig(
   }
   final oldApiServer = await bind.mainGetApiServer();
 
+  // An inherited address is absent from the dialog but still in use.
+  final options = jsonDecode(await bind.mainGetOptions());
+  Future<void> setAddress(String key, String value) async {
+    if (isOptionFixed(key) || (value.isEmpty && !options.containsKey(key))) {
+      return;
+    }
+    await bind.mainSetOption(key: key, value: value);
+  }
+
   // should set one by one
-  await bind.mainSetOption(
-      key: 'custom-rendezvous-server', value: config.idServer);
-  await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
-  await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+  await setAddress('custom-rendezvous-server', config.idServer);
+  await setAddress('relay-server', config.relayServer);
+  await setAddress('api-server', config.apiServer);
   await bind.mainSetOption(key: 'key', value: config.key);
   final newApiServer = await bind.mainGetApiServer();
   if (oldApiServer.isNotEmpty &&
@@ -4124,7 +4174,7 @@ Widget netWorkErrorWidget() {
               onPressed: gFFI.userModel.refreshCurrentUser,
               child: Text(translate("Retry")))
           .marginSymmetric(vertical: 16),
-      SelectableText(gFFI.userModel.networkError.value,
+      SelectableText(accountDisplayText(gFFI.userModel.networkError.value),
           style: TextStyle(fontSize: 11, color: Colors.red)),
     ],
   ));

@@ -150,13 +150,10 @@ pub fn get_license() -> String {
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         #[cfg(feature = "flutter")]
-        return format!("Key: {}\nHost: {}\nAPI: {}", lic.key, lic.host, lic.api);
+        return format!("Key: {}", lic.key);
         // default license format is html formed (sciter)
         #[cfg(not(feature = "flutter"))]
-        return format!(
-            "<br /> Key: {} <br /> Host: {} API: {}",
-            lic.key, lic.host, lic.api
-        );
+        return format!("<br /> Key: {}", lic.key);
     }
     Default::default()
 }
@@ -478,8 +475,30 @@ pub fn get_options() -> String {
             Config::get_options()
         }
     };
+    network_dialog_options(
+        &options,
+        &config::Config2::get().options,
+        &config::OVERWRITE_SETTINGS.read().unwrap(),
+        &config::DEFAULT_SETTINGS.read().unwrap(),
+    )
+}
+
+fn network_dialog_options(
+    options: &HashMap<String, String>,
+    stored: &HashMap<String, String>,
+    fixed: &HashMap<String, String>,
+    defaults: &HashMap<String, String>,
+) -> String {
     let mut m = serde_json::Map::new();
     for (k, v) in options.iter() {
+        // The host's IPC snapshot can be newer than the UI's stored copy.
+        if matches!(
+            k.as_str(),
+            OPTION_CUSTOM_RENDEZVOUS_SERVER | OPTION_RELAY_SERVER | OPTION_API_SERVER
+        ) && (fixed.contains_key(k) || (defaults.get(k) == Some(v) && stored.get(k) != Some(v)))
+        {
+            continue;
+        }
         m.insert(k.into(), v.to_owned().into());
     }
     serde_json::to_string(&m).unwrap_or_default()
@@ -2013,7 +2032,26 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_windows_service_video_save_directory;
+    use super::{network_dialog_options, validate_windows_service_video_save_directory, HashMap};
+
+    #[test]
+    fn network_dialog_shows_only_manual_server_addresses() {
+        let defaults = HashMap::from([
+            ("custom-rendezvous-server".into(), "built-in.example".into()),
+            ("api-server".into(), "https://default.example".into()),
+        ]);
+        let fixed = HashMap::from([("relay-server".into(), "managed.example".into())]);
+        let mut options = defaults.clone();
+        options.extend(fixed.clone());
+        options.insert("api-server".into(), "https://mine.example".into());
+        options.insert("key".into(), "public-key".into());
+
+        let json = network_dialog_options(&options, &HashMap::new(), &fixed, &defaults);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"api-server": "https://mine.example", "key": "public-key"})
+        );
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

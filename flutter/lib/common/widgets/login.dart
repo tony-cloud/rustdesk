@@ -522,7 +522,7 @@ class _WidgetOPState extends State<WidgetOP> {
                       browserFallbackPrompt: translate(
                         "Browser didn't open? Use the url below to sign in.",
                       ),
-                      authUrl: authUrl,
+                      authUrl: accountDisplayText(authUrl, isAuthUrl: true),
                       copyLabel: translate('Copy to clipboard'),
                       onCopy: authUrl.isEmpty
                           ? null
@@ -557,7 +557,7 @@ class _WidgetOPState extends State<WidgetOP> {
                             const SizedBox(width: 6),
                             Flexible(
                               child: SelectableText(
-                                translate(_failedMsg),
+                                accountDisplayText(translate(_failedMsg)),
                                 style:
                                     DefaultTextStyle.of(context).style.copyWith(
                                           fontSize: 13,
@@ -870,9 +870,9 @@ Future<bool?> _openLoginDialog() async {
         if (isWeb && !dialogOpen) return;
         await handleLoginResponse(resp, true, close);
       } on RequestException catch (err) {
-        passwordMsg = translate(err.cause);
+        passwordMsg = accountDisplayText(translate(err.cause));
       } catch (err) {
-        passwordMsg = "Unknown Error: $err";
+        passwordMsg = accountDisplayText("Unknown Error: $err");
       }
       if (!isWeb || dialogOpen) {
         curOP.value = '';
@@ -904,7 +904,7 @@ Future<bool?> _openLoginDialog() async {
                 ),
                 if (!inProgress)
                   SelectableText(
-                    error.toString(),
+                    accountDisplayText(error.toString()),
                     style: const TextStyle(fontSize: 11, color: Colors.red),
                     textAlign: TextAlign.center,
                   ),
@@ -1090,9 +1090,9 @@ Future<bool?> verificationCodeDialog(
             break;
         }
       } on RequestException catch (err) {
-        errorText = translate(err.cause);
+        errorText = accountDisplayText(translate(err.cause));
       } catch (err) {
-        errorText = "Unknown Error: $err";
+        errorText = accountDisplayText("Unknown Error: $err");
       }
 
       if (!isWeb || dialogOpen) setState(() => isInProgress = false);

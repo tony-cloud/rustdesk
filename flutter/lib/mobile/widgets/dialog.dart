@@ -63,20 +63,34 @@ void showServerSettings(OverlayDialogManager dialogManager,
     print("Invalid server config: $e");
   }
   showServerSettingsWithValue(
-      ServerConfig.fromOptions(options), dialogManager, setState);
+      ServerConfig.fromOptions(options), dialogManager, setState,
+      fromOptions: true);
 }
 
 void showServerSettingsWithValue(
     ServerConfig serverConfig,
     OverlayDialogManager dialogManager,
-    void Function(VoidCallback)? upSetState) async {
+    void Function(VoidCallback)? upSetState,
+    {bool fromOptions = false}) async {
   const labelWidth = 120.0;
   const labelSpacing = 8.0;
   var isInProgress = false;
-  final idCtrl = TextEditingController(text: serverConfig.idServer);
-  final relayCtrl = TextEditingController(text: serverConfig.relayServer);
-  final apiCtrl = TextEditingController(text: serverConfig.apiServer);
+  final bool fixedId = isOptionFixed('custom-rendezvous-server');
+  final bool fixedRelay = isOptionFixed('relay-server');
+  final bool fixedApi = isOptionFixed('api-server');
+  final idCtrl =
+      TextEditingController(text: fixedId ? '' : serverConfig.idServer);
+  final relayCtrl =
+      TextEditingController(text: fixedRelay ? '' : serverConfig.relayServer);
+  final apiCtrl =
+      TextEditingController(text: fixedApi ? '' : serverConfig.apiServer);
   final keyCtrl = TextEditingController(text: serverConfig.key);
+  final inheritedId = fixedId || (fromOptions && idCtrl.text.isEmpty)
+      ? bind.mainGetOptionSync(key: 'custom-rendezvous-server')
+      : '';
+  final inheritedApi = fixedApi || (fromOptions && apiCtrl.text.isEmpty)
+      ? bind.mainGetOptionSync(key: 'api-server')
+      : '';
 
   RxString idServerMsg = ''.obs;
   RxString relayServerMsg = ''.obs;
@@ -110,7 +124,9 @@ void showServerSettingsWithValue(
 
     Widget buildField(
         String label, TextEditingController controller, String errorMsg,
-        {String? Function(String?)? validator, bool autofocus = false}) {
+        {String? Function(String?)? validator,
+        bool autofocus = false,
+        bool enabled = true}) {
       if (isDesktop || isWeb) {
         return Row(
           children: [
@@ -127,6 +143,7 @@ void showServerSettingsWithValue(
                 contentPadding:
                     EdgeInsets.symmetric(horizontal: 8, vertical: 12),
                 showLabelText: false,
+                enabled: enabled,
                 validator: validator,
                 autofocus: autofocus,
               ).workaroundFreezeLinuxMint(),
@@ -139,6 +156,7 @@ void showServerSettingsWithValue(
         label: label,
         controller: controller,
         errorMsg: errorMsg,
+        enabled: enabled,
         validator: validator,
       ).workaroundFreezeLinuxMint();
     }
@@ -157,17 +175,18 @@ void showServerSettingsWithValue(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   buildField(translate('ID Server'), idCtrl, idServerMsg.value,
-                      autofocus: true),
+                      autofocus: !fixedId, enabled: !fixedId),
                   SizedBox(height: 8),
                   if (!isIOS) ...[
                     buildField(translate('Relay Server'), relayCtrl,
-                        relayServerMsg.value),
+                        relayServerMsg.value, enabled: !fixedRelay),
                     SizedBox(height: 8),
                   ],
                   buildField(
                     translate('API Server'),
                     apiCtrl,
                     apiServerMsg.value,
+                    enabled: !fixedApi,
                     validator: (v) {
                       if (v != null && v.isNotEmpty) {
                         if (!(v.startsWith('http://') ||
@@ -185,6 +204,8 @@ void showServerSettingsWithValue(
                     child: ApiServerWarning(
                       controller: apiCtrl,
                       idController: idCtrl,
+                      inheritedId: inheritedId,
+                      inheritedApi: inheritedApi,
                       message: translate('api_server_connection_tip'),
                       emptyMessage: translate('api_server_empty_tip'),
                     ),
@@ -227,11 +248,13 @@ TextFormField serverSettingsTextFormField({
   required String errorMsg,
   String? Function(String?)? validator,
   bool autofocus = false,
+  bool enabled = true,
   bool showLabelText = true,
   EdgeInsetsGeometry? contentPadding,
 }) {
   return TextFormField(
     controller: controller,
+    enabled: enabled,
     decoration: InputDecoration(
       labelText: showLabelText ? label : null,
       errorText: errorMsg.isEmpty ? null : errorMsg,

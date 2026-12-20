@@ -2398,6 +2398,62 @@ impl<T: InvokeUiSession> DerefMut for Session<T> {
 
 impl<T: InvokeUiSession> FileManager for Session<T> {}
 
+fn connection_error_display(title: &str, text: &str) -> Option<String> {
+    use base::config::keys::{OPTION_CUSTOM_RENDEZVOUS_SERVER, OPTION_RELAY_SERVER};
+    use hbb_common::config::{EXE_RENDEZVOUS_SERVER, PROD_RENDEZVOUS_SERVER};
+
+    if title != "Connection Error" || !text.contains("Failed to connect to ") {
+        return None;
+    }
+    let mut server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+    if server.is_empty() {
+        if !Config::get_option(OPTION_CUSTOM_RENDEZVOUS_SERVER).is_empty() {
+            return None;
+        }
+        server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+    }
+    if server.is_empty() {
+        return None;
+    }
+    let default_relay = Config::get_option(OPTION_RELAY_SERVER).is_empty();
+    embedded_server_error(text, &server, default_relay)
+}
+
+fn embedded_server_error(text: &str, server: &str, default_relay: bool) -> Option<String> {
+    let (_, detail) = text.split_once("Failed to connect to ")?;
+    let target = detail.split(": ").next()?;
+    let id = crate::check_port(server, hbb_common::config::RENDEZVOUS_PORT);
+    let label = if target == id || target == server {
+        "rendezvous server"
+    } else if default_relay && target == crate::increase_port(&id, 1) {
+        "relay server"
+    } else {
+        return None;
+    };
+    Some(text.replacen(target, label, 1))
+}
+
+#[cfg(test)]
+mod connection_error_tests {
+    use super::embedded_server_error;
+
+    #[test]
+    fn embedded_server_errors_keep_the_diagnostic() {
+        let error = "Failed to connect to id.example:21116: refused: Please try later";
+        assert_eq!(
+            embedded_server_error(error, "id.example", true).as_deref(),
+            Some("Failed to connect to rendezvous server: refused: Please try later")
+        );
+        let relay = "Failed to connect to id.example:21117";
+        assert_eq!(
+            embedded_server_error(relay, "id.example:21116", true).as_deref(),
+            Some("Failed to connect to relay server")
+        );
+        assert_eq!(embedded_server_error(relay, "id.example", false), None);
+        assert_eq!(embedded_server_error(error, "other.example", true), None);
+    }
+}
+
 #[async_trait]
 impl<T: InvokeUiSession> Interface for Session<T> {
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
@@ -2423,6 +2479,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         let received = self.lc.read().unwrap().received;
         let retry_for_relay = direct == Some(true) && !received;
         let retry = check_if_retry(msgtype, title, text, retry_for_relay);
+        let display = connection_error_display(title, text);
+        let text = display.as_deref().unwrap_or(text);
         self.ui_handler.msgbox(msgtype, title, text, link, retry);
     }
 

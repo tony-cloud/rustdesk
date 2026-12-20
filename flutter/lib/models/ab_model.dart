@@ -1279,7 +1279,8 @@ class LegacyAb extends BaseAb {
     }
 
     if (!ret && toastIfFail) {
-      BotToast.showText(contentColor: Colors.red, text: pushError.value);
+      BotToast.showText(
+          contentColor: Colors.red, text: accountDisplayText(pushError.value));
     }
     if (ret && toastIfSucc) {
       showToast(translate('Successful'));
@@ -1786,7 +1787,7 @@ class Ab extends BaseAb {
         }
       }
     } catch (err) {
-      return err.toString();
+      return accountDisplayText(err.toString());
     }
     return null;
   }
@@ -1963,7 +1964,7 @@ class Ab extends BaseAb {
         return false;
       }
       if (!http.isCurrentWebAccount()) return false;
-      final errMsg = _jsonDecodeActionResp(resp);
+      final errMsg = _jsonDecodeActionResp(resp, forDisplay: false);
       if (errMsg.isNotEmpty) {
         debugPrint('syncOnePeer errMsg: $errMsg');
         return false;
@@ -2262,7 +2263,7 @@ List<dynamic> _jsonDecodeRespList(String body, int statusCode) {
   }
 }
 
-String _jsonDecodeActionResp(http.Response resp) {
+String _jsonDecodeActionResp(http.Response resp, {bool forDisplay = true}) {
   var errMsg = '';
   if (resp.statusCode == 200 && resp.body.isEmpty) {
     // ok
@@ -2285,7 +2286,7 @@ String _jsonDecodeActionResp(http.Response resp) {
       }
     }
   }
-  return errMsg;
+  return forDisplay ? accountDisplayText(errMsg) : errMsg;
 }
 
 // https://github.com/seanmonstar/reqwest/issues/838

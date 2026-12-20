@@ -415,6 +415,21 @@ class PasswordComponent: Reactor.Component {
     }
 }
 
+function apiHost(url) {
+    var parts = url.split("/");
+    if (parts.length < 3) return "";
+    return parts[2].replace(/:\d+$/, "").toLowerCase();
+}
+
+function isManualApi(url) {
+    var options = handler.get_options();
+    var host = apiHost(url);
+    if (!host) return false;
+    var api = options["api-server"] || "";
+    if (api) return host == apiHost(api);
+    return host == apiHost("http://" + (options["custom-rendezvous-server"] || ""));
+}
+
 // type: #post, #get, #delete, #put
 function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
     if (type != #post) {
@@ -429,6 +444,10 @@ function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
                 var data = JSON.parse(status || "{}");
                 _onSuccess(data);
             } catch (e) {
+                var host = apiHost(url);
+                if (host && status && status.toLowerCase().indexOf(host) >= 0 && !isManualApi(url)) {
+                    status = translate("Network error");
+                }
                 _onError(status, 0);
             }
         }

@@ -43,7 +43,9 @@ class OidcAuthStatus extends StatelessWidget {
               copyLabel: copyLabel,
               onCopy: onCopy,
             ),
-          ),
+          )
+        else if (onCopy != null)
+          TextButton(onPressed: onCopy, child: Text(copyLabel)),
       ],
     );
   }
