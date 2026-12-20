@@ -541,7 +541,7 @@ pub(crate) fn integrated_server_hosts() -> Vec<String> {
             url::Url::parse(&format!("http://{address}"))
         };
         if let Some(host) = url.as_ref().ok().and_then(url::Url::host_str) {
-            let host = host.trim_matches(['[', ']']).to_owned();
+            let host = host.trim_matches(&['[', ']'][..]).to_owned();
             if !hosts.contains(&host) {
                 hosts.push(host);
             }
