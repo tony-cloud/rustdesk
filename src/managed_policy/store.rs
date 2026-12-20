@@ -1,6 +1,61 @@
 use hbb_common::{bail, config, sodiumoxide::crypto::sign, ResultType};
 
 const MAX_STATE_BYTES: usize = 1024 * 1024;
+pub(super) const DISABLED: &[u8] = br#""disabled""#;
+
+// Both the approval attempt and the absence of a policy must still match when
+// a response arrives. Older clients kept their identity after local unenrollment.
+pub(super) enum BootstrapWrite<'a> {
+    Begin(&'a [u8]),
+    Progress {
+        expected: &'a [u8],
+        next: &'a [u8],
+    },
+    Enroll {
+        expected: &'a [u8],
+        record: &'a [u8],
+    },
+}
+
+impl<'a> BootstrapWrite<'a> {
+    fn checked(
+        self,
+        state: Option<&[u8]>,
+        attempt: Option<&[u8]>,
+        has_identity: impl FnOnce() -> ResultType<bool>,
+    ) -> ResultType<(&'a [u8], Option<&'a [u8]>)> {
+        compare(state, None)?;
+        match self {
+            Self::Begin(next) => {
+                compare(attempt, None)?;
+                Ok((if has_identity()? { DISABLED } else { next }, None))
+            }
+            Self::Progress { expected, next } => {
+                compare(attempt, Some(expected))?;
+                Ok((next, None))
+            }
+            Self::Enroll { expected, record } => {
+                compare(attempt, Some(expected))?;
+                Ok((DISABLED, Some(record)))
+            }
+        }
+    }
+}
+
+pub(super) fn bootstrap() -> ResultType<Option<Vec<u8>>> {
+    if installed() {
+        machine::bootstrap()
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn write_bootstrap(change: BootstrapWrite<'_>) -> ResultType<()> {
+    if !installed() {
+        bail!("Managed policy requires an installed TcDesk desktop client");
+    }
+    machine::write_bootstrap(change)
+}
 
 #[cfg(all(feature = "transport-v1", target_os = "macos"))]
 pub(super) use machine::watched_state;
@@ -66,6 +121,7 @@ mod machine {
 
     const STATE_KEY: PCWSTR = w!("TonyCloud.TcDesk.ManagedPolicy");
     const STATE_VALUE: PCWSTR = w!("State");
+    const BOOTSTRAP: PCWSTR = w!("Bootstrap");
     const IDENTITY_KEY: PCWSTR = w!("TonyCloud.TcDesk.PolicyIdentity");
     const IDENTITY_VALUE: PCWSTR = w!("SigningKey");
     const STATE_ACL: PCWSTR = w!("O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;AU)");
@@ -103,12 +159,52 @@ mod machine {
             .context("Failed to sync managed policy registry key")
     }
 
-    pub(super) fn clear() -> ResultType<()> {
+    pub(super) fn bootstrap() -> ResultType<Option<Vec<u8>>> {
+        match open_store(STATE_KEY, KEY_READ, None, KEY_READ.0)? {
+            Some(key) => read_value(&key, BOOTSTRAP),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn write_bootstrap(change: super::BootstrapWrite<'_>) -> ResultType<()> {
         require_admin()?;
         let _lock = lock()?;
-        let Some(key) = open_store(STATE_KEY, KEY_READ | KEY_SET_VALUE, None, KEY_READ.0)? else {
+        let key = open_store(
+            STATE_KEY,
+            KEY_READ | KEY_SET_VALUE,
+            Some(STATE_ACL),
+            KEY_READ.0,
+        )?
+        .context("Failed to open policy bootstrap store")?;
+        let (next, record) = change.checked(
+            read_state(&key)?.as_deref(),
+            read_value(&key, BOOTSTRAP)?.as_deref(),
+            || Ok(open_store(IDENTITY_KEY, KEY_READ, None, 0)?.is_some()),
+        )?;
+        if let Some(record) = record {
+            write_binary(&key, STATE_VALUE, record)?;
+        }
+        write_binary(&key, BOOTSTRAP, next)?;
+        unsafe { RegFlushKey(key.0) }.ok()?;
+        Ok(())
+    }
+
+    pub(super) fn clear(disable: bool) -> ResultType<()> {
+        require_admin()?;
+        let _lock = lock()?;
+        let Some(key) = open_store(
+            STATE_KEY,
+            KEY_READ | KEY_SET_VALUE,
+            disable.then_some(STATE_ACL),
+            KEY_READ.0,
+        )?
+        else {
             return Ok(());
         };
+        if disable || query_binary(&key, BOOTSTRAP, None)?.is_some() {
+            write_binary(&key, BOOTSTRAP, super::DISABLED)?;
+            unsafe { RegFlushKey(key.0) }.ok()?;
+        }
         match unsafe { RegDeleteValueW(key.0, STATE_VALUE) }.ok() {
             Ok(()) => unsafe { RegFlushKey(key.0) }
                 .ok()
@@ -277,14 +373,18 @@ mod machine {
     }
 
     fn read_state(key: &RegistryKey) -> ResultType<Option<Vec<u8>>> {
-        let Some(size) = query_binary(key, STATE_VALUE, None)? else {
+        read_value(key, STATE_VALUE)
+    }
+
+    fn read_value(key: &RegistryKey, value: PCWSTR) -> ResultType<Option<Vec<u8>>> {
+        let Some(size) = query_binary(key, value, None)? else {
             return Ok(None);
         };
         if size > MAX_STATE_BYTES {
             bail!("Managed policy state is too large");
         }
         let mut bytes = vec![0; size];
-        let Some(size) = query_binary(key, STATE_VALUE, Some(&mut bytes))? else {
+        let Some(size) = query_binary(key, value, Some(&mut bytes))? else {
             return Ok(None);
         };
         bytes.truncate(size);
@@ -500,11 +600,11 @@ pub(super) fn replace(expected: Option<&[u8]>, next: Option<&[u8]>) -> ResultTyp
     machine::replace(expected, next)
 }
 
-pub(super) fn clear() -> ResultType<()> {
+pub(super) fn clear(disable: bool) -> ResultType<()> {
     if !installed() {
         bail!("Managed policy requires an installed TcDesk desktop client");
     }
-    machine::clear()
+    machine::clear(disable)
 }
 
 pub(super) fn identity(create: bool) -> ResultType<sign::SecretKey> {
@@ -551,6 +651,7 @@ mod machine {
         name(b"tcdesk\0"),
     ];
     const STATE: &CStr = name(b"managed-policy.json\0");
+    const BOOTSTRAP: &CStr = name(b"policy-bootstrap.json\0");
     const IDENTITY: &CStr = name(b"policy-identity.key\0");
     const LOCK: &CStr = name(b"managed-policy.lock\0");
     const DIRECTORY_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
@@ -587,12 +688,40 @@ mod machine {
             .context("Failed to sync managed policy directory")
     }
 
-    pub(super) fn clear() -> ResultType<()> {
+    pub(super) fn bootstrap() -> ResultType<Option<Vec<u8>>> {
+        match directory(false)? {
+            Some(directory) => read_value(&directory, BOOTSTRAP),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn write_bootstrap(change: super::BootstrapWrite<'_>) -> ResultType<()> {
         require_root()?;
-        let Some(directory) = directory(false)? else {
+        let directory = directory(true)?.context("Failed to open policy bootstrap store")?;
+        let _lock = lock(&directory)?;
+        let (next, record) = change.checked(
+            read_state(&directory)?.as_deref(),
+            read_value(&directory, BOOTSTRAP)?.as_deref(),
+            || Ok(open_file(&directory, IDENTITY)?.is_some()),
+        )?;
+        if let Some(record) = record {
+            write_file(&directory, STATE, record, 0o644)?;
+        }
+        write_file(&directory, BOOTSTRAP, next, 0o644)?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn clear(disable: bool) -> ResultType<()> {
+        require_root()?;
+        let Some(directory) = directory(disable)? else {
             return Ok(());
         };
         let _lock = lock(&directory)?;
+        if disable || open_file(&directory, BOOTSTRAP)?.is_some() {
+            write_file(&directory, BOOTSTRAP, super::DISABLED, 0o644)?;
+            directory.sync_all()?;
+        }
         if open_state(&directory)?.is_some() {
             remove_at(&directory, STATE)?;
             directory
@@ -746,7 +875,11 @@ mod machine {
     }
 
     fn open_state(directory: &File) -> ResultType<Option<File>> {
-        let file = match open_at(Some(directory), STATE, libc::O_RDONLY, 0) {
+        open_file(directory, STATE)
+    }
+
+    fn open_file(directory: &File, name: &CStr) -> ResultType<Option<File>> {
+        let file = match open_at(Some(directory), name, libc::O_RDONLY, 0) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result.context("Failed to open managed policy state")?,
         };
@@ -755,7 +888,11 @@ mod machine {
     }
 
     fn read_state(directory: &File) -> ResultType<Option<Vec<u8>>> {
-        let Some(file) = open_state(directory)? else {
+        read_value(directory, STATE)
+    }
+
+    fn read_value(directory: &File, name: &CStr) -> ResultType<Option<Vec<u8>>> {
+        let Some(file) = open_file(directory, name)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -858,5 +995,34 @@ mod machine {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_cannot_replace_local_decisions_or_legacy_identities() {
+        let begin = || BootstrapWrite::Begin(b"attempt");
+        assert_eq!(
+            begin().checked(None, None, || Ok(true)).unwrap().0,
+            DISABLED
+        );
+        assert!(begin().checked(None, Some(DISABLED), || Ok(false)).is_err());
+        let enroll = || BootstrapWrite::Enroll {
+            expected: b"attempt",
+            record: b"approved",
+        };
+        assert!(enroll().checked(None, Some(DISABLED), || Ok(true)).is_err());
+        assert!(enroll()
+            .checked(Some(b"local"), Some(b"attempt"), || Ok(true))
+            .is_err());
+        assert_eq!(
+            enroll()
+                .checked(None, Some(b"attempt"), || Ok(true))
+                .unwrap(),
+            (DISABLED, Some(b"approved".as_slice()))
+        );
     }
 }

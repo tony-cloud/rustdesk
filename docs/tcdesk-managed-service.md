@@ -26,7 +26,23 @@ The unattended-access password is a remote session credential. Service maintenan
 
 ## Enroll in managed settings
 
-An OS administrator can enroll the installed Windows, macOS or Linux application in a policy authority. The service switch above and the enrollment are independent. Machine enrollment requires a running installed service for background delivery. Use the installed executable from an administrator terminal. In the examples, replace `TcDesk` with `tcdesk` on Linux, `TcDesk.exe` on Windows, or `/Applications/TcDesk.app/Contents/MacOS/TcDesk` on macOS.
+Machine enrollment and the **Managed service** switch are independent. Background delivery requires the installed service. On macOS, authorize service installation through the operating system. Run the commands below from an administrator terminal using `tcdesk` on Linux, `TcDesk.exe` on Windows, or `/Applications/TcDesk.app/Contents/MacOS/TcDesk` on macOS.
+
+### Approve automatic enrollment
+
+On first startup, the installed service in a [managed desktop build](client-release.md#host-access-and-release-settings) requests enrollment from its built-in HTTPS authority. Automatic enrollment requires no commands, URL entry or ticket. Changing the API server in Settings cannot redirect the request.
+
+Let the service start before running `TcDesk --policy identity`. Running that command first creates a legacy identity that requires manual enrollment.
+
+1. Verify that the host is registered and enabled on the server. If the server still runs a version without automatic enrollment, upgrade it. The service retries automatically.
+2. On the host, open **Settings > General > Managed settings**. Send the displayed SHA-256 fingerprint to the policy administrator through a trusted channel.
+3. In the admin console, compare the pending request's fingerprint with the one from the host. Approve only a match. The service then verifies and applies the signed settings automatically. Check the applied revision and last successful sync in **Managed settings**.
+
+Approval leaves managed passwords disabled and grants no tenant access. Running `TcDesk --policy unenroll` clears managed settings locally and stops automatic enrollment across restarts. On the server, a pending request or approval remains until it expires or an administrator cancels it. An administrator must revoke an active enrollment separately in the console.
+
+### Enroll manually with a ticket
+
+The ticket procedure remains available for existing device identities and builds without a built-in authority.
 
 1. Run `TcDesk --policy identity`. The first run creates a dedicated device policy signing key. Give the displayed device GUID, public key and SHA-256 fingerprint to the policy administrator through a trusted channel. The administrator checks the fingerprint before issuing a device enrollment ticket.
 2. Run `TcDesk --policy enroll https://policy.example.org` with your actual HTTPS authority. Verify the printed authority and device fingerprint and enter the ticket at the hidden terminal prompt. Enrollment completes when the device verifies and stores its first signed snapshot.

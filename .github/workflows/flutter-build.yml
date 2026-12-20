@@ -73,6 +73,7 @@ env:
   RS_PUB_KEY: "${{ secrets.RS_PUB_KEY }}"
   RENDEZVOUS_SERVER: "${{ secrets.RENDEZVOUS_SERVER }}"
   API_SERVER: "${{ secrets.API_SERVER }}"
+  TCDESK_POLICY_AUTHORITY: "${{ github.repository == 'tony-cloud/rustdesk' && inputs.upload-artifact && secrets.API_SERVER || '' }}"
   UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
 
 # Release and nightly builds (upload-artifact: true) neither restore nor save a cache: the
@@ -498,6 +499,7 @@ jobs:
           RS_PUB_KEY: ''
           RENDEZVOUS_SERVER: ''
           API_SERVER: ''
+          TCDESK_POLICY_AUTHORITY: ''
         run: ./.github/scripts/test-windows-msi-coexistence.ps1 -TcDeskMsi "./SignOutput/tcdesk-${{ env.VERSION }}-x86_64.msi"
 
       - name: Upload MSI coexistence diagnostics
@@ -1965,6 +1967,7 @@ jobs:
             --volume "/opt/artifacts:/opt/artifacts"
             --env RENDEZVOUS_SERVER
             --env API_SERVER
+            --env TCDESK_POLICY_AUTHORITY
             --env RS_PUB_KEY
           shell: /bin/bash
           install: |
@@ -2669,6 +2672,7 @@ jobs:
             --volume "${PWD}:/workspace"
             --env RENDEZVOUS_SERVER
             --env API_SERVER
+            --env TCDESK_POLICY_AUTHORITY
             --env RS_PUB_KEY
           shell: /bin/bash
           install: |

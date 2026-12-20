@@ -546,7 +546,7 @@ fn status_with_host_profile(from_ui: bool) -> Value {
     overlay::apply_current();
     let (r, s) = match read_record() {
         Ok(State::Applied(_, record, snapshot)) => (record, snapshot),
-        Ok(State::None) => return json!({"state":"unenrolled","scope":"machine"}),
+        Ok(State::None) => return delivery::bootstrap::status(),
         Ok(State::Pending(pending)) => {
             return json!({"state":"pending","scope":"machine","authority":pending.authority})
         }
@@ -679,8 +679,12 @@ fn status_with_host_profile(from_ui: bool) -> Value {
             );
         }
     }
-    json!({"state":state,"scope":"machine","authority":r.authority,"device_guid":r.device_guid,
-        "revision":s.revision,"last_sync":r.last_sync,"error":r.error,"settings":settings,"unsupported":unsupported})
+    let mut status = json!({"state":state,"scope":"machine","authority":r.authority,"device_guid":r.device_guid,
+        "revision":s.revision,"last_sync":r.last_sync,"error":r.error,"settings":settings,"unsupported":unsupported});
+    if delivery::bootstrap::authority().as_deref() == Some(r.authority.as_str()) {
+        status["fingerprint"] = json!(delivery::bootstrap::fingerprint(&r.device_public_key));
+    }
+    status
 }
 
 #[cfg(test)]

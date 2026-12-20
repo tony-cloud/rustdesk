@@ -22,6 +22,7 @@ use std::{
 };
 use url::Url;
 
+pub(super) mod bootstrap;
 pub(crate) mod device_password;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod windows_console;
@@ -157,14 +158,15 @@ impl Authority {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentReply {
+    public_key: String,
+    enrollment_id: String,
+    snapshot: Signed,
+}
+
 fn enroll(input: &str) -> ResultType<()> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        public_key: String,
-        enrollment_id: String,
-        snapshot: Signed,
-    }
     let authority = Authority::new(input)?;
     ensure!(
         store::read()?.is_none(),
@@ -204,7 +206,7 @@ fn enroll(input: &str) -> ResultType<()> {
             Some(&digest(ticket.as_bytes())),
             None,
         )?;
-        let reply: Reply = authority.post(
+        let reply: EnrollmentReply = authority.post(
             "enroll",
             &json!({
                 "payload":proof.payload,"signature":proof.signature,"ticket":ticket,"challenge":challenge
@@ -250,8 +252,10 @@ fn enroll(input: &str) -> ResultType<()> {
 }
 
 fn sync(allow_restart: bool) -> ResultType<bool> {
-    let State::Applied(old, mut record, current) = read_record()? else {
-        return Ok(false);
+    let (old, mut record, current) = match read_record()? {
+        State::Applied(old, record, current) => (old, record, current),
+        State::None if allow_restart => return bootstrap::poll(),
+        _ => return Ok(false),
     };
     let result: ResultType<_> = (|| {
         let key = store::identity(false)?;
@@ -395,7 +399,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
             ensure!(sync(false)?, "device is not enrolled");
         }
         (Some("unenroll"), 2) => {
-            store::clear()?;
+            store::clear(bootstrap::authority().is_some())?;
             super::overlay::apply_current();
             println!("Machine policy cleared.");
         }
