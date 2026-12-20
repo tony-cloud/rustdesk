@@ -22,7 +22,7 @@ fn get_kcp_cc_enabled() -> bool {
 
 const HELP: &str = "tcdesk-host runs an encrypted Linux host as the current user.
 
-  tcdesk-host init --server HOST:PORT --key BASE64 [--relay HOST:PORT] [--direct-udp]
+  tcdesk-host init --server HOST:PORT --key BASE64 [--relay HOST:PORT] [--relay-only]
                    [--file-root DIR] [--terminal] [--forward IP:PORT]...
                    [--forward-udp IP:PORT]...
   tcdesk-host id
@@ -32,8 +32,8 @@ const HELP: &str = "tcdesk-host runs an encrypted Linux host as the current user
 Enable at least one service. Use a private, absolute directory for file transfer.
 Enabling --terminal as root grants a root shell to authenticated viewers.
 Use --forward for TCP and --forward-udp for UDP. Both require loopback IPs.
-Connections use the relay by default on the server's next port.
-Use --direct-udp to allow direct peer connections by UDP hole punching.
+New hosts allow direct UDP connections, which reveal the host IP to peers.
+Use --relay-only to disable them. The relay defaults to the server's next port.
 Configuration is stored in tcdesk-host/host.toml under
 XDG_CONFIG_HOME, which defaults to /etc for root and ~/.config for other users.
 The server key is the public key from hbbs. Enter a unique, random password

@@ -1,7 +1,9 @@
 # tcdesk-host
 
 `tcdesk-host` accepts up to two concurrent encrypted sessions on Linux,
-including connections still logging in. Sessions use a relay by default.
+including connections still logging in. New hosts allow direct UDP connections
+and relay connections. Direct connections expose the host's IP address to
+peers. Add `--relay-only` to `init` to disable direct connections.
 You choose which services to enable at initialization. There is no GUI,
 remote desktop, direct IP listener or local approval prompt.
 
@@ -43,7 +45,7 @@ sudo systemctl start tcdesk-host
 sudo journalctl -u tcdesk-host -n 20
 ```
 
-By default the host connects to the relay (`hbbr`) on the same hostname
+By default the host looks for the relay (`hbbr`) on the same hostname
 and the next TCP port, here `21117`. If your deployment uses another relay,
 pass `--relay HOST:PORT` to `init`. Use the endpoint advertised to controllers.
 Allow outbound TCP to both servers.
@@ -147,17 +149,20 @@ has its own channel per mapping, which closes after 60 seconds of inactivity.
 UDP payloads can contain 0 to 65,507 bytes. Older TCP controllers such as
 1.5.5 share a connection only within each mapping.
 
-## Enable direct connections
+## Direct connections and relay
 
-Both TCP and UDP services work over the relay. To allow direct connections
-for all enabled services, add `--direct-udp` to `init`. This uses KCP, the
-desktop client's standard transport over UDP, and exposes the
-gateway's IP address to peers. The gateway uses a temporary UDP socket to
-contact the rendezvous server on its configured port and punch through to
-the controller. It needs UDP access to both. No fixed UDP listener is required.
+The gateway uses KCP over UDP for direct connections to all enabled services.
+It opens a temporary UDP socket and needs UDP access to the rendezvous server
+on its configured port and to the controller. The registration address and
+peer address must both use IPv4 or both use IPv6. The gateway does not run
+the desktop ICE negotiation. Both TCP and UDP services work over the relay.
 
-On private servers, the controller's Auto setting skips UDP punching by
-default and allows relay. When `enable-udp-punch` is unset, `--transport udp`
+Existing configurations keep their saved `direct_udp` setting. If the field
+is absent, the host stays relay-only. Older scripts can still pass
+`--direct-udp` to `init`. Do not combine it with `--relay-only` or repeat either flag.
+
+For forwarding on private servers, the controller's Auto setting skips UDP
+punching by default and allows relay. When `enable-udp-punch` is unset, `--transport udp`
 opts in to punching for that forwarding session only and requires a direct
 connection. An explicit disable, managed restriction, `disable-udp=Y`, proxy,
 WebSocket or forced relay still blocks direct UDP.

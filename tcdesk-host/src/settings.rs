@@ -157,7 +157,7 @@ impl Settings {
 
     fn new(mut args: impl Iterator<Item = String>) -> ResultType<Self> {
         let (mut server, mut key, mut relay, mut file_root) = (None, None, None, None);
-        let mut direct_udp = false;
+        let mut direct_udp = None;
         let mut terminal = false;
         let mut forward = Vec::new();
         let mut forward_udp = Vec::new();
@@ -167,7 +167,8 @@ impl Settings {
             match arg.as_str() {
                 "--server" if server.is_none() => server = Some(value()?),
                 "--relay" if relay.is_none() => relay = Some(value()?),
-                "--direct-udp" if !direct_udp => direct_udp = true,
+                "--direct-udp" if direct_udp.is_none() => direct_udp = Some(true),
+                "--relay-only" if direct_udp.is_none() => direct_udp = Some(false),
                 "--key" if key.is_none() => {
                     key = Some(
                         STANDARD
@@ -201,7 +202,7 @@ impl Settings {
             identity: sign::gen_keypair().1,
             server,
             relay,
-            direct_udp,
+            direct_udp: direct_udp.unwrap_or(true),
             key: key.context("Missing --key")?,
             salt: Uuid::new_v4().simple().to_string(),
             password_h1: [0; 32],
@@ -364,8 +365,26 @@ mod tests {
         assert_eq!(loaded.relay, "127.0.0.1:21117");
         assert!(loaded.terminal && loaded.file_root.is_none() && loaded.forward.is_empty());
         assert!(loaded.forward_udp.is_empty());
-        assert!(!loaded.direct_udp);
+        assert!(loaded.direct_udp);
         assert!(!loaded.kvm && !loaded.kvm_input);
+    }
+
+    #[test]
+    fn relay_only_survives_restart_and_excludes_other_transport_flags() {
+        let key = STANDARD.encode(test_settings().key);
+        let parse = |flags: &[&str]| {
+            let args = ["--server", "127.0.0.1:21116", "--key", &key, "--terminal"];
+            Settings::new(args.iter().chain(flags).map(|s| s.to_string()))
+        };
+        let settings = parse(&["--relay-only"]).unwrap();
+        let saved = toml::to_string(&settings).unwrap();
+        let loaded: Settings = toml::from_str(&saved).unwrap();
+        assert!(!loaded.direct_udp);
+        for first in ["--relay-only", "--direct-udp"] {
+            for second in ["--relay-only", "--direct-udp"] {
+                assert!(parse(&[first, second]).is_err());
+            }
+        }
     }
 
     #[test]

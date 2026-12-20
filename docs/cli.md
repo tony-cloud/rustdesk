@@ -238,9 +238,10 @@ to the file service example only if you need those privileges. A terminal
 runs as the service account, root by default, outside file and tunnel limits.
 
 For the port 1053 example above, include both `--forward 127.0.0.1:53` and
-`--forward-udp 127.0.0.1:53` at initialization. Add `--direct-udp` only if
-you want direct KCP connections and accept exposing the gateway's IP address
-to peers. UDP services also work over the default relay.
+`--forward-udp 127.0.0.1:53` at initialization. New hosts allow direct KCP
+connections over UDP, which expose the gateway's IP address to peers.
+Add `--relay-only` to `init` to disable direct connections. UDP services
+also work over the relay. Existing configurations keep their transport settings.
 
 For KVM, follow the [Linux build prerequisites](../tcdesk-host/README.md#build-on-linux)
 including packaging tools and environment variables. From the repository root,

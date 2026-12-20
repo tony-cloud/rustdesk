@@ -17,9 +17,10 @@ and [headless host grants](../tcdesk-host/README.md#allow-tcp-and-udp-services).
   or managed restrictions still apply. Forced UDP requires direct KCP and
   fails if punching fails. Signaling still uses TCP. The KCP wire format
   is unchanged. Forwarding uses no QUIC.
-- The headless host defaults to relay. Opting into `--direct-udp` exposes
-  its IP to peers for all enabled services. Forwarding grants are limited
-  to loopback. A headless tunnel allows 32 active channels. Each UDP source
+- At this checkpoint, headless hosts required `--direct-udp` for direct
+  connections. New hosts now allow them by default, exposing the host IP
+  to peers. Use `--relay-only` at initialization to opt out. Forwarding grants
+  are limited to loopback. A headless tunnel allows 32 active channels. Each UDP source
   uses one channel per mapping. UDP channels expire after 60 idle seconds.
   Payloads can range from 0 to 65,507 bytes.
 
