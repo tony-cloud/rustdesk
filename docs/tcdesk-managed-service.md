@@ -44,7 +44,9 @@ Let the service start before running `TcDesk --policy identity`. Running that co
 2. On the host, open **Settings > General > Managed settings**. Send the **Device policy key fingerprint (SHA-256)** to the policy administrator through a trusted channel.
 3. In the admin console, select the device under **Device assignment and enrollment**. Search by ID, hostname or GUID is available only when multiple IDs share a GUID. For a single registration, select **Approve enrollment** only if all 64 characters of the request's fingerprint match the policy key fingerprint from the host.
 
-After migration, legacy RustDesk and current TcDesk IDs can share a machine UUID (shown as **GUID** in the console). The server counts one managed device per GUID and allows only one active enrollment. All registrations must be enabled and either belong to the same team or be unassigned. If the device policy specifies a team, all registrations must belong to it.
+After migration, legacy RustDesk and current TcDesk IDs can share a machine UUID (shown as **GUID** in the console). The server counts one managed device per GUID and allows only one active enrollment.
+
+All registrations must be enabled. If all are unassigned, the device policy must also be unassigned. If any IDs belong to a team, only verified IDs on that team are eligible, even when legacy IDs remain unassigned. Automatic enrollment is blocked if the IDs span multiple teams or the device policy specifies a different team.
 
 For a shared GUID, a system administrator must also verify the current TcDesk ID and host key. Obtain **ID** and **Fingerprint** from **Settings > About** on the same TcDesk desktop through a trusted channel independent of the console. Under **Automatic enrollment**, enter both values and the policy key fingerprint from step 2. Select **Approve enrollment** only for the request whose full policy key fingerprint matches. The server checks the About fingerprint against the selected ID.
 
