@@ -1145,14 +1145,14 @@ jobs:
           (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
         shell: bash
         env:
-          P12_BASE64: ${{ secrets.TCDESK_MACOS_P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.TCDESK_MACOS_P12_PASSWORD }}
+          P12_BASE64: ${{ secrets.MACOS_G2_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_G2_P12_PASSWORD }}
           NOTARY_KEY_BASE64: ${{ secrets.TCDESK_NOTARY_KEY_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.TCDESK_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.TCDESK_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
-          : "${P12_BASE64:?Missing TCDESK_MACOS_P12_BASE64}" "${P12_PASSWORD:?Missing TCDESK_MACOS_P12_PASSWORD}"
+          : "${P12_BASE64:?Missing MACOS_G2_P12_BASE64}" "${P12_PASSWORD:?Missing MACOS_G2_P12_PASSWORD}"
           : "${NOTARY_KEY_BASE64:?Missing TCDESK_NOTARY_KEY_BASE64}" "${NOTARY_KEY_ID:?Missing TCDESK_NOTARY_KEY_ID}" "${NOTARY_ISSUER_ID:?Missing TCDESK_NOTARY_ISSUER_ID}"
           export -n P12_BASE64 P12_PASSWORD NOTARY_KEY_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID
           private_dir="$(mktemp -d "$RUNNER_TEMP/signing.XXXXXXXX")"
@@ -1182,6 +1182,22 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$identity"
+          leaf="$private_dir/leaf.pem"
+          security find-certificate -c 'Developer ID Application:' -p "$keychain" > "$leaf"
+          fingerprint="$(openssl x509 -in "$leaf" -noout -sha1 -fingerprint | cut -d= -f2 | tr -d ':')"
+          issuer="$(openssl x509 -in "$leaf" -noout -issuer -nameopt RFC2253 | sed 's/^issuer= *//')"
+          if [[ "$fingerprint" != "$identity" || ",$issuer," != *",CN=Developer ID Certification Authority,"* ||
+                ",$issuer," != *",OU=G2,"* ]]; then
+            echo "::error::Expected the selected signing identity to use the Developer ID G2 certificate chain."
+            exit 1
+          fi
+          if ! openssl x509 -in "$leaf" -noout -checkend 0; then
+            echo "::error::The macOS signing certificate has expired."
+            exit 1
+          fi
+          if ! openssl x509 -in "$leaf" -noout -checkend 5184000; then
+            echo "::warning::The macOS signing certificate expires within 60 days. Renew it and update the repository secrets."
+          fi
 
           notarize() {
             local result="$private_dir/result.json"

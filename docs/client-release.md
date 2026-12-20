@@ -10,9 +10,9 @@ Built-in clients that check for updates on startup query the latest stable relea
 
 The release workflow signs both Intel and Apple silicon builds with a Developer ID Application certificate for team `43FN6K7B4C`. Apple must accept the app, DMG and CLI ZIP before CI uploads the release assets. CI staples and verifies the tickets on the app and DMG. The standalone CLI relies on an online ticket lookup. Nightly builds use the `-unsigned` suffix and skip signing.
 
-Configure these Actions secrets in `tony-cloud/rustdesk` before running a release.
+Configure these repository-level Actions secrets in `tony-cloud/rustdesk` before running a release.
 
-- `TCDESK_MACOS_P12_BASE64` holds the base64-encoded PKCS#12 export of the signing certificate and private key. Store its password in `TCDESK_MACOS_P12_PASSWORD`.
+- `MACOS_G2_P12_BASE64` holds the base64-encoded PKCS#12 export of the Developer ID Application certificate issued by the G2 authority and its private key. Store its password in `MACOS_G2_P12_PASSWORD`. The current certificate expires on January 19, 2028. CI warns when 60 days or less remain. Update both secrets before expiry.
 - `TCDESK_NOTARY_KEY_BASE64` holds the base64-encoded `.p8` private key for a dedicated App Store Connect team API key. Store the key ID in `TCDESK_NOTARY_KEY_ID` and the issuer UUID in `TCDESK_NOTARY_ISSUER_ID`.
 
 ## Interactive terminal
