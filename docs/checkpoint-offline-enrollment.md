@@ -62,3 +62,11 @@ After 135 seconds, the HTTPS readiness and version endpoints returned HTTP 200. 
 Server startup now initializes `crates/api-server/db_v2/create/policy_bootstrap.sql` transactionally from `crates/api-state/src/database.rs`, outside SQLx migration history so the previous release can reopen the database. Initialization failure stops startup. Triggers clear stale approvals on peer deletion and manual ticket issuance or renewal. Regression tests live in `crates/api-state/src/policy/protocol/tests.rs`.
 
 In an isolated x86_64 VM, `/readyz` passed on `v1.1.16-tony.2`, `g5fff10412634` and then `v1.1.16-tony.2` again using the same SQLite database. This tested manual binary replacement in the VM only.
+
+## Mac upgrade from 1.5.8 to 1.5.9 build 78
+
+Release run `50666165377` built `v1.5.9+78` from `12de8f774`. After promotion run `50676844195`, all 34 public packages matched `SHA256SUMS`. Both Intel and Apple silicon Mac builds carried G2 signatures and passed notarization. On the upgraded Apple silicon Mac, the installed app, service and CLI signatures matched the same G2 leaf certificate. The launchd jobs and GUI were running.
+
+A comparison with the private pre-upgrade baseline confirmed that machine scope, authority, GUID, policy fingerprint, revision 10 and eight GUI preferences were unchanged. Two automatic refreshes completed 30 seconds apart without intervention. Production showed one active macOS enrollment at target, delivered and applied revisions `10/10/10`, with no pending enrollment request, restart or error.
+
+Both versions had zero managed settings. This check did not test whether nonempty overrides survive an upgrade or whether policy persists through an offline Mac reboot.
