@@ -192,6 +192,48 @@ impl Proof<'_> {
         Self::sign_payload(serde_json::to_vec(self)?, secret)
     }
 
+    pub fn sign_service_sync(
+        &self,
+        secret: &sign::SecretKey,
+        challenge: &Signed,
+        authority_key: &str,
+        instance_id: &str,
+    ) -> ResultType<Signed> {
+        #[derive(Deserialize)]
+        struct Challenge {
+            schema_version: u32,
+            authority: String,
+            operation: String,
+            device_guid: String,
+            enrollment_id: String,
+            nonce: String,
+            #[serde(default)]
+            instance_tracking: bool,
+        }
+        let signed: Challenge = serde_json::from_slice(&verify_bytes(
+            challenge,
+            authority_key,
+            b"TcDesk/policy/v1/challenge\0",
+        )?)?;
+        ensure!(
+            self.operation == "sync"
+                && signed.schema_version == self.schema_version
+                && signed.authority == self.authority
+                && signed.operation == self.operation
+                && signed.device_guid == self.device_guid
+                && Some(signed.enrollment_id.as_str()) == self.enrollment_id
+                && signed.nonce == self.nonce,
+            "challenge does not match the policy sync request"
+        );
+        // Older authorities reject unknown proof fields. Only a signed challenge
+        // can opt into tracking, never a retry after a rejected sync.
+        if signed.instance_tracking {
+            self.sign_instance(secret, instance_id, None)
+        } else {
+            self.sign(secret)
+        }
+    }
+
     pub fn sign_instance(
         &self,
         secret: &sign::SecretKey,

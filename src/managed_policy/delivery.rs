@@ -147,7 +147,7 @@ impl Authority {
         status: &str,
         ticket_sha256: Option<&str>,
         sources: Option<&BTreeMap<String, EffectiveSource>>,
-        instance: Option<&str>,
+        sync_authority_key: Option<&str>,
     ) -> ResultType<(Signed, Signed)> {
         let (nonce, challenge) = self.challenge(guid, operation, enrollment_id)?;
         let proof = Proof {
@@ -165,8 +165,8 @@ impl Authority {
             ticket_sha256,
             effective_sources: sources,
         };
-        let proof = match instance {
-            Some(id) => proof.sign_instance(key, id, None)?,
+        let proof = match sync_authority_key {
+            Some(pin) => proof.sign_service_sync(key, &challenge, pin, recovery::instance_id())?,
             None => proof.sign(key)?,
         };
         Ok((proof, challenge))
@@ -309,7 +309,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             status,
             None,
             effective_sources(&current).as_ref(),
-            automatic.then(recovery::instance_id),
+            automatic.then_some(record.public_key.as_str()),
         )?;
         let signed: Signed = authority.post(
             "sync",
@@ -476,6 +476,63 @@ pub(crate) fn start_polling() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_sync_uses_only_the_pinned_challenge_to_enable_instance_tracking() {
+        hbb_common::sodiumoxide::init().unwrap();
+        let (pin, signer) = sign::gen_keypair();
+        let (public, key) = sign::gen_keypair();
+        let proof = Proof {
+            schema_version: 1,
+            operation: "sync",
+            authority: "https://policy.example",
+            platform: "linux",
+            device_guid: "device",
+            enrollment_id: Some("enrolled"),
+            nonce: "nonce",
+            public_key: &STANDARD.encode(public.0),
+            catalog_sha256: catalog_sha256(),
+            applied_revision: Some("42"),
+            status: "applied",
+            ticket_sha256: None,
+            effective_sources: None,
+        };
+        let sign = |challenge: &Value| {
+            let payload = serde_json::to_vec(challenge).unwrap();
+            let message = [b"TcDesk/policy/v1/challenge\0".as_slice(), &payload].concat();
+            Signed {
+                payload: STANDARD.encode(payload),
+                signature: STANDARD.encode(sign::sign_detached(&message, &signer).to_bytes()),
+            }
+        };
+        let sync = |challenge: &Signed| {
+            proof.sign_service_sync(
+                &key,
+                challenge,
+                &STANDARD.encode(pin.0),
+                recovery::instance_id(),
+            )
+        };
+        let mut challenge = json!({
+            "schema_version":1, "operation":"sync", "authority":proof.authority,
+            "device_guid":"device", "enrollment_id":"enrolled", "nonce":"nonce",
+            "expires_at":now().unwrap()+60
+        });
+        let legacy = sign(&challenge);
+        assert_eq!(
+            sync(&legacy).unwrap().payload,
+            proof.sign(&key).unwrap().payload
+        );
+        challenge["instance_tracking"] = json!(true);
+        let mut upgraded = sign(&challenge);
+        let payload = STANDARD.decode(sync(&upgraded).unwrap().payload).unwrap();
+        let tracked: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(tracked["instance_id"], recovery::instance_id());
+        upgraded.payload = legacy.payload;
+        assert!(sync(&upgraded).is_err());
+        challenge["nonce"] = json!("another nonce");
+        assert!(sync(&sign(&challenge)).is_err());
+    }
 
     #[test]
     fn managed_policy_enrollment_requires_an_https_origin() {
