@@ -1,8 +1,11 @@
 use super::{
-    device_guid, digest, now, origin,
+    device_guid,
+    device_password::{self, FleetPassword, Host},
+    digest, now, origin,
     store::{self, BootstrapWrite},
     Authority, Disposition, EnrollmentReply, Record, STANDARD,
 };
+use crate::managed_policy::fleet;
 use hbb_common::{
     anyhow::{ensure, Context},
     base64::Engine,
@@ -38,6 +41,8 @@ struct Attempt {
     authority: String,
     fingerprint: Option<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fleet_password: bool,
 }
 
 impl Attempt {
@@ -108,11 +113,21 @@ enum Response {
     Approved(EnrollmentReply),
 }
 
-fn request(attempt: &Attempt, key: &sign::SecretKey) -> ResultType<Option<Record>> {
+pub(super) fn fleet_authorized(origin: &str) -> bool {
+    authority().as_deref() == Some(origin) && fleet::password_authorized(origin)
+}
+
+fn request(attempt: &Attempt, key: &sign::SecretKey) -> ResultType<Option<(Record, String)>> {
     let authority = Authority::new(&attempt.authority)?;
     let guid = device_guid()?;
     let (nonce, challenge) = authority.challenge(&guid, "bootstrap", None)?;
-    let proof = host::proof(&authority.origin, &guid, &nonce, key)?;
+    let (proof, host) = host::proof(
+        &authority.origin,
+        &guid,
+        &nonce,
+        key,
+        attempt.fleet_password,
+    )?;
     let response: Response = authority.post(
         "bootstrap",
         &json!({"payload":proof.payload,"signature":proof.signature,"challenge":challenge}),
@@ -121,7 +136,13 @@ fn request(attempt: &Attempt, key: &sign::SecretKey) -> ResultType<Option<Record
         Response::Waiting {
             state: Waiting::Pending,
         } => Ok(None),
-        Response::Approved(reply) => Ok(Some(approved(attempt, &key.public_key(), guid, reply)?)),
+        Response::Approved(reply) => Ok(Some(approved(
+            attempt,
+            &key.public_key(),
+            guid,
+            reply,
+            host,
+        )?)),
     }
 }
 
@@ -130,7 +151,8 @@ fn approved(
     key: &sign::PublicKey,
     guid: String,
     reply: EnrollmentReply,
-) -> ResultType<Record> {
+    host: Host,
+) -> ResultType<(Record, String)> {
     ensure!(
         !reply.enrollment_id.is_empty() && reply.enrollment_id.len() <= 128,
         "invalid enrollment ID"
@@ -146,7 +168,7 @@ fn approved(
         snapshot.disposition == Disposition::Active,
         "enrollment was revoked"
     );
-    Ok(Record {
+    let record = Record {
         local_enrollment: attempt.id.clone(),
         authority: attempt.authority.clone(),
         device_guid: guid,
@@ -155,10 +177,13 @@ fn approved(
         device_public_key: STANDARD.encode(key.0),
         snapshot: reply.snapshot,
         device_password: None,
+        fleet_password: (attempt.fleet_password && fleet_authorized(&attempt.authority))
+            .then(|| FleetPassword::pending(host)),
         last_sync: now()?,
         last_restarted_nonce: None,
         error: None,
-    })
+    };
+    Ok((record, snapshot.revision))
 }
 
 pub(super) fn poll() -> ResultType<bool> {
@@ -172,6 +197,7 @@ pub(super) fn poll() -> ResultType<bool> {
             authority: authority.clone(),
             fingerprint: None,
             phase: Phase::Requesting,
+            fleet_password: fleet_authorized(&authority),
         };
         store::write_bootstrap(BootstrapWrite::Begin(&serde_json::to_vec(&attempt)?))?;
         bytes = store::bootstrap()?;
@@ -180,6 +206,9 @@ pub(super) fn poll() -> ResultType<bool> {
     let Some(mut attempt) = Attempt::read(&bytes, &authority)? else {
         return Ok(false);
     };
+    if attempt.fleet_password && !fleet_authorized(&authority) {
+        attempt.fleet_password = false;
+    }
     let key = store::identity(attempt.fingerprint.is_none())?;
     let fingerprint = digest(&key.public_key().0);
     if let Some(previous) = &attempt.fingerprint {
@@ -188,12 +217,18 @@ pub(super) fn poll() -> ResultType<bool> {
     attempt.fingerprint = Some(fingerprint);
     let expected = attempt.save(&bytes)?;
     match request(&attempt, &key) {
-        Ok(Some(record)) => {
+        Ok(Some((record, revision))) => {
+            let applied = serde_json::to_vec(&record)?;
             store::write_bootstrap(BootstrapWrite::Enroll {
                 expected: &expected,
-                record: &serde_json::to_vec(&record)?,
+                record: &applied,
             })?;
             crate::managed_policy::overlay::apply_current();
+            if record.fleet_password.is_some()
+                && device_password::refresh(&applied, record, &revision).is_err()
+            {
+                hbb_common::log::trace!("Policy applied, but fleet password delivery failed");
+            }
             Ok(true)
         }
         Ok(None) => {
@@ -214,6 +249,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_or_ordinary_attempts_have_no_fleet_authorization() {
+        let origin = "https://policy.example";
+        let previous = json!({
+            "id": uuid::Uuid::new_v4().to_string(), "authority": origin,
+            "fingerprint": null, "phase": "pending"
+        });
+        let attempt = Attempt::read(&serde_json::to_vec(&previous).unwrap(), origin)
+            .unwrap()
+            .unwrap();
+        assert!(!attempt.fleet_password);
+        assert_eq!(serde_json::to_value(attempt).unwrap(), previous);
+    }
+
+    #[test]
     fn bootstrap_accepts_only_pending_or_a_bound_active_policy() {
         hbb_common::sodiumoxide::init().unwrap();
         let (pin, signer) = sign::gen_keypair();
@@ -223,6 +272,7 @@ mod tests {
             authority: "https://policy.example".into(),
             fingerprint: Some(digest(&device.0)),
             phase: Phase::Pending,
+            fleet_password: false,
         };
         assert!(matches!(
             serde_json::from_value::<Response>(json!({"state":"pending"})).unwrap(),
@@ -246,12 +296,17 @@ mod tests {
             .unwrap() else {
                 panic!("expected an enrollment reply");
             };
-            approved(&attempt, &device, guid.into(), reply)
+            let host = Host {
+                peer_id: "7654321".into(),
+                peer_public_key: STANDARD.encode(sign::gen_keypair().0 .0),
+            };
+            approved(&attempt, &device, guid.into(), reply, host)
         };
-        let record = enroll("this-machine", "active").unwrap();
+        let (record, _) = enroll("this-machine", "active").unwrap();
         assert_eq!(fingerprint(&record.device_public_key), attempt.fingerprint);
         assert_eq!(record.public_key, STANDARD.encode(pin.0));
         assert!(record.device_password.is_none());
+        assert!(record.fleet_password.is_none());
         assert!(enroll("another-machine", "active").is_err());
         assert!(enroll("this-machine", "revoked").is_err());
     }

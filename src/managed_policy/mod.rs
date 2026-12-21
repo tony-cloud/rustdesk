@@ -19,6 +19,7 @@ pub(crate) mod desktop;
 #[cfg(all(feature = "transport-v1", target_os = "macos"))]
 pub(crate) mod desktop_source;
 pub(crate) mod display;
+mod fleet;
 pub(crate) mod host;
 pub(crate) mod local_ui;
 pub(crate) mod overlay;
@@ -37,6 +38,8 @@ struct Record {
     snapshot: Signed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_password: Option<Signed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet_password: Option<delivery::device_password::FleetPassword>,
     last_sync: u64,
     #[serde(default)]
     last_restarted_nonce: Option<String>,
@@ -681,6 +684,7 @@ fn status_with_host_profile(from_ui: bool) -> Value {
     }
     let mut status = json!({"state":state,"scope":"machine","authority":r.authority,"device_guid":r.device_guid,
         "revision":s.revision,"last_sync":r.last_sync,"error":r.error,"settings":settings,"unsupported":unsupported});
+    status["managed_password"] = json!(delivery::device_password::status(&r, s.disposition));
     if delivery::bootstrap::authority().as_deref() == Some(r.authority.as_str()) {
         status["fingerprint"] = json!(delivery::bootstrap::fingerprint(&r.device_public_key));
     }

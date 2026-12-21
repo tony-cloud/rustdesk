@@ -226,6 +226,7 @@ fn enroll(input: &str) -> ResultType<()> {
             device_public_key: STANDARD.encode(public_key.0),
             snapshot: reply.snapshot,
             device_password: None,
+            fleet_password: None,
             last_sync: now()?,
             last_restarted_nonce: None,
             error: None,
@@ -253,11 +254,15 @@ fn enroll(input: &str) -> ResultType<()> {
 }
 
 fn sync(allow_restart: bool) -> ResultType<bool> {
-    let (old, mut record, current) = match read_record()? {
+    let (mut old, mut record, current) = match read_record()? {
         State::Applied(old, record, current) => (old, record, current),
         State::None if allow_restart => return bootstrap::poll(),
         _ => return Ok(false),
     };
+    if record.fleet_password.is_some() && !bootstrap::fleet_authorized(&record.authority) {
+        // End fleet access locally even when the next policy download fails.
+        old = device_password::withdraw(&old, &mut record, &current.revision)?;
+    }
     let result: ResultType<_> = (|| {
         let key = store::identity(false)?;
         ensure!(
@@ -295,6 +300,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         Ok((snapshot, next)) => {
             if next.disposition == Disposition::Revoked {
                 record.device_password = None;
+                record.fleet_password = None;
             }
             let restart_nonce = next.restart_nonce;
             record.snapshot = snapshot;
@@ -324,7 +330,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
     if restart_requested && allow_restart {
         trigger_service_restart();
     }
-    if record.device_password.is_some() {
+    if record.device_password.is_some() || record.fleet_password.is_some() {
         if let Err(error) = device_password::refresh(&applied, record, &revision) {
             if !allow_restart {
                 return Err(error);

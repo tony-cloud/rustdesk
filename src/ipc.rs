@@ -2158,10 +2158,11 @@ pub async fn get_config(name: &str) -> ResultType<Option<String>> {
 }
 
 async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let managed_profile = matches!(name, "managed-policy-sources" | "managed-policy-host")
+        || name.starts_with(BOOTSTRAP_HOST_PREFIX);
     #[cfg(target_os = "macos")]
-    let mut c = if name.starts_with(BOOTSTRAP_HOST_PREFIX)
-        && USE_USER_MAIN_IPC.with(|scope| scope.get())
-    {
+    let mut c = if managed_profile && USE_USER_MAIN_IPC.with(|scope| scope.get()) {
         // The bundled LaunchDaemon is named "service". Authenticate the installed
         // desktop executable instead of requiring it to match the daemon binary.
         let Some(uid) = active_uid().filter(|uid| *uid != 0) else {
@@ -2174,9 +2175,7 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
     #[cfg(not(target_os = "macos"))]
     let mut c = connect(ms_timeout, "").await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if matches!(name, "managed-policy-sources" | "managed-policy-host")
-        || name.starts_with(BOOTSTRAP_HOST_PREFIX)
-    {
+    if managed_profile {
         let uid = active_uid().filter(|uid| *uid != 0);
         if uid.is_none() || c.peer_uid() != uid {
             bail!("No authenticated active user profile");

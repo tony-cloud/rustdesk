@@ -1,4 +1,4 @@
-use super::{authority, device_guid, digest, store, Attempt, STANDARD};
+use super::{authority, device_guid, digest, fleet_authorized, store, Attempt, STANDARD};
 use crate::managed_policy::delivery::{
     catalog_sha256, device_password::Host, Proof, Signed, URL_SAFE_NO_PAD,
 };
@@ -12,6 +12,7 @@ use serde_derive::{Deserialize, Serialize};
 
 pub(crate) const BOOTSTRAP_HOST_PREFIX: &str = "managed-policy-bootstrap-host:";
 const CONTEXT: &[u8] = b"TcDesk/policy/v1/bootstrap-host\0";
+const FLEET_CONTEXT: &[u8] = b"TcDesk/policy/v1/bootstrap-host-fleet\0";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +29,17 @@ struct HostChallenge<'a> {
     catalog: &'a str,
     nonce: &'a str,
     fingerprint: &'a str,
+    fleet_password: bool,
 }
 
 impl<'a> HostChallenge<'a> {
-    fn new(authority: &'a str, guid: &'a str, nonce: &'a str, fingerprint: &'a str) -> Self {
+    fn new(
+        authority: &'a str,
+        guid: &'a str,
+        nonce: &'a str,
+        fingerprint: &'a str,
+        fleet_password: bool,
+    ) -> Self {
         Self {
             authority,
             guid,
@@ -39,11 +47,17 @@ impl<'a> HostChallenge<'a> {
             catalog: catalog_sha256(),
             nonce,
             fingerprint,
+            fleet_password,
         }
     }
 
     fn message(&self, peer_id: &str, peer_public_key: &str) -> ResultType<Vec<u8>> {
-        let mut message = CONTEXT.to_vec();
+        let mut message = if self.fleet_password {
+            FLEET_CONTEXT
+        } else {
+            CONTEXT
+        }
+        .to_vec();
         serde_json::to_writer(
             &mut message,
             &(
@@ -70,7 +84,7 @@ impl<'a> HostChallenge<'a> {
         })
     }
 
-    fn proof(&self, key: &sign::SecretKey, binding: Binding) -> ResultType<Signed> {
+    fn proof(&self, key: &sign::SecretKey, binding: Binding) -> ResultType<(Signed, Host)> {
         sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
         let public = sign::PublicKey::from_slice(&STANDARD.decode(&binding.peer_public_key)?)
             .context("invalid host key")?;
@@ -83,7 +97,7 @@ impl<'a> HostChallenge<'a> {
                 && sign::verify_detached(&signature, &message, &public),
             "invalid host binding"
         );
-        Proof {
+        let proof = Proof {
             schema_version: 1,
             operation: "bootstrap",
             platform: self.platform,
@@ -94,11 +108,22 @@ impl<'a> HostChallenge<'a> {
             nonce: self.nonce,
             public_key: &STANDARD.encode(key.public_key().0),
             catalog_sha256: self.catalog,
-            status: "enrolling-host",
+            status: if self.fleet_password {
+                "enrolling-host-fleet"
+            } else {
+                "enrolling-host"
+            },
             ticket_sha256: None,
             effective_sources: None,
         }
-        .sign_bootstrap_host(key, serde_json::to_value(binding)?)
+        .sign_bootstrap_host(key, serde_json::to_value(&binding)?)?;
+        Ok((
+            proof,
+            Host {
+                peer_id: binding.peer_id,
+                peer_public_key: binding.peer_public_key,
+            },
+        ))
     }
 }
 
@@ -131,6 +156,10 @@ pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
     let authority = authority().context("automatic enrollment is unavailable")?;
     let state = store::bootstrap()?.context("no automatic enrollment attempt")?;
     let attempt = Attempt::read(&state, &authority)?.context("automatic enrollment disabled")?;
+    ensure!(
+        !attempt.fleet_password || fleet_authorized(&authority),
+        "fleet authorization unavailable"
+    );
     let fingerprint = attempt.fingerprint.context("missing policy fingerprint")?;
     ensure!(
         fingerprint.len() == 64
@@ -143,8 +172,14 @@ pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
     sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
     let (host, key) = Host::local().context("host identity unavailable")?;
     let guid = device_guid()?;
-    let binding =
-        HostChallenge::new(&authority, &guid, nonce, &fingerprint).sign(host.peer_id, &key)?;
+    let binding = HostChallenge::new(
+        &authority,
+        &guid,
+        nonce,
+        &fingerprint,
+        attempt.fleet_password,
+    )
+    .sign(host.peer_id, &key)?;
     Ok(serde_json::to_string(&binding)?)
 }
 
@@ -153,7 +188,8 @@ pub(super) fn proof(
     guid: &str,
     nonce: &str,
     key: &sign::SecretKey,
-) -> ResultType<Signed> {
+    fleet_password: bool,
+) -> ResultType<(Signed, Host)> {
     #[cfg(unix)]
     let _scope = crate::ipc::UserMainIpcScope::new();
     let raw = crate::ipc::get_config(&format!("{BOOTSTRAP_HOST_PREFIX}{nonce}"))?
@@ -161,7 +197,8 @@ pub(super) fn proof(
     ensure!(raw.len() <= 2048, "oversized host binding");
     ensure!(store::read()?.is_none(), "already enrolled");
     let fingerprint = digest(&key.public_key().0);
-    HostChallenge::new(authority, guid, nonce, &fingerprint).proof(key, serde_json::from_str(&raw)?)
+    HostChallenge::new(authority, guid, nonce, &fingerprint, fleet_password)
+        .proof(key, serde_json::from_str(&raw)?)
 }
 
 #[cfg(test)]
@@ -191,13 +228,14 @@ mod tests {
             catalog: "0f061cdc29e87193015456d9e5066307317728ca859b1e3c8cf67e36cf12bbd8",
             nonce: &nonce,
             fingerprint: &fingerprint,
+            fleet_password: false,
         };
         let binding = challenge.sign("7654321".into(), &host).unwrap();
         assert_eq!(
             binding.signature,
             "nm2byHRyBrvKw+BStp7ol+qbnFBTwmRFW2ywNt7LOX2/nWQnDtSx/xhhFDNBYo+CITkRlKpZ1zvMWd4nzh6MBA=="
         );
-        let proof = challenge.proof(&key, binding).unwrap();
+        let (proof, verified) = challenge.proof(&key, binding).unwrap();
         let payload = STANDARD.decode(proof.payload).unwrap();
         let signature =
             sign::Signature::from_bytes(&STANDARD.decode(proof.signature).unwrap()).unwrap();
@@ -209,6 +247,25 @@ mod tests {
         assert_eq!(proof["nonce"], nonce);
         assert_eq!(proof["public_key"], STANDARD.encode(public.0));
         assert_eq!(proof["bootstrap_host"]["peer_id"], "7654321");
+        assert_eq!(verified.peer_id, proof["bootstrap_host"]["peer_id"]);
+        assert_eq!(
+            verified.peer_public_key,
+            proof["bootstrap_host"]["peer_public_key"]
+        );
+        challenge.fleet_password = true;
+        let old = serde_json::from_value(proof["bootstrap_host"].clone()).unwrap();
+        assert!(challenge.proof(&key, old).is_err());
+        let (fleet, _) = challenge
+            .proof(&key, challenge.sign("7654321".into(), &host).unwrap())
+            .unwrap();
+        let fleet: serde_json::Value =
+            serde_json::from_slice(&STANDARD.decode(fleet.payload).unwrap()).unwrap();
+        assert_eq!(fleet["status"], "enrolling-host-fleet");
+        assert_ne!(
+            fleet["bootstrap_host"]["signature"],
+            proof["bootstrap_host"]["signature"]
+        );
+        challenge.fleet_password = false;
         let old = serde_json::from_value(proof["bootstrap_host"].clone()).unwrap();
         challenge.nonce = "different";
         assert!(challenge.proof(&key, old).is_err());

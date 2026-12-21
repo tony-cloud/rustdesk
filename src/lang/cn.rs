@@ -910,5 +910,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Installing the system service automatically requests enrollment. Your administrator must approve the request.", "安装系统服务后，设备将自动申请注册。此申请须经管理员批准。"),
         ("Unable to sync managed settings.", "无法同步受管设置。"),
         ("Vertical offset from top", "距顶部的垂直偏移量"),
+        ("The managed password is active. Server administrators can view it.", "受管密码已生效。服务器管理员可以查看此密码。"),
+        ("The managed password is being set up.", "正在设置受管密码。"),
+        ("The managed password has expired.", "受管密码已过期。"),
+        ("The managed password is disabled.", "受管密码已禁用。"),
     ].iter().cloned().collect();
 }

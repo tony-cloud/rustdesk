@@ -71,6 +71,27 @@ void main() {
     expect(find.textContaining('--policy'), findsNothing);
   });
 
+  testWidgets('managed password status shows who can view the password',
+      (tester) async {
+    const messages = {
+      'active':
+          'The managed password is active. Server administrators can view it.',
+      'pending': 'The managed password is being set up.',
+      'expired': 'The managed password has expired.',
+      'disabled': 'The managed password is disabled.',
+    };
+    for (final entry in messages.entries) {
+      await tester.pumpWidget(instructions({
+        'state': 'active',
+        'managed_password': entry.key,
+      }));
+      expect(find.text(entry.value), findsOneWidget);
+      expect(find.byType(IconButton), findsNothing);
+    }
+    await tester.pumpWidget(instructions({'state': 'active'}));
+    expect(find.textContaining('password'), findsNothing);
+  });
+
   testWidgets('approved devices show the fingerprint without an unenroll guide',
       (tester) async {
     final fingerprint = 'ab' * 32;

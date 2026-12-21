@@ -45,13 +45,22 @@ List<Widget> managedEnrollmentInstructions(
         'Enrollment failed. The system service will retry automatically.',
     'disabled': 'Automatic enrollment is disabled.',
   };
+  const passwordMessages = {
+    'active':
+        'The managed password is active. Server administrators can view it.',
+    'pending': 'The managed password is being set up.',
+    'expired': 'The managed password has expired.',
+    'disabled': 'The managed password is disabled.',
+  };
   final automatic = policy['auto_enrollment'];
   final message = messages[automatic];
+  final passwordMessage = passwordMessages[policy['managed_password']];
   final fingerprint = policy['fingerprint'];
   return [
     if (policy['error'] != null)
       Text(translate('Unable to sync managed settings.')),
     if (message != null) Text(translate(message)),
+    if (passwordMessage != null) Text(translate(passwordMessage)),
     if (fingerprint is String && fingerprint.isNotEmpty)
       copyableSetting(translate('Device policy key fingerprint (SHA-256)'),
           fingerprint, translate),
