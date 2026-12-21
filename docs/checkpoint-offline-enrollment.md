@@ -78,3 +78,13 @@ Production deployed Linux amd64 server `v1.1.16-tony.3-dev.20261221063856.gbcd6d
 An isolated Rocket server over HTTPS exercised four approval flows. The new client (`eefd498a6`, `9d7bcd83e`) and 1.5.9 each enrolled with a single registration and with multiple IDs sharing a GUID. The server rejected an incorrect ID. All four approved clients applied `hide-tray=Y`. The test used a generated host identity in place of desktop IPC.
 
 At 150 seconds after deployment, production passed HTTPS readiness and TCP checks and served the ID-only approval UI. The enrolled Mac running 1.5.9 synced normally three times. Its target, delivered and applied revisions remained `10/10/10`. No client was installed or newly enrolled in production.
+
+## Mac upgrade to 1.5.10 build 79 on 2026-12-21
+
+Candidate run `50784563951` (attempt 4) built `d09c05421`. Run `50817335021` promoted it to [TcDesk 1.5.10](https://github.com/tony-cloud/rustdesk/releases/tag/v1.5.10). All 34 package checksums matched GitHub's digests. G2 signature and notarization checks passed for the ARM64 and Intel apps, DMGs and CLIs.
+
+On the Apple silicon Mac, the native updater installed the CI DMG over 1.5.9 build 78. The CLI also upgraded. The installed app passed Gatekeeper, stapled ticket validation and deep code signature verification.
+
+With 1.5.9 simulated as the installed version, the 1.5.10 Rust updater queried the live API. The test captured the Flutter event containing the direct ARM64 DMG URL without running the Flutter UI. A GET returned HTTP 200 with a 32,281,585-byte binary attachment. Its SHA-256 matched the installed CI image (`6c359c868c1dfeeec501b9f47d132c454cec718010ef9e2bd0d20a7c6d3412f3`). Simulating 1.5.10 returned no update. The 1.5.9 client's update behavior remains unchanged.
+
+Three automatic syncs completed without errors or renewed approval. The host GUID, enrollment, authority, policy fingerprint and revision 10 stayed unchanged. Production showed one device with target, delivered and acknowledged revisions of `10/10/10`. This upgrade tested an existing enrollment only.
