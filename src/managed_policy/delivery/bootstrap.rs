@@ -1,7 +1,7 @@
 use super::{
     device_guid,
     device_password::{self, FleetPassword, Host},
-    digest, now, origin,
+    digest, now, origin, recovery,
     store::{self, BootstrapWrite},
     Authority, Disposition, EnrollmentReply, Record, STANDARD,
 };
@@ -43,6 +43,10 @@ struct Attempt {
     phase: Phase,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fleet_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Ticket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_key: Option<String>,
 }
 
 impl Attempt {
@@ -91,6 +95,11 @@ pub(in crate::managed_policy) fn status() -> Value {
             }
             status["auto_enrollment"] = json!(attempt.phase);
             status["fingerprint"] = json!(attempt.fingerprint);
+            if let Some(ticket) = attempt.recovery {
+                ticket.status(&mut status);
+            } else if attempt.authority_key.is_some() {
+                status["recovery"] = json!("requesting");
+            }
         }
         Err(_) => {
             status["auto_enrollment"] = json!("disabled");
@@ -157,6 +166,9 @@ fn approved(
         !reply.enrollment_id.is_empty() && reply.enrollment_id.len() <= 128,
         "invalid enrollment ID"
     );
+    if let Some(pin) = &attempt.authority_key {
+        ensure!(pin == &reply.public_key, "recovery authority key changed");
+    }
     let snapshot = reply.snapshot.verify_snapshot(
         &reply.public_key,
         &attempt.authority,
@@ -182,8 +194,31 @@ fn approved(
         last_sync: now()?,
         last_restarted_nonce: None,
         error: None,
+        recovery: None,
     };
     Ok((record, snapshot.revision))
+}
+
+pub(super) fn queue_recovery(authority: String, expected: Option<&[u8]>) -> ResultType<()> {
+    let authority_key = expected
+        .map(|bytes| Attempt::read(bytes, &authority))
+        .transpose()?
+        .flatten()
+        .and_then(|attempt| attempt.authority_key);
+    let key = store::identity(true)?;
+    let attempt = Attempt {
+        id: uuid::Uuid::new_v4().to_string(),
+        authority,
+        fingerprint: Some(digest(&key.public_key().0)),
+        phase: Phase::Pending,
+        fleet_password: false,
+        recovery: Some(recovery::Ticket::new(&key)),
+        authority_key,
+    };
+    store::write_bootstrap(BootstrapWrite::Recover {
+        expected,
+        next: &serde_json::to_vec(&attempt)?,
+    })
 }
 
 pub(super) fn poll() -> ResultType<bool> {
@@ -198,6 +233,8 @@ pub(super) fn poll() -> ResultType<bool> {
             fingerprint: None,
             phase: Phase::Requesting,
             fleet_password: fleet_authorized(&authority),
+            recovery: None,
+            authority_key: None,
         };
         store::write_bootstrap(BootstrapWrite::Begin(&serde_json::to_vec(&attempt)?))?;
         bytes = store::bootstrap()?;
@@ -209,19 +246,48 @@ pub(super) fn poll() -> ResultType<bool> {
     if attempt.fleet_password && !fleet_authorized(&authority) {
         attempt.fleet_password = false;
     }
-    let key = store::identity(attempt.fingerprint.is_none())?;
+    let key = store::identity(true)?;
     let fingerprint = digest(&key.public_key().0);
-    if let Some(previous) = &attempt.fingerprint {
-        ensure!(previous == &fingerprint, "device policy key changed");
+    if (attempt.authority_key.is_some() && attempt.recovery.is_none())
+        || attempt
+            .fingerprint
+            .as_ref()
+            .is_some_and(|previous| previous != &fingerprint)
+    {
+        attempt.recovery = Some(recovery::Ticket::new(&key));
     }
     attempt.fingerprint = Some(fingerprint);
+    if let Some(ticket) = &mut attempt.recovery {
+        ticket.refresh(&key);
+        attempt.fleet_password = false;
+    }
     let expected = attempt.save(&bytes)?;
-    match request(&attempt, &key) {
+    let response = if let Some(ticket) = &mut attempt.recovery {
+        match recovery::request(&authority, &key, ticket, None)? {
+            Some((reply, host)) => Ok(Some(approved(
+                &attempt,
+                &key.public_key(),
+                device_guid()?,
+                reply,
+                host,
+            )?)),
+            None => Ok(None),
+        }
+    } else {
+        request(&attempt, &key)
+    };
+    match response {
         Ok(Some((record, revision))) => {
             let applied = serde_json::to_vec(&record)?;
+            // Preserve the authority pin if the signed policy file is lost.
+            attempt.authority_key = Some(record.public_key.clone());
+            attempt.fleet_password = false;
+            attempt.phase = Phase::Pending;
+            attempt.recovery = None;
             store::write_bootstrap(BootstrapWrite::Enroll {
                 expected: &expected,
                 record: &applied,
+                marker: &serde_json::to_vec(&attempt)?,
             })?;
             crate::managed_policy::overlay::apply_current();
             if record.fleet_password.is_some()
@@ -237,6 +303,10 @@ pub(super) fn poll() -> ResultType<bool> {
             Ok(false)
         }
         Err(error) => {
+            if error.is::<recovery::Conflict>() {
+                queue_recovery(authority, Some(&expected))?;
+                return Ok(false);
+            }
             attempt.phase = Phase::Retrying;
             attempt.save(&expected)?;
             Err(error)
@@ -273,6 +343,8 @@ mod tests {
             fingerprint: Some(digest(&device.0)),
             phase: Phase::Pending,
             fleet_password: false,
+            recovery: None,
+            authority_key: None,
         };
         assert!(matches!(
             serde_json::from_value::<Response>(json!({"state":"pending"})).unwrap(),

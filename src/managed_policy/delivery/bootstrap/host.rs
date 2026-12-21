@@ -1,4 +1,4 @@
-use super::{authority, device_guid, digest, fleet_authorized, store, Attempt, STANDARD};
+use super::{authority, device_guid, digest, fleet_authorized, recovery, store, Attempt, STANDARD};
 use crate::managed_policy::delivery::{
     catalog_sha256, device_password::Host, Proof, Signed, URL_SAFE_NO_PAD,
 };
@@ -13,6 +13,7 @@ use serde_derive::{Deserialize, Serialize};
 pub(crate) const BOOTSTRAP_HOST_PREFIX: &str = "managed-policy-bootstrap-host:";
 const CONTEXT: &[u8] = b"TcDesk/policy/v1/bootstrap-host\0";
 const FLEET_CONTEXT: &[u8] = b"TcDesk/policy/v1/bootstrap-host-fleet\0";
+const RECOVER_CONTEXT: &[u8] = b"TcDesk/policy/v1/recover-host\0";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +31,7 @@ struct HostChallenge<'a> {
     nonce: &'a str,
     fingerprint: &'a str,
     fleet_password: bool,
+    recovery: Option<recovery::Binding<'a>>,
 }
 
 impl<'a> HostChallenge<'a> {
@@ -48,10 +50,31 @@ impl<'a> HostChallenge<'a> {
             nonce,
             fingerprint,
             fleet_password,
+            recovery: None,
         }
     }
 
     fn message(&self, peer_id: &str, peer_public_key: &str) -> ResultType<Vec<u8>> {
+        if let Some(binding) = self.recovery {
+            let mut message = RECOVER_CONTEXT.to_vec();
+            serde_json::to_writer(
+                &mut message,
+                &(
+                    self.authority,
+                    self.guid,
+                    self.platform,
+                    self.catalog,
+                    self.nonce,
+                    self.fingerprint,
+                    peer_id,
+                    peer_public_key,
+                    binding.enrollment_id,
+                    binding.instance_id,
+                    false,
+                ),
+            )?;
+            return Ok(message);
+        }
         let mut message = if self.fleet_password {
             FLEET_CONTEXT
         } else {
@@ -99,24 +122,34 @@ impl<'a> HostChallenge<'a> {
         );
         let proof = Proof {
             schema_version: 1,
-            operation: "bootstrap",
+            operation: if self.recovery.is_some() {
+                "recover"
+            } else {
+                "bootstrap"
+            },
             platform: self.platform,
             authority: self.authority,
             device_guid: self.guid,
-            enrollment_id: None,
-            applied_revision: None,
+            enrollment_id: self.recovery.and_then(|binding| binding.enrollment_id),
+            applied_revision: self.recovery.and_then(|binding| binding.revision),
             nonce: self.nonce,
             public_key: &STANDARD.encode(key.public_key().0),
             catalog_sha256: self.catalog,
-            status: if self.fleet_password {
+            status: if self.recovery.is_some() {
+                "recover-host"
+            } else if self.fleet_password {
                 "enrolling-host-fleet"
             } else {
                 "enrolling-host"
             },
             ticket_sha256: None,
             effective_sources: None,
-        }
-        .sign_bootstrap_host(key, serde_json::to_value(&binding)?)?;
+        };
+        let host = serde_json::to_value(&binding)?;
+        let proof = match self.recovery {
+            Some(binding) => proof.sign_instance(key, binding.instance_id, Some(host))?,
+            None => proof.sign_bootstrap_host(key, host)?,
+        };
         Ok((
             proof,
             Host {
@@ -154,8 +187,24 @@ pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
         );
     }
     let authority = authority().context("automatic enrollment is unavailable")?;
+    if let crate::managed_policy::State::Applied(_, record, snapshot) =
+        crate::managed_policy::read_record()?
+    {
+        ensure!(
+            record.authority == authority && snapshot.disposition == super::Disposition::Active,
+            "enrollment recovery is unavailable"
+        );
+        let ticket = record
+            .recovery
+            .context("no enrollment recovery in progress")?;
+        return recovery_reply(&authority, nonce, &ticket, Some(&snapshot));
+    }
     let state = store::bootstrap()?.context("no automatic enrollment attempt")?;
     let attempt = Attempt::read(&state, &authority)?.context("automatic enrollment disabled")?;
+    ensure!(store::read()?.is_none(), "already enrolled");
+    if let Some(ticket) = attempt.recovery {
+        return recovery_reply(&authority, nonce, &ticket, None);
+    }
     ensure!(
         !attempt.fleet_password || fleet_authorized(&authority),
         "fleet authorization unavailable"
@@ -165,8 +214,7 @@ pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
         fingerprint.len() == 64
             && fingerprint
                 .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            && store::read()?.is_none(),
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
         "invalid automatic enrollment state"
     );
     sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
@@ -181,6 +229,38 @@ pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
     )
     .sign(host.peer_id, &key)?;
     Ok(serde_json::to_string(&binding)?)
+}
+
+fn recovery_reply(
+    authority: &str,
+    nonce: &str,
+    ticket: &recovery::Ticket,
+    snapshot: Option<&base::managed_policy::Snapshot>,
+) -> ResultType<String> {
+    sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
+    let (host, key) = Host::local().context("host identity unavailable")?;
+    let guid = device_guid()?;
+    let mut challenge = HostChallenge::new(authority, &guid, nonce, &ticket.fingerprint, false);
+    challenge.recovery = Some(ticket.binding(snapshot));
+    Ok(serde_json::to_string(&challenge.sign(host.peer_id, &key)?)?)
+}
+
+pub(in crate::managed_policy::delivery) fn recovery_proof(
+    authority: &str,
+    guid: &str,
+    nonce: &str,
+    key: &sign::SecretKey,
+    binding: recovery::Binding<'_>,
+) -> ResultType<(Signed, Host)> {
+    #[cfg(unix)]
+    let _scope = crate::ipc::UserMainIpcScope::new();
+    let raw = crate::ipc::get_config(&format!("{BOOTSTRAP_HOST_PREFIX}{nonce}"))?
+        .context("active desktop host unavailable")?;
+    ensure!(raw.len() <= 2048, "oversized host binding");
+    let fingerprint = digest(&key.public_key().0);
+    let mut challenge = HostChallenge::new(authority, guid, nonce, &fingerprint, false);
+    challenge.recovery = Some(binding);
+    challenge.proof(key, serde_json::from_str(&raw)?)
 }
 
 pub(super) fn proof(
@@ -215,6 +295,51 @@ mod tests {
     }
 
     #[test]
+    fn recovery_host_proof_binds_the_instance_and_previous_enrollment() {
+        sodiumoxide::init().unwrap();
+        let (_, host) = sign::gen_keypair();
+        let (public, key) = sign::gen_keypair();
+        let nonce = URL_SAFE_NO_PAD.encode([0x33; 32]);
+        let fingerprint = digest(&public.0);
+        let mut challenge = HostChallenge::new(
+            "https://policy.example",
+            "guid",
+            &nonce,
+            &fingerprint,
+            false,
+        );
+        let binding = recovery::Binding {
+            enrollment_id: Some("previous"),
+            revision: Some("42"),
+            instance_id: recovery::instance_id(),
+        };
+        challenge.recovery = Some(binding);
+        let peer = challenge.sign("7654321".into(), &host).unwrap();
+        let (proof, _) = challenge.proof(&key, peer).unwrap();
+        let payload = STANDARD.decode(proof.payload).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(json["status"], "recover-host");
+        assert_eq!(json["operation"], "recover");
+        assert_eq!(json["instance_id"], binding.instance_id);
+        assert_eq!(json["enrollment_id"], "previous");
+        assert_eq!(json["applied_revision"], "42");
+        for changed in [
+            recovery::Binding {
+                enrollment_id: None,
+                ..binding
+            },
+            recovery::Binding {
+                instance_id: "other",
+                ..binding
+            },
+        ] {
+            challenge.recovery = Some(changed);
+            let peer = serde_json::from_value(json["bootstrap_host"].clone()).unwrap();
+            assert!(challenge.proof(&key, peer).is_err());
+        }
+    }
+
+    #[test]
     fn bootstrap_proof_binds_the_registered_host_to_this_policy_key_and_challenge() {
         sodiumoxide::init().unwrap();
         let (_, host) = sign::keypair_from_seed(&sign::Seed([0x11; 32]));
@@ -229,6 +354,7 @@ mod tests {
             nonce: &nonce,
             fingerprint: &fingerprint,
             fleet_password: false,
+            recovery: None,
         };
         let binding = challenge.sign("7654321".into(), &host).unwrap();
         assert_eq!(

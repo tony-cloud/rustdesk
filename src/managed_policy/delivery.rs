@@ -25,6 +25,7 @@ use url::Url;
 pub(super) mod bootstrap;
 pub(crate) use bootstrap::host::{bootstrap_host_reply, BOOTSTRAP_HOST_PREFIX};
 pub(crate) mod device_password;
+pub(super) mod recovery;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod windows_console;
 
@@ -92,10 +93,10 @@ impl Authority {
             .json(body)
             .send()
             .map_err(|_| anyhow!("policy HTTPS request failed"))?;
+        let status = response.status();
         ensure!(
-            response.status().is_success(),
-            "policy authority returned HTTP {}",
-            response.status()
+            status.is_success() || status == reqwest::StatusCode::CONFLICT,
+            "policy authority returned HTTP {status}"
         );
         let mut bytes = Vec::new();
         response
@@ -105,6 +106,12 @@ impl Authority {
             bytes.len() <= MAX_ENVELOPE_BYTES,
             "policy response too large"
         );
+        if !status.is_success() {
+            if let Ok(conflict) = serde_json::from_slice::<recovery::Conflict>(&bytes) {
+                return Err(anyhow!(conflict));
+            }
+            bail!("policy authority returned HTTP {status}");
+        }
         serde_json::from_slice(&bytes).context("invalid policy response")
     }
 
@@ -140,6 +147,7 @@ impl Authority {
         status: &str,
         ticket_sha256: Option<&str>,
         sources: Option<&BTreeMap<String, EffectiveSource>>,
+        instance: Option<&str>,
     ) -> ResultType<(Signed, Signed)> {
         let (nonce, challenge) = self.challenge(guid, operation, enrollment_id)?;
         let proof = Proof {
@@ -156,8 +164,11 @@ impl Authority {
             status,
             ticket_sha256,
             effective_sources: sources,
-        }
-        .sign(key)?;
+        };
+        let proof = match instance {
+            Some(id) => proof.sign_instance(key, id, None)?,
+            None => proof.sign(key)?,
+        };
         Ok((proof, challenge))
     }
 }
@@ -209,6 +220,7 @@ fn enroll(input: &str) -> ResultType<()> {
             "enrolling",
             Some(&digest(ticket.as_bytes())),
             None,
+            None,
         )?;
         let reply: EnrollmentReply = authority.post(
             "enroll",
@@ -233,6 +245,7 @@ fn enroll(input: &str) -> ResultType<()> {
             last_sync: now()?,
             last_restarted_nonce: None,
             error: None,
+            recovery: None,
         };
         let verified = record.snapshot.verify_snapshot(
             &record.public_key,
@@ -266,8 +279,17 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         // End fleet access locally even when the next policy download fails.
         old = device_password::withdraw(&old, &mut record, &current.revision)?;
     }
+    let automatic = allow_restart
+        && current.disposition == Disposition::Active
+        && bootstrap::authority().as_deref() == Some(&record.authority);
     let result: ResultType<_> = (|| {
-        let key = store::identity(false)?;
+        let key = match store::identity(false) {
+            Err(_) if automatic => store::identity(true)?,
+            result => result?,
+        };
+        if automatic && record.device_public_key != STANDARD.encode(key.public_key().0) {
+            return Err(anyhow!(recovery::Conflict::RecoveryNeeded));
+        }
         ensure!(
             record.device_public_key == STANDARD.encode(key.public_key().0),
             "device policy key changed; re-enroll locally"
@@ -287,6 +309,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             status,
             None,
             effective_sources(&current).as_ref(),
+            automatic.then(recovery::instance_id),
         )?;
         let signed: Signed = authority.post(
             "sync",
@@ -304,6 +327,10 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             if next.disposition == Disposition::Revoked {
                 record.device_password = None;
                 record.fleet_password = None;
+                record.recovery = None;
+            } else if automatic && record.recovery.as_ref().is_some_and(|ticket| ticket.overlap) {
+                // A restarted service can sync normally once its previous lease expires.
+                record.recovery = None;
             }
             let restart_nonce = next.restart_nonce;
             record.snapshot = snapshot;
@@ -319,6 +346,13 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             (is_new, next.revision)
         }
         Err(error) => {
+            if let Some(conflict) = error
+                .downcast_ref::<recovery::Conflict>()
+                .filter(|_| automatic)
+            {
+                let overlap = matches!(conflict, recovery::Conflict::InstanceConflict);
+                return recovery::resume(&old, record, &current, overlap);
+            }
             let message = error.to_string();
             if record.error.as_deref() != Some(message.as_str()) {
                 record.error = Some(message);
@@ -332,6 +366,10 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
     super::overlay::apply_current();
     if restart_requested && allow_restart {
         trigger_service_restart();
+    }
+    if automatic && record.recovery.is_some() {
+        let current = record.verify()?;
+        return recovery::resume(&applied, record, &current, false);
     }
     if record.device_password.is_some() || record.fleet_password.is_some() {
         if let Err(error) = device_password::refresh(&applied, record, &revision) {
@@ -403,6 +441,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
             );
         }
         (Some("enroll"), 3) => enroll(&args[2])?,
+        (Some("recover"), 2) => recovery::queue()?,
         (Some("enable-device-password"), 2 | 3) => device_password::enable(args.get(2))?,
         (Some("disable-device-password"), 2) => device_password::disable()?,
         (Some("sync"), 2) => {
@@ -413,7 +452,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
             super::overlay::apply_current();
             println!("Machine policy cleared.");
         }
-        _ => bail!("use --policy identity | enroll https://authority | status | sync | enable-device-password [tenant-guid] | disable-device-password | unenroll"),
+        _ => bail!("use --policy identity | enroll https://authority | status | sync | recover | enable-device-password [tenant-guid] | disable-device-password | unenroll"),
     }
     Ok(())
 }

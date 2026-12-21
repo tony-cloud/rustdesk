@@ -46,6 +46,8 @@ struct Record {
     last_restarted_nonce: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<delivery::recovery::Ticket>,
 }
 
 impl Record {
@@ -54,6 +56,10 @@ impl Record {
             self.device_guid == delivery::device_guid()?,
             "policy belongs to another machine"
         );
+        self.verify_binding()
+    }
+
+    fn verify_binding(&self) -> ResultType<Snapshot> {
         self.snapshot.verify_stored_snapshot(
             &self.public_key,
             &self.authority,
@@ -555,7 +561,20 @@ fn status_with_host_profile(from_ui: bool) -> Value {
             return json!({"state":"pending","scope":"machine","authority":pending.authority})
         }
         Err(error) => {
-            return json!({"state":"repair-required","scope":"machine","error":error.to_string()})
+            let mut status =
+                json!({"state":"repair-required","scope":"machine","error":error.to_string()});
+            if let Some(record) = store::read()
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                .filter(|record| record.verify_binding().is_ok())
+            {
+                if delivery::device_guid().is_ok_and(|guid| guid != record.device_guid) {
+                    status["recovery"] = json!("machine-changed");
+                    status["recovery_action"] = json!("--register-as-new");
+                }
+            }
+            return status;
         }
     };
     let state = if s.disposition == Disposition::Revoked {
@@ -688,6 +707,9 @@ fn status_with_host_profile(from_ui: bool) -> Value {
     status["managed_password"] = json!(delivery::device_password::status(&r, s.disposition));
     if delivery::bootstrap::authority().as_deref() == Some(r.authority.as_str()) {
         status["fingerprint"] = json!(delivery::bootstrap::fingerprint(&r.device_public_key));
+        if let Some(ticket) = &r.recovery {
+            ticket.status(&mut status);
+        }
     }
     status
 }

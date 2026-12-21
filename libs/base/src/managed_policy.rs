@@ -192,6 +192,20 @@ impl Proof<'_> {
         Self::sign_payload(serde_json::to_vec(self)?, secret)
     }
 
+    pub fn sign_instance(
+        &self,
+        secret: &sign::SecretKey,
+        instance_id: &str,
+        host: Option<serde_json::Value>,
+    ) -> ResultType<Signed> {
+        let mut proof = serde_json::to_value(self)?;
+        proof["instance_id"] = instance_id.into();
+        if let Some(host) = host {
+            proof["bootstrap_host"] = host;
+        }
+        Self::sign_payload(serde_json::to_vec(&proof)?, secret)
+    }
+
     pub fn sign_device_password(
         &self,
         secret: &sign::SecretKey,
@@ -286,6 +300,10 @@ fn verify_bytes(signed: &Signed, public_key: &str, context: &[u8]) -> ResultType
 }
 
 impl Signed {
+    pub fn verify_recovery_confirmation(&self, public_key: &str) -> ResultType<Vec<u8>> {
+        verify_bytes(self, public_key, b"TcDesk/policy/v1/recover-confirmation\0")
+    }
+
     pub fn verify_device_password(&self, public_key: &str) -> ResultType<Vec<u8>> {
         verify_bytes(self, public_key, b"TcDesk/policy/v1/device-password\0")
     }

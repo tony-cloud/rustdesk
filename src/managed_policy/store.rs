@@ -7,6 +7,10 @@ pub(super) const DISABLED: &[u8] = br#""disabled""#;
 // a response arrives. Older clients kept their identity after local unenrollment.
 pub(super) enum BootstrapWrite<'a> {
     Begin(&'a [u8]),
+    Recover {
+        expected: Option<&'a [u8]>,
+        next: &'a [u8],
+    },
     Progress {
         expected: &'a [u8],
         next: &'a [u8],
@@ -14,6 +18,7 @@ pub(super) enum BootstrapWrite<'a> {
     Enroll {
         expected: &'a [u8],
         record: &'a [u8],
+        marker: &'a [u8],
     },
 }
 
@@ -30,13 +35,17 @@ impl<'a> BootstrapWrite<'a> {
                 compare(attempt, None)?;
                 Ok((if has_identity()? { DISABLED } else { next }, None))
             }
+            Self::Recover { expected, next } => {
+                compare(attempt, expected)?;
+                Ok((next, None))
+            }
             Self::Progress { expected, next } => {
                 compare(attempt, Some(expected))?;
                 Ok((next, None))
             }
-            Self::Enroll { expected, record } => {
+            Self::Enroll { expected, record, marker } => {
                 compare(attempt, Some(expected))?;
-                Ok((DISABLED, Some(record)))
+                Ok((marker, Some(record)))
             }
         }
     }
@@ -1132,6 +1141,7 @@ mod tests {
         let enroll = || BootstrapWrite::Enroll {
             expected: b"attempt",
             record: b"approved",
+            marker: b"enrolled",
         };
         assert!(enroll().checked(None, Some(DISABLED), || Ok(true)).is_err());
         assert!(enroll()
@@ -1141,7 +1151,7 @@ mod tests {
             enroll()
                 .checked(None, Some(b"attempt"), || Ok(true))
                 .unwrap(),
-            (DISABLED, Some(b"approved".as_slice()))
+            (b"enrolled".as_slice(), Some(b"approved".as_slice()))
         );
     }
 }

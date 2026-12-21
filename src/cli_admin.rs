@@ -195,7 +195,8 @@ pub fn run_cli_admin(args: &[String]) -> Option<ResultType<u8>> {
             if matches!(
                 (action.as_str(), rest),
                 (
-                    "status" | "identity" | "sync" | "unenroll" | "disable-device-password",
+                    "status" | "identity" | "sync" | "recover" | "unenroll"
+                        | "disable-device-password",
                     []
                 ) | ("enable-device-password", [] | [_])
                     | ("enroll", [_])
@@ -215,7 +216,10 @@ fn admin(command: &str, args: &[String]) -> ResultType<()> {
             // Effective settings can contain credentials from the local profile.
             if let Some(fields) = status.as_object_mut() {
                 fields.retain(|key, _| {
-                    matches!(key.as_str(), "scope" | "state" | "revision" | "last_sync")
+                    matches!(
+                        key.as_str(),
+                        "scope" | "state" | "revision" | "last_sync" | "recovery" | "recovery_action"
+                    )
                 });
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
