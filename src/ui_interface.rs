@@ -1247,7 +1247,7 @@ pub fn remove_discovered(id: String) {
 
 #[inline]
 pub fn get_uuid() -> String {
-    crate::encode64(hbb_common::get_uuid())
+    crate::encode64(crate::host_uuid())
 }
 
 #[inline]
@@ -1508,7 +1508,7 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let local_id = ipc::get_id();
     let id_to_deploy = new_id.clone().unwrap_or_else(|| local_id.clone());
-    let uuid = crate::encode64(hbb_common::get_uuid());
+    let uuid = crate::encode64(crate::host_uuid());
     let pk = crate::encode64(Config::get_key_pair().1);
     let body = serde_json::json!({
         "id": id_to_deploy,
@@ -1949,12 +1949,11 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let uuid = Bytes::from(
+    let uuid = Bytes::from(crate::host_uuid_or(|| {
         hbb_common::machine_uid::get()
-            .unwrap_or("".to_owned())
-            .as_bytes()
-            .to_vec(),
-    );
+            .unwrap_or_default()
+            .into_bytes()
+    }));
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let uuid = Bytes::from(hbb_common::get_uuid());
 

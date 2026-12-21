@@ -720,6 +720,17 @@ pub async fn start_server(is_server: bool, no_server: bool) {
     });
 
     if is_server {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let prepared = crate::managed_policy::image::instance_uuid().is_some();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if prepared && !crate::platform::is_root() && !sync_prepared_host().await {
+            log::error!("Cannot host without the prepared TcDesk service identity");
+            if crate::is_server() {
+                // A fresh process also reloads a stale Linux key cache after sync.
+                std::process::exit(1);
+            }
+            return;
+        }
         #[cfg(windows)]
         if !crate::is_server() {
             if let Err(err) = start_gui_ipc().await {
@@ -775,7 +786,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             allow_err!(input_service::setup_uinput(0, 1920, 0, 1080).await);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        wait_initial_config_sync().await;
+        if !prepared {
+            wait_initial_config_sync().await;
+        }
         allow_err!(crate::trusted_devices::initialize());
         #[cfg(target_os = "windows")]
         crate::platform::try_kill_broker();
@@ -880,6 +893,17 @@ pub async fn start_ipc_url_server() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn sync_prepared_host() -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        while sync_and_watch_config_dir(tx.take()).await {}
+    });
+    // Only a confirmed sync permits hosting. Exhausting the IPC retries drops the sender.
+    rx.await.is_ok()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn wait_initial_config_sync() {
     if crate::platform::is_root() {
         return;
@@ -910,6 +934,18 @@ async fn wait_initial_config_sync() {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn prepared_host_matches(root: &Config) -> ResultType<bool> {
+    let Some((_, public)) = Config::get_existing_key_pair() else {
+        return Ok(false);
+    };
+    // Config exposes its public key only through the serialized IPC representation.
+    Ok(!root.id.is_empty()
+        && Config::get().id == root.id
+        && public.len() == sign::PUBLICKEYBYTES
+        && serde_json::to_value(root)?["key_pair"][1] == serde_json::to_value(public)?)
+}
+
 /// With fast user switching, every logged-in user keeps a `--server`, and root's service only syncs
 /// with the user at the console. Time spent switched away must not use up the attempts.
 #[cfg(target_os = "macos")]
@@ -928,6 +964,7 @@ async fn wait_until_at_console() {
 /// over, so root's config is pulled again before this copy, changed meanwhile, could overwrite it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
+    let prepared = crate::managed_policy::image::instance_uuid().is_some();
     let mut cfg0 = (Config::get(), Config2::get());
     let mut synced = false;
     let mut is_root_config_empty = false;
@@ -947,6 +984,9 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                             match data {
                                 Data::SyncConfig(Some(configs)) => {
                                     let (config, config2) = *configs;
+                                    if prepared && config.is_empty() {
+                                        return false;
+                                    }
                                     let _chk = crate::ipc::CheckIfRestart::new();
                                     #[cfg(target_os = "macos")]
                                     let _chk_pk = crate::CheckIfResendPk::new();
@@ -968,6 +1008,12 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                                 );
                                                 continue;
                                             }
+                                        }
+                                        if prepared
+                                            && !matches!(prepared_host_matches(&cfg0.0), Ok(true))
+                                        {
+                                            log::error!("Local host identity does not match the TcDesk service");
+                                            return false;
                                         }
                                         log::info!("sync config from root");
                                     } else {
@@ -1045,9 +1091,10 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
             }
         }
     }
-    // Notify startup waiter even when initial sync is skipped/failed, to avoid unnecessary waiting.
-    if let Some(tx) = sync_done_tx.take() {
-        let _ = tx.send(());
+    if !prepared {
+        if let Some(tx) = sync_done_tx.take() {
+            let _ = tx.send(());
+        }
     }
     log::warn!("skipped config sync");
     false

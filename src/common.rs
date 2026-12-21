@@ -2661,10 +2661,22 @@ pub fn is_empty_uni_link(arg: &str) -> bool {
     arg[prefix.len()..].chars().all(|c| c == '/')
 }
 
+pub(crate) fn host_uuid_or(fallback: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(uuid) = crate::managed_policy::image::instance_uuid() {
+        return uuid;
+    }
+    fallback()
+}
+
+pub(crate) fn host_uuid() -> Vec<u8> {
+    host_uuid_or(hbb_common::get_uuid)
+}
+
 pub fn get_hwid() -> Bytes {
     use hbb_common::sha2::{Digest, Sha256};
 
-    let uuid = hbb_common::get_uuid();
+    let uuid = host_uuid();
     let mut hasher = Sha256::new();
     hasher.update(&uuid);
     Bytes::from(hasher.finalize().to_vec())

@@ -21,6 +21,7 @@ pub(crate) mod desktop_source;
 pub(crate) mod display;
 mod fleet;
 pub(crate) mod host;
+pub(crate) mod image;
 pub(crate) mod local_ui;
 pub(crate) mod overlay;
 mod store;

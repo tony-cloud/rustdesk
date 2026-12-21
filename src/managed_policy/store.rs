@@ -80,9 +80,12 @@ pub(super) fn installed() -> bool {
     });
 }
 
+pub(super) use machine::{image_marker, initialize_image_identity, prepare_image};
+
 #[cfg(windows)]
 mod machine {
     use super::{compare, generate_identity, sign, MAX_STATE_BYTES};
+    use crate::managed_policy::image;
     use hbb_common::{anyhow::Context, bail, log, ResultType};
     use std::{mem::size_of, ptr::null_mut, sync::Mutex};
     use windows::{
@@ -122,6 +125,8 @@ mod machine {
     const STATE_KEY: PCWSTR = w!("TonyCloud.TcDesk.ManagedPolicy");
     const STATE_VALUE: PCWSTR = w!("State");
     const BOOTSTRAP: PCWSTR = w!("Bootstrap");
+    const IMAGE_KEY: PCWSTR = w!("TonyCloud.TcDesk.Instance");
+    const IMAGE: PCWSTR = w!("Instance");
     const IDENTITY_KEY: PCWSTR = w!("TonyCloud.TcDesk.PolicyIdentity");
     const IDENTITY_VALUE: PCWSTR = w!("SigningKey");
     const STATE_ACL: PCWSTR = w!("O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;AU)");
@@ -179,7 +184,10 @@ mod machine {
         let (next, record) = change.checked(
             read_state(&key)?.as_deref(),
             read_value(&key, BOOTSTRAP)?.as_deref(),
-            || Ok(open_store(IDENTITY_KEY, KEY_READ, None, 0)?.is_some()),
+            || match open_store(IDENTITY_KEY, KEY_READ, None, 0)? {
+                Some(identity) => Ok(query_binary(&identity, IDENTITY_VALUE, None)?.is_some()),
+                None => Ok(false),
+            },
         )?;
         if let Some(record) = record {
             write_binary(&key, STATE_VALUE, record)?;
@@ -187,6 +195,63 @@ mod machine {
         write_binary(&key, BOOTSTRAP, next)?;
         unsafe { RegFlushKey(key.0) }.ok()?;
         Ok(())
+    }
+
+    pub(in crate::managed_policy) fn image_marker() -> ResultType<Option<Vec<u8>>> {
+        match open_store(IMAGE_KEY, KEY_READ, None, KEY_READ.0)? {
+            Some(key) => Ok(Some(
+                read_value(&key, IMAGE)?.context("Missing TcDesk image marker")?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn set_marker(key: &RegistryKey, value: &[u8]) -> ResultType<()> {
+        write_binary(key, IMAGE, value)?;
+        unsafe { RegFlushKey(key.0) }.ok()?;
+        Ok(())
+    }
+
+    fn remove_value(key: &RegistryKey, name: PCWSTR) -> ResultType<()> {
+        match unsafe { RegDeleteValueW(key.0, name) }.ok() {
+            Ok(()) => unsafe { RegFlushKey(key.0) }.ok()?,
+            Err(error) if missing(&error) => (),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub(in crate::managed_policy) fn prepare_image() -> ResultType<()> {
+        require_admin()?;
+        let _lock = lock()?;
+        image::require_stopped()?;
+        let flags = KEY_READ | KEY_SET_VALUE;
+        let instance = open_store(IMAGE_KEY, flags, Some(STATE_ACL), KEY_READ.0)?
+            .context("Cannot open the TcDesk instance store")?;
+        set_marker(&instance, image::PREPARING)?;
+        image::scrub_profiles()?;
+        if let Some(state) = open_store(STATE_KEY, flags, None, KEY_READ.0)? {
+            remove_value(&state, STATE_VALUE)?;
+            remove_value(&state, BOOTSTRAP)?;
+        }
+        if let Some(key) = open_store(IDENTITY_KEY, flags, None, 0)? {
+            remove_value(&key, IDENTITY_VALUE)?;
+        }
+        set_marker(&instance, image::READY)
+    }
+
+    pub(in crate::managed_policy) fn initialize_image_identity() -> ResultType<Vec<u8>> {
+        require_admin()?;
+        let _lock = lock()?;
+        let state = open_store(IMAGE_KEY, KEY_READ | KEY_SET_VALUE, None, KEY_READ.0)?
+            .context("Missing TcDesk instance store")?;
+        let marker = read_value(&state, IMAGE)?.context("Missing TcDesk image marker")?;
+        if marker != image::READY {
+            return Ok(marker);
+        }
+        let uuid = image::seed_host()?;
+        set_marker(&state, &uuid)?;
+        Ok(uuid)
     }
 
     pub(super) fn clear(disable: bool) -> ResultType<()> {
@@ -630,6 +695,7 @@ fn compare(current: Option<&[u8]>, expected: Option<&[u8]>) -> ResultType<()> {
 #[cfg(unix)]
 mod machine {
     use super::{compare, generate_identity, sign, MAX_STATE_BYTES};
+    use crate::managed_policy::image;
     use hbb_common::{anyhow::Context, bail, libc, log, ResultType};
     use std::{
         ffi::{CStr, CString},
@@ -651,6 +717,7 @@ mod machine {
         name(b"tcdesk\0"),
     ];
     const STATE: &CStr = name(b"managed-policy.json\0");
+    const IMAGE: &CStr = name(b"tcdesk-instance-id\0");
     const BOOTSTRAP: &CStr = name(b"policy-bootstrap.json\0");
     const IDENTITY: &CStr = name(b"policy-identity.key\0");
     const LOCK: &CStr = name(b"managed-policy.lock\0");
@@ -710,6 +777,58 @@ mod machine {
         write_file(&directory, BOOTSTRAP, next, 0o644)?;
         directory.sync_all()?;
         Ok(())
+    }
+
+    // Existing policy directories may be private to root. Ordinary installations
+    // must not need access to them merely to determine whether cloning is enabled.
+    fn image_directory() -> ResultType<File> {
+        let mut parent = open_at(None, name(b"/\0"), DIRECTORY_FLAGS, 0)?;
+        for component in &DIRECTORIES[..DIRECTORIES.len() - 1] {
+            parent = open_at(Some(&parent), component, DIRECTORY_FLAGS, 0)?;
+            verify_protected(&parent, &parent.metadata()?)?;
+        }
+        Ok(parent)
+    }
+
+    pub(in crate::managed_policy) fn image_marker() -> ResultType<Option<Vec<u8>>> {
+        read_value(&image_directory()?, IMAGE)
+    }
+
+    fn set_marker(directory: &File, value: &[u8]) -> ResultType<()> {
+        write_file(directory, IMAGE, value, 0o644)?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    pub(in crate::managed_policy) fn prepare_image() -> ResultType<()> {
+        require_root()?;
+        image::require_stopped()?;
+        let directory = directory(true)?.context("Cannot open the TcDesk machine state")?;
+        let _lock = lock(&directory)?;
+        let instance = image_directory()?;
+        set_marker(&instance, image::PREPARING)?;
+        image::scrub_profiles()?;
+        for name in [STATE, BOOTSTRAP, IDENTITY] {
+            if open_file(&directory, name)?.is_some() {
+                remove_at(&directory, name)?;
+            }
+        }
+        directory.sync_all()?;
+        set_marker(&instance, image::READY)
+    }
+
+    pub(in crate::managed_policy) fn initialize_image_identity() -> ResultType<Vec<u8>> {
+        require_root()?;
+        let directory = directory(false)?.context("Missing TcDesk machine state")?;
+        let _lock = lock(&directory)?;
+        let instance = image_directory()?;
+        let marker = read_value(&instance, IMAGE)?.context("Missing TcDesk image marker")?;
+        if marker != image::READY {
+            return Ok(marker);
+        }
+        let uuid = image::seed_host()?;
+        set_marker(&instance, &uuid)?;
+        Ok(uuid)
     }
 
     pub(super) fn clear(disable: bool) -> ResultType<()> {

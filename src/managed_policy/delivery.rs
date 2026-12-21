@@ -29,6 +29,9 @@ pub(crate) mod device_password;
 mod windows_console;
 
 pub(super) fn device_guid() -> ResultType<String> {
+    if let Some(uuid) = super::image::instance_uuid() {
+        return Ok(STANDARD.encode(uuid));
+    }
     static MACHINE_GUID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(guid) = MACHINE_GUID.get() {
         return Ok(guid.clone());

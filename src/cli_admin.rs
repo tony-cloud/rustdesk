@@ -157,6 +157,8 @@ pub(crate) fn init_cli_config() {
         // Config and IPC both derive their paths from the app name on first use.
         if let Some(profile) = profile {
             config::APP_NAME.write().unwrap().clone_from(profile);
+        } else if crate::get_app_name() == config::DEFAULT_APP_NAME {
+            crate::managed_policy::image::startup(false);
         }
         crate::managed_policy::backend::initialize();
         crate::managed_policy::overlay::initialize();

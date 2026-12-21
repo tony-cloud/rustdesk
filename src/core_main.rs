@@ -52,6 +52,9 @@ pub fn core_main() -> Option<CoreMainAction> {
         crate::common::init_sodium();
         crate::platform::linux::dispatch_wayland_display_probe();
         crate::load_custom_client();
+        if crate::managed_policy::image::enter() {
+            return None;
+        }
     }
     if !crate::common::global_init() {
         return None;
@@ -60,6 +63,10 @@ pub fn core_main() -> Option<CoreMainAction> {
     crate::load_custom_client();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
+        #[cfg(not(all(target_os = "linux", feature = "drm")))]
+        if crate::managed_policy::image::enter() {
+            return None;
+        }
         crate::managed_policy::backend::initialize();
         crate::managed_policy::overlay::initialize();
     }
@@ -591,7 +598,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                 if pos < max {
                     let token = args[pos + 1].to_owned();
                     let id = crate::ipc::get_id();
-                    let uuid = crate::encode64(hbb_common::get_uuid());
+                    let uuid = crate::encode64(crate::host_uuid());
                     let get_value = |c: &str| {
                         let pos = args.iter().position(|x| x == c).unwrap_or(max);
                         if pos < max {

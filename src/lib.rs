@@ -11,6 +11,7 @@ pub use platform::{
 #[cfg(target_os = "macos")]
 pub fn start_standalone_service() {
     // The standalone service skips core_main, which normally restores saved policy.
+    managed_policy::image::startup(true);
     managed_policy::overlay::initialize();
     start_os_service();
 }
