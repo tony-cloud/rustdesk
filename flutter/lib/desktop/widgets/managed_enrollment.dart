@@ -1,4 +1,38 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+Widget copyableSetting(
+  String label,
+  String value,
+  String Function(String) translate,
+) {
+  return Row(
+    children: [
+      Flexible(child: SelectableText('$label: $value')),
+      if (value.trim().isNotEmpty)
+        Builder(
+          builder: (context) => IconButton(
+            icon: const Icon(Icons.content_copy_outlined, size: 16),
+            visualDensity: VisualDensity.compact,
+            tooltip: "${translate('Copy to clipboard')}: $label",
+            onPressed: () async {
+              var message = 'Copied';
+              try {
+                await Clipboard.setData(ClipboardData(text: value));
+              } on PlatformException {
+                message = 'Failed';
+              }
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(translate(message)),
+                duration: const Duration(seconds: 1),
+              ));
+            },
+          ),
+        ),
+    ],
+  );
+}
 
 List<Widget> managedEnrollmentInstructions(
   Map<String, dynamic> policy,
@@ -20,8 +54,8 @@ List<Widget> managedEnrollmentInstructions(
     if (policy['error'] != null)
       Text(translate('Unable to sync managed settings.')),
     if (message != null) Text(translate(message)),
-    if (fingerprint != null)
-      SelectableText(
-          "${translate('Device policy key fingerprint (SHA-256)')}: $fingerprint"),
+    if (fingerprint is String && fingerprint.isNotEmpty)
+      copyableSetting(translate('Device policy key fingerprint (SHA-256)'),
+          fingerprint, translate),
   ];
 }

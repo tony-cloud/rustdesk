@@ -2797,8 +2797,8 @@ class _AboutState extends State<_About> {
       final license = data['license'].toString();
       final version = data['version'].toString();
       final buildDate = data['buildDate'].toString();
-      final fingerprint = data['fingerprint'].toString();
-      final myId = data['myId'].toString();
+      final fingerprint = data['fingerprint']?.toString() ?? '';
+      final myId = data['myId']?.toString() ?? '';
       const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
       return SingleChildScrollView(
@@ -2817,12 +2817,8 @@ class _AboutState extends State<_About> {
                   child: Text('${translate('Build Date')}: $buildDate')
                       .marginSymmetric(vertical: 4.0)),
               if (!isWeb)
-                SelectionArea(
-                    child: Text('${translate('Fingerprint')}: $fingerprint')
-                        .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
-                      .marginSymmetric(vertical: 4.0)),
+                copyableSetting(translate('Fingerprint'), fingerprint, translate),
+              copyableSetting(translate('ID'), myId, translate),
               InkWell(
                   onTap: () {
                     launchUrlString('https://rustdesk.com/privacy.html');
