@@ -266,7 +266,9 @@ jobs:
 
           Apple notarized the signed macOS DMGs and terminal CLI binaries. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned.
 
-          Check SHA256SUMS against the downloaded asset. The desktop and mobile update prompts open this repository's GitHub Releases page.
+          Check SHA256SUMS against the downloaded asset. If you're upgrading from 1.5.9, you may need to download the package for your platform from this page. Starting with 1.5.10, the update prompt downloads a compatible package directly when one is available.
+
+          On first startup, the installed desktop service automatically requests enrollment from the built-in management server. A system administrator approves enrollment once. Enrolled devices apply signed settings automatically. A separate managed password is provisioned only for new, verified enrollments that the device administrator authorized in advance. Upgrading preserves existing enrollment and does not grant password access.
           EOF
 
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
