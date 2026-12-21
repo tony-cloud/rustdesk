@@ -12,21 +12,7 @@ void main() {
         ),
       );
 
-  testWidgets('pending enrollment shows the fingerprint for approval',
-      (tester) async {
-    final fingerprint = 'ab' * 32;
-    await tester.pumpWidget(instructions({
-      'state': 'pending',
-      'auto_enrollment': 'pending',
-      'fingerprint': fingerprint,
-    }));
-    expect(find.textContaining(fingerprint), findsOneWidget);
-    expect(find.textContaining('before approving enrollment'), findsOneWidget);
-    expect(find.textContaining('--policy'), findsNothing);
-    expect(find.textContaining('To stop automatic enrollment'), findsNothing);
-  });
-
-  testWidgets('copy sends only the policy fingerprint to the clipboard',
+  testWidgets('pending enrollment allows copying without a verification prompt',
       (tester) async {
     final fingerprint = 'ab' * 32;
     String? copied;
@@ -37,11 +23,37 @@ void main() {
     });
     addTearDown(
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
-    await tester.pumpWidget(instructions({'fingerprint': fingerprint}));
+    await tester.pumpWidget(instructions({
+      'state': 'pending',
+      'auto_enrollment': 'pending',
+      'fingerprint': fingerprint,
+    }));
+    expect(find.textContaining(fingerprint), findsOneWidget);
+    expect(find.textContaining('verify this fingerprint'), findsNothing);
+    expect(find.textContaining('--policy'), findsNothing);
+    expect(find.textContaining('To stop automatic enrollment'), findsNothing);
     await tester.tap(find.byIcon(Icons.content_copy_outlined));
     await tester.pump();
     expect(copied, fingerprint);
     expect(find.text('Copied'), findsOneWidget);
+  });
+
+  testWidgets('clipboard failure does not report a successful copy',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        throw PlatformException(code: 'unavailable');
+      }
+      return null;
+    });
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(instructions({'fingerprint': 'ab' * 32}));
+    await tester.tap(find.byIcon(Icons.content_copy_outlined));
+    await tester.pump();
+    expect(find.text('Failed'), findsOneWidget);
+    expect(find.text('Copied'), findsNothing);
   });
 
   testWidgets('disabled enrollment hides the server and raw errors',

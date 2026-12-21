@@ -40,19 +40,23 @@ On first startup, the installed service in a [managed desktop build](client-rele
 
 Let the service start before running `TcDesk --policy identity`. Running that command first creates a legacy identity that requires manual enrollment.
 
-1. Verify that the host is registered and enabled on the server. If the server still runs a version without automatic enrollment, upgrade it. The service retries automatically.
-2. On the host, open **Settings > General > Managed settings**. Send the **Device policy key fingerprint (SHA-256)** to the policy administrator through a trusted channel.
-3. In the admin console, select the device under **Device assignment and enrollment**. Search by ID, hostname or GUID is available only when multiple IDs share a GUID. For a single registration, select **Approve enrollment** only if all 64 characters of the request's fingerprint match the policy key fingerprint from the host.
+1. Verify that the host is registered and enabled. For automatic verification, use a server that supports host verification and keep TcDesk running in the signed-in user's desktop session. If either is unavailable, the service retries without switching to an unverified request.
+2. On that desktop, copy the **ID** from **Settings > About** and send it to the administrator through a trusted channel. Use the copy buttons next to IDs and fingerprints in **About** and **Managed settings** where available.
+3. In the admin console, select the device under **Device assignment and enrollment**. For a verified request, confirm only the current TcDesk ID and select **Approve enrollment**. No keys or fingerprints need to be pasted.
 
-After migration, legacy RustDesk and current TcDesk IDs can share a machine UUID (shown as **GUID** in the console). The server counts one managed device per GUID and allows only one active enrollment.
+TcDesk signs a fresh server challenge with both the active desktop host key and the machine policy key. The server checks the registered ID, both keys and the tenant assignment rules before allowing ID-only approval.
+
+After migration, legacy RustDesk and current TcDesk IDs can share a machine UUID (shown as **GUID** in the console). The server counts one managed device per GUID and allows only one active enrollment. Search by ID, hostname or GUID is available only when multiple IDs share a GUID.
 
 All registrations must be enabled. If all are unassigned, the device policy must also be unassigned. If any IDs belong to a team, only verified IDs on that team are eligible, even when legacy IDs remain unassigned. Automatic enrollment is blocked if the IDs span multiple teams or the device policy specifies a different team.
 
-For a shared GUID, a system administrator must also verify the current TcDesk ID and host key. Obtain **ID** and **Fingerprint** from **Settings > About** on the same TcDesk desktop through a trusted channel independent of the console. Under **Automatic enrollment**, enter both values and the policy key fingerprint from step 2. Select **Approve enrollment** only for the request whose full policy key fingerprint matches. The server checks the About fingerprint against the selected ID.
+**Legacy requests.** Installed clients running 1.5.9 or earlier send no host proof. Obtain the **Device policy key fingerprint (SHA-256)** from **Settings > General > Managed settings** through a trusted channel independent of the console. For a single registration, select **Approve enrollment** only if all 64 characters match the request's fingerprint.
+
+For a legacy request with a shared GUID, a system administrator must also obtain **ID** and **Fingerprint** from **Settings > About** on the same TcDesk desktop through that trusted channel. Under **Automatic enrollment**, enter both values and the policy key fingerprint. Select **Approve enrollment** only for the request whose full policy key fingerprint matches. The server checks the About fingerprint against the selected ID.
 
 After approval, the service verifies and applies the signed settings automatically. Check the applied revision and last successful sync in **Managed settings**.
 
-Approval leaves managed passwords disabled and grants no tenant access.
+Existing devices do not need to re-enroll. Verification leaves access grants and password settings unchanged. Approval leaves managed passwords disabled and grants no tenant access.
 
 **Managed settings** shows enrollment status and the device fingerprint. It omits the built-in authority URL and unenrollment instructions. From an administrator terminal, run `TcDesk --policy status` to inspect the authority, applied revision, last successful sync and setting sources.
 

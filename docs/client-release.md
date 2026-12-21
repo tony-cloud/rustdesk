@@ -35,7 +35,7 @@ The release accepts the fork's existing `RENDEZVOUS_SERVER`, `RS_PUB_KEY` and `A
 
 Release and nightly desktop packages built in `tony-cloud/rustdesk` embed `API_SERVER` as `TCDESK_POLICY_AUTHORITY`. Use an HTTPS origin such as `https://policy.example.org` without credentials, a path, a query or a fragment. Generic builds leave the authority unset. Changing the secret affects future builds only.
 
-Disclose automatic enrollment in the release notes. On first startup, the installed service requests management from the embedded authority, even when the **Managed service** switch is off. The host must be registered and enabled. An administrator must [verify the device fingerprint and approve the request](tcdesk-managed-service.md#approve-automatic-enrollment) before the service applies signed settings. Approval grants neither a managed password nor tenant access.
+Disclose automatic enrollment in the release notes. On first startup, the installed service requests management from the embedded authority, even when the **Managed service** switch is off. The host must be registered and enabled. An administrator must [confirm the ID for a verified request or check fingerprints for a legacy request](tcdesk-managed-service.md#approve-automatic-enrollment) before approving enrollment. The service then applies signed settings. Approval grants neither a managed password nor tenant access.
 
 ## Remote desktop connections and quality monitor
 

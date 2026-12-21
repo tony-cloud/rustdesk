@@ -41,8 +41,6 @@ List<Widget> managedEnrollmentInstructions(
   const messages = {
     'ready': 'The system service will request enrollment when it starts.',
     'requesting': 'The system service is requesting enrollment.',
-    'pending':
-        'Ask your administrator to verify this fingerprint before approving enrollment.',
     'retrying':
         'Enrollment failed. The system service will retry automatically.',
     'disabled': 'Automatic enrollment is disabled.',

@@ -21,13 +21,13 @@ const HOST_UNAVAILABLE: &str =
     "Start the installed TcDesk host in the active desktop session and try again";
 
 #[derive(Serialize, Deserialize, PartialEq)]
-struct Host {
-    peer_id: String,
+pub(super) struct Host {
+    pub(super) peer_id: String,
     peer_public_key: String,
 }
 
 impl Host {
-    fn local() -> Option<(Self, sign::SecretKey)> {
+    pub(super) fn local() -> Option<(Self, sign::SecretKey)> {
         let peer_id = Config::get_id_or(String::new());
         let (mut secret, public) = Config::get_existing_key_pair()?;
         let key = sign::SecretKey::from_slice(&secret);

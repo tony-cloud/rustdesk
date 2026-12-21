@@ -23,6 +23,7 @@ use std::{
 use url::Url;
 
 pub(super) mod bootstrap;
+pub(crate) use bootstrap::host::{bootstrap_host_reply, BOOTSTRAP_HOST_PREFIX};
 pub(crate) mod device_password;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod windows_console;

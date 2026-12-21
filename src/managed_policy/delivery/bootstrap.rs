@@ -13,6 +13,8 @@ use hbb_common::{
 use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub(super) mod host;
+
 pub(in crate::managed_policy) fn authority() -> Option<String> {
     let configured = option_env!("TCDESK_POLICY_AUTHORITY")?;
     if config::is_outgoing_only() || config::Config::no_register_device() {
@@ -109,8 +111,8 @@ enum Response {
 fn request(attempt: &Attempt, key: &sign::SecretKey) -> ResultType<Option<Record>> {
     let authority = Authority::new(&attempt.authority)?;
     let guid = device_guid()?;
-    let (proof, challenge) =
-        authority.proof(key, &guid, "bootstrap", None, None, "enrolling", None, None)?;
+    let (nonce, challenge) = authority.challenge(&guid, "bootstrap", None)?;
+    let proof = host::proof(&authority.origin, &guid, &nonce, key)?;
     let response: Response = authority.post(
         "bootstrap",
         &json!({"payload":proof.payload,"signature":proof.signature,"challenge":challenge}),

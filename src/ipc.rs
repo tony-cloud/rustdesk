@@ -47,6 +47,8 @@ use crate::{
     trusted_devices::authority,
     ui_interface::{get_local_option, set_local_option},
 };
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use crate::managed_policy::delivery::{bootstrap_host_reply, BOOTSTRAP_HOST_PREFIX};
 use bytes::Bytes;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use clipboard::ClipboardFile;
@@ -829,6 +831,15 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                             break;
                                         }
                                         continue;
+                                    }
+                                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                                    if let Data::Config((name, None)) = &data {
+                                        if let Some(nonce) = name.strip_prefix(BOOTSTRAP_HOST_PREFIX) {
+                                            if postfix.is_empty() && crate::is_server_running() {
+                                                send_bootstrap_host(&mut stream, name, nonce).await;
+                                            }
+                                            break;
+                                        }
                                     }
                                     #[cfg(feature = "transport-v1")]
                                     if matches!(data, Data::GetTransportV1Profile) {
@@ -2116,15 +2127,56 @@ where
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn send_bootstrap_host(stream: &mut Connection, name: &str, nonce: &str) {
+    #[cfg(unix)]
+    if stream.peer_uid() != Some(0) {
+        return;
+    }
+    #[cfg(windows)]
+    if stream.service_authorization_status_for_session(None).3 != Some(true) {
+        return;
+    }
+    if nonce.len() != 43 {
+        return;
+    }
+    let nonce = nonce.to_owned();
+    let value = tokio::task::spawn_blocking(move || bootstrap_host_reply(&nonce)).await;
+    let value = match value {
+        Ok(Ok(value)) => Some(value),
+        _ => {
+            log::trace!("Automatic enrollment host proof unavailable");
+            None
+        }
+    };
+    allow_err!(stream.send(&Data::Config((name.to_owned(), value))).await);
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn get_config(name: &str) -> ResultType<Option<String>> {
     get_config_async(name, 1_000).await
 }
 
 async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
+    #[cfg(target_os = "macos")]
+    let mut c = if name.starts_with(BOOTSTRAP_HOST_PREFIX)
+        && USE_USER_MAIN_IPC.with(|scope| scope.get())
+    {
+        // The bundled LaunchDaemon is named "service". Authenticate the installed
+        // desktop executable instead of requiring it to match the daemon binary.
+        let Some(uid) = active_uid().filter(|uid| *uid != 0) else {
+            bail!("No active desktop user");
+        };
+        connect_for_uid(ms_timeout, uid, "").await?
+    } else {
+        connect(ms_timeout, "").await?
+    };
+    #[cfg(not(target_os = "macos"))]
     let mut c = connect(ms_timeout, "").await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if matches!(name, "managed-policy-sources" | "managed-policy-host") {
+    if matches!(name, "managed-policy-sources" | "managed-policy-host")
+        || name.starts_with(BOOTSTRAP_HOST_PREFIX)
+    {
         let uid = active_uid().filter(|uid| *uid != 0);
         if uid.is_none() || c.peer_uid() != uid {
             bail!("No authenticated active user profile");

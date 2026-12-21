@@ -202,6 +202,16 @@ impl Proof<'_> {
         Self::sign_payload(serde_json::to_vec(&proof)?, secret)
     }
 
+    pub fn sign_bootstrap_host(
+        &self,
+        secret: &sign::SecretKey,
+        binding: serde_json::Value,
+    ) -> ResultType<Signed> {
+        let mut proof = serde_json::to_value(self)?;
+        proof["bootstrap_host"] = binding;
+        Self::sign_payload(serde_json::to_vec(&proof)?, secret)
+    }
+
     fn sign_payload(payload: Vec<u8>, secret: &sign::SecretKey) -> ResultType<Signed> {
         sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
         let message = [PROOF_CONTEXT, &payload].concat();

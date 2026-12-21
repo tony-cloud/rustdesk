@@ -1,0 +1,216 @@
+use super::{authority, device_guid, digest, store, Attempt, STANDARD};
+use crate::managed_policy::delivery::{
+    catalog_sha256, device_password::Host, Proof, Signed, URL_SAFE_NO_PAD,
+};
+use hbb_common::{
+    anyhow::{anyhow, ensure, Context},
+    base64::Engine,
+    sodiumoxide::{self, crypto::sign},
+    ResultType,
+};
+use serde_derive::{Deserialize, Serialize};
+
+pub(crate) const BOOTSTRAP_HOST_PREFIX: &str = "managed-policy-bootstrap-host:";
+const CONTEXT: &[u8] = b"TcDesk/policy/v1/bootstrap-host\0";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    peer_id: String,
+    peer_public_key: String,
+    signature: String,
+}
+
+struct HostChallenge<'a> {
+    authority: &'a str,
+    guid: &'a str,
+    platform: &'a str,
+    catalog: &'a str,
+    nonce: &'a str,
+    fingerprint: &'a str,
+}
+
+impl<'a> HostChallenge<'a> {
+    fn new(authority: &'a str, guid: &'a str, nonce: &'a str, fingerprint: &'a str) -> Self {
+        Self {
+            authority,
+            guid,
+            platform: std::env::consts::OS,
+            catalog: catalog_sha256(),
+            nonce,
+            fingerprint,
+        }
+    }
+
+    fn message(&self, peer_id: &str, peer_public_key: &str) -> ResultType<Vec<u8>> {
+        let mut message = CONTEXT.to_vec();
+        serde_json::to_writer(
+            &mut message,
+            &(
+                self.authority,
+                self.guid,
+                self.platform,
+                self.catalog,
+                self.nonce,
+                self.fingerprint,
+                peer_id,
+                peer_public_key,
+            ),
+        )?;
+        Ok(message)
+    }
+
+    fn sign(&self, peer_id: String, key: &sign::SecretKey) -> ResultType<Binding> {
+        let peer_public_key = STANDARD.encode(key.public_key().0);
+        let signature = sign::sign_detached(&self.message(&peer_id, &peer_public_key)?, key);
+        Ok(Binding {
+            peer_id,
+            peer_public_key,
+            signature: STANDARD.encode(signature.to_bytes()),
+        })
+    }
+
+    fn proof(&self, key: &sign::SecretKey, binding: Binding) -> ResultType<Signed> {
+        sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
+        let public = sign::PublicKey::from_slice(&STANDARD.decode(&binding.peer_public_key)?)
+            .context("invalid host key")?;
+        let signature = sign::Signature::from_bytes(&STANDARD.decode(&binding.signature)?)
+            .map_err(|_| anyhow!("invalid host signature"))?;
+        let message = self.message(&binding.peer_id, &binding.peer_public_key)?;
+        ensure!(
+            !binding.peer_id.is_empty()
+                && binding.peer_id.len() <= 256
+                && sign::verify_detached(&signature, &message, &public),
+            "invalid host binding"
+        );
+        Proof {
+            schema_version: 1,
+            operation: "bootstrap",
+            platform: self.platform,
+            authority: self.authority,
+            device_guid: self.guid,
+            enrollment_id: None,
+            applied_revision: None,
+            nonce: self.nonce,
+            public_key: &STANDARD.encode(key.public_key().0),
+            catalog_sha256: self.catalog,
+            status: "enrolling-host",
+            ticket_sha256: None,
+            effective_sources: None,
+        }
+        .sign_bootstrap_host(key, serde_json::to_value(binding)?)
+    }
+}
+
+fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(nonce)
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+// The desktop accepts only a challenge. The elevated service cannot supply a
+// different policy key, machine identity, or authority for this host to sign.
+pub(crate) fn bootstrap_host_reply(nonce: &str) -> ResultType<String> {
+    ensure!(valid_nonce(nonce), "invalid bootstrap challenge");
+    #[cfg(windows)]
+    {
+        use crate::platform::windows as platform;
+        let session = platform::get_current_process_session_id().context("missing host session")?;
+        ensure!(
+            session != 0
+                && session != u32::MAX
+                && (session == platform::get_current_session_id(false)
+                    || (platform::is_share_rdp()
+                        && platform::get_available_sessions(false)
+                            .iter()
+                            .any(|s| s.sid == session))),
+            "inactive desktop host"
+        );
+    }
+    let authority = authority().context("automatic enrollment is unavailable")?;
+    let state = store::bootstrap()?.context("no automatic enrollment attempt")?;
+    let attempt = Attempt::read(&state, &authority)?.context("automatic enrollment disabled")?;
+    let fingerprint = attempt.fingerprint.context("missing policy fingerprint")?;
+    ensure!(
+        fingerprint.len() == 64
+            && fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && store::read()?.is_none(),
+        "invalid automatic enrollment state"
+    );
+    sodiumoxide::init().map_err(|_| anyhow!("cryptography unavailable"))?;
+    let (host, key) = Host::local().context("host identity unavailable")?;
+    let guid = device_guid()?;
+    let binding =
+        HostChallenge::new(&authority, &guid, nonce, &fingerprint).sign(host.peer_id, &key)?;
+    Ok(serde_json::to_string(&binding)?)
+}
+
+pub(super) fn proof(
+    authority: &str,
+    guid: &str,
+    nonce: &str,
+    key: &sign::SecretKey,
+) -> ResultType<Signed> {
+    #[cfg(unix)]
+    let _scope = crate::ipc::UserMainIpcScope::new();
+    let raw = crate::ipc::get_config(&format!("{BOOTSTRAP_HOST_PREFIX}{nonce}"))?
+        .context("active desktop host unavailable")?;
+    ensure!(raw.len() <= 2048, "oversized host binding");
+    ensure!(store::read()?.is_none(), "already enrolled");
+    let fingerprint = digest(&key.public_key().0);
+    HostChallenge::new(authority, guid, nonce, &fingerprint).proof(key, serde_json::from_str(&raw)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_ipc_accepts_only_canonical_challenges() {
+        let nonce = URL_SAFE_NO_PAD.encode([0x33; 32]);
+        assert!(valid_nonce(&nonce));
+        assert!(!valid_nonce(&format!("{nonce}=")));
+        assert!(!valid_nonce(&format!("{}N", &nonce[..42])));
+        assert!(!valid_nonce(&URL_SAFE_NO_PAD.encode([0x33; 31])));
+    }
+
+    #[test]
+    fn bootstrap_proof_binds_the_registered_host_to_this_policy_key_and_challenge() {
+        sodiumoxide::init().unwrap();
+        let (_, host) = sign::keypair_from_seed(&sign::Seed([0x11; 32]));
+        let (public, key) = sign::keypair_from_seed(&sign::Seed([0x22; 32]));
+        let nonce = URL_SAFE_NO_PAD.encode([0x33; 32]);
+        let fingerprint = digest(&public.0);
+        let mut challenge = HostChallenge {
+            authority: "https://policy.example",
+            guid: "dGVzdC1tYWNoaW5l",
+            platform: "linux",
+            catalog: "0f061cdc29e87193015456d9e5066307317728ca859b1e3c8cf67e36cf12bbd8",
+            nonce: &nonce,
+            fingerprint: &fingerprint,
+        };
+        let binding = challenge.sign("7654321".into(), &host).unwrap();
+        assert_eq!(
+            binding.signature,
+            "nm2byHRyBrvKw+BStp7ol+qbnFBTwmRFW2ywNt7LOX2/nWQnDtSx/xhhFDNBYo+CITkRlKpZ1zvMWd4nzh6MBA=="
+        );
+        let proof = challenge.proof(&key, binding).unwrap();
+        let payload = STANDARD.decode(proof.payload).unwrap();
+        let signature =
+            sign::Signature::from_bytes(&STANDARD.decode(proof.signature).unwrap()).unwrap();
+        let message = [b"TcDesk/policy/v1/device-proof\0".as_slice(), &payload].concat();
+        assert!(sign::verify_detached(&signature, &message, &public));
+        let proof: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(proof["status"], "enrolling-host");
+        assert_eq!(proof["operation"], "bootstrap");
+        assert_eq!(proof["nonce"], nonce);
+        assert_eq!(proof["public_key"], STANDARD.encode(public.0));
+        assert_eq!(proof["bootstrap_host"]["peer_id"], "7654321");
+        let old = serde_json::from_value(proof["bootstrap_host"].clone()).unwrap();
+        challenge.nonce = "different";
+        assert!(challenge.proof(&key, old).is_err());
+    }
+}
