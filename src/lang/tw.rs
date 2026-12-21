@@ -920,5 +920,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The enrollment recovery request was rejected.", "裝置註冊復原申請已遭拒絕。"),
         ("Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", "保留原裝置的註冊。請由本機管理員將此複本註冊為新裝置。"),
         ("The machine has changed. Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", "偵測到機器已更換。請保留原裝置的註冊，由本機管理員將此複本註冊為新裝置。"),
+        ("Recovery request ID", "復原申請 ID"),
     ].iter().cloned().collect();
 }

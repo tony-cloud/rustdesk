@@ -49,9 +49,11 @@ void main() {
       'machine-changed': 'The machine has changed',
     };
     final fingerprint = 'cd' * 32;
+    const requestId = '520b9720-296b-4165-9da2-22be9fe523de';
     for (final entry in messages.entries) {
       await tester.pumpWidget(instructions({
         'recovery': entry.key,
+        'recovery_request_id': requestId,
         'auto_enrollment': 'requesting',
         'fingerprint': fingerprint,
         'recovery_action': '--register-as-new',
@@ -60,11 +62,14 @@ void main() {
       expect(find.textContaining('system service'), findsNothing);
       expect(find.textContaining('--register-as-new'), findsNothing);
       expect(find.textContaining(fingerprint), findsOneWidget);
-      expect(find.byIcon(Icons.content_copy_outlined), findsOneWidget);
+      expect(find.text('Recovery request ID: $requestId'), findsOneWidget);
+      expect(find.byIcon(Icons.content_copy_outlined), findsNWidgets(2));
       if (entry.key == 'independent' || entry.key == 'machine-changed') {
         expect(find.textContaining('register this copy'), findsOneWidget);
       }
     }
+    await tester.pumpWidget(instructions({'recovery_request_id': requestId}));
+    expect(find.textContaining(requestId), findsNothing);
   });
 
   testWidgets('clipboard failure does not report a successful copy',

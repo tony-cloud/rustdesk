@@ -39,6 +39,14 @@ Disclose automatic enrollment in the release notes. On first startup, the instal
 
 Update the policy server and console together before enabling [fleet passwords](tcdesk-managed-service.md#authorize-a-fleet-password-before-enrollment). Disclose that a device administrator can authorize a separate password for system administrators by setting the exact embedded authority before enrollment. Only verified requests with that authorization offer password setup. Approval grants no tenant access. Follow the [password removal instructions](tcdesk-managed-service.md#password-lifetime-and-removal) before downgrading.
 
+## VM images and recovery
+
+Deploy matching versions of the rendezvous server, policy API and console before rolling out recovery-capable clients. Keep the HTTPS authority and signing key stable. Include the [migration and image procedure](tcdesk-managed-service.md#move-or-restore-one-device) in the release notes. Existing services sync automatically. Keep image preparation out of installers, upgrades and normal startup scripts.
+
+For a template, use a stopped, isolated installation with default local profiles and no preset remote password. Capture only after successful `--prepare-image` and shutdown. Both that command and `--register-as-new` erase local identities and profile data. The latter is for an isolated copy that needs its own ID. Verify distinct IDs and enrollments on two disposable first boots before distributing the image.
+
+Record the client, server and console versions, image digest, backup reference and policy revision for each rollout. Track replacements and password grants made after the backup. Older clients may reject new records or ignore the prepared-image marker. Keep prepared images and old snapshots offline during rollback. Restore a compatible set in isolation and reconcile later enrollment decisions before reconnecting any host.
+
 ## Remote desktop connections and quality monitor
 
 Desktop hosts enable UDP and IPv6 hole punching and WebRTC by default, including on private servers. WebRTC requires protected signaling. Direct negotiation can reveal network addresses to the peer even if the session ultimately uses a relay. Use **Always connect via relay** to avoid direct negotiation. Local opt-outs, managed restrictions and proxy settings still apply.

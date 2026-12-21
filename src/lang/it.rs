@@ -921,5 +921,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The enrollment recovery request was rejected.", ""),
         ("Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", ""),
         ("The machine has changed. Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", ""),
+        ("Recovery request ID", ""),
    ].iter().cloned().collect();
 }

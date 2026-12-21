@@ -63,14 +63,17 @@ List<Widget> managedEnrollmentInstructions(
     'expired': 'The managed password has expired.',
     'disabled': 'The managed password is disabled.',
   };
-  final message = recoveryMessages[policy['recovery']] ??
-      messages[policy['auto_enrollment']];
+  final recovery = recoveryMessages[policy['recovery']];
+  final message = recovery ?? messages[policy['auto_enrollment']];
+  final requestId = policy['recovery_request_id'];
   final passwordMessage = passwordMessages[policy['managed_password']];
   final fingerprint = policy['fingerprint'];
   return [
     if (policy['error'] != null)
       Text(translate('Unable to sync managed settings.')),
     if (message != null) Text(translate(message)),
+    if (recovery != null && requestId is String && requestId.trim().isNotEmpty)
+      copyableSetting(translate('Recovery request ID'), requestId, translate),
     if (passwordMessage != null) Text(translate(passwordMessage)),
     if (fingerprint is String && fingerprint.isNotEmpty)
       copyableSetting(translate('Device policy key fingerprint (SHA-256)'),

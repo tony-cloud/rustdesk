@@ -63,6 +63,42 @@ After approval, the service verifies and applies the signed settings automatical
 
 Running `TcDesk --policy unenroll` clears managed settings locally and stops automatic enrollment across restarts. On the server, a pending request or approval remains until it expires or an administrator cancels it. An administrator must revoke an active enrollment separately in the console.
 
+### Move or restore one device
+
+Keep the original VM powered off and prevent it from restarting. Preserve the host profile and machine state together. Record the ID, GUID, fingerprints and applied revision before the move. A move that preserves the identity needs only the usual service startup and sync. Neither image command belongs in a migration that must keep the ID.
+
+Keep the installed service and the intended desktop session running for recovery. The service can request recovery automatically when its policy key changes or the authority reports an enrollment or instance conflict. It proves possession of the host and policy keys against a fresh challenge. With a matching registered host and trusted enrollment binding, the server can restore the enrollment or rotate a lost policy key without another approval. A replacement enrollment invalidates the old password grants. Check access separately after recovery.
+
+If automatic recovery has not started, an OS administrator can run `TcDesk --policy recover` to queue a request, including after local unenrollment if the server still has an active enrollment. Check **Managed settings** for progress and the next successful sync. `TcDesk --policy status` also shows the request ID once the server returns it. A queued request confirms only that the service has work to do. Ordinary enrollment and sync need no recovery command.
+
+* **Pending** can mean a recent service restart. Allow 90 seconds from the previous service's last check-in and another poll. If it persists, have a system administrator inspect **Enrollment recovery**. Pending requests expire after 24 hours.
+* **Conflict** means the server saw evidence of overlapping instances. The conflict survives the lease and request timeouts. Isolate the copy and check both VMs' power states in the hypervisor. Full clones can have identical fingerprints. Use the copy button beside **Recovery request ID** in **Managed settings** on the requesting VM and compare it with the ID under **Enrollment recovery** in the console. No typing is required. Keep the requesting service running if it is the intended replacement.
+* **Rejected** leaves the original enrollment in place. **Register as new device** requires [local preparation of the isolated copy](#prepare-an-image-or-register-a-copy). Neither decision erases a machine remotely.
+
+Recovery requires the embedded authority, an active enrollment for the same GUID and platform, and an eligible, enabled registration. A changed or unverified host may require administrator review. Repair network, desktop session or storage errors first. A corrupt record, invalid signature, changed authority or signing key, revoked enrollment or unfinished manual enrollment cannot be repaired by repeatedly queuing recovery. Preserve the last verified settings and investigate the error before considering manual enrollment.
+
+Treat a snapshot taken before a replacement as a separate, potentially stale copy. Keep it offline. Restoring a disk does not reverse a server decision, and the server can refuse retired identities. An offline copy can still retain settings and usable credentials. Never start it alongside the current host to test which ID wins.
+
+### Prepare an image or register a copy
+
+**Both commands erase local identity and settings across profiles.** Use only an isolated image builder or a disposable copy. First make a protected, restorable backup of the stopped machine, including all profiles, machine policy state and file or registry permissions. Keep the backup outside the image and offline. Do not run either command on the original device you intend to keep.
+
+Use the installed desktop build without a preset remote password. Use standard local profiles only.
+
+| System | Profile coverage |
+| --- | --- |
+| Windows | `AppData\Roaming\TcDesk\config` under the default and registered ProfileList profiles on fixed local drives, `%SystemRoot%\ServiceProfiles\LocalService` and `%SystemRoot%\System32\config\systemprofile`. Start the service as SYSTEM. |
+| Linux | `.config/tcdesk` under `/root`, homes in `/home`, `/etc/skel` and eligible local homes from `/etc/passwd`. Start the service as root. |
+| macOS | `Library/Preferences/org.tonycloud.TcDesk` under `/private/var/root` and homes in `/Users`. Start the service as root. |
+
+Exclude redirected, roaming, custom and unmounted profiles from the image or rebuild from a clean base. The commands cannot guarantee cleanup outside the scanned paths. They remove the host ID and keys, saved passwords, local and default preferences, known peers, address book and group caches, machine policy key, enrollment attempts and cached managed settings. They retain selected server, transport, capture and service options in `TcDesk2.toml`. Review external machine policies, including fleet password authorization, separately. This procedure does not sanitize logs, backups or the rest of the OS.
+
+1. Stop the service, prevent automatic restarts and close all TcDesk sessions, windows, tray processes and command-line helpers across accounts.
+2. As an OS administrator, run just one command from the installed application. For a template, run `TcDesk --prepare-image`. After the capture-ready message, shut down immediately and capture the powered-off image. For a copy that should coexist with the original, run `TcDesk --register-as-new` on that copy only. Both perform the same local reset. Neither changes the original server assignment.
+3. If preparation fails, do not capture or distribute the image. Some files may already be gone. Correct the reported issue, such as an unsafe link, access failure or invalid configuration. If startup reports interrupted preparation, repeat `--prepare-image` while stopped or restore the complete backup in isolation.
+4. On each new machine, start the installed service before opening the app. It creates a fresh instance UUID, random host ID and host key pair. A failed initialization must be corrected before use. Never capture a template after this first start.
+5. Verify each host has a distinct ID, GUID and fingerprint. Confirm registration and [approve its new enrollment](#approve-automatic-enrollment) separately. Check the applied revision and last sync, then configure any required unattended access for that host.
+
 ### Enroll manually with a ticket
 
 The ticket procedure remains available for existing device identities and builds without a built-in authority.
