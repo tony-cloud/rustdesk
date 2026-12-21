@@ -70,3 +70,11 @@ Release run `50666165377` built `v1.5.9+78` from `12de8f774`. After promotion ru
 A comparison with the private pre-upgrade baseline confirmed that machine scope, authority, GUID, policy fingerprint, revision 10 and eight GUI preferences were unchanged. Two automatic refreshes completed 30 seconds apart without intervention. Production showed one active macOS enrollment at target, delivered and applied revisions `10/10/10`, with no pending enrollment request, restart or error.
 
 Both versions had zero managed settings. This check did not test whether nonempty overrides survive an upgrade or whether policy persists through an offline Mac reboot.
+
+## ID-only enrollment approval
+
+Production deployed Linux amd64 server `v1.1.16-tony.3-dev.20261221063856.gbcd6de371f53` from `bcd6de3` (CI run `50744514382`, update build `50744608984`). The update SHA-256 was `0a43fcdeb44e4db573cd690f8bda904dca0083a694f940dfd1ce4c2c51997cb1`. Rolling back to `5a1ea09` may require fresh approval for new pending requests where multiple IDs share a GUID.
+
+An isolated Rocket server over HTTPS exercised four approval flows. The new client (`eefd498a6`, `9d7bcd83e`) and 1.5.9 each enrolled with a single registration and with multiple IDs sharing a GUID. The server rejected an incorrect ID. All four approved clients applied `hide-tray=Y`. The test used a generated host identity in place of desktop IPC.
+
+At 150 seconds after deployment, production passed HTTPS readiness and TCP checks and served the ID-only approval UI. The enrolled Mac running 1.5.9 synced normally three times. Its target, delivered and applied revisions remained `10/10/10`. No client was installed or newly enrolled in production.
