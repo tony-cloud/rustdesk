@@ -94,6 +94,9 @@ pub mod input {
     pub const MOUSE_BUTTON_FORWARD: i32 = 0x10;
 }
 
+#[cfg(not(feature = "flutter"))]
+pub(crate) static MANUAL_DOWNLOAD_URL: Mutex<String> = Mutex::new(String::new());
+
 lazy_static::lazy_static! {
     pub static ref SOFTWARE_UPDATE_URL: Arc<Mutex<String>> = Default::default();
     pub static ref DEVICE_ID: Arc<Mutex<String>> = Default::default();
@@ -1166,15 +1169,21 @@ pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<St
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> ResultType<()> {
-    let result = fork_update::latest_download_page(crate::VERSION).await;
-    let update_url = result.as_deref().unwrap_or_default();
-    *SOFTWARE_UPDATE_URL.lock().unwrap() = update_url.to_owned();
+    let (update, result) = match fork_update::latest_update(crate::VERSION).await {
+        Ok(update) => (update, Ok(())),
+        Err(err) => (Default::default(), Err(err)),
+    };
+    *SOFTWARE_UPDATE_URL.lock().unwrap() = update.page;
+    #[cfg(not(feature = "flutter"))]
+    {
+        *MANUAL_DOWNLOAD_URL.lock().unwrap() = update.download;
+    }
     #[cfg(feature = "flutter")]
     {
-        let event = json!({"name": "check_software_update_finish", "url": update_url});
+        let event = json!({"name": "check_software_update_finish", "url": update.download});
         let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event.to_string());
     }
-    result.map(|_| ())
+    result
 }
 
 #[inline]

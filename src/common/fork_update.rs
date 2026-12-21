@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/tony-cloud/rustdesk/releases/latest";
 const RELEASE_PAGE: &str = "https://github.com/tony-cloud/rustdesk/releases/tag/";
+const RELEASE_DOWNLOAD: &str = "https://github.com/tony-cloud/rustdesk/releases/download/";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -11,6 +12,83 @@ struct Release {
     html_url: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    state: String,
+    size: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Update {
+    pub page: String,
+    pub download: String,
+}
+
+fn package_suffix() -> Option<String> {
+    use std::env::consts::{ARCH, OS};
+
+    #[cfg(target_os = "windows")]
+    let msi = crate::platform::is_msi_installed().unwrap_or(false);
+    #[cfg(not(target_os = "windows"))]
+    let msi = false;
+
+    match (OS, ARCH) {
+        ("macos", "x86_64" | "aarch64") => Some(format!("{ARCH}.dmg")),
+        ("windows", "x86") => Some("x86-sciter.exe".into()),
+        ("windows", "x86_64" | "aarch64") => {
+            let ext = if msi { "msi" } else { "exe" };
+            Some(format!("{ARCH}.{ext}"))
+        }
+        // Flutter adds ABI offsets to split APK version codes, so a universal APK can be older.
+        ("android", "x86_64" | "aarch64") => Some(format!("{ARCH}-signed.apk")),
+        ("android", "arm") => Some("armv7-signed.apk".into()),
+        #[cfg(target_os = "linux")]
+        ("linux", "x86_64" | "aarch64" | "arm") => {
+            use std::path::Path;
+
+            let arch = if ARCH == "arm" { "armv7" } else { ARCH };
+            let sciter = if cfg!(feature = "flutter") {
+                ""
+            } else {
+                "-sciter"
+            };
+            if Path::new("/.flatpak-info").exists() {
+                return Some(format!("{arch}{sciter}.flatpak"));
+            }
+            if std::env::var_os("APPIMAGE").is_none() && crate::platform::is_installed() {
+                let deb_arch = match ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    _ => "armhf",
+                };
+                let dpkg = Path::new("/var/lib/dpkg/info");
+                if dpkg.join("tcdesk.list").exists()
+                    || dpkg.join(format!("tcdesk:{deb_arch}.list")).exists()
+                {
+                    return Some(format!("{arch}{sciter}.deb"));
+                }
+                if arch == "x86_64" && Path::new("/etc/arch-release").exists() {
+                    return Some("-x86_64.pkg.tar.zst".into());
+                }
+                if Path::new("/usr/bin/rpm").exists() {
+                    let suse = if Path::new("/etc/zypp").exists() {
+                        "-suse"
+                    } else {
+                        ""
+                    };
+                    return Some(format!(".{arch}{suse}.rpm"));
+                }
+            }
+            Some(format!("{arch}.AppImage"))
+        }
+        _ => None,
+    }
 }
 
 fn stable_version(tag: &str) -> Option<[u16; 3]> {
@@ -29,23 +107,49 @@ fn stable_version(tag: &str) -> Option<[u16; 3]> {
     (parts.next().is_none() && numbers != [0; 3]).then_some(numbers)
 }
 
-fn download_page(body: &[u8], installed: &str) -> ResultType<String> {
+fn select_update(body: &[u8], installed: &str, suffix: &str) -> ResultType<Update> {
     let release: Release = serde_json::from_slice(body)?;
     let installed = stable_version(installed).context("Invalid installed version")?;
     let Some(version) = stable_version(&release.tag_name) else {
-        return Ok(String::new());
+        return Ok(Update::default());
     };
     if release.draft || release.prerelease || version <= installed {
-        return Ok(String::new());
+        return Ok(Update::default());
     }
     let page = format!("{RELEASE_PAGE}{}", release.tag_name);
     if release.html_url != page {
         bail!("Unexpected GitHub release page for the update tag");
     }
-    Ok(page)
+    let version = release.tag_name.trim_start_matches('v');
+    let prefix = format!("tcdesk-{version}-");
+    for asset in release.assets {
+        let Some(build) = asset
+            .name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        // RPM and Arch filenames include a numeric package release before the architecture.
+        if suffix.ends_with(".rpm") || suffix.ends_with(".pkg.tar.zst") {
+            if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+        } else if !build.is_empty() {
+            continue;
+        }
+        let download = format!("{RELEASE_DOWNLOAD}{}/{}", release.tag_name, asset.name);
+        if asset.browser_download_url == download && asset.state == "uploaded" && asset.size > 0 {
+            return Ok(Update { page, download });
+        }
+    }
+    Ok(Update::default())
 }
 
-pub(super) async fn latest_download_page(installed: &str) -> ResultType<String> {
+pub(super) async fn latest_update(installed: &str) -> ResultType<Update> {
+    let Some(suffix) = package_suffix() else {
+        return Ok(Update::default());
+    };
     let mut response = crate::hbbs_http::create_release_check_client()?
         .get(LATEST_RELEASE)
         .header(reqwest::header::USER_AGENT, "tony-cloud-rustdesk")
@@ -54,7 +158,7 @@ pub(super) async fn latest_download_page(installed: &str) -> ResultType<String> 
         .await?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(String::new());
+        return Ok(Update::default());
     }
     if !status.is_success() {
         bail!("Software update check failed with HTTP status: {status}");
@@ -66,7 +170,7 @@ pub(super) async fn latest_download_page(installed: &str) -> ResultType<String> 
         }
         body.extend_from_slice(&chunk);
     }
-    download_page(&body, installed)
+    select_update(&body, installed, &suffix)
 }
 
 #[cfg(test)]
@@ -74,11 +178,18 @@ mod tests {
     use super::*;
 
     fn response(tag: &str, url: &str, draft: bool, prerelease: bool) -> Vec<u8> {
+        let name = format!("tcdesk-{}-aarch64.dmg", tag.trim_start_matches('v'));
         serde_json::to_vec(&serde_json::json!({
             "tag_name": tag,
             "html_url": url,
             "draft": draft,
             "prerelease": prerelease,
+            "assets": [{
+                "name": name,
+                "browser_download_url": format!("{RELEASE_DOWNLOAD}{tag}/{name}"),
+                "state": "uploaded",
+                "size": 1024,
+            }],
         }))
         .unwrap()
     }
@@ -87,10 +198,48 @@ mod tests {
     fn offers_a_newer_stable_fork_release() {
         for tag in ["v1.5.10", "1.5.10", "v2.0.0"] {
             let url = format!("{RELEASE_PAGE}{tag}");
+            let body = response(tag, &url, false, false);
+            let update = select_update(&body, "1.5.9", "aarch64.dmg").unwrap();
+            assert_eq!(update.page, url);
             assert_eq!(
-                download_page(&response(tag, &url, false, false), "1.5.9").unwrap(),
-                url,
+                update.download,
+                format!(
+                    "{RELEASE_DOWNLOAD}{tag}/tcdesk-{}-aarch64.dmg",
+                    tag.trim_start_matches('v')
+                ),
             );
+            assert!(select_update(&body, "1.5.9", "x86_64.dmg")
+                .unwrap()
+                .download
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn matches_platform_packages_and_numeric_linux_release_numbers() {
+        for (suffix, package) in [
+            ("aarch64-signed.apk", "aarch64-signed.apk"),
+            ("x86_64.deb", "x86_64.deb"),
+            ("armv7-sciter.deb", "armv7-sciter.deb"),
+            (".aarch64.rpm", "0.aarch64.rpm"),
+            (".x86_64-suse.rpm", "12.x86_64-suse.rpm"),
+            ("-x86_64.pkg.tar.zst", "1-x86_64.pkg.tar.zst"),
+        ] {
+            let page = format!("{RELEASE_PAGE}v1.5.4");
+            let body = response("v1.5.4", &page, false, false);
+            let body = String::from_utf8(body)
+                .unwrap()
+                .replace("aarch64.dmg", package);
+            let update = select_update(body.as_bytes(), "1.5.3", suffix).unwrap();
+            assert_eq!(
+                update.download,
+                format!("{RELEASE_DOWNLOAD}v1.5.4/tcdesk-1.5.4-{package}")
+            );
+            let bad = body.replace("tcdesk-1.5.4-", "tcdesk-1.5.4-other-");
+            assert!(select_update(bad.as_bytes(), "1.5.3", suffix)
+                .unwrap()
+                .download
+                .is_empty());
         }
     }
 
@@ -107,9 +256,40 @@ mod tests {
             ("v1.5.04", false, false),
         ] {
             let url = format!("{RELEASE_PAGE}{tag}");
-            assert!(download_page(&response(tag, &url, draft, prerelease), "1.5.3")
-                .unwrap()
-                .is_empty());
+            assert!(select_update(
+                &response(tag, &url, draft, prerelease),
+                "1.5.3",
+                "aarch64.dmg"
+            )
+            .unwrap()
+            .download
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn skips_missing_incomplete_or_untrusted_downloads() {
+        let page = format!("{RELEASE_PAGE}v1.5.4");
+        let body = response("v1.5.4", &page, false, false);
+        for (key, value) in [
+            ("browser_download_url", serde_json::json!(page)),
+            (
+                "browser_download_url",
+                serde_json::json!("https://example.com/tcdesk-1.5.4-aarch64.dmg"),
+            ),
+            ("state", serde_json::json!("starter")),
+            ("size", serde_json::json!(0)),
+            ("name", serde_json::json!("tcdesk-1.5.4-x86_64.dmg")),
+        ] {
+            let mut release: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            release["assets"][0][key] = value;
+            let update = select_update(
+                &serde_json::to_vec(&release).unwrap(),
+                "1.5.3",
+                "aarch64.dmg",
+            )
+            .unwrap();
+            assert!(update.download.is_empty() && update.page.is_empty());
         }
     }
 
@@ -123,7 +303,12 @@ mod tests {
             "https://github.com/tony-cloud/rustdesk/releases/tag/v1.5.%34",
             "https://github.com/tony-cloud/rustdesk/releases/tag/v1.5.4?foo=bar",
         ] {
-            assert!(download_page(&response("v1.5.4", url, false, false), "1.5.3").is_err());
+            assert!(select_update(
+                &response("v1.5.4", url, false, false),
+                "1.5.3",
+                "aarch64.dmg"
+            )
+            .is_err());
         }
     }
 }

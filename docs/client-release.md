@@ -4,7 +4,7 @@ The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned
 
 The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
-Built-in clients that check for updates on startup query the latest stable release in `tony-cloud/rustdesk`. The download button opens that release in a browser. Installing an updated package is a separate action. Older builds retain the update endpoint they were built with.
+Built-in clients that check for updates on startup query the latest stable release in `tony-cloud/rustdesk`. The download button opens the matching package in an external browser. Supported packages include Windows EXE and MSI, macOS DMG, Linux DEB, RPM, Arch Linux packages, Flatpak and AppImage, and signed Android APKs. The button stays hidden if the release has no matching download. Installing an updated package is a separate action. Older builds retain the update endpoint they were built with.
 
 ## macOS signing and notarization
 
