@@ -269,7 +269,7 @@ pub(super) fn resume(
     overlap: bool,
 ) -> ResultType<bool> {
     let key = store::identity(true)?;
-    let provisional = overlap && record.recovery.as_ref().is_none_or(|ticket| ticket.overlap);
+    let provisional = overlap && record.recovery.as_ref().map_or(true, |ticket| ticket.overlap);
     let ticket = record.recovery.get_or_insert_with(|| Ticket::new(&key));
     ticket.refresh(&key);
     ticket.overlap = provisional;
