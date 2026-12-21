@@ -914,5 +914,11 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The managed password is being set up.", ""),
         ("The managed password has expired.", ""),
         ("The managed password is disabled.", ""),
+        ("Requesting enrollment recovery.", ""),
+        ("Enrollment recovery is awaiting administrator approval.", ""),
+        ("Ask your administrator to resolve the device identity conflict.", ""),
+        ("The enrollment recovery request was rejected.", ""),
+        ("Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", ""),
+        ("The machine has changed. Keep the original device enrolled. Ask a local administrator to register this copy as a new device.", ""),
     ].iter().cloned().collect();
 }

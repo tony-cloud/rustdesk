@@ -38,6 +38,35 @@ void main() {
     expect(find.text('Copied'), findsOneWidget);
   });
 
+  testWidgets('recovery shows guidance and a copyable fingerprint',
+      (tester) async {
+    const messages = {
+      'requesting': 'Requesting enrollment recovery.',
+      'pending': 'awaiting administrator approval',
+      'conflict': 'administrator to resolve the device identity conflict',
+      'rejected': 'recovery request was rejected',
+      'independent': 'Keep the original device enrolled',
+      'machine-changed': 'The machine has changed',
+    };
+    final fingerprint = 'cd' * 32;
+    for (final entry in messages.entries) {
+      await tester.pumpWidget(instructions({
+        'recovery': entry.key,
+        'auto_enrollment': 'requesting',
+        'fingerprint': fingerprint,
+        'recovery_action': '--register-as-new',
+      }));
+      expect(find.textContaining(entry.value), findsOneWidget);
+      expect(find.textContaining('system service'), findsNothing);
+      expect(find.textContaining('--register-as-new'), findsNothing);
+      expect(find.textContaining(fingerprint), findsOneWidget);
+      expect(find.byIcon(Icons.content_copy_outlined), findsOneWidget);
+      if (entry.key == 'independent' || entry.key == 'machine-changed') {
+        expect(find.textContaining('register this copy'), findsOneWidget);
+      }
+    }
+  });
+
   testWidgets('clipboard failure does not report a successful copy',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;

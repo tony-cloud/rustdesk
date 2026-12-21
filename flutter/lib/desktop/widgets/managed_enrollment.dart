@@ -45,6 +45,17 @@ List<Widget> managedEnrollmentInstructions(
         'Enrollment failed. The system service will retry automatically.',
     'disabled': 'Automatic enrollment is disabled.',
   };
+  const recoveryMessages = {
+    'requesting': 'Requesting enrollment recovery.',
+    'pending': 'Enrollment recovery is awaiting administrator approval.',
+    'conflict':
+        'Ask your administrator to resolve the device identity conflict.',
+    'rejected': 'The enrollment recovery request was rejected.',
+    'independent':
+        'Keep the original device enrolled. Ask a local administrator to register this copy as a new device.',
+    'machine-changed':
+        'The machine has changed. Keep the original device enrolled. Ask a local administrator to register this copy as a new device.',
+  };
   const passwordMessages = {
     'active':
         'The managed password is active. Server administrators can view it.',
@@ -52,8 +63,8 @@ List<Widget> managedEnrollmentInstructions(
     'expired': 'The managed password has expired.',
     'disabled': 'The managed password is disabled.',
   };
-  final automatic = policy['auto_enrollment'];
-  final message = messages[automatic];
+  final message = recoveryMessages[policy['recovery']] ??
+      messages[policy['auto_enrollment']];
   final passwordMessage = passwordMessages[policy['managed_password']];
   final fingerprint = policy['fingerprint'];
   return [
