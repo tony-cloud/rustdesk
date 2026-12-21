@@ -35,7 +35,9 @@ The release accepts the fork's existing `RENDEZVOUS_SERVER`, `RS_PUB_KEY` and `A
 
 Release and nightly desktop packages built in `tony-cloud/rustdesk` embed `API_SERVER` as `TCDESK_POLICY_AUTHORITY`. Use an HTTPS origin such as `https://policy.example.org` without credentials, a path, a query or a fragment. Generic builds leave the authority unset. Changing the secret affects future builds only.
 
-Disclose automatic enrollment in the release notes. On first startup, the installed service requests management from the embedded authority, even when the **Managed service** switch is off. The host must be registered and enabled. An administrator must [confirm the ID for a verified request or check fingerprints for a legacy request](tcdesk-managed-service.md#approve-automatic-enrollment) before approving enrollment. The service then applies signed settings. Approval grants neither a managed password nor tenant access.
+Disclose automatic enrollment in the release notes. On first startup, the installed service requests management from the embedded authority, even when the **Managed service** switch is off. The host must be registered and enabled. A system administrator [selects the ID and approves enrollment](tcdesk-managed-service.md#approve-automatic-enrollment). Legacy requests also require a visual check of two fingerprint excerpts. The service applies signed settings automatically and retains the last verified settings offline.
+
+Update the policy server and console together before enabling [fleet passwords](tcdesk-managed-service.md#authorize-a-fleet-password-before-enrollment). Disclose that a device administrator can authorize a separate password for system administrators by setting the exact embedded authority before enrollment. Only verified requests with that authorization offer password setup. Approval grants no tenant access. Follow the [password removal instructions](tcdesk-managed-service.md#password-lifetime-and-removal) before downgrading.
 
 ## Remote desktop connections and quality monitor
 

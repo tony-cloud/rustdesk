@@ -52,7 +52,7 @@ pub(crate) struct SessionRestrictions {
 impl SessionRestrictions {
     pub(crate) fn admit() -> (Denials, Self) {
         let (denials, snapshot, unreadable) = if store::installed() {
-            match read_record() {
+            match super::overlay::read_current() {
                 Ok(State::Applied(_, _, s)) => (Denials::from_snapshot(Some(&s)), Some(s), false),
                 Ok(State::None | State::Pending(_)) => (Denials::default(), None, false),
                 Err(_) => (Denials::from_snapshot(None), None, true),
@@ -128,10 +128,10 @@ fn installed_stored_keys() -> &'static [&'static str] {
 
 pub(crate) fn stored_keys() -> &'static [&'static str] {
     let installed = store::installed();
-    let disposition = installed
-        .then(active_snapshot)
-        .flatten()
-        .map(|snapshot| snapshot.disposition);
+    let disposition = match installed.then(super::overlay::read_current) {
+        Some(Ok(State::Applied(_, _, snapshot))) => Some(snapshot.disposition),
+        _ => None,
+    };
     stored_keys_for_scope(installed, disposition)
 }
 

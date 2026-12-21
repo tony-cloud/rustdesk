@@ -65,7 +65,7 @@ enum SettingsTabKey {
 
 class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
-  static final List<SettingsTabKey> tabKeys = [
+  static List<SettingsTabKey> get tabKeys => [
     if (bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y')
       SettingsTabKey.general,
     if (!isWeb &&
@@ -129,6 +129,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   final RxBool _block = false.obs;
   final RxBool _canBeBlocked = false.obs;
   Timer? _videoConnTimer;
+  static const _policyEvent = 'managed-policy-changed';
 
   _DesktopSettingPageState(SettingsTabKey initialTabkey) {
     var initialIndex = DesktopSettingPage.tabKeys.indexOf(initialTabkey);
@@ -161,6 +162,18 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (!isWeb) {
+      platformFFI.registerEventHandler(_policyEvent, _policyEvent, (_) async {
+        if (!mounted) return;
+        final tabs = DesktopSettingPage.tabKeys;
+        final current = tabs.indexOf(selectedTab.value);
+        final index = current < 0 ? 0 : current;
+        setState(() => selectedTab.value = tabs[index]);
+        if (controller.hasClients && controller.page != index) {
+          controller.jumpToPage(index);
+        }
+      });
+    }
     _videoConnTimer =
         periodic_immediate(Duration(milliseconds: 1000), () async {
       if (!mounted) {
@@ -176,6 +189,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
 
   @override
   void dispose() {
+    if (!isWeb) {
+      platformFFI.unregisterEventHandler(_policyEvent, _policyEvent);
+    }
     _videoConnTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     Get.delete<PageController>(tag: _kSettingPageControllerTag);
@@ -227,22 +243,22 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
         case SettingsTabKey.general:
-          children.add(const _General());
+          children.add(_General(key: ValueKey(tab)));
           break;
         case SettingsTabKey.safety:
-          children.add(const _Safety());
+          children.add(_Safety(key: ValueKey(tab)));
           break;
         case SettingsTabKey.network:
-          children.add(const _Network());
+          children.add(_Network(key: ValueKey(tab)));
           break;
         case SettingsTabKey.display:
-          children.add(const _Display());
+          children.add(_Display(key: ValueKey(tab)));
           break;
         case SettingsTabKey.account:
           children.add(const _Account());
           break;
         case SettingsTabKey.printer:
-          children.add(const _Printer());
+          children.add(_Printer(key: ValueKey(tab)));
           break;
         case SettingsTabKey.about:
           children.add(const _About());

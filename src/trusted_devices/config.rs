@@ -256,7 +256,8 @@ pub(crate) fn replace_options(options: HashMap<String, String>, preserved: &[&st
     {
         let stored = crate::managed_policy::host::stored_keys();
         if !stored.is_empty() {
-            return Config::set_options_preserving_stored_keys(options, preserved, stored);
+            let preserved = crate::managed_policy::overlay::preserved_settings(&options, preserved);
+            return Config::set_options_preserving_stored_keys(options, &preserved, stored);
         }
     }
     if preserved.is_empty() {

@@ -2043,6 +2043,14 @@ where
             .await
     }
 
+    async fn request_options(&mut self, ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+        self.send(&Data::Options(None)).await?;
+        let Some(Data::Options(Some(options))) = self.next_timeout(ms_timeout).await? else {
+            bail!("The host did not return its current settings");
+        };
+        Ok(options)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn send_after_main_listener_ready(
         &mut self,
@@ -2462,13 +2470,9 @@ fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<()> {
 
 async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
-    c.send(&Data::Options(None)).await?;
-    if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
-        allow_err!(cache_ipc_options(value.clone()));
-        Ok(value)
-    } else {
-        Ok(Config::get_options())
-    }
+    let value = c.request_options(ms_timeout).await?;
+    allow_err!(cache_ipc_options(value.clone()));
+    Ok(value)
 }
 
 pub async fn get_options_async() -> HashMap<String, String> {
@@ -2476,8 +2480,12 @@ pub async fn get_options_async() -> HashMap<String, String> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn get_options() -> HashMap<String, String> {
-    get_options_async().await
+pub(crate) async fn try_get_options() -> ResultType<HashMap<String, String>> {
+    get_options_(1000).await
+}
+
+pub fn get_options() -> HashMap<String, String> {
+    try_get_options().unwrap_or_else(|_| Config::get_options())
 }
 
 pub async fn get_option_async(key: &str) -> String {
@@ -3114,6 +3122,22 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn managed_edit_requires_the_hosts_options_before_saving() {
+        let (gui, host) = tokio::net::UnixStream::pair().unwrap();
+        let mut gui = ConnectionTmpl::new(gui);
+        let mut host = ConnectionTmpl::new(host);
+        assert!(gui.request_options(10).await.is_err());
+        host.send(&Data::Options(None)).await.unwrap();
+        assert!(gui.request_options(1000).await.is_err());
+        let options = HashMap::from([("access-mode".into(), "view".into())]);
+        host.send(&Data::Options(Some(options.clone()))).await.unwrap();
+        assert_eq!(gui.request_options(1000).await.unwrap(), options);
+        drop(host);
+        assert!(gui.request_options(1000).await.is_err());
+    }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]

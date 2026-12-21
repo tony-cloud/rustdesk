@@ -305,13 +305,17 @@ pub(crate) fn try_set_local_option(key: String, value: String) -> bool {
         };
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    if crate::managed_policy::write_local(&key, &value) {
+    if crate::managed_policy::overlay::locked(&key)
+        || crate::managed_policy::write_local(&key, &value)
+    {
         return true;
     }
     #[cfg(windows)]
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
     }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let value = crate::managed_policy::overlay::ui_write_value(&key, value);
     LocalConfig::set_option(key.clone(), value);
     true
 }
@@ -689,15 +693,27 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
 }
 
 pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::managed_policy::overlay::locked(&key) {
+        hbb_common::bail!("Managed setting is locked");
+    }
     if key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
         && !matches!(value.as_str(), "" | "1" | "7" | "30" | "90" | "0")
     {
         hbb_common::bail!("Invalid trusted-device expiration period");
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let mut options = if crate::managed_policy::overlay::needs_host_refresh() {
+        ipc::try_get_options()?
+    } else {
+        ipc::get_options()
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android", target_os = "ios")))]
     let mut options = ipc::get_options();
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let mut options = Config::get_options();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let value = crate::managed_policy::overlay::ui_write_value(&key, value);
     if value.is_empty() {
         options.remove(&key);
     } else {
@@ -714,7 +730,7 @@ pub fn set_option(key: String, value: String) {
         return;
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    if crate::managed_policy::host_denied(&key) {
+    if crate::managed_policy::host_denied(&key) || crate::managed_policy::overlay::locked(&key) {
         return;
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -780,6 +796,13 @@ pub fn set_option(key: String, value: String) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let mut options = OPTIONS.lock().unwrap();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Err(error) = crate::managed_policy::overlay::refresh_writable_settings(&mut options) {
+            log::warn!("Could not confirm host settings, edit cancelled: {error}");
+            return;
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let value = crate::managed_policy::overlay::ui_write_value(&key, value);
         if value.is_empty() {
             options.remove(&key);
         } else {
@@ -1775,8 +1798,15 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
+                                // The host's effective options can arrive after the local policy event.
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+                                let changed = crate::managed_policy::overlay::host_settings_changed(&OPTIONS.lock().unwrap(), &v);
                                 *OPTIONS.lock().unwrap() = v;
                                 *OPTION_SYNCED.lock().unwrap() = true;
+                                #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+                                if changed {
+                                    crate::managed_policy::overlay::notify_settings();
+                                }
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
                                 if name == "id" {

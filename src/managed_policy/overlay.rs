@@ -1,10 +1,15 @@
-use super::{active_snapshot, store};
+use super::{active_snapshot, read_record, store, State};
 use base::managed_policy::{Disposition, EffectiveSource, Snapshot};
-use hbb_common::config::{self, Config, LocalConfig};
+use hbb_common::{
+    config::{self, Config, LocalConfig},
+    ResultType,
+};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, Once, OnceLock},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +127,7 @@ impl BuildBaseline {
 }
 
 static BASELINE: OnceLock<BuildBaseline> = OnceLock::new();
-static APPLY_LOCK: Mutex<()> = Mutex::new(());
+static APPLIED_SIGNATURE: Mutex<Option<String>> = Mutex::new(None);
 
 fn baseline() -> &'static BuildBaseline {
     BASELINE.get_or_init(BuildBaseline::capture)
@@ -143,16 +148,157 @@ pub(super) fn unsupported(key: &str) -> bool {
 }
 
 pub(crate) fn initialize() {
+    static START: Once = Once::new();
     let _ = baseline();
-    apply_current();
+    if store::installed() {
+        START.call_once(|| {
+            if let Err(error) = refresh(true) {
+                hbb_common::log::trace!("Could not load managed settings: {error}");
+            }
+            // The service writes the machine record in a different process.
+            if let Err(error) = std::thread::Builder::new()
+                .name("managed-policy".into())
+                .spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    apply_current();
+                })
+            {
+                hbb_common::log::warn!("Could not watch managed settings: {error}");
+            }
+        });
+    }
 }
 
 pub(crate) fn apply_current() {
-    let snapshot = store::installed()
-        .then(active_snapshot)
-        .flatten()
-        .filter(|s| s.disposition == Disposition::Active);
-    apply_snapshot(snapshot.as_ref());
+    if let Err(error) = read_current() {
+        hbb_common::log::trace!("Could not refresh managed settings: {error}");
+    }
+}
+
+pub(super) fn read_current() -> ResultType<State> {
+    refresh(false)
+}
+
+fn refresh(startup: bool) -> ResultType<State> {
+    // Serialize the read as well as the update so a concurrent status request
+    // cannot restore a snapshot superseded by the watcher.
+    let mut applied = APPLIED_SIGNATURE.lock().unwrap();
+    // A read or verification failure is not a signed release.
+    let state = read_record()?;
+    let (signature, snapshot) = match &state {
+        State::Applied(_, record, snapshot) => {
+            (Some(record.snapshot.signature.as_str()), Some(snapshot))
+        }
+        State::None | State::Pending(_) => (None, None),
+    };
+    if applied.as_deref().filter(|s| !s.is_empty()) == signature {
+        return Ok(state);
+    }
+    let _network = (!startup).then(crate::ipc::CheckIfRestart::new);
+    apply_snapshot_with_baseline(snapshot, baseline(), startup);
+    // An empty signature marks local unenrollment. A process that previously
+    // applied rules can still have their effective values in its UI cache.
+    *applied = Some(signature.unwrap_or_default().to_owned());
+    drop(applied);
+    #[cfg(feature = "flutter")]
+    if !startup {
+        notify_settings();
+    }
+    Ok(state)
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn host_settings_changed(
+    previous: &HashMap<String, String>,
+    current: &HashMap<String, String>,
+) -> bool {
+    previous != current
+        && ENTRIES.iter().any(|&(key, kind)| {
+            kind == Kind::Settings && previous.get(key) != current.get(key)
+        })
+        && APPLIED_SIGNATURE.lock().unwrap().is_some()
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn notify_settings() {
+    let _ = crate::flutter::push_global_event(
+        crate::flutter::APP_TYPE_MAIN,
+        r#"{"name":"managed-policy-changed"}"#.to_owned(),
+    );
+}
+
+// Flutter uses absence for the stock client's built-in choice. With a
+// managed default, absence inherits the rule instead.
+pub(crate) fn ui_write_value(key: &str, value: String) -> String {
+    if !value.is_empty() {
+        return value;
+    }
+    let (defaults, shipped) = match kind(key) {
+        Some(Kind::Settings) => (&*config::DEFAULT_SETTINGS, &baseline().default_settings),
+        Some(Kind::Local) => (&*config::DEFAULT_LOCAL_SETTINGS, &baseline().default_local_settings),
+        _ => return value,
+    };
+    if defaults.read().unwrap().get(key) == shipped.get(key) {
+        return value;
+    }
+    match key {
+        "access-mode" => "custom",
+        "approve-mode" => "password-click",
+        "whitelist" | "id-whitelist" => ",",
+        "direct-server" => "N",
+        _ if key.starts_with("enable-") => "Y",
+        _ if key.starts_with("allow-") => "N",
+        _ => return value,
+    }.to_owned()
+}
+
+pub(crate) fn needs_host_refresh() -> bool {
+    APPLIED_SIGNATURE.lock().unwrap().is_some()
+}
+
+pub(crate) fn refresh_writable_settings(options: &mut HashMap<String, String>) -> ResultType<()> {
+    if !needs_host_refresh() {
+        return Ok(());
+    }
+    // A just-released rule may still be in the UI's one-second IPC cache.
+    let host = crate::ipc::try_get_options()?;
+    for &(key, kind) in ENTRIES {
+        if kind == Kind::Settings {
+            set_or_restore(options, &host, key, None);
+        }
+    }
+    Ok(())
+}
+
+// Bulk saves contain effective values. Purifying an enforced value, or a
+// saved choice equal to a policy default, would delete the original choice.
+pub(crate) fn preserved_settings<'a>(
+    options: &HashMap<String, String>,
+    preserved: &'a [&'a str],
+) -> Cow<'a, [&'a str]> {
+    let mut keys = Cow::Borrowed(preserved);
+    let Some(base) = BASELINE.get() else {
+        return keys;
+    };
+    if !store::installed() {
+        return keys;
+    }
+    for &(key, kind) in ENTRIES {
+        if kind != Kind::Settings || base.overwrite_settings.contains_key(key) {
+            continue;
+        }
+        let enforced = config::OVERWRITE_SETTINGS.read().unwrap().contains_key(key);
+        let default = config::DEFAULT_SETTINGS.read().unwrap().get(key).cloned();
+        if enforced
+            || (base.default_settings.get(key) != default.as_ref()
+                && default.is_some()
+                && options.get(key) == default.as_ref()
+                && Config::get_explicit_option(key) == default)
+        {
+            keys.to_mut().push(key);
+        }
+    }
+    keys
 }
 
 fn format_value(value: &Value) -> String {
@@ -194,27 +340,23 @@ fn non_empty_if_required(key: &str, value: String) -> Option<String> {
     }
 }
 
-pub(super) fn apply_snapshot(snapshot: Option<&Snapshot>) {
-    let base = baseline();
-    apply_snapshot_with_baseline(snapshot, base);
-}
-
-fn apply_snapshot_with_baseline(snapshot: Option<&Snapshot>, base: &BuildBaseline) {
-    let _guard = APPLY_LOCK.lock().unwrap();
+fn apply_snapshot_with_baseline(snapshot: Option<&Snapshot>, base: &BuildBaseline, startup: bool) {
     let active = snapshot.filter(|s| s.disposition == Disposition::Active);
 
     #[cfg(feature = "transport-v1")]
     let authority = config::authority::Mutation::custom();
 
-    let mut overwrite_settings = config::OVERWRITE_SETTINGS.write().unwrap();
-    let mut default_settings = config::DEFAULT_SETTINGS.write().unwrap();
     let mut overwrite_local = config::OVERWRITE_LOCAL_SETTINGS.write().unwrap();
     let mut default_local = config::DEFAULT_LOCAL_SETTINGS.write().unwrap();
+    let mut overwrite_settings = config::OVERWRITE_SETTINGS.write().unwrap();
+    let mut default_settings = config::DEFAULT_SETTINGS.write().unwrap();
     let mut builtin_settings = config::BUILTIN_SETTINGS.write().unwrap();
     let mut hard_settings = config::HARD_SETTINGS.write().unwrap();
 
     for &(key, entry_kind) in ENTRIES {
-        if unsupported(key) {
+        if unsupported(key)
+            || (!startup && base::managed_policy::effect(key) == Some("next-app-start"))
+        {
             continue;
         }
         let enforced = active
@@ -235,16 +377,11 @@ fn apply_snapshot_with_baseline(snapshot: Option<&Snapshot>, base: &BuildBaselin
                     key,
                     enforced,
                 );
-                let next_default = if base.default_settings.contains_key(key) {
-                    None
-                } else {
-                    default
-                };
                 set_or_restore(
                     &mut default_settings,
                     &base.default_settings,
                     key,
-                    next_default,
+                    default,
                 );
             }
             Kind::Local => {
@@ -257,16 +394,11 @@ fn apply_snapshot_with_baseline(snapshot: Option<&Snapshot>, base: &BuildBaselin
                     key,
                     enforced,
                 );
-                let next_default = if base.default_local_settings.contains_key(key) {
-                    None
-                } else {
-                    default
-                };
                 set_or_restore(
                     &mut default_local,
                     &base.default_local_settings,
                     key,
-                    next_default,
+                    default,
                 );
             }
             Kind::Builtin => {
@@ -305,7 +437,7 @@ fn apply_snapshot_with_baseline(snapshot: Option<&Snapshot>, base: &BuildBaselin
     let _authority_wake = authority.finish_custom();
 }
 
-pub(super) fn locked(key: &str) -> bool {
+pub(crate) fn locked(key: &str) -> bool {
     let Some(entry_kind) = kind(key) else {
         return false;
     };
@@ -461,7 +593,7 @@ mod tests {
             ],
         );
 
-        apply_snapshot_with_baseline(Some(&snapshot), &base);
+        apply_snapshot_with_baseline(Some(&snapshot), &base, true);
 
         assert_eq!(crate::get_builtin_option("hide-stop-service"), "Y");
         assert_eq!(crate::get_builtin_option("hide-tray"), "Y");
@@ -472,7 +604,7 @@ mod tests {
         assert!(config::is_incoming_only());
 
         // Revoking / clearing restores the baseline cleanly.
-        apply_snapshot_with_baseline(None, &base);
+        apply_snapshot_with_baseline(None, &base, true);
 
         assert_eq!(
             crate::get_builtin_option("hide-stop-service"),
@@ -523,6 +655,59 @@ mod tests {
     }
 
     #[test]
+    fn live_refresh_replaces_and_releases_rules_without_starting_a_new_listener() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let mut base = BuildBaseline::capture();
+        let key = "allow-hide-cm";
+        let original = base.default_settings.insert(key.into(), "N".into());
+        let before = Config::get_option("direct-server");
+        let snapshot = make_snapshot(
+            vec![(key, json!(true))],
+            vec![
+                ("direct-server", json!(before != "Y")),
+                ("hide-stop-service", json!(true)),
+            ],
+        );
+        apply_snapshot_with_baseline(Some(&snapshot), &base, false);
+        assert_eq!(Config::get_option(key), "Y");
+        assert_eq!(Config::get_option("direct-server"), before);
+        assert_eq!(crate::get_builtin_option("hide-stop-service"), "Y");
+
+        let replacement = make_snapshot(vec![], vec![(key, json!(false))]);
+        apply_snapshot_with_baseline(Some(&replacement), &base, false);
+        assert_eq!(Config::get_option(key), "N");
+        assert_ne!(crate::get_builtin_option("hide-stop-service"), "Y");
+        apply_snapshot_with_baseline(None, &base, false);
+        assert_eq!(Config::get_option(key), "N");
+        set_or_restore(
+            &mut config::DEFAULT_SETTINGS.write().unwrap(),
+            &HashMap::new(),
+            key,
+            original,
+        );
+    }
+
+    #[test]
+    fn managed_defaults_allow_explicit_stock_choices() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let base = baseline();
+        let defaults = make_snapshot(
+            vec![
+                ("allow-websocket", json!(true)),
+                ("enable-lan-discovery", json!(false)),
+                ("access-mode", json!("view")),
+            ],
+            vec![],
+        );
+        apply_snapshot_with_baseline(Some(&defaults), base, false);
+        assert_eq!(ui_write_value("allow-websocket", String::new()), "N");
+        assert_eq!(ui_write_value("enable-lan-discovery", String::new()), "Y");
+        assert_eq!(ui_write_value("access-mode", String::new()), "custom");
+        apply_snapshot_with_baseline(None, base, false);
+        assert_eq!(ui_write_value("allow-websocket", String::new()), "");
+    }
+
+    #[test]
     fn overlay_respects_build_fixed_precedence() {
         let _test_guard = TEST_LOCK.lock().unwrap();
         let mut base = BuildBaseline::capture();
@@ -534,7 +719,7 @@ mod tests {
             .insert("hide-stop-service".into(), "N".into());
 
         let snapshot = make_snapshot(vec![], vec![("hide-stop-service", json!(true))]);
-        apply_snapshot_with_baseline(Some(&snapshot), &base);
+        apply_snapshot_with_baseline(Some(&snapshot), &base, true);
         assert_eq!(crate::get_builtin_option("hide-stop-service"), "N");
 
         // Clean up test entry.
