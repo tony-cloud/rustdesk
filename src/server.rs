@@ -721,15 +721,18 @@ pub async fn start_server(is_server: bool, no_server: bool) {
 
     if is_server {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let prepared = crate::managed_policy::image::instance_uuid().is_some();
+        let prepared = crate::managed_policy::image::instance_uuid().is_some()
+            && !crate::platform::is_root();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if prepared && !crate::platform::is_root() && !sync_prepared_host().await {
-            log::error!("Cannot host without the prepared TcDesk service identity");
-            if crate::is_server() {
-                // A fresh process also reloads a stale Linux key cache after sync.
-                std::process::exit(1);
+        if prepared {
+            if let Err(error) = start_prepared_host_ipc().await {
+                log::error!("Cannot start prepared TcDesk host: {error:#}");
+                if crate::is_server() {
+                    // A fresh process also reloads a stale Linux key cache after sync.
+                    std::process::exit(1);
+                }
+                return;
             }
-            return;
         }
         #[cfg(windows)]
         if !crate::is_server() {
@@ -739,7 +742,11 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             }
         }
         crate::common::set_server_running(true);
-        if !cfg!(windows) || crate::is_server() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let start_ipc = !prepared;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let start_ipc = !cfg!(windows) || crate::is_server();
+        if start_ipc {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
                     log::error!("Failed to start ipc: {}", err);
@@ -893,14 +900,23 @@ pub async fn start_ipc_url_server() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn sync_prepared_host() -> bool {
+async fn start_prepared_host_ipc() -> ResultType<()> {
+    // Root checks the main socket's owner PID. Bind it now, but serve identity
+    // requests only after the root configuration has replaced the local one.
+    let incoming = crate::ipc::new_listener("").await?;
+    #[cfg(target_os = "macos")]
+    wait_until_at_console().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut tx = Some(tx);
         while sync_and_watch_config_dir(tx.take()).await {}
     });
-    // Only a confirmed sync permits hosting. Exhausting the IPC retries drops the sender.
-    rx.await.is_ok()
+    tokio::time::timeout(Duration::from_secs(CONFIG_SYNC_INITIAL_WAIT_SECS), rx)
+        .await
+        .context("Timed out waiting for the TcDesk service identity")?
+        .context("Failed to sync the TcDesk service identity")?;
+    tokio::spawn(crate::ipc::start_with_listener("", incoming));
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
