@@ -44,7 +44,13 @@ exit $setup.ExitCode
 
 Direct MSI deployment returns Windows Installer codes, including `3010` when a reboot is required and `1641` when one has started. Neither deployment command requests a forced reboot.
 
-Upgrade in place to keep the device ID, keys, enrollment, profiles and access settings. Never run `--prepare-image` or `--register-as-new` as an upgrade step. Check the installed version, service, saved settings and connectivity after deployment. These instructions describe the implementation. Live package installation and recovery still need validation.
+Upgrade in place to keep the device ID, keys, enrollment, profiles and access settings. Never run `--prepare-image` or `--register-as-new` as an upgrade step. Check the installed version, service, saved settings and connectivity after deployment.
+
+## Windows validation
+
+[Run 51021403600](https://github.com/tony-cloud/rustdesk/actions/runs/51021403600) tested `78725ea7d` on Windows Server 2022 x64. All 8 launcher tests and 27 focused tests passed. The packaged EXE passed a fresh install, a simulated upgrade, `--silent-install` and `--update --silent`. The checks confirmed that settings and service state were preserved and that failures returned the expected codes `2`, `3`, `5` and `6`.
+
+The [first run](https://github.com/tony-cloud/rustdesk/actions/runs/51009656789) passed 435 of 436 tests. The privacy test passed on its own afterward. The full suite was not rerun. Signature tests used synthetic signatures. The **Update** button with a production-signed release and the Windows ARM64 installer remain untested.
 
 ## Proposed support for other platforms
 
