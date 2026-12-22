@@ -53,7 +53,7 @@ Check **Remember this connection** by default for eligible interactive managed o
 
 **Account token.** Verify interactive login and a current personal or accessible shared entry server-side. Encrypt the token privately under the user's GUID, authority, host identity and scope. Keep it out of address books, exports and sync payloads. Sharing an entry never shares access. Losing qualifying membership revokes the account token. Restoring membership cannot revive it.
 
-After sign-in on any device, the server applies the account token on demand. For each new connection, verify a live login session, account permissions, address membership, host identity and token validity. Bind transient device proof to that connection. Return only a one-use decision. The operator need not reenter the host password, and the device receives no persistent client token. Switching accounts isolates the previous user's access.
+On any device, the account API requires a live login session to fetch or apply a cloud account token. Check account permissions, address membership, host identity and token validity for each connection. Bind transient device proof to that connection. Return only a one-use decision. The operator need not reenter the host password, and the device receives no persistent client token. Switching accounts isolates the previous user's access.
 
 Expire tokens 30 days after issuance or 7 days after last successful use, whichever comes first. **Forget** names the selected destination and requests revocation of that token only. Remove the local handle for a client token. Report pending remote revocation if offline.
 
@@ -92,7 +92,7 @@ Preserve the password source (managed or personal permanent) in the receipt, bot
 | --- | --- | --- |
 | Revoke client token | One client token or all client tokens for a verified client ID across hosts in scope | Account tokens, including use on that device, and login sessions |
 | Revoke account token | One account token or all account tokens for a user GUID across hosts in scope | All client tokens, even those associated with that user, and login sessions |
-| Sign out everywhere | All account login sessions for the target user across devices | Both token types, account status, credentials, API keys and established remote connections |
+| Sign out everywhere | Only the target user's login tokens across devices | Both remembered token types, host token validation, account status, passwords, API keys and remote connections |
 
 ### Inspect and revoke tokens
 
@@ -104,17 +104,19 @@ Resolve client IDs to server-verified registrations. Preview aliases, multiple m
 
 ### User manager > Sign out everywhere
 
-> Sign out {user} on all devices? The account will stay active. Remembered connections and API keys will stay unchanged. Open remote connections will continue. The user must sign in again to use account tokens for new connections.
+> Sign out {user} on all devices? This invalidates only their login tokens. The account will stay active. Remembered host tokens and API keys will stay unchanged. Open remote connections will continue.
 
 Add an administrator action in `../rustdesk-server/web/console/src/components/UsersCard.vue` and a targeted `POST /api/users/{target_guid}/sign-out-everywhere` in `crates/api-server/src/lib.rs` (proposed route). Require an interactive administrator with `users:write`. Validate the GUID, load the target and enforce user-management permissions server-side. System administrators can manage users across tenants. Tenant administrators can act only on users they may manage within their own tenant. Reject missing, invalid or out-of-scope targets.
 
-Use the existing `delete_user_sessions(&target_guid)` path in the server's `crates/api-state/src/{tenant.rs,state.rs,database.rs}`. Never substitute the caller's self-logout or update account status. Repeating the action with no remaining sessions succeeds. On next validation, invalidated sessions receive HTTP 401. Clear the app login session and prompt for sign-in. A fresh login restores use of still-eligible account tokens. Client tokens remain independent of account login.
+Use the existing `delete_user_sessions(&target_guid)` path in the server's `crates/api-state/src/{tenant.rs,state.rs,database.rs}`. Never substitute the caller's self-logout or update account status. Repeating the action with no remaining sessions succeeds. Deleting the target user's login session rows invalidates only their login tokens. When the account API receives one of those tokens, return HTTP 401. Clear the app login session and prompt for sign-in.
+
+Host token validation is independent of account login. Sign-out sends no host notification, triggers no host reset and changes neither remembered tokens nor validation decisions. In-flight and new requests with otherwise valid host credentials proceed as usual.
 
 Audit actor, target, scope, result, affected count and UTC time for sign-out and revocation, as well as policy edits, reveals, rotation and issuance.
 
 ### Established remote sessions
 
-Renew server-authorized remote sessions every minute with a five-minute limit from last authorization. Recheck eligibility, applicable access generation and, for token sessions, the specific token, scope and host reset generation. Account-token renewals check current account status, permissions and qualifying membership. Only new account-token connections require a live login session. Signing out alone never denies renewal.
+Renew server-authorized remote sessions every minute with a five-minute limit from last authorization. Recheck eligibility, applicable access generation and, for token sessions, the specific token, scope and host reset generation. Account-token renewals check current account status, permissions and qualifying membership. Renewal does not require a live login session.
 
 Ordinary managed rotation and pending password acknowledgment do not affect token use or renewal. Server revocation denies affected new decisions and renewals immediately. Hosts end affected sessions on denial or by the deadline even offline. Brief transport recovery may resume the same authorized session without extending its deadline. Standalone hosts have no remote revocation guarantee.
 
@@ -142,5 +144,5 @@ Integrate policy and delivery near server `crates/api-state/src/policy/protocol/
 - Exercise both mixed-version directions, default remembering, opt-out, CLI errors, MFA and ineligible credentials. Inspect storage, inventory, sync and logs for secrets.
 - Test two accounts and two controllers sharing an entry. Confirm cross-device access only for the entitled operator and no revival after removal and re-addition.
 - Revoke a client token and then batch by verified client ID. Confirm account access on that device and login sessions survive. Repeat for account tokens by GUID and verify associated client tokens still work. Race issuance and stale sync against revocation.
-- Sign out an active user on two devices. Verify 401 on both, no account-token reuse until fresh sign-in, unchanged client tokens and API keys, and continued remote renewal. Test repeat sign-out and deny cross-tenant requests from tenant administrators.
+- Sign out an active user on two devices. Verify both old login tokens receive HTTP 401 from the account API and a fresh login succeeds. Confirm both remembered token types and API keys stay unchanged, hosts receive no notification or reset, valid in-flight and new host requests succeed, and open connections renew without interruption. Test repeat sign-out and deny cross-tenant requests from tenant administrators.
 - Clear all while offline, restart and reconnect. Confirm token sessions end, old receipts fail and password sessions and policy survive.
