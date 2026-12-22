@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a completed TcDesk branch build and stage its assets as a draft."""
+"""Verify a TcDesk branch build and stage a release draft or the v1.5.11 iOS completion."""
 
 import base64
 from datetime import datetime, timezone
@@ -36,6 +36,9 @@ PROMOTER_SCRIPTS = {
 PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
 RETRY_SOURCE = "285b0dd8da8ba04dc3d7341c3ce9c6bb646244ab"
 APPLE_RETRY_SOURCE = "bab5e7020dd0119ef993409bb82b350fdc032798"
+APPLE_RETRY_BRANCH = "tonycloud/web-policy-rkmpp-20261201"
+PUBLISHED_RELEASE_ID = 493362601
+PUBLISHED_ATTEMPT = 5
 DEFERABLE = {"release-ios": ("iOS", "macos-latest"), "release-macos-x86_64": ("Intel Mac", "macos-15-intel")}
 ARCHES = ("x86_64", "aarch64")
 UPSTREAM_RISCV_JOB = "build / build rustdesk linux riscv64"
@@ -832,7 +835,36 @@ def stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run, 
     return release_id
 
 
-def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_apple=False):
+def verify_ios_release(api, run_id, source_sha, tag):
+    require(check_tag(api, tag, source_sha) == source_sha, "Missing published release tag")
+    release = api.get(f"/releases/tags/{tag}")
+    markers = [line for line in (release.get("body") or "").splitlines() if "<!-- tcdesk-release-promoter" in line]
+    require(release.get("id") == PUBLISHED_RELEASE_ID and release.get("tag_name") == tag
+            and release.get("target_commitish") == source_sha and release.get("draft") is False
+            and release.get("prerelease") is False and release.get("published_at")
+            and markers == [provenance(run_id, PUBLISHED_ATTEMPT, source_sha)],
+            "Published release does not match the pinned v1.5.11 promotion")
+
+
+def stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_current_run):
+    # Re-sign the original 33 downloads separately so both published checksum files must match byte for byte.
+    completion = (ipa, "SHA256SUMS", "SHA256SUMS.sig")
+    previous = signed_assets(key, tag, (file for name, (file, _) in files.items() if name not in completion),
+                             work, expected_count=33)
+    require(release_assets(api, PUBLISHED_RELEASE_ID, previous) == set(previous),
+            "Published release assets are incomplete")
+    verify_ios_release(api, run_id, source_sha, tag)
+    verify_current_run()
+    output = Path(os.environ["RUNNER_TEMP"]) / "tcdesk-ios-completion"
+    output.mkdir()
+    for name in completion:
+        files[name][0].rename(output / name)
+
+
+def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_apple=False, stage_ios_completion=False):
+    if stage_ios_completion:
+        require(not defer_apple and (run_id, source_sha, tag) == (51087604883, APPLE_RETRY_SOURCE, "v1.5.11"),
+                "iOS completion requires the pinned v1.5.11 build without Apple deferral")
     if defer_apple:
         require((run_id, source_sha, tag) == (51087604883, APPLE_RETRY_SOURCE, "v1.5.11"),
                 "Apple deferral is restricted to the pinned v1.5.11 build")
@@ -857,8 +889,14 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
     default_sha = commit_ref(api, f"heads/{DEFAULT_BRANCH}")
     version = verify_source(source_sha, checkout_sha, default_sha, tag)
     marker = provenance(run_id, attempt, source_sha)
-    find_draft(api, tag, marker)
-    check_tag(api, tag, source_sha, missing_ok=True)
+    if stage_ios_completion:
+        require(branch == APPLE_RETRY_BRANCH and checkout_sha == default_sha
+                and selected[WRAPPER_PRODUCERS["release-ios"]]["run_attempt"] > PUBLISHED_ATTEMPT,
+                "iOS completion requires a new iOS build on the pinned branch and the current master checkout")
+        verify_ios_release(api, run_id, source_sha, tag)
+    else:
+        find_draft(api, tag, marker)
+        check_tag(api, tag, source_sha, missing_ok=True)
 
     expected = expected_assets(version)
     pending = {wrapper: expected.pop(wrapper)[0] for wrapper in deferred}
@@ -884,6 +922,13 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
         require(verify_run(latest, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion) == (attempt, branch)
                 and latest.get("run_started_at") == attempt_run.get("run_started_at"),
                 "Build attempt changed during artifact verification")
+
+    if stage_ios_completion:
+        require(commit_ref(api, f"heads/{DEFAULT_BRANCH}") == checkout_sha, "Promoter branch moved")
+        ipa, = expected["release-ios"][0]
+        stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_current_run)
+        print(f"Verified {ipa} and signed checksums for all 34 downloads from build {run_id}/{attempt}.")
+        return
 
     notes = draft_notes(marker, run_id, attempt, source_sha, pending)
     release_id = stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run)
@@ -911,6 +956,8 @@ def main():
     tag = os.environ.get("RELEASE_TAG", "")
     defer_apple = os.environ.get("RELEASE_DEFER_APPLE", "false")
     require(defer_apple in ("true", "false"), "Invalid Apple deferral setting")
+    stage_ios_completion = os.environ.get("RELEASE_STAGE_IOS_COMPLETION", "false")
+    require(stage_ios_completion in ("true", "false"), "Invalid iOS completion setting")
     token = os.environ.get("GH_TOKEN")
     require(re.fullmatch(r"[1-9][0-9]*", run_id), "Enter a numeric release workflow run ID")
     require(SHA.fullmatch(source_sha) and SHA.fullmatch(checkout_sha), "Enter a full lowercase commit SHA")
@@ -918,7 +965,7 @@ def main():
     require(token, "GitHub Actions did not provide the promotion token")
     with tempfile.TemporaryDirectory(prefix="tcdesk-release-", dir=os.environ.get("RUNNER_TEMP")) as work:
         promote(GitHub(token), int(run_id), source_sha, checkout_sha, tag, Path(work), release_key(),
-                defer_apple=defer_apple == "true")
+                defer_apple=defer_apple == "true", stage_ios_completion=stage_ios_completion == "true")
 
 
 if __name__ == "__main__":

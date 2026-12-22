@@ -103,6 +103,7 @@ class FakeGitHub:
         self.logs = {}
         self.log_calls = []
         self.branch_sha = SOURCE
+        self.default_sha = CHECKOUT
 
     def retry_universal(self):
         self.run["conclusion"] = "failure"
@@ -195,7 +196,7 @@ class FakeGitHub:
             if missing_ok:
                 return None
             raise promoter.PromotionError(f"GET {path} failed with HTTP 404")
-        refs = {f"heads/{BRANCH}": self.branch_sha, "heads/master": CHECKOUT, f"tags/{TAG}": self.tag}
+        refs = {f"heads/{BRANCH}": self.branch_sha, "heads/master": self.default_sha, f"tags/{TAG}": self.tag}
         if path.startswith("/git/ref/"):
             ref = path.removeprefix("/git/ref/")
             if refs[ref] is None and missing_ok:
@@ -209,7 +210,7 @@ class FakeGitHub:
         return {"total_count": len(items), key: items[start:start + 100]}
 
     def pages(self, path, key=None):
-        if path == "/releases/100/assets":
+        if path in ("/releases/100/assets", "/releases/493362601/assets"):
             return iter(self.assets.values())
         return promoter.GitHub.pages(self, path, key)
 
@@ -251,11 +252,12 @@ class PromotionTests(unittest.TestCase):
     def setUp(self):
         self.key = promoter.Ed25519PrivateKey.from_private_bytes(TEST_SEED)
 
-    def promote(self, api, *, defer_apple=False):
+    def promote(self, api, *, defer_apple=False, stage_ios_completion=False):
         with TemporaryDirectory() as work, patch.object(promoter, "verify_source", return_value=VERSION), \
                 patch.object(promoter, "git"), patch.dict(promoter.os.environ, {"GITHUB_STEP_SUMMARY": ""}), \
                 patch("builtins.print"):
-            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key, defer_apple=defer_apple)
+            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key,
+                             defer_apple=defer_apple, stage_ios_completion=stage_ios_completion)
 
     def assert_signed(self, api, count=36):
         sums = api.uploaded["SHA256SUMS"]
@@ -526,6 +528,74 @@ class PromotionTests(unittest.TestCase):
                 with self.assertRaises(promoter.PromotionError):
                     self.promote(api, defer_apple=True)
                 self.assertEqual(api.mutations, [])
+
+    def completed_ios(self):
+        api = self.cancelled_apple(["release-ios"])
+        skipped = next(job for job in api.jobs if job["name"] == "stage-release")
+        for attempt in (3, 4, 5):
+            api.run = api.attempts[attempt] = api.run | {"run_attempt": attempt}
+            api.rosters[attempt] = [skipped | {"id": 3000 + attempt, "run_attempt": attempt}]
+        self.promote(api, defer_apple=True)
+        api.release.update(id=493362601, draft=False, published_at=RETRY_START)
+        api.mutations.clear()
+        api.log_calls.clear()
+        del api.logs[api.producer("release-ios")["id"]]
+
+        fresh = FakeGitHub()
+        job = api.rerun(fresh.producer("release-ios")) | {"id": 6000, "run_attempt": 6}
+        api.run = api.attempts[6] = api.run | {"run_attempt": 6, "conclusion": "success"}
+        api.rosters[6] = [job]
+        artifact = fresh.artifact("release-ios") | {"created_at": "2026-01-01T11:05:00Z"}
+        api.artifacts.append(artifact)
+        api.archives[artifact["id"]] = fresh.archives[artifact["id"]]
+        api.logs[job["id"]] = api.upload_log(job)
+        return api
+
+    @patch.multiple(__name__, **APPLE_RETRY, BRANCH="tonycloud/web-policy-rkmpp-20261201")
+    def test_ios_completion_stages_only_ipa_and_full_signed_checksums(self):
+        api = self.completed_ios()
+        with TemporaryDirectory() as output, patch.dict(promoter.os.environ, {"RUNNER_TEMP": output}):
+            self.promote(api, stage_ios_completion=True)
+            staged = {file.name: file.read_bytes() for file in (Path(output) / "tcdesk-ios-completion").iterdir()}
+        ipa = "tcdesk-1.5.11-aarch64-unsigned.ipa"
+        self.assertEqual(set(staged), {ipa, "SHA256SUMS", "SHA256SUMS.sig"})
+        self.assertEqual(staged[ipa], b"fixture data")
+        self.assertEqual(api.mutations, [])
+        self.assertEqual(set(api.log_calls), set(api.logs))
+        self.assert_signed(api, 35)
+        api.uploaded.update(staged)
+        api.assets[ipa] = {}
+        self.assert_signed(api)
+
+    @patch.multiple(__name__, **APPLE_RETRY, BRANCH="tonycloud/web-policy-rkmpp-20261201")
+    def test_ios_completion_rejects_wrong_build_or_changed_public_release(self):
+        for fault in ("deferral", "failed", "checkout", "receipt", "id", "marker", "tag", "missing", "unexpected",
+                      "tcdesk.sbom.json", "SHA256SUMS", "SHA256SUMS.sig"):
+            with self.subTest(fault=fault), TemporaryDirectory() as output, \
+                    patch.dict(promoter.os.environ, {"RUNNER_TEMP": output}):
+                api = self.completed_ios()
+                if fault == "failed":
+                    api.run["conclusion"] = "failure"
+                elif fault == "checkout":
+                    api.default_sha = "d" * 40
+                elif fault == "receipt":
+                    del api.logs[6000]
+                elif fault == "id":
+                    api.release["id"] = 123
+                elif fault == "marker":
+                    api.release["body"] += promoter.provenance(RUN_ID, 6, SOURCE)
+                elif fault == "tag":
+                    api.tag = CHECKOUT
+                elif fault == "missing":
+                    del api.assets["tcdesk.sbom.json"]
+                elif fault == "unexpected":
+                    api.assets["extra"] = {"name": "extra"}
+                elif fault in api.assets:
+                    api.assets[fault]["digest"] = "sha256:" + "0" * 64
+                with self.assertRaises(promoter.PromotionError):
+                    self.promote(api, defer_apple=fault == "deferral", stage_ios_completion=True)
+                self.assertEqual(api.mutations, [])
+                self.assertEqual(list(Path(output).iterdir()), [])
 
     def test_missing_cli_rejected_before_draft(self):
         api = FakeGitHub()
