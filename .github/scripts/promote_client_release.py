@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify a completed TcDesk branch build and stage its assets as a draft."""
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPException
@@ -19,8 +20,13 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 
 REPO = "tony-cloud/rustdesk"
+SIGNING_PIN = Path("res/update/tcdesk-release.pub")
+SIGNING_DOMAIN = b"TcDesk release checksums v1\norg.tonycloud.tcdesk\ntony-cloud/rustdesk\n"
 DEFAULT_BRANCH = "master"
 BUILD_WORKFLOW = ".github/workflows/flutter-tag.yml"
 PROMOTER_SCRIPTS = {
@@ -640,7 +646,39 @@ def extract_archive(archive, output, variants, name, remaining):
         return total
 
 
-def prepare_assets(api, artifacts, expected, work):
+def release_key():
+    encoded = os.environ.pop("TCDESK_RELEASE_ED25519_SEED_BASE64", "")
+    try:
+        seed = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise PromotionError("Invalid release signing seed encoding") from None
+    require(len(seed) == 32 and base64.b64encode(seed).decode("ascii") == encoded,
+            "Configure a base64-encoded 32-byte release signing seed")
+    key = Ed25519PrivateKey.from_private_bytes(seed)
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    pin = base64.b64encode(public)
+    require(SIGNING_PIN.read_bytes() in (pin + b"\n", pin + b"\r\n"),
+            "Release signing key does not match the pinned public key")
+    return key
+
+
+def signed_assets(key, tag, payloads, output):
+    files = sorted(payloads, key=lambda path: path.name.encode("ascii"))
+    require(len(files) == len({file.name for file in files}) == 34,
+            f"Expected 34 distinct release assets, found {len(files)}")
+    sums = output / "SHA256SUMS"
+    signature = output / "SHA256SUMS.sig"
+    hashes = {file.name: sha256(file) for file in files}
+    sums.write_bytes("".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode("ascii"))
+    message = SIGNING_DOMAIN + tag.encode("utf-8") + b"\n" + sums.read_bytes()
+    signature.write_bytes(base64.b64encode(key.sign(message)) + b"\n")
+    assets = {file.name: (file, f"sha256:{hashes[file.name]}") for file in files}
+    for file in (sums, signature):
+        assets[file.name] = (file, f"sha256:{sha256(file)}")
+    return assets
+
+
+def prepare_assets(api, artifacts, expected, work, key, tag):
     output = work / "assets"
     output.mkdir()
     remaining = MAX_PROMOTION_BYTES
@@ -653,13 +691,7 @@ def prepare_assets(api, artifacts, expected, work):
         require(f"sha256:{sha256(archive)}" == artifact["digest"], f"ZIP SHA-256 mismatch for {name!r}")
         remaining -= extract_archive(archive, output, expected[name], name, remaining)
         archive.unlink()
-    files = sorted(output.iterdir(), key=lambda path: path.name.encode("ascii"))
-    require(len(files) == 34, f"Expected 34 release assets, found {len(files)}")
-    hashes = {file.name: sha256(file) for file in files}
-    sums = output / "SHA256SUMS"
-    sums.write_text("".join(f"{digest}  {name}\n" for name, digest in hashes.items()), encoding="ascii")
-    hashes[sums.name] = sha256(sums)
-    return {name: (output / name, f"sha256:{digest}") for name, digest in hashes.items()}
+    return signed_assets(key, tag, output.iterdir(), output)
 
 
 def provenance(run_id, attempt, source_sha):
@@ -720,10 +752,9 @@ def check_tag(api, tag, source_sha, *, missing_ok=False):
     return tag_sha
 
 
-def stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run):
-    marker = provenance(run_id, attempt, source_sha)
+def stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run, *, tag_build=False):
     release_id = find_draft(api, tag, marker)
-    tag_sha = check_tag(api, tag, source_sha, missing_ok=True)
+    tag_sha = check_tag(api, tag, source_sha, missing_ok=True) if not tag_build else source_sha
     if release_id is not None:
         require(tag_sha is not None, f"Existing draft for {tag} has no tag")
         existing = release_assets(api, release_id, files)
@@ -734,12 +765,13 @@ def stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run
     if release_id is None:
         if tag_sha is None:
             api.post("/git/refs", {"ref": f"refs/tags/{tag}", "sha": source_sha})
-        check_tag(api, tag, source_sha)
+        if not tag_build:
+            check_tag(api, tag, source_sha)
         release = api.post("/releases", {
             "tag_name": tag,
             "target_commitish": source_sha,
             "name": f"TcDesk {tag}",
-            "body": draft_notes(marker, run_id, attempt, source_sha),
+            "body": notes,
             "draft": True,
             "prerelease": False,
         })
@@ -752,14 +784,17 @@ def stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run
         require(verify_draft(release, tag, marker) == release_id, "Draft release ID changed")
         verify_release_asset(api.upload(release_id, file), name, files)
 
-    check_tag(api, tag, source_sha)
+    if tag_build:
+        verify_current_run()
+    else:
+        check_tag(api, tag, source_sha)
     release = api.get(f"/releases/{release_id}")
     require(verify_draft(release, tag, marker) == release_id, "Draft release ID changed")
     require(release_assets(api, release_id, files) == set(files), "Draft release assets are incomplete")
     return release_id
 
 
-def promote(api, run_id, source_sha, checkout_sha, tag, work):
+def promote(api, run_id, source_sha, checkout_sha, tag, work, key):
     repo = api.get("")
     require(repo.get("full_name") == REPO and repo.get("default_branch") == DEFAULT_BRANCH,
             f"Promotion requires the default branch of {REPO}")
@@ -789,7 +824,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work):
     inventory = artifact_inventory(artifacts)
     if attempt > 1:
         verify_producers(api, artifacts, selected)
-    files = prepare_assets(api, artifacts, expected, work)
+    files = prepare_assets(api, artifacts, expected, work, key, tag)
 
     latest_attempt = api.get(attempt_path)
     require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
@@ -806,7 +841,8 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work):
                 and latest.get("run_started_at") == attempt_run.get("run_started_at"),
                 "Build attempt changed during artifact verification")
 
-    release_id = stage_draft(api, run_id, attempt, source_sha, tag, files, verify_current_run)
+    notes = draft_notes(marker, run_id, attempt, source_sha)
+    release_id = stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run)
     print(f"Verified draft release {release_id} for {tag} with {len(files)} assets from build {run_id}/{attempt}.")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -835,7 +871,7 @@ def main():
     require(TAG.fullmatch(tag), "Enter a release tag in the form vX.Y.Z")
     require(token, "GitHub Actions did not provide the promotion token")
     with tempfile.TemporaryDirectory(prefix="tcdesk-release-", dir=os.environ.get("RUNNER_TEMP")) as work:
-        promote(GitHub(token), int(run_id), source_sha, checkout_sha, tag, Path(work))
+        promote(GitHub(token), int(run_id), source_sha, checkout_sha, tag, Path(work), release_key())
 
 
 if __name__ == "__main__":

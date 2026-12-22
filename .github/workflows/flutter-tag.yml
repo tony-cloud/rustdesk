@@ -179,97 +179,33 @@ jobs:
     needs: [validate, build]
     if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.stage-draft)
     runs-on: ubuntu-latest
+    environment: tcdesk-release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
       - name: Download release assets
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-*
-          path: downloads
+          path: ${{ runner.temp }}/tcdesk-payloads
+          digest-mismatch: error
 
-      - name: Assemble release assets
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
+      - name: Check Ed25519 support
         run: |
-          set -euo pipefail
-          mkdir assets
-          while IFS= read -r -d '' file; do
-            name="${file##*/}"
-            if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ || -e "assets/$name" ]]; then
-              echo "::error::Invalid or duplicate release asset: $name"
-              exit 1
-            fi
-            cp "$file" "assets/$name"
-          done < <(find downloads -type f -print0)
-
-          cd assets
-          require() {
-            if ! compgen -G "$1" > /dev/null; then
-              echo "::error::Missing release asset matching $1"
-              exit 1
-            fi
-          }
-
-          prefix="tcdesk-$VERSION"
-          for arch in x86_64 aarch64; do
-            require "rustdesk-cli-$VERSION-windows-$arch.exe"
-            require "rustdesk-cli-$VERSION-linux-$arch.tar.gz"
-            require "rustdesk-cli-$VERSION-macos-$arch.zip"
-            require "$prefix-$arch.exe"
-            require "$prefix-$arch.msi"
-            require "$prefix-$arch.dmg"
-            require "$prefix-$arch.deb"
-            require "$prefix-*.$arch.rpm"
-            require "$prefix-*.$arch-suse.rpm"
-            require "$prefix-$arch.AppImage"
-            require "$prefix-$arch.flatpak"
-          done
-          macos_assets=(*.dmg *-macos-*.zip)
-          if (( ${#macos_assets[@]} != 4 )); then
-            echo "::error::Unexpected macOS downloads alongside the notarized DMGs and CLI ZIPs."
-            exit 1
+          if ! /usr/bin/python3 -c 'import cryptography.hazmat.primitives.asymmetric.ed25519'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-cryptography
           fi
-          for arch in x86_64 aarch64 armv7 universal; do
-            require "$prefix-$arch-signed.apk"
-          done
-          require "$prefix-x86-sciter.exe"
-          require "$prefix-aarch64-unsigned.ipa"
-          require "$prefix-x86_64-sciter.deb"
-          require "$prefix-armv7-sciter.deb"
-          require "$prefix-x86_64-sciter.flatpak"
-          require "$prefix-*-x86_64.pkg.tar.zst"
-          require "$prefix-unsigned.tar.gz"
-          require "tcdesk.sbom.json"
 
-          LC_ALL=C sha256sum -- * > ../SHA256SUMS
-          mv ../SHA256SUMS .
-
-      - name: Stage draft release
+      - name: Sign checksums and stage a draft
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          refs="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
-          target="$(tail -n 1 <<< "$refs" | cut -f1)"
-          if [[ "$target" != "$RELEASE_COMMIT" ]]; then
-            echo "::error::Release tag no longer points to the build commit."
-            exit 1
-          fi
-
-          cat > release-notes.md <<EOF
-          TcDesk build from commit $RELEASE_COMMIT.
-
-          For an interactive terminal, download rustdesk-cli for your OS and architecture. See the [CLI instructions](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_COMMIT/docs/client-release.md#interactive-terminal).
-
-          Apple notarized the signed macOS DMGs and terminal CLI binaries. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned.
-
-          Check SHA256SUMS against the downloaded asset. If you're upgrading from 1.5.9, you may need to download the package for your platform from this page. Starting with 1.5.10, the update prompt downloads a compatible package directly when one is available.
-
-          On first startup, the installed desktop service automatically requests enrollment from the built-in management server. A system administrator approves enrollment once. Enrolled devices apply signed settings automatically. A separate managed password is provisioned only for new, verified enrollments that the device administrator authorized in advance. Upgrading preserves existing enrollment and does not grant password access.
-          EOF
-
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "TcDesk $RELEASE_TAG" --notes-file release-notes.md assets/*
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          TCDESK_RELEASE_ED25519_SEED_BASE64: ${{ secrets.TCDESK_RELEASE_ED25519_SEED_BASE64 }}
+        run: /usr/bin/python3 .github/scripts/stage_tag_release.py

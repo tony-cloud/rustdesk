@@ -28,6 +28,7 @@ jobs:
   promote:
     if: github.repository == 'tony-cloud/rustdesk' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    environment: tcdesk-release
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -36,10 +37,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check Ed25519 support
+        run: |
+          if ! /usr/bin/python3 -c 'import cryptography.hazmat.primitives.asymmetric.ed25519'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          fi
+
       - name: Verify build artifacts and stage a draft
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN_ID: ${{ inputs.run_id }}
           RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: python3 .github/scripts/promote_client_release.py
+          TCDESK_RELEASE_ED25519_SEED_BASE64: ${{ secrets.TCDESK_RELEASE_ED25519_SEED_BASE64 }}
+        run: /usr/bin/python3 .github/scripts/promote_client_release.py

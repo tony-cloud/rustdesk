@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 
-mod fork_update;
+pub(crate) mod fork_update;
 
 use base::{config::keys, message_proto::*};
 #[cfg(not(target_os = "ios"))]

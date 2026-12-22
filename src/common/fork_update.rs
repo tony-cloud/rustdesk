@@ -1,6 +1,11 @@
 use hbb_common::{anyhow::Context, bail, ResultType};
 use serde::Deserialize;
 
+#[cfg(any(windows, test))]
+mod signed;
+#[cfg(windows)]
+pub(crate) use signed::{download_verified_update, signed_offer_available, signing_available};
+
 const LATEST_RELEASE: &str = "https://api.github.com/repos/tony-cloud/rustdesk/releases/latest";
 const RELEASE_PAGE: &str = "https://github.com/tony-cloud/rustdesk/releases/tag/";
 const RELEASE_DOWNLOAD: &str = "https://github.com/tony-cloud/rustdesk/releases/download/";
@@ -17,17 +22,22 @@ struct Release {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(any(windows, test), derive(Clone))]
 struct Asset {
     name: String,
     browser_download_url: String,
     state: String,
     size: u64,
+    #[cfg(any(windows, test))]
+    digest: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
 pub(super) struct Update {
     pub page: String,
     pub download: String,
+    #[cfg(any(windows, test))]
+    signed: Option<signed::Offer>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -98,7 +108,7 @@ fn package_suffix() -> Option<String> {
     }
 }
 
-fn stable_version(tag: &str) -> Option<[u16; 3]> {
+pub(crate) fn stable_version(tag: &str) -> Option<[u16; 3]> {
     let version = tag.strip_prefix('v').unwrap_or(tag);
     let mut parts = version.split('.');
     let mut numbers = [0; 3];
@@ -129,7 +139,7 @@ fn select_update(body: &[u8], installed: &str, suffix: &str) -> ResultType<Updat
     }
     let version = release.tag_name.trim_start_matches('v');
     let prefix = format!("tcdesk-{version}-");
-    for asset in release.assets {
+    for asset in &release.assets {
         let Some(build) = asset
             .name
             .strip_prefix(&prefix)
@@ -147,13 +157,20 @@ fn select_update(body: &[u8], installed: &str, suffix: &str) -> ResultType<Updat
         }
         let download = format!("{RELEASE_DOWNLOAD}{}/{}", release.tag_name, asset.name);
         if asset.browser_download_url == download && asset.state == "uploaded" && asset.size > 0 {
-            return Ok(Update { page, download });
+            return Ok(Update {
+                page,
+                download,
+                #[cfg(any(windows, test))]
+                signed: signed::Offer::select(&release, asset),
+            });
         }
     }
     Ok(Update::default())
 }
 
 pub(super) async fn latest_update(installed: &str) -> ResultType<Update> {
+    #[cfg(windows)]
+    signed::remember_offer(None);
     let Some(suffix) = package_suffix() else {
         return Ok(Update::default());
     };
@@ -177,7 +194,12 @@ pub(super) async fn latest_update(installed: &str) -> ResultType<Update> {
         }
         body.extend_from_slice(&chunk);
     }
-    select_update(&body, installed, &suffix)
+    let update = select_update(&body, installed, &suffix)?;
+    #[cfg(windows)]
+    if signing_available() {
+        signed::remember_offer(update.signed.as_ref());
+    }
+    Ok(update)
 }
 
 #[cfg(test)]

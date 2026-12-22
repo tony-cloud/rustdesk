@@ -1,5 +1,6 @@
 """Local promotion tests with fake GitHub responses and small ZIP fixtures."""
 
+import base64
 import hashlib
 from contextlib import chdir
 from io import BytesIO
@@ -13,6 +14,7 @@ from urllib.error import HTTPError
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import promote_client_release as promoter
+import stage_tag_release as tagged
 
 
 RUN_ID = 170
@@ -28,6 +30,9 @@ CREATED = "2026-01-01T10:05:00Z"
 RETRY_START = "2026-01-01T11:00:00Z"
 UNIVERSAL = "release-android-universal"
 SBOM = "release-sbom"
+# Public test vector 1 from RFC 8032 section 7.1.
+TEST_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+TEST_PUBLIC = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 
 
 def zip_bytes(files, contents=b"fixture data"):
@@ -241,11 +246,73 @@ class FakeGitHub:
 
 
 class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.key = promoter.Ed25519PrivateKey.from_private_bytes(TEST_SEED)
+
     def promote(self, api):
         with TemporaryDirectory() as work, patch.object(promoter, "verify_source", return_value=VERSION), \
                 patch.object(promoter, "git"), patch.dict(promoter.os.environ, {"GITHUB_STEP_SUMMARY": ""}), \
                 patch("builtins.print"):
-            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work))
+            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key)
+
+    def assert_signed(self, api):
+        sums = api.uploaded["SHA256SUMS"]
+        signature = api.uploaded["SHA256SUMS.sig"]
+        self.assertEqual(len(api.assets), 36)
+        self.assertEqual(sums, b"".join(
+            f"{hashlib.sha256(content).hexdigest()}  {name}\n".encode("ascii")
+            for name, content in sorted(api.uploaded.items()) if name not in ("SHA256SUMS", "SHA256SUMS.sig")
+        ))
+        expected = self.key.sign(b"TcDesk release checksums v1\norg.tonycloud.tcdesk\ntony-cloud/rustdesk\n"
+                                 + TAG.encode() + b"\n" + sums)
+        self.assertEqual(signature, base64.b64encode(expected) + b"\n")
+
+    def test_signing_requires_the_matching_seed_and_pin(self):
+        seed = base64.b64encode(TEST_SEED).decode("ascii")
+        with TemporaryDirectory() as work, patch.object(promoter, "SIGNING_PIN", Path(work) / "public"), \
+                patch.dict(promoter.os.environ, {}, clear=True):
+            def load(encoded):
+                promoter.os.environ["TCDESK_RELEASE_ED25519_SEED_BASE64"] = encoded
+                return promoter.release_key()
+
+            with self.assertRaises(FileNotFoundError):
+                load(seed)
+            promoter.SIGNING_PIN.write_bytes(base64.b64encode(TEST_PUBLIC) + b"\n")
+            for value in ("", "!", seed[:-4], base64.b64encode(bytes(32)).decode("ascii")):
+                with self.assertRaises(promoter.PromotionError):
+                    load(value)
+            self.assertEqual(load(seed).sign(b"message"), self.key.sign(b"message"))
+            promoter.SIGNING_PIN.write_bytes(base64.b64encode(TEST_PUBLIC) + b"\r\n")
+            self.assertEqual(load(seed).sign(b"message"), self.key.sign(b"message"))
+
+    def test_tag_draft_resumes_missing_signature_and_rejects_conflicting_signature(self):
+        api = FakeGitHub()
+        api.tag = SOURCE
+
+        def stage():
+            with TemporaryDirectory() as work, patch.object(tagged, "git", return_value=(
+                f"{CHECKOUT}\trefs/tags/{TAG}\n{SOURCE}\trefs/tags/{TAG}^{{}}\n"
+            )):
+                for name, variants in promoter.expected_assets(VERSION).items():
+                    wrapper = Path(work) / name
+                    wrapper.mkdir()
+                    for file in variants[0]:
+                        (wrapper / file).write_bytes(b"tag payload")
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
+
+        api.interrupt_after = 35
+        with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
+            stage()
+        api.interrupt_after = None
+        api.mutations.clear()
+        stage()
+        self.assertEqual(api.mutations, ["SHA256SUMS.sig"])
+        self.assert_signed(api)
+        api.assets["SHA256SUMS.sig"]["digest"] = "sha256:" + "0" * 64
+        api.mutations.clear()
+        with self.assertRaisesRegex(promoter.PromotionError, "different size, digest or state"):
+            stage()
+        self.assertEqual(api.mutations, [])
 
     def reject(self, api, message):
         with self.assertRaisesRegex(promoter.PromotionError, message):
@@ -374,12 +441,9 @@ class PromotionTests(unittest.TestCase):
         self.promote(api)
         self.assertEqual(set(api.log_calls), set(api.logs))
         self.assertEqual(len(api.log_calls), 21)
-        self.assertEqual(len(api.assets), 35)
-        self.assertEqual(len(api.mutations), 32)
+        self.assert_signed(api)
+        self.assertEqual(len(api.mutations), 33)
         self.assertEqual({name: api.assets[name] for name in partial}, partial)
-        checksums = api.uploaded["SHA256SUMS"].decode("ascii").splitlines()
-        self.assertEqual(checksums, [f"{hashlib.sha256(content).hexdigest()}  {name}"
-                                    for name, content in sorted(api.uploaded.items()) if name != "SHA256SUMS"])
         api.mutations.clear()
         self.promote(api)
         self.assertEqual(api.mutations, [])
@@ -387,7 +451,7 @@ class PromotionTests(unittest.TestCase):
     def test_first_attempt_promotes_without_job_logs(self):
         api = FakeGitHub()
         self.promote(api)
-        self.assertEqual(len(api.assets), 35)
+        self.assert_signed(api)
         for arch in ("x86_64", "aarch64"):
             self.assertIn(f"rustdesk-cli-{VERSION}-windows-{arch}.exe", api.assets)
             self.assertIn(f"rustdesk-cli-{VERSION}-linux-{arch}.tar.gz", api.assets)
@@ -470,7 +534,7 @@ class PromotionTests(unittest.TestCase):
         api.retry_universal()
         api.rosters[RETRY].extend(api.jobs)
         self.promote(api)
-        self.assertEqual(len(api.assets), 35)
+        self.assert_signed(api)
 
     def test_latest_execution_overrides_retained_success(self):
         for conclusion in ("failure", "skipped", "success"):
