@@ -1,6 +1,8 @@
 use super::{
-    bootstrap, device_guid, device_password::Host, digest, now, read_record, store, Authority,
-    Disposition, EnrollmentReply, Record, State, STANDARD,
+    bootstrap, device_guid,
+    device_password::{self, Host},
+    digest, now, read_record, store, Authority, Disposition, EnrollmentReply, Record, State,
+    STANDARD,
 };
 use base::managed_policy::{revision, Signed, Snapshot};
 use hbb_common::{
@@ -282,7 +284,7 @@ pub(super) fn resume(
         .as_mut()
         .context("missing recovery attempt")?;
     let result = request(&record.authority, &key, ticket, Some(current));
-    let applied = match result {
+    let applied_revision = match result {
         Ok(Some((reply, _))) => {
             accept(
                 &mut record,
@@ -291,9 +293,9 @@ pub(super) fn resume(
                 device_guid()?,
                 reply,
             )?;
-            true
+            Some(record.verify()?.revision)
         }
-        Ok(None) => false,
+        Ok(None) => None,
         Err(error) => {
             record.error = Some(error.to_string());
             let next = serde_json::to_vec(&record)?;
@@ -307,10 +309,20 @@ pub(super) fn resume(
     if next != expected {
         store::replace(Some(&expected), Some(&next))?;
     }
-    if applied {
+    if let Some(revision) = applied_revision {
         crate::managed_policy::overlay::apply_current();
+        if !record.device_password_disabled {
+            if let Err(error) = device_password::refresh(&next, record, &revision) {
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(300),
+                    warn,
+                    "Recovery applied, but managed device password setup failed: {error}"
+                );
+            }
+        }
+        return Ok(true);
     }
-    Ok(applied)
+    Ok(false)
 }
 
 #[cfg(test)]

@@ -242,6 +242,7 @@ fn enroll(input: &str) -> ResultType<()> {
             snapshot: reply.snapshot,
             device_password: None,
             fleet_password: None,
+            device_password_disabled: false,
             last_sync: now()?,
             last_restarted_nonce: None,
             error: None,
@@ -258,8 +259,14 @@ fn enroll(input: &str) -> ResultType<()> {
             verified.disposition == Disposition::Active,
             "enrollment was revoked"
         );
-        store::replace(Some(&pending), Some(&serde_json::to_vec(&record)?))?;
+        let applied = serde_json::to_vec(&record)?;
+        store::replace(Some(&pending), Some(&applied))?;
         super::overlay::apply_current();
+        if let Err(error) = device_password::refresh(&applied, record, &verified.revision) {
+            hbb_common::log::debug!(
+                "Enrolled device, but managed password setup will retry on sync: {error}"
+            );
+        }
         println!("Enrolled at revision {}.", verified.revision);
         Ok(())
     })();
@@ -270,15 +277,11 @@ fn enroll(input: &str) -> ResultType<()> {
 }
 
 fn sync(allow_restart: bool) -> ResultType<bool> {
-    let (mut old, mut record, current) = match read_record()? {
+    let (old, mut record, current) = match read_record()? {
         State::Applied(old, record, current) => (old, record, current),
         State::None if allow_restart => return bootstrap::poll(),
         _ => return Ok(false),
     };
-    if record.fleet_password.is_some() && !bootstrap::fleet_authorized(&record.authority) {
-        // End fleet access locally even when the next policy download fails.
-        old = device_password::withdraw(&old, &mut record, &current.revision)?;
-    }
     let automatic = allow_restart
         && current.disposition == Disposition::Active
         && bootstrap::authority().as_deref() == Some(&record.authority);
@@ -322,9 +325,10 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         signed.accept_after(&next, &record.snapshot, &current)?;
         Ok((signed, next))
     })();
-    let (restart_requested, revision) = match result {
+    let (restart_requested, revision, active) = match result {
         Ok((snapshot, next)) => {
-            if next.disposition == Disposition::Revoked {
+            let active = next.disposition == Disposition::Active;
+            if !active {
                 record.device_password = None;
                 record.fleet_password = None;
                 record.recovery = None;
@@ -343,7 +347,7 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
             if is_new && allow_restart {
                 record.last_restarted_nonce = restart_nonce;
             }
-            (is_new, next.revision)
+            (is_new, next.revision, active)
         }
         Err(error) => {
             if let Some(conflict) = error
@@ -371,13 +375,18 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         let current = record.verify()?;
         return recovery::resume(&applied, record, &current, false);
     }
-    if record.device_password.is_some() || record.fleet_password.is_some() {
+    if active && !record.device_password_disabled {
+        let had_password = record.device_password.is_some();
         if let Err(error) = device_password::refresh(&applied, record, &revision) {
-            if !allow_restart {
+            if !allow_restart && had_password {
                 return Err(error);
             }
-            // A missing desktop session must not delay the next policy poll.
-            hbb_common::log::trace!("Policy applied, but the device password could not be refreshed");
+            // A missing desktop session or unregistered peer must not delay policy polling.
+            hbb_common::throttled_log!(
+                Duration::from_secs(300),
+                warn,
+                "Policy applied, but the managed device password could not be refreshed: {error}"
+            );
         }
     }
     Ok(true)

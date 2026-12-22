@@ -41,6 +41,8 @@ struct Record {
     device_password: Option<Signed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fleet_password: Option<delivery::device_password::FleetPassword>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    device_password_disabled: bool,
     last_sync: u64,
     #[serde(default)]
     last_restarted_nonce: Option<String>,

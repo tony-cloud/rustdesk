@@ -191,6 +191,7 @@ fn approved(
         device_password: None,
         fleet_password: (attempt.fleet_password && fleet_authorized(&attempt.authority))
             .then(|| FleetPassword::pending(host)),
+        device_password_disabled: false,
         last_sync: now()?,
         last_restarted_nonce: None,
         error: None,
@@ -290,10 +291,14 @@ pub(super) fn poll() -> ResultType<bool> {
                 marker: &serde_json::to_vec(&attempt)?,
             })?;
             crate::managed_policy::overlay::apply_current();
-            if record.fleet_password.is_some()
-                && device_password::refresh(&applied, record, &revision).is_err()
-            {
-                hbb_common::log::trace!("Policy applied, but fleet password delivery failed");
+            if !record.device_password_disabled {
+                if let Err(error) = device_password::refresh(&applied, record, &revision) {
+                    hbb_common::throttled_log!(
+                        std::time::Duration::from_secs(300),
+                        warn,
+                        "Policy applied, but managed device password setup failed: {error}"
+                    );
+                }
             }
             Ok(true)
         }

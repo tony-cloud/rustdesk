@@ -218,7 +218,13 @@ fn admin(command: &str, args: &[String]) -> ResultType<()> {
                 fields.retain(|key, _| {
                     matches!(
                         key.as_str(),
-                        "scope" | "state" | "revision" | "last_sync" | "recovery" | "recovery_action"
+                        "scope"
+                            | "state"
+                            | "revision"
+                            | "last_sync"
+                            | "managed_password"
+                            | "recovery"
+                            | "recovery_action"
                     )
                 });
             }
