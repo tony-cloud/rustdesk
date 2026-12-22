@@ -86,3 +86,24 @@ Paths are relative to the named repository. Braces group files that serve the sa
 The bundled Tonycloud logo was generated with built-in ImageGen in transparent-background mode. Copies are at `flutter/assets/tonycloud.png` and `../rustdesk-server/web/console/public/tonycloud.png`. The generation prompt was
 
 > Create a modern simple horizontal logo for “Tonycloud” on a genuinely transparent background. A compact geometric cloud symbol incorporating a clear negative-space T sits to the left of the exact word “Tonycloud” in custom semi-bold geometric sans serif lettering. Use the solid blue #007ACC of the TcDesk app icon. Crisp flat vector-like edges, optically balanced spacing, legible at small size. One single landscape lockup, centered, proportions four times wider than tall, minimal padding. No tagline, mockup, gradient, shadow, frame or texture.
+
+## Deployment and validation on December 22, 2026
+
+Production ran server development revision `2c5c9c2`. CI run `50958754250` built the Linux amd64 binaries. The deployment ZIP was signed locally and verified before deployment. HTTPS was ready and the server stayed up past the watchdog window. The rollback revision was `0aa9e76`. The deployment left policies unchanged. The hosted web client was `1.5.5`, while the advertised stable release was `1.5.10`.
+
+- All 81 server tests and 61 Flutter tests passed. Synthetic native and server checks verified password rotation and separate revocation. The migration check ran the old version, upgraded to the new version and returned to the old version.
+- On Ubuntu, client `3d3070d78` completed password logins in both directions with official releases `1.2.3` and `1.5.5` in runs `50960180593` and `50963398969`. The checks used an Xvfb session ID.
+- In `12c48b9ed`, the Ubuntu home page’s **Download** button saves the package directly. Run `50977595437` on Ubuntu 26.04.1 exercised the extracted callback with UI stand-ins. The full desktop UI remains unverified by that run.
+- Chrome validation used a mock tenant and web candidate `1.5.11+80`, build `884413c80e9f`. This candidate was separate from the production upload.
+- Runs `50959510732` and `50976824541` produced no Apple arm64 build. The native macOS installation stayed on `1.5.10`. No Intel build was installed.
+
+### Ubuntu packages
+
+Run `50977989866` built both packages from the same application source as `12c48b9ed`.
+
+| Architecture | Package SHA-256 |
+| --- | --- |
+| amd64 | `c9ab16730894b3b55973165ec272fa7bcf2898b210290a7c774b13d65c44ce79` |
+| arm64 | `fcc97d05a6929637d189499d83d2960e1fbb72a8ab3c54de4b167229a2bd3884` |
+
+Smoke test `50985462248` resolved package dependencies on Ubuntu 26.04 amd64. The extracted binary reported `1.5.11`. With networking limited to loopback, its X11 window was still visible after five seconds under Xvfb. The test did not activate the service or click **Download** in the running app.
