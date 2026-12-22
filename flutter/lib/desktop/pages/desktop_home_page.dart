@@ -9,7 +9,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/linux_update.dart';
+import 'package:flutter_hbb/desktop/desktop_update.dart';
 import 'package:flutter_hbb/desktop/managed_appearance.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -459,7 +459,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Future<void> _downloadLinuxUpdate(String url) async {
+  Future<void> _downloadDesktopUpdate(String url) async {
     if (_downloadingUpdate) return;
     setState(() => _downloadingUpdate = true);
     final client = http.Client();
@@ -467,7 +467,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     var success = false;
     try {
       var downloads = await getDownloadsDirectory();
-      if (downloads == null) {
+      if (downloads == null && !isWindows) {
         final home = Platform.environment['HOME'];
         if (home != null && home.startsWith('/')) {
           downloads = Directory('$home/Downloads');
@@ -476,7 +476,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (downloads == null) {
         message = translate('Invalid folder name');
       } else {
-        final file = await downloadLinuxUpdate(url, downloads, client);
+        final file = await downloadDesktopUpdate(url, downloads, client,
+            operatingSystem: Platform.operatingSystem);
         message = file.path;
         success = true;
       }
@@ -524,8 +525,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
           'Download',
           () async {
-            if (isLinux) {
-              await _downloadLinuxUpdate(updateUrl);
+            if (isLinux || isWindows || isMacOS) {
+              await _downloadDesktopUpdate(updateUrl);
               return;
             }
             await launchUrl(Uri.parse(updateUrl),

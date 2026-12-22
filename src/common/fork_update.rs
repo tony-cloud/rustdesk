@@ -30,21 +30,28 @@ pub(super) struct Update {
     pub download: String,
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_suffix(arch: &str, current_exe_installed: bool, msi_installed: bool) -> String {
+    let ext = if current_exe_installed && msi_installed {
+        "msi"
+    } else {
+        "exe"
+    };
+    format!("{arch}.{ext}")
+}
+
 fn package_suffix() -> Option<String> {
     use std::env::consts::{ARCH, OS};
-
-    #[cfg(target_os = "windows")]
-    let msi = crate::platform::is_msi_installed().unwrap_or(false);
-    #[cfg(not(target_os = "windows"))]
-    let msi = false;
 
     match (OS, ARCH) {
         ("macos", "x86_64" | "aarch64") => Some(format!("{ARCH}.dmg")),
         ("windows", "x86") => Some("x86-sciter.exe".into()),
-        ("windows", "x86_64" | "aarch64") => {
-            let ext = if msi { "msi" } else { "exe" };
-            Some(format!("{ARCH}.{ext}"))
-        }
+        #[cfg(target_os = "windows")]
+        ("windows", "x86_64" | "aarch64") => Some(windows_suffix(
+            ARCH,
+            crate::platform::is_cur_exe_the_installed(),
+            crate::platform::is_msi_installed().unwrap_or(false),
+        )),
         // Flutter adds ABI offsets to split APK version codes, so a universal APK can be older.
         ("android", "x86_64" | "aarch64") => Some(format!("{ARCH}-signed.apk")),
         ("android", "arm") => Some("armv7-signed.apk".into()),
@@ -212,6 +219,36 @@ mod tests {
                 .unwrap()
                 .download
                 .is_empty());
+        }
+    }
+
+    #[test]
+    fn offers_msi_only_to_the_installed_windows_executable() {
+        let page = format!("{RELEASE_PAGE}v1.5.4");
+        let body = response("v1.5.4", &page, false, false);
+        let mut release: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let asset = |ext: &str| {
+            let name = format!("tcdesk-1.5.4-x86_64.{ext}");
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": format!("{RELEASE_DOWNLOAD}v1.5.4/{name}"),
+                "state": "uploaded",
+                "size": 1024,
+            })
+        };
+        release["assets"] = serde_json::json!([asset("msi"), asset("exe")]);
+        let body = serde_json::to_vec(&release).unwrap();
+        for (installed, msi, ext) in [
+            (false, true, "exe"),
+            (true, true, "msi"),
+            (true, false, "exe"),
+        ] {
+            let suffix = windows_suffix("x86_64", installed, msi);
+            let update = select_update(&body, "1.5.3", &suffix).unwrap();
+            assert_eq!(
+                update.download,
+                format!("{RELEASE_DOWNLOAD}v1.5.4/tcdesk-1.5.4-x86_64.{ext}")
+            );
         }
     }
 
