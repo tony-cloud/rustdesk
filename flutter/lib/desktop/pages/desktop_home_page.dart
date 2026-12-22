@@ -9,6 +9,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/linux_update.dart';
 import 'package:flutter_hbb/desktop/managed_appearance.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -20,6 +21,8 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:get/get.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
@@ -52,6 +55,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
   bool isCardClosed = false;
+  bool _downloadingUpdate = false;
 
   final RxBool _editHover = false.obs;
   final RxBool _block = false.obs;
@@ -455,6 +459,49 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  Future<void> _downloadLinuxUpdate(String url) async {
+    if (_downloadingUpdate) return;
+    setState(() => _downloadingUpdate = true);
+    final client = http.Client();
+    String message;
+    var success = false;
+    try {
+      var downloads = await getDownloadsDirectory();
+      if (downloads == null) {
+        final home = Platform.environment['HOME'];
+        if (home != null && home.startsWith('/')) {
+          downloads = Directory('$home/Downloads');
+        }
+      }
+      if (downloads == null) {
+        message = translate('Invalid folder name');
+      } else {
+        final file = await downloadLinuxUpdate(url, downloads, client);
+        message = file.path;
+        success = true;
+      }
+    } on PathExistsException catch (e) {
+      message = '${translate('Already exists')}\n${e.path}';
+    } on FileSystemException catch (e) {
+      message = e.toString();
+    } on FormatException {
+      message = translate('Invalid format');
+    } on TimeoutException {
+      message = translate('Timeout');
+    } catch (_) {
+      message = translate('Network error');
+    } finally {
+      client.close();
+      if (mounted) setState(() => _downloadingUpdate = false);
+    }
+    if (!mounted) return;
+    gFFI.dialogManager.show((setState, close, context) => CustomAlertDialog(
+          title: Text(translate(success ? 'Successful' : 'Error')),
+          content: SelectableText(message),
+          actions: [dialogButton('OK', onPressed: close)],
+        ));
+  }
+
   Widget buildHelpCards(String updateUrl, {required bool offerMacService}) {
     if (isWindows &&
         !_managedService &&
@@ -469,11 +516,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       });
     }
     if (!bind.isCustomClient() && updateUrl.isNotEmpty && !isCardClosed) {
+      if (_downloadingUpdate) {
+        return buildInstallCard('Status', 'Downloading {$appName}', '', () {});
+      }
       return buildInstallCard(
           "Status",
           "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
           'Download',
           () async {
+            if (isLinux) {
+              await _downloadLinuxUpdate(updateUrl);
+              return;
+            }
             await launchUrl(Uri.parse(updateUrl),
                 mode: LaunchMode.externalApplication);
           },
