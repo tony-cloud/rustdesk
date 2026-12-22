@@ -503,6 +503,25 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ));
   }
 
+  Future<void> _installWindowsUpdate(String url) async {
+    if (_downloadingUpdate) return;
+    setState(() => _downloadingUpdate = true);
+    String result;
+    try {
+      result = await bind.mainGetCommon(key: 'install-fork-update:$url');
+    } catch (error) {
+      result = error.toString();
+    } finally {
+      if (mounted) setState(() => _downloadingUpdate = false);
+    }
+    if (!mounted || result == 'ok') return;
+    gFFI.dialogManager.show((setState, close, context) => CustomAlertDialog(
+          title: Text(translate('Error')),
+          content: SelectableText(result),
+          actions: [dialogButton('OK', onPressed: close)],
+        ));
+  }
+
   Widget buildHelpCards(String updateUrl, {required bool offerMacService}) {
     if (isWindows &&
         !_managedService &&
@@ -520,11 +539,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (_downloadingUpdate) {
         return buildInstallCard('Status', 'Downloading {$appName}', '', () {});
       }
+      final install = isWindows &&
+          bind.mainGetCommonSync(key: 'can-install-fork-update:$updateUrl') ==
+              'true';
       return buildInstallCard(
           "Status",
           "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
-          'Download',
+          install ? 'Update' : 'Download',
           () async {
+            if (install) {
+              await _installWindowsUpdate(updateUrl);
+              return;
+            }
             if (isLinux || isWindows || isMacOS) {
               await _downloadDesktopUpdate(updateUrl);
               return;

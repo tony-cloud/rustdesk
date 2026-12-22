@@ -682,6 +682,41 @@ mod machine {
     }
 }
 
+// The staged installer runs outside the installed directory. Only expose the
+// installation decision to that process, never the rest of the machine policy.
+#[cfg(windows)]
+pub(crate) fn installation_disabled() -> bool {
+    if config::is_disable_installation() {
+        return true;
+    }
+    if crate::get_app_name() != config::DEFAULT_APP_NAME {
+        return false;
+    }
+    let check = || -> ResultType<bool> {
+        let Some(bytes) = machine::read()? else {
+            return Ok(false);
+        };
+        if serde_json::from_slice::<super::Pending>(&bytes).is_ok() {
+            return Ok(false);
+        }
+        if !installed() {
+            super::image::startup(false);
+        }
+        let snapshot = serde_json::from_slice::<super::Record>(&bytes)?.verify()?;
+        let key = "disable-installation";
+        Ok(snapshot.disposition == super::Disposition::Active
+            && snapshot
+                .enforced
+                .get(key)
+                .or_else(|| snapshot.defaults.get(key))
+                .is_some_and(|setting| setting.value.as_bool() == Some(true)))
+    };
+    check().unwrap_or_else(|err| {
+        hbb_common::log::error!("Cannot verify installation policy: {err}");
+        true
+    })
+}
+
 pub(super) fn read() -> ResultType<Option<Vec<u8>>> {
     if installed() {
         machine::read()

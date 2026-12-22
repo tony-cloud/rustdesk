@@ -103,6 +103,8 @@ mod acl;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
+mod silent_install;
+pub(crate) use silent_install::{registered_install_version, run_silent_install};
 pub(crate) mod keyboard;
 mod verified_update;
 mod msi_registry;
@@ -117,6 +119,7 @@ pub use verified_update::{
     copy_and_verify_update_file_sha256, schedule_current_verified_update_file_cleanup,
     update_to_verified, VerifiedUpdateFile,
 };
+pub(crate) use verified_update::{can_install_fork_update, install_fork_update};
 
 pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "TCDESK_FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
 pub const EXPLORER_EXE: &'static str = "explorer.exe";
@@ -1665,6 +1668,9 @@ fn get_after_install(
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
+    if crate::managed_policy::installation_disabled() {
+        bail!("Installation is disabled by policy");
+    }
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
     let (installed_subkey, _, _, _) = get_install_info();
     if get_windows_installer_state(&installed_subkey)? == Some(true) {
@@ -1851,7 +1857,11 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         build_date = crate::BUILD_DATE,
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
+        copy_exe = if silent {
+            silent_install::copy_payload(&src_exe, &path, "")?
+        } else {
+            copy_exe_cmd(&src_exe, &exe, &path)?
+        },
         import_config = get_import_config(&exe),
     );
     run_cmds(
@@ -1862,7 +1872,9 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         debug,
         "install",
     )?;
-    run_after_run_cmds(silent);
+    if !silent {
+        run_after_run_cmds(false);
+    }
     Ok(())
 }
 
@@ -3687,6 +3699,13 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
     } else {
         "".to_owned()
     };
+    let silent = std::env::args_os().any(|arg| arg == "--silent" || arg == "--silent-install");
+    let (reg_cmd, copy_exe) = if silent {
+        let copy = silent_install::copy_payload(&src_exe, &path, &restore_service_cmd)?;
+        (String::new(), format!("{copy}\r\n{reg_cmd}"))
+    } else {
+        (reg_cmd, copy_exe_cmd(&src_exe, &exe, &path)?)
+    };
 
     // No need to check the install option here, `is_rd_printer_installed` rarely fails.
     let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
@@ -3727,14 +3746,13 @@ taskkill /F /IM {app_name}.exe{filter}
 {sleep}
     ",
         app_name = app_name,
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         rename_exe = rename_exe_cmd(&src_exe, &path)?,
         remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
         sleep = if debug { "timeout 300" } else { "" },
     );
 
     let _restore_session_guard = crate::common::SimpleCallOnReturn {
-        b: true,
+        b: !silent,
         f: Box::new(move || {
             let is_root = is_root();
             if tray_sessions.is_empty() {

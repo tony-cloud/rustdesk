@@ -1,3 +1,4 @@
+mod click;
 mod file;
 
 use super::{
@@ -10,6 +11,7 @@ use super::{
 use hbb_common::{allow_err, anyhow::anyhow, bail, log};
 use std::path::Path;
 
+pub(crate) use click::{can_install_fork_update, install_fork_update};
 pub use file::{copy_and_verify_update_file_sha256, VerifiedUpdateFile};
 
 const VERIFIED_UPDATE_FILE_PREFIX: &str = "tcdesk-verified-";
@@ -94,7 +96,7 @@ fn launch_verified_exe(exe: &str, expected_sha256: &str) -> ResultType<()> {
     )
 }
 
-fn verified_msi_install_commands(msi: &Path, quiet: bool) -> ResultType<String> {
+fn verified_msi_install_commands(msi: &Path, quiet: bool, internet: bool) -> ResultType<String> {
     use windows::Win32::Foundation::{
         ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED,
     };
@@ -102,6 +104,11 @@ fn verified_msi_install_commands(msi: &Path, quiet: bool) -> ResultType<String> 
     // The input is already verified and protected, including its parent path.
     // Execute the copy from the protected runner to exclude adjacent untrusted files.
     let source = path_for_cmd_environment(msi)?;
+    let origin = if internet {
+        click::mark_internet_origin("RUSTDESK_VERIFIED_MSI")
+    } else {
+        String::new()
+    };
     let quiet_args = if quiet { " /qn LAUNCH_TRAY_APP=N" } else { "" };
     let app_name = crate::get_app_name();
     let subkey = format!(".{}", app_name.to_lowercase());
@@ -122,7 +129,7 @@ fn verified_msi_install_commands(msi: &Path, quiet: bool) -> ResultType<String> 
         "set \"RUSTDESK_VERIFIED_MSI_SOURCE={source}\"\r\n\
          set \"RUSTDESK_VERIFIED_MSI=%RUSTDESK_OUTPUT_DIR%\\{VERIFIED_MSI_FILENAME}\"\r\n\
          copy /B /Y \"%RUSTDESK_VERIFIED_MSI_SOURCE%\" \"%RUSTDESK_VERIFIED_MSI%\" > nul || exit /b {VERIFIED_UPDATE_COPY_FAILURE_EXIT_CODE}\r\n\
-         msiexec.exe /i \"%RUSTDESK_VERIFIED_MSI%\"{quiet_args}{printer_args} REBOOT=ReallySuppress /norestart\r\n\
+         {origin}msiexec.exe /i \"%RUSTDESK_VERIFIED_MSI%\"{quiet_args}{printer_args} REBOOT=ReallySuppress /norestart\r\n\
          set \"RUSTDESK_MSI_EXIT_CODE=%ERRORLEVEL%\"\r\n\
          if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_initiated}\" exit /b {success}\r\n\
          if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_required}\" exit /b {success}\r\n\
@@ -141,7 +148,7 @@ pub(super) fn install_verified_msi(
     let update = ProtectedInstallFile::copy_verified(Path::new(msi), expected_sha256)?;
     run_cmds(
         InstallCommands {
-            script: verified_msi_install_commands(update.path(), quiet)?,
+            script: verified_msi_install_commands(update.path(), quiet, false)?,
             files: vec![update],
         },
         false,

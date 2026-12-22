@@ -1,4 +1,4 @@
-mod staging;
+pub(super) mod staging;
 
 use super::{installer_handoff::directory, wide_string};
 use hbb_common::{anyhow::anyhow, log, ResultType};

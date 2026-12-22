@@ -10,6 +10,9 @@ use base::platform::register_breakdown_handler;
 use hbb_common::{config, log};
 #[cfg(windows)]
 use tauri_winrt_notification::{Duration, Sound, Toast};
+#[cfg(any(windows, test))]
+#[path = "../libs/portable/src/install_args.rs"]
+mod install_args;
 
 #[macro_export]
 macro_rules! my_println{
@@ -43,6 +46,12 @@ fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAct
 /// If it returns [`Some`], the action determines whether to start the UI or report failure.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<CoreMainAction> {
+    #[cfg(windows)]
+    let install_action = install_args::parse(&std::env::args().skip(1).collect::<Vec<_>>())
+        .unwrap_or_else(|usage| {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        });
     // Before global_init: with drm its is_x11() can read Config (allow-drm-capture), and Config
     // loads from a path named after the custom client's app name. global_init's first two steps
     // run first, for the custom client: its signature check uses libsodium, and the probe child
@@ -73,8 +82,27 @@ pub fn core_main() -> Option<CoreMainAction> {
     crate::platform::managed_service::initialize();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
+        if install_action != install_args::InstallAction::Other {
+            std::process::exit(1);
+        }
         // return None to terminate the process
         return None;
+    }
+    #[cfg(windows)]
+    if install_action != install_args::InstallAction::Other {
+        use install_args::InstallAction::*;
+        let implicit = std::env::var_os(install_args::IMPLICIT_SETUP).is_some();
+        std::env::remove_var(install_args::IMPLICIT_SETUP);
+        if install_action.denied_by_policy(crate::managed_policy::installation_disabled(), implicit) {
+            eprintln!("Installation is disabled by policy.");
+            std::process::exit(3);
+        }
+        if matches!(install_action, Silent { .. } | Update { silent: true }) {
+            hbb_common::init_log(false, "install");
+            let code = run_silent_installer(install_action);
+            log::info!("Installer version {} returned {code}", crate::VERSION);
+            std::process::exit(code);
+        }
     }
     let mut args = Vec::new();
     let mut flutter_args = Vec::new();
@@ -282,27 +310,35 @@ pub fn core_main() -> Option<CoreMainAction> {
                     return None;
                 }
 
-                let text = match crate::platform::prepare_custom_client_update() {
+                let result = match crate::platform::prepare_custom_client_update() {
                     Err(e) => {
                         log::error!("Error preparing custom client update: {}", e);
-                        "Update failed!".to_string()
+                        false
                     }
-                    Ok(false) => "Update failed!".to_string(),
+                    Ok(false) => false,
                     Ok(true) => match platform::update_me(false) {
-                        Ok(_) => "Updated successfully!".to_string(),
+                        Ok(_) => true,
                         Err(err) => {
                             log::error!("Failed with error: {err}");
-                            "Update failed!".to_string()
+                            false
                         }
                     },
                 };
+                let text = if result {
+                    "Updated successfully!"
+                } else {
+                    "Update failed!"
+                };
                 Toast::new(Toast::POWERSHELL_APP_ID)
                     .title(&config::APP_NAME.read().unwrap())
-                    .text1(&translate(text))
+                    .text1(&translate(text.to_owned()))
                     .sound(Some(Sound::Default))
                     .duration(Duration::Short)
                     .show()
                     .ok();
+                if !result {
+                    std::process::exit(1);
+                }
                 return None;
             } else if args[0] == "--after-install" {
                 if let Err(err) = platform::run_after_install() {
@@ -313,28 +349,6 @@ pub fn core_main() -> Option<CoreMainAction> {
                 if let Err(err) = platform::run_before_uninstall() {
                     log::error!("Failed to before-uninstall: {}", err);
                 }
-                return None;
-            } else if args[0] == "--silent-install" {
-                if config::is_disable_installation() {
-                    return None;
-                }
-                let (printer_override, debug) = parse_silent_install_args(&args);
-                let options = platform::get_silent_install_options(printer_override);
-                let res = platform::install_me(options, "".to_owned(), true, debug);
-                let text = match res {
-                    Ok(_) => translate("Installation Successful!".to_string()),
-                    Err(err) => {
-                        println!("Failed with error: {err}");
-                        translate("Installation failed!".to_string())
-                    }
-                };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&text)
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
                 return None;
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]
@@ -950,20 +964,27 @@ fn is_cli_setting_change_disabled() -> bool {
 }
 
 #[cfg(windows)]
-fn parse_silent_install_args(args: &[String]) -> (Option<bool>, bool) {
-    let mut printer_override = None;
-    let mut debug = false;
+fn run_silent_installer(action: install_args::InstallAction) -> i32 {
+    use crate::platform::windows;
+    use install_args::InstallAction::*;
 
-    for arg in args.iter().skip(1) {
-        match arg.as_str() {
-            "printer=1" => printer_override = Some(true),
-            "printer=0" => printer_override = Some(false),
-            "debug" => debug = true,
-            _ => {}
+    if !matches!(windows::is_elevated(None), Ok(true)) {
+        eprintln!("Silent installation requires an elevated administrator account.");
+        return 4;
+    }
+    let result = match action {
+        Silent { printer, debug } => windows::run_silent_install(printer, debug, false),
+        Update { silent: true } => windows::run_silent_install(None, false, true),
+        _ => return 2,
+    };
+    match result {
+        Ok(()) => 0,
+        Err((code, error)) => {
+            log::error!("Installation failed: {error:#}");
+            eprintln!("Installation failed: {error:#}");
+            code
         }
     }
-
-    (printer_override, debug)
 }
 
 /// Check if the executable is a Quick Support version.

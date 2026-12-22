@@ -25,6 +25,8 @@ pub(crate) mod image;
 pub(crate) mod local_ui;
 pub(crate) mod overlay;
 mod store;
+#[cfg(windows)]
+pub(crate) use store::installation_disabled;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

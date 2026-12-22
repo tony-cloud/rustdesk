@@ -522,6 +522,22 @@ impl UI {
         crate::MANUAL_DOWNLOAD_URL.lock().unwrap().clone()
     }
 
+    fn can_install_fork_update(&self, _url: String) -> bool {
+        #[cfg(windows)]
+        return crate::platform::windows::can_install_fork_update(&_url);
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn install_fork_update(&self, _url: String) {
+        #[cfg(windows)]
+        std::thread::spawn(move || {
+            if let Err(err) = run_update_ui_worker(&_url) {
+                crate::platform::windows::message_box(&format!("Update failed.\n{err:#}!"));
+            }
+        });
+    }
+
     fn get_new_version(&self) -> String {
         get_new_version()
     }
@@ -778,6 +794,8 @@ impl sciter::EventHandler for UI {
         fn set_options(Value);
         fn set_option(String, String);
         fn get_software_update_url();
+        fn can_install_fork_update(String);
+        fn install_fork_update(String);
         fn get_new_version();
         fn get_version();
         fn get_fingerprint();

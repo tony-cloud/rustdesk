@@ -22,7 +22,9 @@ windows = { version = "0.61", features = [
     "Win32",
     "Win32_Storage_FileSystem",
     "Win32_System",
+    "Win32_System_Com",
     "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
 ] }
 native-windows-gui = {version = "1.0", default-features = false, features = ["animation-timer", "image-decoder"]}
 

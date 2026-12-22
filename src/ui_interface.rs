@@ -128,6 +128,15 @@ pub fn update_me(_path: String) {
     goto_install();
 }
 
+#[cfg(windows)]
+pub(crate) fn run_update_ui_worker(url: &str) -> hbb_common::ResultType<()> {
+    // Both desktop UIs dispatch this entry point on a synchronous worker thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    crate::platform::windows::install_fork_update(&runtime, url)
+}
+
 #[inline]
 pub fn run_without_install() {
     crate::run_me(vec!["--noinstall"]).ok();

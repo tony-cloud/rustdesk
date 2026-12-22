@@ -30,13 +30,13 @@ use windows::{
 // The owner can read and create children, but cannot delete or change permissions.
 const STAGING_DIRECTORY_SDDL: PCWSTR = w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200af;;;OW)");
 
-pub(super) struct StagingDirectory {
+pub(in crate::platform::windows) struct StagingDirectory {
     path: PathBuf,
     guard: Owned<HANDLE>,
 }
 
 impl StagingDirectory {
-    pub(super) fn new(path: &Path) -> ResultType<Self> {
+    pub(in crate::platform::windows) fn new(path: &Path) -> ResultType<Self> {
         let descriptor = security_descriptor()?;
         let native_path = NativePath::new(path)?;
         let attributes = OBJECT_ATTRIBUTES {
@@ -77,7 +77,7 @@ impl StagingDirectory {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(in crate::platform::windows) fn path(&self) -> &Path {
         &self.path
     }
 }

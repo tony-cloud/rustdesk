@@ -8,6 +8,10 @@ use std::{
 use bin_reader::{normalize_path, BinaryReader};
 
 pub mod bin_reader;
+#[cfg(any(windows, test))]
+mod install_args;
+#[cfg(windows)]
+mod installer;
 #[cfg(windows)]
 mod ui;
 
@@ -236,6 +240,8 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     let exe_name = exe.file_name().unwrap_or_default();
     // run executable
     let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    let wait = matches!(args.first(), Some(arg) if arg == "--install" || arg == "--update");
     cmd.args(args);
     #[cfg(windows)]
     {
@@ -243,6 +249,11 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
         cmd.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW);
         if _ui {
             cmd.env(SET_FOREGROUND_WINDOW_ENV_KEY, "1");
+            if wait {
+                cmd.env(install_args::IMPLICIT_SETUP, "1");
+            }
+        } else {
+            cmd.env_remove(install_args::IMPLICIT_SETUP);
         }
     }
 
@@ -257,6 +268,17 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stderr(Stdio::inherit());
     }
     let _child = cmd.spawn();
+
+    #[cfg(windows)]
+    if wait && !_ui {
+        match _child.and_then(|mut child| child.wait()) {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => {
+                eprintln!("Installer launch failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     #[cfg(windows)]
     if _ui {
@@ -290,6 +312,12 @@ fn main() -> Result<(), String> {
     let quick_support = false;
 
     #[cfg(windows)]
+    let action = install_args::parse(&args).unwrap_or_else(|usage| {
+        eprintln!("{usage}");
+        std::process::exit(2);
+    });
+
+    #[cfg(windows)]
     if args.first().is_some_and(|arg| arg == "--update") {
         if let Err(err) = win::schedule_verified_update_cleanup() {
             eprintln!("Failed to schedule verified update file cleanup: {}", err);
@@ -298,19 +326,32 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
-        reader,
-        None,
-        click_setup || args.contains(&"--silent-install".to_owned()),
-        &args,
-        &mut ui,
-    ) {
+    #[cfg(windows)]
+    if matches!(
+        action,
+        install_args::InstallAction::Silent { .. }
+            | install_args::InstallAction::Update { silent: true }
+    ) || (matches!(action, install_args::InstallAction::Update { .. })
+        && installer::authorized())
+    {
+        if !installer::authorized() {
+            eprintln!("Silent installation requires an elevated administrator account.");
+            std::process::exit(4);
+        }
+        let code = installer::run(reader, &args).map_err(|err| err.to_string())?;
+        std::process::exit(code);
+    }
+    if let Some(exe) = setup(reader, None, click_setup, &args, &mut ui) {
         if click_setup {
             args = vec!["--install".to_owned()];
         } else if quick_support {
             args = vec!["--quick_support".to_owned()];
         }
         execute(exe, args, ui);
+    } else if cfg!(windows)
+        && matches!(args.first(), Some(arg) if arg == "--install" || arg == "--update")
+    {
+        return Err("Failed to extract the installer".to_owned());
     }
     Ok(())
 }

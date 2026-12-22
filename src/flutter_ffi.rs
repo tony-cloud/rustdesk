@@ -2880,6 +2880,13 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    #[cfg(windows)]
+    if let Some(url) = key.strip_prefix("install-fork-update:") {
+        return match ui_interface::run_update_ui_worker(url) {
+            Ok(()) => "ok".to_owned(),
+            Err(err) => format!("{err:#}"),
+        };
+    }
     if key == "managed-recent-ab-sync-denied" {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         return crate::managed_policy::local_ui::automatic_ab_sync_denied().to_string();
@@ -2974,6 +2981,10 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    #[cfg(windows)]
+    if let Some(url) = key.strip_prefix("can-install-fork-update:") {
+        return SyncReturn(crate::platform::windows::can_install_fork_update(url).to_string());
+    }
     if key == "managed-branding" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         return SyncReturn(crate::managed_policy::delivery::branding::current());
@@ -3001,7 +3012,7 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     }
     // Metadata verification performs blocking network requests. Keep this key on
     // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
-    if key.starts_with("verified-download-url-") {
+    if key.starts_with("verified-download-url-") || key.starts_with("install-fork-update:") {
         return SyncReturn("error:unsupported".to_owned());
     }
     SyncReturn(main_get_common(key))
