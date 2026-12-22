@@ -17,7 +17,7 @@ AppDir:
     id: tcdesk
     name: TcDesk
     icon: tcdesk
-    version: 1.5.10
+    version: 1.5.11
     exec: usr/share/tcdesk/tcdesk
     exec_args: $@
   apt:
