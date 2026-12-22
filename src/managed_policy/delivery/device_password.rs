@@ -1,6 +1,6 @@
 use super::{
-    catalog_sha256, now, read_record, store, Authority, Disposition, Proof, Record, Signed, State,
-    STANDARD,
+    bootstrap, catalog_sha256, now, read_record, store, Authority, Disposition, Proof, Record,
+    Signed, State, STANDARD,
 };
 use hbb_common::{
     anyhow::{anyhow, ensure, Context},
@@ -15,6 +15,9 @@ use hbb_common::{
 use serde_derive::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+
+mod v2;
+pub(crate) use v2::{current_v2, ManagedHost};
 
 const MAX_LIFETIME: u64 = 7 * 24 * 60 * 60;
 const HOST_UNAVAILABLE: &str =
@@ -74,6 +77,10 @@ pub(crate) fn host_info() -> Option<String> {
     serde_json::to_string(&Host::local()?.0).ok()
 }
 
+pub(crate) fn signing_key() -> Option<sign::SecretKey> {
+    Some(Host::local()?.1)
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(in crate::managed_policy) struct Consent {
     peer_id: String,
@@ -107,19 +114,34 @@ impl FleetPassword {
 }
 
 fn authorized_lease(record: &Record) -> Option<&Signed> {
-    if record.device_password_disabled {
+    if record.device_password_disabled || record.password_v2_pinned {
         return None;
     }
     let signed = record.device_password.as_ref()?;
     match record.fleet_password {
-        None | Some(FleetPassword::Active) => Some(signed),
-        Some(FleetPassword::Pending(_)) => None,
+        None => Some(signed),
+        Some(FleetPassword::Active) if bootstrap::fleet_authorized(&record.authority) => {
+            Some(signed)
+        }
+        _ => None,
     }
 }
 
 pub(in crate::managed_policy) fn status(record: &Record, disposition: Disposition) -> &'static str {
     if disposition == Disposition::Revoked || record.device_password_disabled {
         return "disabled";
+    }
+    if record.password_v2_pinned {
+        let Ok(Some(delivery)) = v2::Delivery::stored(record) else {
+            return "disabled";
+        };
+        return if !delivery.enabled {
+            "disabled"
+        } else if now().is_ok_and(|time| delivery.password_active(time as i64)) {
+            "active"
+        } else {
+            "expired"
+        };
     }
     if let Some(signed) = authorized_lease(record) {
         if let (Ok(lease), Ok(time)) = (Lease::verify(record, signed), now()) {
@@ -205,47 +227,62 @@ impl Lease {
         if !self.valid_at(time) || !self.consent.matches(host) {
             return false;
         }
-        let Some(sealed) = self
-            .sealed_password
-            .as_ref()
-            .and_then(|s| STANDARD.decode(s).ok())
-        else {
-            return false;
-        };
-        let (Ok(pk), Ok(sk)) = (
-            sign::to_curve25519_pk(&key.public_key()),
-            sign::to_curve25519_sk(key),
-        ) else {
-            return false;
-        };
-        let Ok(mut bytes) = sealedbox::open(&sealed, &pk, &sk) else {
-            return false;
-        };
-        let valid = bytes.len() == 24
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            && std::str::from_utf8(&bytes).is_ok_and(check);
-        memzero(&mut bytes);
-        valid
+        check_password(self.sealed_password.as_deref(), key, check)
     }
 }
 
+fn check_password(
+    sealed: Option<&str>,
+    key: &sign::SecretKey,
+    check: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(sealed) = sealed.and_then(|s| STANDARD.decode(s).ok()) else {
+        return false;
+    };
+    let (Ok(pk), Ok(sk)) = (
+        sign::to_curve25519_pk(&key.public_key()),
+        sign::to_curve25519_sk(key),
+    ) else {
+        return false;
+    };
+    let Ok(mut bytes) = sealedbox::open(&sealed, &pk, &sk) else {
+        return false;
+    };
+    let valid = bytes.len() == 24
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && std::str::from_utf8(&bytes).is_ok_and(check);
+    memzero(&mut bytes);
+    valid
+}
+
 pub(crate) fn matches(check: impl FnOnce(&str) -> bool) -> bool {
-    let Ok(State::Applied(_, record, snapshot)) = read_record() else {
-        return false;
+    // Boolean-only callers cannot carry a v2 epoch into an online decision.
+    matched_epoch(check) == Some(0)
+}
+
+// Epoch zero denotes an approved legacy lease. A v2 proof must retain the exact
+// epoch from this read through both online admission decisions.
+pub(crate) fn matched_epoch(check: impl FnOnce(&str) -> bool) -> Option<i64> {
+    let State::Applied(_, record, snapshot) = read_record().ok()? else {
+        return None;
     };
-    let Some(signed) =
-        authorized_lease(&record).filter(|_| snapshot.disposition == Disposition::Active)
-    else {
-        return false;
-    };
-    let (Ok(lease), Some((host, key)), Ok(time)) =
-        (Lease::verify(&record, signed), Host::local(), now())
-    else {
-        return false;
-    };
-    lease.matches(&host, &key, time, check)
+    if snapshot.disposition != Disposition::Active || record.device_password_disabled {
+        return None;
+    }
+    let (host, key) = Host::local()?;
+    let time = now().ok()?;
+    if let Some(delivery) = v2::Delivery::stored(&record).ok()? {
+        if !delivery.bound_to(&host) {
+            return None;
+        }
+        if delivery.activated {
+            return delivery.matched_epoch(time as i64, &key, check);
+        }
+    }
+    let lease = Lease::verify(&record, authorized_lease(&record)?).ok()?;
+    lease.matches(&host, &key, time, check).then_some(0)
 }
 
 fn request(
@@ -262,6 +299,22 @@ fn request(
     let authority = Authority::new(&record.authority)?;
     let (nonce, challenge) =
         authority.challenge(&record.device_guid, "password", Some(&record.enrollment_id))?;
+    if status == "provision" {
+        // A local disable or a desktop switch can finish while HTTPS is in flight.
+        let State::Applied(old, mut current, snapshot) = read_record()? else {
+            return Err(anyhow!("enrollment no longer active"));
+        };
+        ensure!(
+            snapshot.disposition == Disposition::Active
+                && current.local_enrollment == record.local_enrollment
+                && matches!(&current.fleet_password, Some(FleetPassword::Pending(saved)) if saved == consent),
+            "fleet password authorization changed"
+        );
+        if !bootstrap::fleet_authorized(&record.authority) || !consent.matches(&Host::active()?) {
+            withdraw(&old, &mut current, &snapshot.revision)?;
+            return Err(anyhow!("fleet password authorization withdrawn"));
+        }
+    }
     let proof = Proof {
         schema_version: 1,
         operation: "password",
@@ -305,6 +358,10 @@ pub(super) fn enable(tenant: Option<&String>) -> ResultType<()> {
         "enrollment was revoked"
     );
     let host = Host::active()?;
+    let Some(old) = v2::sync(&old, &mut record, &snapshot.revision, &host, true)? else {
+        println!("Local block cleared. Managed password access follows server policy.");
+        return Ok(());
+    };
     let consent = Consent {
         peer_id: host.peer_id,
         peer_public_key: host.peer_public_key,
@@ -323,22 +380,22 @@ pub(super) fn disable() -> ResultType<()> {
     let State::Applied(old, mut record, snapshot) = read_record()? else {
         return Err(anyhow!("device is not enrolled"));
     };
-    if record.device_password.is_some()
-        || record.fleet_password.is_some()
-        || !record.device_password_disabled
-    {
-        let had_consent = record.device_password.is_some() || record.fleet_password.is_some();
-        let consent = had_consent.then(|| clear(&mut record));
-        record.device_password_disabled = true;
-        store::replace(Some(&old), Some(&serde_json::to_vec(&record)?))?;
-        if let Some(consent) = consent {
-            if consent
-                .and_then(|consent| request(&record, &snapshot.revision, "disable", &consent))
-                .is_err()
-            {
-                eprintln!("The server copy may remain available until expiry. To end machine management too, revoke the enrollment in the admin console.");
-            }
+    let had_consent = record.device_password.is_some() || record.fleet_password.is_some();
+    let consent = had_consent.then(|| clear(&mut record));
+    record.device_password_disabled = true;
+    record.password_v2_pinned = true;
+    let applied = serde_json::to_vec(&record)?;
+    store::replace(Some(&old), Some(&applied))?;
+    if let Some(consent) = consent {
+        if consent
+            .and_then(|consent| request(&record, &snapshot.revision, "disable", &consent))
+            .is_err()
+        {
+            eprintln!("The legacy server copy may remain available until expiry.");
         }
+    }
+    if refresh(&applied, record, &snapshot.revision).is_err() {
+        eprintln!("The server has not confirmed the local block. The service will retry on sync.");
     }
     println!("Device password disabled locally.");
     Ok(())
@@ -355,44 +412,64 @@ fn clear(record: &mut Record) -> ResultType<Consent> {
     Ok(consent)
 }
 
+pub(super) fn withdraw(old: &[u8], record: &mut Record, revision: &str) -> ResultType<Vec<u8>> {
+    let consent = clear(record);
+    let next = serde_json::to_vec(record)?;
+    store::replace(Some(old), Some(&next))?;
+    if consent
+        .and_then(|consent| request(record, revision, "disable", &consent))
+        .is_err()
+    {
+        hbb_common::log::trace!("Local password removed without confirmation from the authority");
+    }
+    Ok(next)
+}
+
 pub(super) fn refresh(applied: &[u8], mut record: Record, revision: &str) -> ResultType<()> {
-    if record.device_password_disabled {
+    let host = match Host::active() {
+        Ok(host) => host,
+        Err(error) if record.device_password_disabled => {
+            v2::Delivery::stored(&record)?.ok_or(error)?.into_host()
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(applied) = v2::sync(applied, &mut record, revision, &host, false)? else {
+        return Ok(());
+    };
+    let applied = applied.as_slice();
+    let fleet = record.fleet_password.is_some();
+    if fleet && !bootstrap::fleet_authorized(&record.authority) {
+        withdraw(applied, &mut record, revision)?;
         return Ok(());
     }
-    let host = Host::active()?;
-    let mut expected = applied.to_vec();
-    if let Some(signed) = &record.device_password {
-        if let Ok(lease) = Lease::verify(&record, signed) {
-            let consent = lease.consent;
-            if !consent.matches(&host) {
-                record.device_password = None;
-                record.fleet_password = None;
-                store::replace(Some(&expected), Some(&serde_json::to_vec(&record)?))?;
-                request(&record, revision, "disable", &consent)
-                    .context("Host identity changed. The password was removed locally but the authority did not confirm removal.")?;
-                return Ok(());
-            }
-            if let Some(renewed) = request(&record, revision, "sync", &consent)? {
-                record.device_password = Some(renewed);
-                record.fleet_password = None;
-                return store::replace(Some(&expected), Some(&serde_json::to_vec(&record)?));
-            }
-        }
+    let (operation, consent) = match (&record.device_password, &record.fleet_password) {
+        (Some(signed), _) => ("sync", Lease::verify(&record, signed)?.consent),
+        (None, Some(FleetPassword::Pending(_))) => ("provision", clear(&mut record)?),
+        _ => return Ok(()),
+    };
+    if !consent.matches(&Host::active()?) {
         record.device_password = None;
         record.fleet_password = None;
-        let cleared = serde_json::to_vec(&record)?;
-        store::replace(Some(&expected), Some(&cleared))?;
-        expected = cleared;
+        store::replace(Some(applied), Some(&serde_json::to_vec(&record)?))?;
+        request(&record, revision, "disable", &consent)
+            .context("Host identity changed. The password was removed locally but the authority did not confirm removal.")?;
+        return Ok(());
     }
-    let consent = Consent {
-        peer_id: host.peer_id,
-        peer_public_key: host.peer_public_key,
-        consent_id: Uuid::new_v4().to_string(),
-        tenant_guid: None,
-    };
-    record.device_password = request(&record, revision, "enable", &consent)?;
-    record.fleet_password = None;
-    store::replace(Some(&expected), Some(&serde_json::to_vec(&record)?))
+    record.device_password = request(&record, revision, operation, &consent)?;
+    if fleet {
+        record.fleet_password = record
+            .device_password
+            .as_ref()
+            .map(|_| FleetPassword::Active);
+        if record.device_password.is_some()
+            && (!bootstrap::fleet_authorized(&record.authority)
+                || (operation == "provision" && !consent.matches(&Host::active()?)))
+        {
+            withdraw(applied, &mut record, revision)?;
+            return Ok(());
+        }
+    }
+    store::replace(Some(applied), Some(&serde_json::to_vec(&record)?))
 }
 
 #[cfg(test)]
@@ -501,7 +578,7 @@ mod tests {
         record.device_password = Some(sign_lease(&claims));
         assert_eq!(status(&record, Disposition::Active), "active");
         record.fleet_password = Some(FleetPassword::Active);
-        assert_eq!(status(&record, Disposition::Active), "active");
+        assert!(authorized_lease(&record).is_none());
         record.device_password_disabled = true;
         assert_eq!(status(&record, Disposition::Active), "disabled");
         assert!(authorized_lease(&record).is_none());

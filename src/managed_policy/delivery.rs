@@ -71,6 +71,27 @@ struct Authority {
     client: Client,
 }
 
+#[derive(Debug)]
+struct UnsupportedPasswordChallenge;
+
+impl std::fmt::Display for UnsupportedPasswordChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("policy authority does not support managed password v2")
+    }
+}
+
+// Rocket 0.5.0 rejects the unknown operation enum before the v1 handler runs.
+// Policy denials have a different body, even when they also return HTTP 422.
+fn legacy_challenge_error(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|body| {
+        body == json!({"error":{
+            "code":422,
+            "reason":"Unprocessable Entity",
+            "description":"The request was well-formed but was unable to be followed due to semantic errors."
+        }})
+    })
+}
+
 impl Authority {
     fn new(authority: &str) -> ResultType<Self> {
         Ok(Self {
@@ -86,16 +107,28 @@ impl Authority {
     }
 
     fn post<T: DeserializeOwned>(&self, route: &str, body: &Value) -> ResultType<T> {
-        let url = format!("{}/api/policy/v1/{route}", self.origin);
-        let response = self
-            .client
-            .post(url)
-            .json(body)
+        self.post_version("v1", route, body)
+    }
+
+    fn post_version<T: DeserializeOwned>(
+        &self,
+        version: &str,
+        route: &str,
+        body: &Value,
+    ) -> ResultType<T> {
+        let url = format!("{}/api/policy/{version}/{route}", self.origin);
+        let probe = version == "v1" && route == "challenge" && body["operation"] == "password_v2";
+        let mut request = self.client.post(url).json(body);
+        if probe {
+            request = request.header(reqwest::header::ACCEPT, "application/json");
+        }
+        let response = request
             .send()
             .map_err(|_| anyhow!("policy HTTPS request failed"))?;
         let status = response.status();
+        let rejected_probe = probe && status == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
         ensure!(
-            status.is_success() || status == reqwest::StatusCode::CONFLICT,
+            status.is_success() || status == reqwest::StatusCode::CONFLICT || rejected_probe,
             "policy authority returned HTTP {status}"
         );
         let mut bytes = Vec::new();
@@ -107,6 +140,9 @@ impl Authority {
             "policy response too large"
         );
         if !status.is_success() {
+            if rejected_probe && legacy_challenge_error(&bytes) {
+                return Err(anyhow!(UnsupportedPasswordChallenge));
+            }
             if let Ok(conflict) = serde_json::from_slice::<recovery::Conflict>(&bytes) {
                 return Err(anyhow!(conflict));
             }
@@ -241,6 +277,8 @@ fn enroll(input: &str) -> ResultType<()> {
             device_public_key: STANDARD.encode(public_key.0),
             snapshot: reply.snapshot,
             device_password: None,
+            password_v2: None,
+            password_v2_pinned: false,
             fleet_password: None,
             device_password_disabled: false,
             last_sync: now()?,
@@ -277,11 +315,15 @@ fn enroll(input: &str) -> ResultType<()> {
 }
 
 fn sync(allow_restart: bool) -> ResultType<bool> {
-    let (old, mut record, current) = match read_record()? {
+    let (mut old, mut record, current) = match read_record()? {
         State::Applied(old, record, current) => (old, record, current),
         State::None if allow_restart => return bootstrap::poll(),
         _ => return Ok(false),
     };
+    if record.fleet_password.is_some() && !bootstrap::fleet_authorized(&record.authority) {
+        // End fleet access locally even when the next policy download fails.
+        old = device_password::withdraw(&old, &mut record, &current.revision)?;
+    }
     let automatic = allow_restart
         && current.disposition == Disposition::Active
         && bootstrap::authority().as_deref() == Some(&record.authority);
@@ -375,8 +417,8 @@ fn sync(allow_restart: bool) -> ResultType<bool> {
         let current = record.verify()?;
         return recovery::resume(&applied, record, &current, false);
     }
-    if active && !record.device_password_disabled {
-        let had_password = record.device_password.is_some();
+    if active {
+        let had_password = record.device_password.is_some() || record.password_v2_pinned;
         if let Err(error) = device_password::refresh(&applied, record, &revision) {
             if !allow_restart && had_password {
                 return Err(error);
@@ -485,6 +527,16 @@ pub(crate) fn start_polling() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_denials_do_not_signal_a_legacy_challenge_parser() {
+        assert!(legacy_challenge_error(br#"{"error":{
+            "code":422,"reason":"Unprocessable Entity",
+            "description":"The request was well-formed but was unable to be followed due to semantic errors."
+        }}"#));
+        assert!(!legacy_challenge_error(br#"{"error":"access denied"}"#));
+        assert!(!legacy_challenge_error(br#"{"error":{"code":422}}"#));
+    }
 
     #[test]
     fn service_sync_uses_only_the_pinned_challenge_to_enable_instance_tracking() {

@@ -40,6 +40,10 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_password: Option<Signed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_v2: Option<Signed>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    password_v2_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fleet_password: Option<delivery::device_password::FleetPassword>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     device_password_disabled: bool,

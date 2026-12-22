@@ -344,6 +344,9 @@ impl Connection<'_> {
         }
         let mut response = LoginResponse::new();
         response.set_peer_info(pi);
+        if !self.finish_admission(&mut response).await {
+            return false;
+        }
         if !self.enroll_trusted_device(&mut response).await {
             return false;
         }

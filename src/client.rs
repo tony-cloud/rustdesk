@@ -61,7 +61,7 @@ use hbb_common::{
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
     socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
-    sodiumoxide::{base64, crypto::sign},
+    sodiumoxide::crypto::sign,
     timeout,
     tokio::{
         self,
@@ -3116,57 +3116,8 @@ impl VideoHandler {
     }
 }
 
-// The source of sent password
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum PasswordSource {
-    PersonalAb(Vec<u8>),
-    SharedAb(String),
-    Undefined,
-}
-
-impl Default for PasswordSource {
-    fn default() -> Self {
-        PasswordSource::Undefined
-    }
-}
-
-impl PasswordSource {
-    // Whether the password is personal ab password
-    pub fn is_personal_ab(&self, password: &[u8]) -> bool {
-        if password.is_empty() {
-            return false;
-        }
-        match self {
-            PasswordSource::PersonalAb(p) => p == password,
-            _ => false,
-        }
-    }
-
-    // Whether the password is shared ab password
-    pub fn is_shared_ab(&self, password: &[u8], hash: &Hash) -> bool {
-        if password.is_empty() {
-            return false;
-        }
-        match self {
-            PasswordSource::SharedAb(p) => Self::equal(p, password, hash),
-            _ => false,
-        }
-    }
-
-    //  Whether the password equals to the connected password
-    fn equal(password: &str, connected_password: &[u8], hash: &Hash) -> bool {
-        let mut hasher = Sha256::new();
-        hasher.update(password);
-        hasher.update(&hash.salt);
-        let res = hasher.finalize();
-        connected_password[..] == res[..]
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ConnToken {
-    password: Vec<u8>,
-    password_source: PasswordSource,
     session_id: u64,
 }
 
@@ -3188,8 +3139,9 @@ pub struct LoginConfigHandler {
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
-    password: Vec<u8>, // remember password for reconnect
+    password: Vec<u8>, // Held while waiting for terminal OS credentials.
     pub remember: bool,
+    pub(crate) remembered: crate::remembered::controller::Selection,
     login_method: login_method::LoginMethod,
     config: PeerConfig,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -3230,15 +3182,12 @@ pub struct LoginConfigHandler {
     #[cfg(feature = "flutter")]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     switch_back_allowed: bool,
-    pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
-    password_source: PasswordSource, // where the sent password comes from
-    shared_password: Option<String>, // Store the shared password
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
@@ -3270,7 +3219,7 @@ impl LoginConfigHandler {
         switch_uuid: Option<String>,
         mut force_relay: bool,
         adapter_luid: Option<i64>,
-        shared_password: Option<String>,
+        _shared_password: Option<String>,
         conn_token: Option<String>,
         login_method: &str,
     ) {
@@ -3318,7 +3267,8 @@ impl LoginConfigHandler {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
         let config = self.load_config();
-        self.remember = !config.password.is_empty();
+        self.remember = false;
+        self.remembered = Default::default();
         self.config = config;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.capture_peer_display();
@@ -3329,8 +3279,6 @@ impl LoginConfigHandler {
         let mut sid = 0;
         if let Some(token) = conn_token {
             sid = token.session_id;
-            self.password = token.password; // use as last password
-            self.password_source = token.password_source;
         }
         if sid == 0 {
             sid = rand::random();
@@ -3367,7 +3315,6 @@ impl LoginConfigHandler {
         self.switch_uuid = switch_uuid;
         self.adapter_luid = adapter_luid;
         self.selected_windows_session_id = None;
-        self.shared_password = shared_password;
         self.record_state = false;
         self.record_permission = true;
 
@@ -4337,6 +4284,11 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        match k {
+            "remember-destination" => return self.remembered.destination().into(),
+            "remember-saved" => return self.remembered.saved().into(),
+            _ => {}
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(value) = self.peer_display.get_nested(k) {
             return value.to_owned();
@@ -4407,30 +4359,6 @@ impl LoginConfigHandler {
                 platform: pi.platform.clone(),
             };
         }
-        let password = self.password.clone();
-        let password0 = config.password.clone();
-        let remember = self.remember;
-        let hash = self.hash.clone();
-        if remember && !self.skips_saved_password() {
-            // remember is true: use PeerConfig password or ui login
-            // not sync shared password to recent
-            if !password.is_empty()
-                && password != password0
-                && !self.password_source.is_shared_ab(&password, &hash)
-            {
-                config.password = password.clone();
-                log::debug!("remember password of {}", self.id);
-            }
-        } else if !self.skips_saved_password() {
-            if self.password_source.is_personal_ab(&password) {
-                // sync personal ab password to recent automatically
-                config.password = password.clone();
-                log::debug!("save ab password of {} to recent", self.id);
-            } else if !password0.is_empty() {
-                config.password = Default::default();
-                log::debug!("remove password of {}", self.id);
-            }
-        }
         if let Some((_, b, c)) = self.other_server.as_ref() {
             if b != PUBLIC_SERVER {
                 config
@@ -4444,34 +4372,6 @@ impl LoginConfigHandler {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
-        }
-        #[cfg(feature = "flutter")]
-        {
-            // sync connected password to personal ab automatically if it is not shared password
-            if !self.skips_saved_password()
-                && !{
-                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-                    {
-                        crate::managed_policy::local_ui::automatic_ab_sync_denied()
-                    }
-                    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-                    {
-                        false
-                    }
-                }
-                && !config.password.is_empty()
-                && !self.password_source.is_shared_ab(&password, &hash)
-                && !self.password_source.is_personal_ab(&password)
-            {
-                let hash = base64::encode(config.password.clone(), base64::Variant::Original);
-                let evt: HashMap<&str, String> = HashMap::from([
-                    ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
-                    ("id", self.id.clone()),
-                    ("hash", hash),
-                ]);
-                let evt = serde_json::ser::to_string(&evt).unwrap_or("".to_owned());
-                crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
-            }
         }
         if !hardware_kvm {
             if config.keyboard_mode.is_empty() {
@@ -4708,12 +4608,8 @@ impl LoginConfigHandler {
     }
 
     pub fn get_conn_token(&self) -> Option<String> {
-        if self.password.is_empty() {
-            return None;
-        }
+        // Another window can share the session ID, but must authenticate for its own scope.
         serde_json::to_string(&ConnToken {
-            password: self.password.clone(),
-            password_source: self.password_source.clone(),
             session_id: self.session_id,
         })
         .ok()
@@ -5380,6 +5276,10 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    if err == crate::remembered::controller::DENIED && lc.read().unwrap().remembered.fresh {
+        interface.msgbox("error", "Connection Error", err, "");
+        return false;
+    }
     if err == LOGIN_MSG_PASSWORD_EMPTY {
         lc.write().unwrap().password = Default::default();
         interface.msgbox("input-password", "Password Required", "", "");
@@ -5516,6 +5416,7 @@ pub async fn handle_hash(
     peer: &mut Stream,
 ) -> bool {
     lc.write().unwrap().hash = hash.clone();
+    let offered = trust.remembered.start_challenge(&hash.challenge);
     // Take care of password application order
 
     // switch_uuid
@@ -5537,7 +5438,6 @@ pub async fn handle_hash(
                 } else {
                     lc.write().unwrap().allow_switch_back_once();
                     send_switch_login_request(lc.clone(), peer, uuid).await;
-                    lc.write().unwrap().password_source = Default::default();
                     return true;
                 }
             }
@@ -5556,63 +5456,49 @@ pub async fn handle_hash(
             return false;
         }
     }
-    // last password
-    let mut password = lc.read().unwrap().password.clone();
-    // preset password
-    if password.is_empty() {
-        if !password_preset.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(password_preset);
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
-            lc.write().unwrap().password_source = Default::default();
+    let (request_approval, is_terminal_admin, mut fresh) = {
+        let mut lc = lc.write().unwrap();
+        lc.password.clear();
+        lc.remember = false;
+        let fresh = std::mem::take(&mut lc.remembered).fresh;
+        (lc.skips_saved_password(), lc.is_terminal_admin, fresh)
+    };
+    let password = if !fresh && !request_approval && !password_preset.is_empty() {
+        Sha256::new()
+            .chain_update(password_preset)
+            .chain_update(&hash.salt)
+            .finalize()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+    if offered && !request_approval && !is_terminal_admin && peer.is_secured() {
+        let login = lc
+            .read()
+            .unwrap()
+            .create_login_msg(String::new(), String::new(), Vec::new());
+        match trust
+            .remembered
+            .begin(interface, &hash.challenge, login, password.is_empty() && !fresh)
+            .await
+        {
+            Ok(Some(message)) => {
+                if let Err(error) = peer.send(&message).await {
+                    interface.on_error(&error.to_string());
+                    return false;
+                }
+                return true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::remembered::controller::warning(interface, &error.to_string());
+                fresh = true;
+            }
         }
     }
-    // shared password
-    // Currently it's used only when click shared ab peer card
-    let shared_password = lc.write().unwrap().shared_password.take();
-    if let Some(shared_password) = shared_password {
-        if !shared_password.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(shared_password.clone());
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
-        }
-    }
-    // peer config password
-    if password.is_empty() {
-        password = lc.read().unwrap().config.password.clone();
-        if !password.is_empty() {
-            lc.write().unwrap().password_source = Default::default();
-        }
-    }
-    // personal ab password
-    if password.is_empty() {
-        try_get_password_from_personal_ab(lc.clone(), &mut password);
-    }
-
-    if password.is_empty() {
-        let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
-        if !p.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(p.clone());
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(p); // reuse SharedAb here
-        }
-    }
-
-    lc.write().unwrap().password = password.clone();
-
-    let request_approval = lc.read().unwrap().skips_saved_password();
-
-    let is_terminal_admin = lc.read().unwrap().is_terminal_admin;
-    let is_terminal = lc.read().unwrap().conn_type.eq(&ConnType::TERMINAL);
+    let is_terminal = lc.read().unwrap().conn_type == ConnType::TERMINAL;
     if is_terminal && is_terminal_admin {
+        lc.write().unwrap().password.clone_from(&password);
         if request_approval {
             interface.msgbox("terminal-admin-login-request-approval", "", "", "");
         } else if password.is_empty() {
@@ -5628,6 +5514,9 @@ pub async fn handle_hash(
         // login without password, the remote side can click accept
         if !request_approval {
             interface.msgbox("input-password", "Password Required", "", "");
+            if fresh {
+                return true;
+            }
         }
         Vec::new()
     } else {
@@ -5663,31 +5552,6 @@ pub async fn handle_hash(
     true
 }
 
-#[inline]
-fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
-    let access_token = LocalConfig::get_option("access_token");
-    let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
-        let id = lc.read().unwrap().id.clone();
-        if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
-            if let Some(p) = ab
-                .peers
-                .iter()
-                .find_map(|p| if p.id == id { Some(p) } else { None })
-            {
-                if let Ok(hash_password) = base64::decode(p.hash.clone(), base64::Variant::Original)
-                {
-                    if !hash_password.is_empty() {
-                        *password = hash_password.clone();
-                        lc.write().unwrap().password_source =
-                            PasswordSource::PersonalAb(hash_password);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Send login message to peer.
 ///
 /// # Arguments
@@ -5721,7 +5585,7 @@ async fn send_login(
 /// * `os_username` - OS username.
 /// * `os_password` - OS password.
 /// * `password` - Password.
-/// * `remember` - Whether to remember password.
+/// * `remember` - Request a token for this connection.
 /// * `peer` - [`Stream`] for communicating with peer.
 pub async fn handle_login_from_ui(
     lc: Arc<RwLock<LoginConfigHandler>>,
@@ -5732,17 +5596,10 @@ pub async fn handle_login_from_ui(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    let remember = remember && !password.is_empty();
     let mut hash_password = if password.is_empty() {
-        let mut password2 = lc.read().unwrap().password.clone();
-        if password2.is_empty() {
-            password2 = lc.read().unwrap().config.password.clone();
-            if !password2.is_empty() {
-                lc.write().unwrap().password_source = Default::default();
-            }
-        }
-        password2
+        std::mem::take(&mut lc.write().unwrap().password)
     } else {
-        lc.write().unwrap().password_source = Default::default();
         let mut hasher = Sha256::new();
         hasher.update(password);
         hasher.update(&lc.read().unwrap().hash.salt);
@@ -5750,21 +5607,24 @@ pub async fn handle_login_from_ui(
         lc.write().unwrap().remember = remember;
         res[..].into()
     };
-    lc.write().unwrap().password = hash_password.clone();
     let mut hasher2 = Sha256::new();
     hasher2.update(&hash_password[..]);
     hasher2.update(&lc.read().unwrap().hash.challenge);
     hash_password = hasher2.finalize()[..].to_vec();
 
-    send_login(
-        lc.clone(),
-        os_username,
-        os_password,
-        hash_password,
-        trust,
-        peer,
-    )
-    .await
+    let (mut message, displayed, challenge) = {
+        let lc = lc.read().unwrap();
+        (
+            lc.create_login_msg(os_username, os_password, hash_password),
+            lc.remembered.destination(),
+            lc.hash.challenge.clone(),
+        )
+    };
+    trust
+        .remembered
+        .manual(&mut message, remember && peer.is_secured(), displayed, &challenge)
+        .await;
+    peer.send(&trust.login(message).await?).await
 }
 
 async fn send_switch_login_request(

@@ -274,8 +274,11 @@ fn peer_info(bytes: &[u8], initial: bool) -> ResultType<()> {
 
 fn login_response(bytes: &[u8]) -> ResultType<DesktopRecord> {
     let mut result = None;
-    fields(bytes, &[10, 18, 24, 32, 42], &[], |item| {
+    fields(bytes, &[10, 18, 24, 32, 42, 50], &[], |item| {
         match item.tag {
+            50 => {
+                crate::remembered::Success::parse(item.body)?;
+            }
             10 | 18 => {
                 ensure!(result.is_none(), "Ambiguous desktop login response");
                 result = Some(if item.tag == 18 {
@@ -295,11 +298,14 @@ fn login_response(bytes: &[u8]) -> ResultType<DesktopRecord> {
 fn login_request(bytes: &[u8]) -> ResultType<()> {
     fields(
         bytes,
-        &[10, 18, 34, 42, 50, 72, 80, 90, 98, 106, 114, 138, 146, 152],
+        &[
+            10, 18, 34, 42, 50, 72, 80, 90, 98, 106, 114, 138, 146, 152, 162,
+        ],
         &[],
         |item| match item.tag {
             50 => option(item.body),
             98 => simple(item.body, &[10, 18]),
+            162 => crate::remembered::Request::parse(item.body).map(|_| ()),
             _ => Ok(()),
         },
     )

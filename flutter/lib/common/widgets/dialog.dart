@@ -987,11 +987,19 @@ _connectDialog(
   final current = capturePeerControlAttempt(sessionId);
   final tag = isWeb ? '$sessionId-web-terminal-login' : null;
   final errUsername = ''.obs;
-  var rememberPassword = false;
-  if (passwordController != null) {
-    rememberPassword =
-        await bind.sessionGetRemember(sessionId: sessionId) ?? false;
+  String? readDestinationLabel() {
+    if (passwordController == null || isWeb) return null;
+    return switch (bind.sessionGetCommonSync(
+        sessionId: sessionId, key: 'remember-destination', param: '')) {
+      'account' => 'Your account',
+      'client' when isDesktop => 'This device only',
+      _ => null,
+    };
   }
+
+  var destinationLabel = readDestinationLabel();
+  var rememberConnection = destinationLabel != null &&
+      await bind.sessionGetRemember(sessionId: sessionId) == true;
   if (!current()) {
     osUsernameController?.dispose();
     osPasswordController?.dispose();
@@ -1029,12 +1037,24 @@ _connectDialog(
       final osPassword = osPasswordController?.text.trim() ?? '';
       final password = passwordController?.text.trim() ?? '';
       if (passwordController != null && password.isEmpty) return;
+      if (rememberConnection) {
+        final currentLabel = readDestinationLabel();
+        if (currentLabel != destinationLabel) {
+          passwordController?.clear();
+          setState(() {
+            destinationLabel = currentLabel;
+            rememberConnection = false;
+          });
+          showToast(translate('Enter the host password again'));
+          return;
+        }
+      }
       gFFI.login(
         osUsername,
         osPassword,
         sessionId,
         password,
-        rememberPassword,
+        rememberConnection,
       );
       close();
       if (waitForAccept) {
@@ -1070,21 +1090,6 @@ _connectDialog(
             height: 8,
           ),
         ],
-      );
-    }
-
-    rememberWidget(
-      String desc,
-      bool remember,
-      ValueChanged<bool?>? onChanged,
-    ) {
-      return CheckboxListTile(
-        contentPadding: const EdgeInsets.all(0),
-        dense: true,
-        controlAffinity: ListTileControlAffinity.leading,
-        title: Text(desc),
-        value: remember,
-        onChanged: onChanged,
       );
     }
 
@@ -1132,15 +1137,16 @@ _connectDialog(
             controller: passwordController,
             autoFocus: osUsernameController == null,
           ),
-          rememberWidget(
-            translate('Remember password'),
-            rememberPassword,
-            (v) {
-              if (v != null) {
-                setState(() => rememberPassword = v);
-              }
-            },
-          ),
+          if (destinationLabel != null)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              controlAffinity: ListTileControlAffinity.leading,
+              title: Text(translate('Remember this connection')),
+              subtitle: Text(translate(destinationLabel!)),
+              value: rememberConnection,
+              onChanged: (v) => setState(() => rememberConnection = v == true),
+            ),
         ],
       );
     }
@@ -1182,6 +1188,45 @@ _connectDialog(
     osPasswordController?.clear();
     passwordController?.clear();
   }
+}
+
+void clearRememberedConnectionsDialog() {
+  const label = 'Clear all remembered connections';
+  var submitting = false;
+  gFFI.dialogManager.show((setState, close, context) {
+    submit() async {
+      if (submitting) return;
+      setState(() => submitting = true);
+      String result;
+      try {
+        final synced = await bind.mainClearRememberedConnections();
+        result = synced
+            ? 'Remembered connections cleared.'
+            : 'Cleared on this host. Server revocation is pending.';
+      } catch (_) {
+        result = 'The host did not confirm the reset. Try again.';
+      }
+      close();
+      gFFI.dialogManager.show((_, dismiss, context) => CustomAlertDialog(
+            title: Text(translate(label)),
+            content: Text(translate(result)),
+            actions: [dialogButton('OK', onPressed: dismiss)],
+            onCancel: dismiss,
+          ));
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate(label)),
+      content: Text(translate(
+          'This will disconnect everyone using a remembered connection and clear remembered access to this host on all devices and accounts. Users will need to enter the host password again. Passwords and connections started with a password will stay unchanged.')),
+      actions: [
+        dialogButton('Cancel',
+            onPressed: submitting ? null : close, isOutline: true),
+        dialogButton('Clear', onPressed: submitting ? null : submit),
+      ],
+      onCancel: submitting ? null : close,
+    );
+  });
 }
 
 void showWaitUacDialog(
@@ -2757,107 +2802,6 @@ void addPeersToAbDialog(
         ),
       ],
       onSubmit: submit,
-      onCancel: cancel,
-    );
-  });
-}
-
-void setSharedAbPasswordDialog(String abName, Peer peer) {
-  final current = captureAbDialogScope(bindCurrentBook: false);
-  TextEditingController controller = TextEditingController(text: '');
-  RxBool isInProgress = false.obs;
-  RxBool isInputEmpty = true.obs;
-  bool passwordVisible = false;
-  controller.addListener(() {
-    isInputEmpty.value = controller.text.isEmpty;
-  });
-  gFFI.dialogManager.show((setState, close, context) {
-    change(String password) async {
-      if (!current()) {
-        close();
-        return;
-      }
-      isInProgress.value = true;
-      bool res =
-          await gFFI.abModel.changeSharedPassword(abName, peer.id, password);
-      if (!current()) {
-        close();
-        return;
-      }
-      isInProgress.value = false;
-      if (res) {
-        showToast(translate('Successful'));
-      }
-      close();
-    }
-
-    cancel() {
-      close();
-    }
-
-    return CustomAlertDialog(
-      title: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.key, color: MyTheme.accent),
-          Text(translate(peer.password.isEmpty
-                  ? 'Set shared password'
-                  : 'Change Password'))
-              .paddingOnly(left: 10),
-        ],
-      ),
-      content: Obx(() => Column(children: [
-            TextField(
-              controller: controller,
-              autofocus: true,
-              obscureText: !passwordVisible,
-              decoration: InputDecoration(
-                suffixIcon: IconButton(
-                  icon: Icon(
-                      passwordVisible ? Icons.visibility : Icons.visibility_off,
-                      color: MyTheme.lightTheme.primaryColor),
-                  onPressed: () {
-                    setState(() {
-                      passwordVisible = !passwordVisible;
-                    });
-                  },
-                ),
-              ),
-            ).workaroundFreezeLinuxMint(),
-            if (!gFFI.abModel.current.isPersonal())
-              Row(children: [
-                Icon(Icons.info, color: Colors.amber).marginOnly(right: 4),
-                Text(
-                  translate('share_warning_tip'),
-                  style: TextStyle(fontSize: 12),
-                )
-              ]).marginSymmetric(vertical: 10),
-            // NOT use Offstage to wrap LinearProgressIndicator
-            isInProgress.value ? const LinearProgressIndicator() : Offstage()
-          ])),
-      actions: [
-        dialogButton(
-          "Cancel",
-          icon: Icon(Icons.close_rounded),
-          onPressed: cancel,
-          isOutline: true,
-        ),
-        if (peer.password.isNotEmpty)
-          dialogButton(
-            "Remove",
-            icon: Icon(Icons.delete_outline_rounded),
-            onPressed: () => change(''),
-            buttonStyle: ButtonStyle(
-                backgroundColor: MaterialStatePropertyAll(Colors.red)),
-          ),
-        Obx(() => dialogButton(
-              "OK",
-              icon: Icon(Icons.done_rounded),
-              onPressed:
-                  isInputEmpty.value ? null : () => change(controller.text),
-            )),
-      ],
-      onSubmit: isInputEmpty.value ? null : () => change(controller.text),
       onCancel: cancel,
     );
   });

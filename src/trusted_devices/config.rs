@@ -62,7 +62,7 @@ pub(crate) fn replace_synced_config2(options: Config2, preserved: &[&str]) -> Re
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 pub fn sync_config(value: Config, options: Config2) -> ResultType<()> {
     let _storage = super::storage()?;
-    Config::set(value);
+    password_change(|| Ok(Config::set(value)))?;
     let preserved = if uses_windows_host_profile() {
         keys::IPC_PRESERVED_KEYS
     } else {
@@ -268,9 +268,31 @@ pub(crate) fn replace_options(options: HashMap<String, String>, preserved: &[&st
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn personal_password_digest() -> ResultType<Option<[u8; 32]>> {
+    let current = normalize(password(&Config::get())?, false);
+    if current != normalize(read(&Config::file())?, true) {
+        bail!("Personal password settings are out of sync");
+    }
+    Ok(current.0.map(|h1| {
+        let mut digest = sha256::State::new();
+        digest.update(b"TcDesk/remember/v2/personal\0");
+        digest.update(&h1);
+        digest.update(current.1.as_bytes());
+        digest.finalize().0
+    }))
+}
+
+pub(crate) fn password_change<T>(apply: impl FnOnce() -> ResultType<T>) -> ResultType<T> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return crate::remembered::host::store::password_change(apply);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    apply()
+}
+
 pub fn set_password(value: &str) -> ResultType<bool> {
     change(changes_password(value), || {
-        Ok(Config::set_permanent_password(value))
+        password_change(|| Ok(Config::set_permanent_password(value)))
     })
 }
 
@@ -294,15 +316,17 @@ pub fn changes_password(value: &str) -> bool {
 pub fn set_salt(salt: &str) -> ResultType<()> {
     let affected = Config::get_local_permanent_password_storage_and_salt().1 != salt;
     change(affected, || {
-        Config::set_salt(salt);
-        Ok(())
+        password_change(|| {
+            Config::set_salt(salt);
+            Ok(())
+        })
     })
 }
 
 pub fn set_config(value: Config) -> ResultType<bool> {
     let affected =
         normalize(password(&Config::get())?, false) != normalize(password(&value)?, false);
-    change(affected, || Ok(Config::set(value)))
+    change(affected, || password_change(|| Ok(Config::set(value))))
 }
 
 pub fn set_config2(value: Config2) -> ResultType<bool> {

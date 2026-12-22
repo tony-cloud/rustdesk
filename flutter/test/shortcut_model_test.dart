@@ -46,6 +46,8 @@ class _ChatBinding extends Fake implements RustdeskImpl {
 
 class _ToolbarBinding extends _ChatBinding {
   String option = '';
+  String? remembered;
+  String? forgotten;
   int voiceCallRequests = 0;
   @override
   Future<void> sessionRequestVoiceCall(
@@ -70,7 +72,20 @@ class _ToolbarBinding extends _ChatBinding {
           required String key,
           required String param,
           dynamic hint}) =>
-      key == 'is_screenshot_supported' ? 'true' : null;
+      switch (key) {
+        'is_screenshot_supported' => 'true',
+        'remember-saved' => remembered,
+        _ => null,
+      };
+
+  @override
+  Future<bool> sessionForgetConnection(
+      {required SessionID sessionId,
+      required String destination,
+      dynamic hint}) async {
+    forgotten = destination;
+    return true;
+  }
 }
 
 class _Chat extends ChatModel {
@@ -351,6 +366,32 @@ void main() {
       expect(binding.keyLog, sent);
     });
   }
+
+  testWidgets('Forget targets only the destination named in the menu',
+      (tester) async {
+    final binding = _ToolbarBinding();
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(const SizedBox());
+    final context = tester.element(find.byType(SizedBox));
+    for (final destination in ['client', 'account', '']) {
+      binding.remembered = destination;
+      final items = toolbarControls(context, session.id, session).where(
+          (item) => item.child is Text &&
+              ((item.child as Text).data ?? '').startsWith('Forget '));
+      if (destination.isEmpty) {
+        expect(items, isEmpty);
+        continue;
+      }
+      expect(
+          (items.single.child as Text).data,
+          destination == 'account'
+              ? 'Forget this connection on your account'
+              : 'Forget this connection on this device');
+      items.single.onPressed!();
+      await tester.pump();
+      expect(binding.forgotten, destination);
+    }
+  });
 
   for (final (option, label) in [
     (kOptionHideToolbarOsPassword, 'OS Password'),

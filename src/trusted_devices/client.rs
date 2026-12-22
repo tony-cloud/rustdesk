@@ -12,6 +12,7 @@ use std::convert::TryInto;
 
 #[derive(Default)]
 pub struct Session {
+    pub(crate) remembered: crate::remembered::controller::Session,
     credentials: Option<Credentials>,
     supported: bool,
     requested: bool,
@@ -26,9 +27,17 @@ pub(crate) struct SelectedResponse {
 impl Session {
     pub async fn respond(
         &mut self,
-        response: LoginResponse,
+        mut response: LoginResponse,
         interface: &impl crate::client::Interface,
     ) -> LoginResponse {
+        match self.remembered.response(&response, &interface.get_lch()).await {
+            Ok(Some(warning)) => crate::remembered::controller::warning(interface, &warning),
+            Ok(None) => {}
+            Err(error) => {
+                response.set_error(error.to_string());
+                return response;
+            }
+        }
         match self.response(&response).await {
             Ok(supported) => {
                 interface.get_lch().write().unwrap().enable_trusted_devices = supported
@@ -75,6 +84,7 @@ impl Session {
         let namespace = serde_json::to_string(&servers)?;
         let credentials = Credentials::new(login.get_id().to_owned(), namespace, key)?;
         Ok(Self {
+            remembered: crate::remembered::controller::Session::authenticated(login.get_id(), key),
             credentials: Some(credentials),
             ..Default::default()
         })
@@ -87,6 +97,9 @@ impl Session {
         if let (Some(credentials), Some(message::Union::LoginRequest(request))) =
             (self.credentials.clone(), message.union.as_mut())
         {
+            if !request.remember_v2.is_empty() {
+                return Ok(message);
+            }
             request.trusted_device_v2_supported = true;
             self.legacy = !request.hwid.is_empty();
             if !request.password.is_empty() {

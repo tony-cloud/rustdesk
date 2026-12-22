@@ -114,6 +114,7 @@ qrcode-generator = "4.1"
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { version = "0.3", features = [
     "winuser",
+    "wincred",
     "wincrypt",
     "shellscalingapi",
     "pdh",
@@ -159,6 +160,7 @@ impersonate_system = { git = "https://github.com/rustdesk-org/impersonate-system
 tauri-winrt-notification = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.5"
 objc = "0.2"
 cocoa = "0.24"
 dispatch = "0.2"

@@ -516,6 +516,28 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       ),
     );
   }
+  if (!isWeb) {
+    final destination = bind.sessionGetCommonSync(
+        sessionId: sessionId, key: 'remember-saved', param: '');
+    if (destination == 'account' || (isDesktop && destination == 'client')) {
+      v.add(TTextMenu(
+        child: Text(translate(destination == 'account'
+            ? 'Forget this connection on your account'
+            : 'Forget this connection on this device')),
+        onPressed: () async {
+          try {
+            final synced = await bind.sessionForgetConnection(
+                sessionId: sessionId, destination: destination!);
+            showToast(translate(synced
+                ? 'Connection forgotten.'
+                : 'Remote revocation is pending.'));
+          } catch (_) {
+            showToast(translate('Could not forget this connection. Try again.'));
+          }
+        },
+      ));
+    }
+  }
   // paste
   if (isDefaultConn &&
       pi.platform != kPeerPlatformAndroid &&

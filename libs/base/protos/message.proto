@@ -103,6 +103,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bytes remember_v2 = 20;
 }
 
 message Terminal {
@@ -197,6 +198,7 @@ message LoginResponse {
   bool enable_trusted_devices = 3;
   bool trusted_device_v2_supported = 4;
   bytes trusted_device_v2_token = 5;
+  bytes remember_v2 = 6;
 }
 
 message TouchScaleUpdate {

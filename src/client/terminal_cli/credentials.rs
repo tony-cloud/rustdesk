@@ -16,7 +16,7 @@ pub(super) enum Mode {
 
 pub(super) enum Credential {
     Prompted(String),
-    Saved(Vec<u8>),
+    Saved,
 }
 
 impl Mode {
@@ -29,15 +29,9 @@ impl Mode {
             ensure!(!login.skips_saved_password(), "Password login is required");
         }
         match self {
-            Self::Saved => {
-                ensure!(
-                    login.config.password.len() == 32,
-                    "No usable password saved for this ID in the current profile"
-                );
-                Ok(Credential::Saved(login.config.password.clone()))
-            }
+            Self::Saved => Ok(Credential::Saved),
             Self::Remember => {
-                let password = tty::prompt("RustDesk password to remember: ").await?;
+                let password = tty::prompt("Host password: ").await?;
                 ensure!(!password.is_empty(), "--remember requires a password");
                 Ok(Credential::Prompted(password))
             }
@@ -53,22 +47,21 @@ impl Credential {
         matches!(self, Self::Prompted(password) if password.is_empty())
     }
 
-    pub(super) fn answer(self, hash: Hash) -> (Vec<u8>, Vec<u8>) {
+    pub(super) fn answer(self, hash: &Hash) -> Vec<u8> {
         let verifier = match self {
             Self::Prompted(password) if password.is_empty() => return Default::default(),
             Self::Prompted(password) => Sha256::new()
                 .chain_update(password)
-                .chain_update(hash.salt)
+                .chain_update(&hash.salt)
                 .finalize()
                 .to_vec(),
-            Self::Saved(verifier) => verifier,
+            Self::Saved => return Vec::new(),
         };
-        let response = Sha256::new()
+        Sha256::new()
             .chain_update(&verifier)
-            .chain_update(hash.challenge)
+            .chain_update(&hash.challenge)
             .finalize()
-            .to_vec();
-        (response, verifier)
+            .to_vec()
     }
 }
 
@@ -93,7 +86,7 @@ pub(super) fn check_record(id: &str) -> ResultType<()> {
     bail!("The ID does not exactly match the saved peer")
 }
 
-pub(super) async fn remember(id: String, verifier: Vec<u8>, info: &PeerInfo) -> ResultType<()> {
+pub(super) async fn save_recent(id: String, info: &PeerInfo) -> ResultType<()> {
     let info = PeerInfoSerde {
         username: info.username.clone(),
         hostname: info.hostname.clone(),
@@ -102,7 +95,6 @@ pub(super) async fn remember(id: String, verifier: Vec<u8>, info: &PeerInfo) -> 
     tokio::task::spawn_blocking(move || {
         check_record(&id)?;
         let mut config = PeerConfig::load(&id);
-        config.password = verifier;
         // The desktop recent list discards peers without a platform.
         if config.info.platform.is_empty() {
             ensure!(!info.platform.is_empty(), "Missing host platform");
@@ -112,5 +104,5 @@ pub(super) async fn remember(id: String, verifier: Vec<u8>, info: &PeerInfo) -> 
         config.store_preserving_display_with_explicit_seeds(&id, &PeerDisplayOption::ALL, &seeds)
     })
     .await?
-    .context("Could not save the host password")
+    .context("Could not update the recent connection")
 }

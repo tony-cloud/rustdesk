@@ -2269,17 +2269,6 @@ pub fn push_global_event(channel: &str, event: String) -> Option<bool> {
     Some(GLOBAL_EVENT_STREAM.read().unwrap().get(channel)?.add(event))
 }
 
-#[cfg(feature = "transport-v1")]
-pub(crate) fn post_desktop_ab_event(
-    event: String,
-    publication: &desktop_publication::DesktopPublication,
-) {
-    let sink = GLOBAL_EVENT_STREAM.read().unwrap().get(APP_TYPE_MAIN).cloned();
-    if let Some(sink) = sink {
-        let _ = publication.submit(|| sink.add(event));
-    }
-}
-
 #[inline]
 pub fn get_global_event_channels() -> Vec<String> {
     GLOBAL_EVENT_STREAM

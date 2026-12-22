@@ -288,6 +288,32 @@ pub fn session_get_option(session_id: SessionID, arg: String) -> Option<String> 
     }
 }
 
+pub fn session_forget_connection(
+    session_id: SessionID,
+    destination: String,
+) -> hbb_common::anyhow::Result<bool> {
+    let session = sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Session closed"))?;
+    hbb_common::anyhow::ensure!(
+        matches!(destination.as_str(), "client" | "account")
+            && session.get_option("remember-saved".to_owned()) == destination,
+        "Remembered connection changed"
+    );
+    let result = hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(crate::remembered::controller::forget(
+            session.get_lch(),
+            destination,
+        ));
+    if let Err(error) = &result {
+        if error.to_string() == crate::remembered::controller::EXPIRED {
+            session.msgbox("account-session-expired", "", "", "");
+        }
+    }
+    result
+}
+
 pub fn session_login(
     session_id: SessionID,
     os_username: String,
@@ -2813,6 +2839,16 @@ pub fn main_clear_trusted_devices() -> hbb_common::anyhow::Result<()> {
         .map(|_| ())
 }
 
+pub fn main_clear_remembered_connections() -> hbb_common::anyhow::Result<bool> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(crate::ipc::clear_remembered_connections());
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    hbb_common::bail!("Remembered connections are unavailable")
+}
+
 pub fn main_max_encrypt_len() -> SyncReturn<usize> {
     SyncReturn(max_encrypt_len())
 }
@@ -3177,6 +3213,8 @@ pub fn session_get_common(
             s.is_screenshot_supported().to_string()
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
+        } else if matches!(key.as_str(), "remember-destination" | "remember-saved") {
+            s.get_option(key)
         } else if key == "peer-display-locked" {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             return Some(s.lc.read().unwrap().peer_display_locked(&param).to_string());

@@ -258,6 +258,20 @@ impl Proof<'_> {
         Self::sign_payload(serde_json::to_vec(&proof)?, secret)
     }
 
+    pub fn sign_password_v2(
+        &self,
+        secret: &sign::SecretKey,
+        binding: serde_json::Value,
+    ) -> ResultType<Signed> {
+        ensure!(
+            self.operation == "password_v2",
+            "invalid password operation"
+        );
+        let mut proof = serde_json::to_value(self)?;
+        proof["password_v2"] = binding;
+        Self::sign_payload(serde_json::to_vec(&proof)?, secret)
+    }
+
     pub fn sign_bootstrap_host(
         &self,
         secret: &sign::SecretKey,
@@ -348,6 +362,10 @@ impl Signed {
 
     pub fn verify_device_password(&self, public_key: &str) -> ResultType<Vec<u8>> {
         verify_bytes(self, public_key, b"TcDesk/policy/v1/device-password\0")
+    }
+
+    pub fn verify_password_v2(&self, public_key: &str) -> ResultType<Vec<u8>> {
+        verify_bytes(self, public_key, b"TcDesk/policy/v2/device-password\0")
     }
 
     pub fn verify_snapshot(

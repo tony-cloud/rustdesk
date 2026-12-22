@@ -257,10 +257,10 @@ impl<T: InvokeUiSession> Remote<T> {
             _ = sender.closed() => { sender.check_open()?; return Err(Terminal::StreamClosed.into()) },
             saved = desktop_peer_commit::save_recent(self.handler.lc.clone(), pi.clone(), authority.clone()) => saved?,
         };
-        let Some(recent) = recent else {
+        let Some(()) = recent else {
             return Ok(());
         };
-        self.publish_desktop_login(pi, recent, &publication);
+        self.publish_desktop_login(pi, &publication);
         let mut cursors = ViewerCursors::default();
         let mut status = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
         let mut status_at = Instant::now();
@@ -335,6 +335,17 @@ impl<T: InvokeUiSession> Remote<T> {
                                 DesktopNotice::TrustedDeviceError(&warning), publication,
                             );
                         }
+                        let remembered = self.trusted_device.remembered
+                            .response(&response, &self.handler.lc).await;
+                        if publication.authority().current().is_none() { return Ok(None) }
+                        match remembered {
+                            Ok(Some(warning)) => crate::remembered::controller::warning(&self.handler, &warning),
+                            Ok(None) => {}
+                            Err(error) => {
+                                self.handler.handle_login_error(&error.to_string());
+                                return Ok(None);
+                            }
+                        }
                         match response.union {
                             Some(login_response::Union::PeerInfo(pi)) => return Ok(Some(pi)),
                             Some(login_response::Union::Error(error)) => {
@@ -404,17 +415,10 @@ impl<T: InvokeUiSession> Remote<T> {
     fn publish_desktop_login(
         &mut self,
         pi: PeerInfo,
-        recent: desktop_peer_commit::RecentUpdate,
         publication: &DesktopPublication,
     ) {
         self.set_peer_info(&pi);
         self.is_connected = true;
-        if let Some(event) = recent.ab_event {
-            #[cfg(feature = "flutter")]
-            crate::flutter::post_desktop_ab_event(event, publication);
-            #[cfg(not(feature = "flutter"))]
-            drop(event);
-        }
         for audit in [&self.handler.audit_guid, &self.handler.last_audit_note] {
             let mut audit = audit.lock().unwrap();
             if publication.with_authority(|| audit.clear()).is_none() {

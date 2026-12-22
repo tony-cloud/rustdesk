@@ -1194,13 +1194,8 @@ mod tests {
         assert!(trust.warning.is_none());
         let credential = PeerConfig::get_trusted_device_v2(&id).unwrap();
         assert!(!credential.is_empty());
-        let current = desktop_peer_commit::save_recent(login.clone(), info.clone(), new.check()).await.unwrap().unwrap();
-        #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
-        if !crate::managed_policy::local_ui::automatic_ab_sync_denied() {
-            assert!(current.ab_event.is_some());
-        }
-        #[cfg(not(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos"))))]
-        let _ = current;
+        desktop_peer_commit::save_recent(login.clone(), info.clone(), new.check()).await.unwrap().unwrap();
+        assert_eq!(PeerConfig::load(&id).password, config.password);
         assert!(login.read().unwrap().trusted_device_v2.is_empty());
 
         let old_info = PeerInfo { username: "retired".into(), ..info.clone() };

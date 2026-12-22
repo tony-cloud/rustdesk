@@ -1150,9 +1150,14 @@ fn check_prelogin_record(
 }
 
 fn check_login_record(bytes: &[u8], target: &str, purpose: Purpose) -> ResultType<()> {
-    let fields = &[10, 18, 34, 42, 50, 58, 72, 80, 90, 106, 114, 138, 146, 152];
+    let fields = &[
+        10, 18, 34, 42, 50, 58, 72, 80, 90, 106, 114, 138, 146, 152, 162,
+    ];
     admission::unique_fields(bytes, fields)?;
     let login = LoginRequest::parse_from_bytes(bytes)?;
+    if !login.remember_v2.is_empty() {
+        crate::remembered::Request::parse(&login.remember_v2)?;
+    }
     ensure!(
         login.username == target,
         "Transport V1 login target changed"
@@ -1235,7 +1240,7 @@ mod tests {
         assert!(!valid(&competing, Purpose::Files));
         let mut unknown = file_record;
         unknown[1] += 3;
-        unknown.extend([0xa2, 0x01, 0]);
+        unknown.extend([0xaa, 0x01, 0]);
         assert!(!valid(&unknown, Purpose::Files));
         let mut switch = Message::new();
         switch.set_switch_sides_response(SwitchSidesResponse::new());

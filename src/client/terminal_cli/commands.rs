@@ -10,6 +10,7 @@ pub fn cli_usage() -> String {
          rustdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
          rustdesk-cli forward <ID> [--transport auto|tcp|udp] LOCAL_PORT[/tcp|/udp] REMOTE_HOST REMOTE_PORT [more triples...]\n\
          rustdesk-cli kvm <ID> [--input] > VIDEO\n\
+         rustdesk-cli forget <ID> device|account <REFERENCE>\n\
          rustdesk-cli camera <ID> > VIDEO\n\
          {}\n{}\n\
          rustdesk-cli --version\n\n\
@@ -17,7 +18,8 @@ pub fn cli_usage() -> String {
          NAME is 1 to 32 ASCII letters or digits. Names are case-insensitive.\n\
          Example: rustdesk-cli --profile lab kvm 123456789 > video.bin\n\
          Put --remember or --saved before terminal, files, forward, camera or kvm (after --profile NAME).\n\
-         --remember saves a password after login. --saved uses the saved password without prompts.\n\
+         --remember requests a token after login. --saved uses a token without asking for a password.\n\
+         Save the forget reference printed on stderr by --remember. Use it with the same profile.\n\
          Both require a plain ID. --saved stops if approval or two-factor authentication is required.\n\
          Enter the host password at the prompt or press Enter for host approval.\n\
          Type exit to disconnect a shell. Forwarding listens on 127.0.0.1.\n\
@@ -71,6 +73,12 @@ fn parse(args: &[String]) -> ResultType<(&str, Command, Mode)> {
 }
 
 pub async fn run_cli(args: &[String]) -> ResultType<u8> {
+    if let [name, id, destination, reference] = args {
+        if name == "forget" {
+            crate::cli_admin::init_cli_config();
+            return crate::remembered::controller::forget::cli(id, destination, reference).await;
+        }
+    }
     if matches!(args.first(), Some(name) if name == "account") {
         crate::cli_admin::init_cli_config();
         return session::interruptible(async {

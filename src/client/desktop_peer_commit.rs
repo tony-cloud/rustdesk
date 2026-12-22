@@ -25,15 +25,11 @@ pub(crate) fn finish_replace(
     Ok(true)
 }
 
-pub(crate) struct RecentUpdate {
-    pub(crate) ab_event: Option<String>,
-}
-
 pub(crate) async fn save_recent(
     lc: Arc<RwLock<LoginConfigHandler>>,
     pi: PeerInfo,
     authority: AuthorityCheck,
-) -> ResultType<Option<RecentUpdate>> {
+) -> ResultType<Option<()>> {
     Ok(tokio::task::spawn_blocking(move || commit_recent(&lc, pi, &authority)).await?)
 }
 
@@ -41,7 +37,7 @@ fn commit_recent(
     lc: &RwLock<LoginConfigHandler>,
     pi: PeerInfo,
     authority: &AuthorityCheck,
-) -> Option<RecentUpdate> {
+) -> Option<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let display_plan = display_plan();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -50,22 +46,10 @@ fn commit_recent(
         .map(|(preserve, seeds)| (preserve.as_slice(), seeds.as_slice()));
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let display_plan = None;
-    let allow_ab_sync = cfg!(feature = "flutter");
-    #[cfg(all(
-        feature = "flutter",
-        any(windows, target_os = "linux", target_os = "macos")
-    ))]
-    let allow_ab_sync =
-        allow_ab_sync && !crate::managed_policy::local_ui::automatic_ab_sync_denied();
-
     let mut lc = lc.write().unwrap();
     authority.current()?;
-    let mut edited = false;
-    let mut ab_event = None;
     let replacement = PeerConfig::prepare_recent_update(&lc.id, display_plan, |config| {
-        edited = true;
         edit_recent(&lc, &pi, config);
-        ab_event = address_book_event(&lc, config, allow_ab_sync);
     });
     let saved = match replacement {
         Ok((prepared, config)) => match finish_replace(authority, prepared) {
@@ -73,14 +57,7 @@ fn commit_recent(
             Ok(false) => return None,
             Err(error) => Err(error),
         },
-        Err(error) => {
-            if !edited && allow_ab_sync {
-                let mut config = PeerConfig::default();
-                edit_recent(&lc, &pi, &mut config);
-                ab_event = address_book_event(&lc, &config, allow_ab_sync);
-            }
-            Err(error)
-        }
+        Err(error) => Err(error),
     };
     let version = (!pi.version.is_empty()).then(|| get_version_number(&pi.version));
     let mut features = pi.features.clone().into_option();
@@ -114,7 +91,7 @@ fn commit_recent(
             );
         }
     }
-    Some(RecentUpdate { ab_event })
+    Some(())
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -150,20 +127,6 @@ fn edit_recent(lc: &LoginConfigHandler, pi: &PeerInfo, config: &mut PeerConfig) 
         hostname: pi.hostname.clone(),
         platform: pi.platform.clone(),
     };
-    if !lc.skips_saved_password() {
-        if lc.remember {
-            if !lc.password.is_empty()
-                && lc.password != config.password
-                && !lc.password_source.is_shared_ab(&lc.password, &lc.hash)
-            {
-                config.password.clone_from(&lc.password);
-            }
-        } else if lc.password_source.is_personal_ab(&lc.password) {
-            config.password.clone_from(&lc.password);
-        } else {
-            config.password.clear();
-        }
-    }
     if let Some((_, server, key)) = &lc.other_server {
         if server != PUBLIC_SERVER {
             config
@@ -191,28 +154,4 @@ fn edit_recent(lc: &LoginConfigHandler, pi: &PeerInfo, config: &mut PeerConfig) 
             config.keyboard_mode = KeyboardMode::Legacy.to_string();
         }
     }
-}
-
-fn address_book_event(
-    lc: &LoginConfigHandler,
-    config: &PeerConfig,
-    allow_ab_sync: bool,
-) -> Option<String> {
-    if !allow_ab_sync
-        || lc.skips_saved_password()
-        || config.password.is_empty()
-        || lc.password_source.is_shared_ab(&lc.password, &lc.hash)
-        || lc.password_source.is_personal_ab(&lc.password)
-    {
-        return None;
-    }
-    let hash = super::base64::encode(&config.password, super::base64::Variant::Original);
-    Some(
-        serde_json::json!({
-            "name": "sync_peer_hash_password_to_personal_ab",
-            "id": lc.id,
-            "hash": hash,
-        })
-        .to_string(),
-    )
 }

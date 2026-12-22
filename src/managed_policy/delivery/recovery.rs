@@ -253,6 +253,8 @@ fn accept(
         }
         record.local_enrollment = Uuid::new_v4().to_string();
         record.device_password = None;
+        // The previous enrollment's delivery cannot authenticate the new binding.
+        record.password_v2 = None;
         record.fleet_password = None;
     }
     record.enrollment_id = reply.enrollment_id;
@@ -311,14 +313,12 @@ pub(super) fn resume(
     }
     if let Some(revision) = applied_revision {
         crate::managed_policy::overlay::apply_current();
-        if !record.device_password_disabled {
-            if let Err(error) = device_password::refresh(&next, record, &revision) {
-                hbb_common::throttled_log!(
-                    std::time::Duration::from_secs(300),
-                    warn,
-                    "Recovery applied, but managed device password setup failed: {error}"
-                );
-            }
+        if let Err(error) = device_password::refresh(&next, record, &revision) {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(300),
+                warn,
+                "Recovery applied, but managed device password setup failed: {error}"
+            );
         }
         return Ok(true);
     }

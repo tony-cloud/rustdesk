@@ -1976,6 +1976,15 @@ class RustdeskImpl {
     throw UnimplementedError("mainClearTrustedDevices");
   }
 
+  Future<bool> mainClearRememberedConnections({dynamic hint}) {
+    throw UnsupportedError('mainClearRememberedConnections');
+  }
+
+  Future<bool> sessionForgetConnection(
+      {required UuidValue sessionId, required String destination, dynamic hint}) {
+    throw UnsupportedError('sessionForgetConnection');
+  }
+
   Future<String> getVoiceCallInputDevice({required bool isCm, dynamic hint}) {
     throw UnimplementedError("getVoiceCallInputDevice");
   }

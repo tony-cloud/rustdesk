@@ -42,6 +42,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
+import '../common/widgets/login.dart' show loginDialog;
 import '../common/widgets/setting_widgets.dart' show hasSessionPeerDisplayRule;
 import 'input_model.dart';
 import 'platform_model.dart';
@@ -599,17 +600,6 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.updateVoiceCallState(evt);
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
-      } else if (name == "sync_peer_hash_password_to_personal_ab") {
-        if ((desktopType == DesktopType.main || isWeb || isMobile) &&
-            !automaticAbSyncDenied()) {
-          final id = evt['id'];
-          final hash = evt['hash'];
-          if (id != null && hash != null) {
-            gFFI.abModel
-                .changePersonalHashPassword(id.toString(), hash.toString(),
-                    automatic: true);
-          }
-        }
       } else if (name == "cm_file_transfer_log") {
         if (isDesktop) {
           gFFI.cmFileModel.onFileTransferLog(evt);
@@ -1059,6 +1049,26 @@ class FfiModel with ChangeNotifier {
         type, title, text, dialogManager, sessionId, peerId, sessions);
   }
 
+  Future<void> _promptExpiredAccount() async {
+    if (bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
+    if (isMobile || desktopType == DesktopType.main) {
+      await gFFI.userModel.reset(resetOther: true);
+    } else {
+      await rustDeskWinManager.call(
+          WindowType.Main, kWindowRefreshCurrentUser, 'account-session-expired');
+    }
+    if (bind.mainGetLocalOption(key: 'access_token').isEmpty &&
+        !bind.isDisableAccount()) {
+      showToast(translate('Sign in again to use your account'));
+      if (await loginDialog() == true &&
+          isDesktop &&
+          desktopType != DesktopType.main) {
+        await rustDeskWinManager.call(
+            WindowType.Main, kWindowRefreshCurrentUser, '');
+      }
+    }
+  }
+
   /// Handle the message box event based on [evt] and [id].
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     if (parent.target == null) return;
@@ -1069,6 +1079,20 @@ class FfiModel with ChangeNotifier {
     final text = evt['text'];
     final link = evt['link'];
     final allowLinks = !isWeb || evt['allowLinks'] != 'false';
+
+    if (!isWeb && type == 'account-session-expired') {
+      unawaited(_promptExpiredAccount());
+      return;
+    }
+    if (!isWeb && type == 'custom-error-remember') {
+      showToast(translate(switch (text) {
+        'The destination changed. Reconnect to review where to remember this connection' =>
+          text,
+        'Remote revocation is pending' => 'Remote revocation is pending.',
+        _ => 'Could not remember this connection',
+      }));
+      return;
+    }
 
     if (terminalStartError) {
       resetRestartReconnectState();
@@ -4720,7 +4744,7 @@ class FFI {
     }
   }
 
-  /// Login with [password], choose if the client should [remember] it.
+  /// Request a remembered connection after a successful password login.
   void login(String osUsername, String osPassword, SessionID sessionId,
       String password, bool remember) {
     bind.sessionLogin(

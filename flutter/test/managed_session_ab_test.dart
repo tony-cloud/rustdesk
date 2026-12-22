@@ -13,7 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   bool denied = false;
-  bool timerEnabled = true;
+  String responseBody = '';
   bool denyAfterRequest = false;
   Completer<void>? proxyStarted;
   Completer<bool>? proxyResult;
@@ -28,7 +28,7 @@ class _Binding extends Fake implements RustdeskImpl {
   @override
   String mainGetLocalOption({required String key, dynamic hint}) {
     if (key == kOptionEnableFlutterHttpOnRust) return 'N';
-    return key == syncAbOption && timerEnabled && !denied ? 'Y' : '';
+    return key == syncAbOption && !denied ? 'Y' : '';
   }
 
   @override
@@ -67,13 +67,14 @@ class _Binding extends Fake implements RustdeskImpl {
     required String header,
     dynamic hint,
   }) async {
+    if (method == 'get') return;
     requests.add((method: method, body: jsonDecode(body!) as Map<String, dynamic>));
     if (denyAfterRequest) denied = true;
   }
 
   @override
   Future<String?> mainGetHttpStatus({required String url, dynamic hint}) async =>
-      jsonEncode({'body': '', 'headers': {}, 'status_code': 200});
+      jsonEncode({'body': responseBody, 'headers': {}, 'status_code': 200});
 
   @override
   Future<void> mainSaveAb({required String json, dynamic hint}) async {}
@@ -93,7 +94,7 @@ void main() {
 
   setUp(() {
     binding.denied = false;
-    binding.timerEnabled = true;
+    binding.responseBody = '';
     binding.denyAfterRequest = false;
     binding.proxyStarted = null;
     binding.proxyResult = null;
@@ -101,11 +102,17 @@ void main() {
   });
 
   test('legacy recent sync canceled during proxy lookup stages no hash', () async {
-    final book = LegacyAb()..peers.add(_peer('test-peer'));
+    final book = LegacyAb();
+    binding.responseBody = 'null';
+    await book.pullAbImpl();
+    binding.responseBody = '';
+    book.peers.add(_peer('test-peer'));
     book.pushError.value = 'existing error';
     binding.proxyStarted = Completer<void>();
     binding.proxyResult = Completer<bool>();
-    final sync = book.syncFromRecent([_peer('test-peer', 'synthetic-update')]);
+    final sync = book.syncFromRecent([
+      _peer('test-peer', 'synthetic-update')..hostname = 'new-name',
+    ]);
     await binding.proxyStarted!.future;
     binding.denied = true;
     binding.proxyResult!.complete(true);
@@ -133,31 +140,36 @@ void main() {
       ..peers.addAll([_peer('first'), _peer('second')]);
     binding.denyAfterRequest = true;
     await book.syncFromRecent([
-      _peer('first', 'first-update'),
-      _peer('second', 'second-update'),
+      _peer('first', 'first-update')..hostname = 'first-name',
+      _peer('second', 'second-update')..hostname = 'second-name',
     ]);
     expect(binding.requests.single.method, 'put');
-    expect(binding.requests.single.body['hash'], 'first-update');
+    expect(binding.requests.single.body, {'id': 'first', 'hostname': 'first-name'});
     expect(book.peers.last.hash, isEmpty);
   });
 
-  test('personal login upload observes policy even with timer unchecked', () async {
-    final book = Ab(AbProfile('synthetic-book', '', '', '', 0, null), true)
-      ..peers.add(_peer('test-peer'));
-    binding.timerEnabled = false;
-    expect(await book.changePersonalHashPassword('test-peer', 'synthetic-update',
-        automatic: true), isTrue);
-    expect(binding.requests.single.body['hash'], 'synthetic-update');
+  test('personal and shared additions send metadata only', () async {
+    for (final personal in [true, false]) {
+      final book = Ab(AbProfile('synthetic-book', '', '', '', 0, null), personal);
+      expect(await book.addPeers([
+        {'id': 'peer', 'alias': 'desk', 'hash': 'old', 'password': 'old'}
+      ]), isNull);
+      expect(binding.requests.single.body, {'id': 'peer', 'alias': 'desk'});
+      binding.requests.clear();
+    }
+  });
 
-    binding.proxyStarted = Completer<void>();
-    binding.proxyResult = Completer<bool>();
-    final pending = book.changePersonalHashPassword('test-peer', 'later-update',
-        automatic: true);
-    await binding.proxyStarted!.future;
-    binding.denied = true;
-    binding.proxyResult!.complete(true);
-    expect(await pending, isFalse);
-    expect(binding.requests, hasLength(1));
+  test('legacy sync cannot overwrite an existing saved credential', () async {
+    final book = LegacyAb();
+    binding.responseBody = jsonEncode({
+      'data': jsonEncode({
+        'peers': [{'id': 'peer', 'hash': 'old'}]
+      })
+    });
+    expect(await book.pullAbImpl(), isTrue);
+    await book.syncFromRecent([_peer('peer')..hostname = 'new']);
+    expect(await book.pushAb(toastIfFail: false, toastIfSucc: false), isFalse);
+    expect(binding.requests, isEmpty);
   });
 
   test('privacy event displays the acknowledged implementation', () async {

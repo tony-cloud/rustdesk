@@ -122,23 +122,34 @@ async fn authenticate(
     password: Credential,
 ) -> ResultType<PeerInfo> {
     let mut password = Some(password);
-    let mut remember = None;
     loop {
         match receive(peer).await? {
             Some(message::Union::Hash(hash)) => {
                 let pass = password.take().context("Repeated login challenge")?;
-                let (response, verifier) = pass.answer(hash);
-                if mode == Mode::Remember {
-                    remember = Some(verifier);
+                let response = pass.answer(&hash);
+                let mut message = login_message(&mut cli.0.write().unwrap(), response, mode);
+                if mode != Mode::Interactive {
+                    if let Err(error) = trust.remembered.cli(
+                        &hash.challenge, &mut message, mode == Mode::Saved,
+                    ).await {
+                        if mode == Mode::Saved {
+                            return Err(error);
+                        }
+                        eprintln!("Could not remember this connection: {error}");
+                    }
                 }
-                let message = login_message(&mut cli.0.write().unwrap(), response, mode);
                 peer.send(&trust.login(message).await?).await?;
             }
             Some(message::Union::LoginResponse(response)) if password.is_none() => {
                 match trust.respond(response, cli).await.union {
                     Some(login_response::Union::PeerInfo(info)) => {
-                        if let Some(verifier) = remember {
-                            credentials::remember(cli.get_id(), verifier, &info).await?;
+                        if mode == Mode::Remember {
+                            if let Err(error) = cli.0.read().unwrap().remembered.print_reference() {
+                                eprintln!("Could not print the forget reference: {error}");
+                            }
+                            if let Err(error) = credentials::save_recent(cli.get_id(), &info).await {
+                                eprintln!("Could not update recent connections: {error}");
+                            }
                         }
                         return Ok(info);
                     }
@@ -191,7 +202,7 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
         cli.update_direct(Some(direct));
         let heartbeat = hc_connection(feedback, server, &token).await;
         peer.set_send_timeout(READ_TIMEOUT);
-        let trust = if matches!(command, Command::Terminal) {
+        let mut trust = if matches!(command, Command::Terminal) {
             super::prepare_login(
                 &mut cli.0.write().unwrap(),
                 mode == Mode::Saved,
@@ -202,6 +213,11 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
         } else {
             Trust::new(&cli.0.read().unwrap(), true, pk.as_deref())?
         };
+        if mode != Mode::Interactive {
+            trust.remembered = crate::remembered::controller::Session::authenticated(
+                id, pk.as_deref().context("Missing host key")?,
+            );
+        }
         let info = authenticate(&mut peer, &cli, trust, mode, password).await?;
         if matches!(
             &command,
@@ -238,7 +254,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn saved_login_shares_only_the_active_peer_store() {
+    async fn legacy_hosts_accept_manual_passwords_without_saving_or_reusing_them() {
         use base::message_proto::{Hash, LoginResponse};
         use hbb_common::{
             config::{Config, PeerConfig},
@@ -278,10 +294,6 @@ mod tests {
         let id = "123456789";
         let login = || login_config(id, &Command::Terminal).unwrap();
         credentials::check_record(id).unwrap();
-        let mut invalid = login();
-        assert!(Mode::Saved.credential(&invalid).await.is_err());
-        invalid.config.password = vec![1; 31];
-        assert!(Mode::Saved.credential(&invalid).await.is_err());
         let mut gui = PeerConfig::default();
         gui.password = vec![9; 32];
         gui.options.insert("trust-this-device".into(), "Y".into());
@@ -289,9 +301,6 @@ mod tests {
         gui.store(id);
         PeerConfig::set_trusted_device_v2(id, "opaque".into(), Default::default()).unwrap();
         for (mode, error) in [
-            (Mode::Saved, REQUIRE_2FA),
-            (Mode::Saved, LOGIN_MSG_NO_PASSWORD_ACCESS),
-            (Mode::Saved, "Wrong Password"),
             (Mode::Remember, LOGIN_MSG_NO_PASSWORD_ACCESS),
             (Mode::Remember, "Wrong Password"),
             (Mode::Remember, ""),
@@ -328,33 +337,24 @@ mod tests {
             packet.set_login_response(response);
             host.send(&packet).await.unwrap();
             let result = authenticate(&mut peer, &cli, Trust::default(), mode, password).await;
+            if mode == Mode::Saved {
+                assert!(result.unwrap_err().to_string().contains("does not support"));
+                assert!(host.next_timeout(50).await.is_none());
+                continue;
+            }
             assert_eq!(result.is_ok(), error.is_empty());
             let bytes = host.next_timeout(3000).await.unwrap().unwrap();
             let request = Message::parse_from_bytes(&bytes).unwrap();
             let request = request.login_request();
             let entered = Sha256::digest(b"syntheticsalt").to_vec();
-            let verifier = if mode == Mode::Saved && !error.is_empty() {
-                &gui.password
-            } else {
-                &entered
-            };
             let expected = Sha256::new()
-                .chain_update(verifier)
+                .chain_update(&entered)
                 .chain_update(challenge)
                 .finalize();
             assert!(request.password.as_ref() == &expected[..]);
-            if mode == Mode::Saved {
-                assert!(request.hwid.is_empty() && request.trusted_device_v2_token.is_empty());
-            }
+            assert!(request.remember_v2.is_empty());
             let stored = PeerConfig::load(id);
-            assert!(
-                stored.password
-                    == if error.is_empty() {
-                        entered
-                    } else {
-                        gui.password.clone()
-                    }
-            );
+            assert_eq!(stored.password, gui.password);
             assert_eq!(stored.view_style, "adaptive");
             assert!(PeerConfig::get_trusted_device_v2(id).unwrap() == "opaque");
         }
@@ -375,7 +375,7 @@ mod tests {
                 dir.join("isolated").to_string_lossy().into_owned();
         }
         assert!(Config::path("peers").starts_with(&dir));
-        assert!(Mode::Saved.credential(&login()).await.is_err());
+        assert!(login().config.password.is_empty());
     }
 
     #[test]

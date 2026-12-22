@@ -169,7 +169,6 @@ mod tests {
                     lc.conn_type = conn_type;
                     lc.config.password = vec![1; 32];
                     lc.password = vec![2; 32];
-                    lc.shared_password = Some("shared password".into());
                     let token = lc.get_conn_token();
                     if skip {
                         assert!(lc.set_login_method("request-approval"));
@@ -243,31 +242,26 @@ mod tests {
     }
 
     #[test]
-    fn request_approval_does_not_save_personal_ab_password() {
+    fn successful_login_never_saves_the_host_password() {
         for request_approval in [false, true] {
             let mut lc = client::LoginConfigHandler::default();
             lc.id = format!("request-approval-ab-password-test-{}", uuid::Uuid::new_v4());
             lc.password = vec![3; 32];
-            lc.password_source = client::PasswordSource::PersonalAb(lc.password.clone());
+            lc.remember = true;
+            lc.session_id = 42;
+            assert_eq!(lc.get_conn_token().as_deref(), Some(r#"{"session_id":42}"#));
             if request_approval {
                 assert!(lc.set_login_method("request-approval"));
             }
             lc.handle_peer_info(&PeerInfo::default());
             let saved = PeerConfig::load(&lc.id).password;
             PeerConfig::remove(&lc.id);
-            assert_eq!(
-                saved,
-                if request_approval {
-                    Vec::new()
-                } else {
-                    lc.password
-                }
-            );
+            assert!(saved.is_empty());
         }
     }
 
     #[tokio::test]
-    async fn request_approval_preserves_saved_password() {
+    async fn legacy_password_is_preserved_but_never_replayed() {
         let (mut stream, mut peer) = connection().await;
         let id = format!("skip-saved-password-test-{}", uuid::Uuid::new_v4());
         let mut config = PeerConfig::default();
@@ -287,28 +281,31 @@ mod tests {
                 "",
             );
             assert!(!lc.set_login_method("password"));
-            assert!(lc.set_login_method("request-approval"));
         }
-        assert!(
-            client::handle_hash(
-                session.lc.clone(),
-                "",
-                Hash::default(),
-                &session,
-                &mut Default::default(),
-                &mut stream,
-            )
-            .await
-        );
-        let first = received_password(&mut peer).await;
-        assert!(first.is_empty());
-        session
-            .lc
-            .write()
-            .unwrap()
-            .handle_peer_info(&PeerInfo::default());
-        let saved = PeerConfig::load(&id).password;
+        for request_approval in [false, true] {
+            if request_approval {
+                assert!(session.lc.write().unwrap().set_login_method("request-approval"));
+            }
+            assert!(
+                client::handle_hash(
+                    session.lc.clone(),
+                    "",
+                    Hash::default(),
+                    &session,
+                    &mut Default::default(),
+                    &mut stream,
+                )
+                .await
+            );
+            let first = received_password(&mut peer).await;
+            assert!(first.is_empty());
+            session
+                .lc
+                .write()
+                .unwrap()
+                .handle_peer_info(&PeerInfo::default());
+            assert_eq!(PeerConfig::load(&id).password, config.password);
+        }
         PeerConfig::remove(&id);
-        assert_eq!(saved, config.password);
     }
 }

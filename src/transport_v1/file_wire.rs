@@ -147,11 +147,15 @@ pub(crate) fn needs_dispatch(phase: Phase, bytes: &[u8]) -> ResultType<bool> {
         42 => super::admission::unique_fields(outer.value, &[8, 16, 24, 32])?,
         74 if phase == Phase::Login => super::admission::unique_fields(outer.value, &[10, 18])?,
         66 if phase == Phase::Login => {
-            super::admission::unique_fields(outer.value, &[10, 18, 24, 32, 42])?;
+            super::admission::unique_fields(outer.value, &[10, 18, 24, 32, 42, 50])?;
             let mut bytes = outer.value;
             let mut login_variants = 0;
             while !bytes.is_empty() {
-                login_variants += usize::from(matches!(field(&mut bytes)?.tag, 10 | 18));
+                let item = field(&mut bytes)?;
+                if item.tag == 50 {
+                    crate::remembered::Success::parse(item.value)?;
+                }
+                login_variants += usize::from(matches!(item.tag, 10 | 18));
             }
             ensure!(login_variants == 1, "Ambiguous file login response");
         }

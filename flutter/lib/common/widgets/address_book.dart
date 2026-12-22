@@ -488,16 +488,13 @@ class _AddressBookState extends State<AddressBook> {
     }
     final current = captureAbDialogScope();
     var isInProgress = false;
-    var passwordVisible = false;
     IDTextEditingController idController = IDTextEditingController(text: '');
     TextEditingController aliasController = TextEditingController(text: '');
-    TextEditingController passwordController = TextEditingController(text: '');
     TextEditingController noteController = TextEditingController(text: '');
     final tags = List.of(gFFI.abModel.currentAbTags);
     var selectedTag = List<dynamic>.empty(growable: true).obs;
     final style = TextStyle(fontSize: 14.0);
     String? errorMsg;
-    final isCurrentAbShared = !gFFI.abModel.current.isPersonal();
 
     gFFI.dialogManager.show((setState, close, context) {
       submit() async {
@@ -520,14 +517,9 @@ class _AddressBookState extends State<AddressBook> {
             });
             return;
           }
-          var password = '';
-          if (isCurrentAbShared) {
-            password = passwordController.text;
-          }
           String? errMsg2 = await gFFI.abModel.addIdToCurrent(
               id,
               aliasController.text.trim(),
-              password,
               selectedTag,
               noteController.text);
           if (!current()) {
@@ -610,35 +602,6 @@ class _AddressBookState extends State<AddressBook> {
                         ),
                       ).workaroundFreezeLinuxMint()),
                 ),
-                if (isCurrentAbShared)
-                  row(
-                      label: Text(
-                        translate('Password'),
-                        style: style,
-                      ),
-                      input: Obx(
-                        () => TextField(
-                          controller: passwordController,
-                          obscureText: !passwordVisible,
-                          decoration: InputDecoration(
-                            labelText: stateGlobal.isPortrait.isFalse
-                                ? null
-                                : translate('Password'),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                  passwordVisible
-                                      ? Icons.visibility
-                                      : Icons.visibility_off,
-                                  color: MyTheme.lightTheme.primaryColor),
-                              onPressed: () {
-                                setState(() {
-                                  passwordVisible = !passwordVisible;
-                                });
-                              },
-                            ),
-                          ),
-                        ).workaroundFreezeLinuxMint(),
-                      )),
                 row(
                     label: Text(
                       translate('Note'),

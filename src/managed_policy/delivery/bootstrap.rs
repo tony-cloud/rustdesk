@@ -189,6 +189,8 @@ fn approved(
         device_public_key: STANDARD.encode(key.0),
         snapshot: reply.snapshot,
         device_password: None,
+        password_v2: None,
+        password_v2_pinned: false,
         fleet_password: (attempt.fleet_password && fleet_authorized(&attempt.authority))
             .then(|| FleetPassword::pending(host)),
         device_password_disabled: false,

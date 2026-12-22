@@ -418,7 +418,7 @@ class AbModel {
 // #endregion
 
 // #region peer
-  Future<String?> addIdToCurrent(String id, String alias, String password,
+  Future<String?> addIdToCurrent(String id, String alias,
           List<dynamic> tags, String note) =>
       http.runWebAccountOperation(() async {
         if (!http.isCurrentWebAccount()) return _accountChanged;
@@ -430,10 +430,6 @@ class AbModel {
           'alias': alias,
           'tags': tags,
         };
-        // avoid set existing password to empty
-        if (password.isNotEmpty) {
-          peer['password'] = password;
-        }
         if (note.isNotEmpty) {
           peer['note'] = note;
         }
@@ -503,43 +499,6 @@ class AbModel {
         (isWeb ? ab.peers : currentAbPeers).refresh();
         // no need to save cache
         return http.isCurrentWebAccount() && res;
-      });
-
-  Future<bool> changePersonalHashPassword(String id, String hash,
-          {bool automatic = false}) =>
-      http.runWebAccountOperation(() async {
-        if (!http.isCurrentWebAccount() ||
-            (automatic && automaticAbSyncDenied())) return false;
-        var ret = false;
-        final personalAb = addressbooks[_personalAddressBookName];
-        if (personalAb != null) {
-          ret = await personalAb.changePersonalHashPassword(id, hash,
-              automatic: automatic);
-          if (automatic && !ret && automaticAbSyncDenied()) return false;
-          if (!http.isCurrentWebAccount()) return false;
-          await personalAb.pullAb(quiet: true);
-        } else {
-          final legacyAb = addressbooks[_legacyAddressBookName];
-          if (legacyAb != null) {
-            ret = await legacyAb.changePersonalHashPassword(id, hash,
-                automatic: automatic);
-          }
-        }
-        if (!http.isCurrentWebAccount()) return false;
-        _saveCache();
-        return http.isCurrentWebAccount() && ret;
-      });
-
-  Future<bool> changeSharedPassword(
-          String abName, String id, String password) =>
-      http.runWebAccountOperation(() async {
-        if (!http.isCurrentWebAccount()) return false;
-        final ab = addressbooks[abName];
-        if (ab == null) return false;
-        final ret = await ab.changeSharedPassword(id, password);
-        if (!http.isCurrentWebAccount()) return false;
-        await ab.pullAb(quiet: true);
-        return http.isCurrentWebAccount() && ret;
       });
 
   Future<bool> deletePeers(List<String> ids) =>
@@ -773,7 +732,7 @@ class AbModel {
         "name": key,
         "tags": value.tags,
         "peers": value.peers
-            .map((e) => e.toCustomJson(includingHash: value.isPersonal()))
+            .map((e) => e.toCustomJson(includingHash: false))
             .toList(),
         "tag_colors": jsonEncode(value.tagColors)
       });
@@ -1004,28 +963,6 @@ class AbModel {
     _peerIdUpdateListeners.remove(key);
   }
 
-  String? getdefaultSharedPassword() {
-    if (current.isPersonal()) {
-      return null;
-    }
-    final profile = current.sharedProfile();
-    if (profile == null) {
-      return null;
-    }
-    try {
-      if (profile.info is Map) {
-        final password = (profile.info as Map)['password'];
-        if (password is String && password.isNotEmpty) {
-          return password;
-        }
-      }
-      return null;
-    } catch (e) {
-      debugPrint("getdefaultSharedPassword: $e");
-      return null;
-    }
-  }
-
 // #endregion
 }
 
@@ -1085,14 +1022,6 @@ abstract class BaseAb {
   Future<bool> pullAbImpl({quiet = false});
 
   Future<String?> addPeers(List<Map<String, dynamic>> ps);
-  removeHash(Map<String, dynamic> p) {
-    p.remove('hash');
-  }
-
-  removePassword(Map<String, dynamic> p) {
-    p.remove('password');
-  }
-
   removeNonExistentTags(Map<String, dynamic> p) {
     try {
       final oldTags = p.remove('tags');
@@ -1110,11 +1039,6 @@ abstract class BaseAb {
   Future<bool> changeAlias({required String id, required String alias});
 
   Future<bool> changeNote({required String id, required String note});
-
-  Future<bool> changePersonalHashPassword(String id, String hash,
-      {bool automatic = false});
-
-  Future<bool> changeSharedPassword(String id, String password);
 
   Future<bool> deletePeers(List<String> ids);
 
@@ -1150,6 +1074,29 @@ class LegacyAb extends BaseAb {
 
   LegacyAb();
 
+  // Legacy writes replace the entire book. The local cache omits credentials,
+  // so only a successful server pull can establish that replacement is safe.
+  bool? _hasSavedPasswords;
+
+  String? get _writeError {
+    if (_hasSavedPasswords == null) return translate('pull_ab_failed_tip');
+    if (_hasSavedPasswords!) {
+      return translate(
+          'This legacy address book contains saved passwords. Upgrade the server before editing it.');
+    }
+    return null;
+  }
+
+  bool _rejectWrite({bool quiet = false}) {
+    final error = _writeError;
+    if (error == null) return false;
+    if (!quiet) {
+      pushError.value = error;
+      BotToast.showText(contentColor: Colors.red, text: error);
+    }
+    return true;
+  }
+
   @override
   AbProfile? sharedProfile() {
     return null;
@@ -1180,6 +1127,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
+    _hasSavedPasswords = null;
     bool ret = false;
     final api = "${await bind.mainGetApiServer()}/api/ab";
     if (!http.isCurrentWebAccount()) return false;
@@ -1193,6 +1141,7 @@ class LegacyAb extends BaseAb {
       statusCode = resp.statusCode;
       if (resp.body.toLowerCase() == "null") {
         // normal reply, empty ab return null
+        if (statusCode == 200) _hasSavedPasswords = false;
         tags.clear();
         tagColors.clear();
         peers.clear();
@@ -1209,6 +1158,10 @@ class LegacyAb extends BaseAb {
           final data = jsonDecode(json['data']);
           if (data != null) {
             _deserialize(data);
+            if (statusCode == 200) {
+              _hasSavedPasswords = (data['peers'] as List? ?? []).any((p) =>
+                  (p['hash'] ?? '') != '' || (p['password'] ?? '') != '');
+            }
           }
           ret = true;
         }
@@ -1234,6 +1187,7 @@ class LegacyAb extends BaseAb {
       bool Function()? prepareAutomaticMutation}) async {
     debugPrint("pushAb: toastIfFail:$toastIfFail, toastIfSucc:$toastIfSucc");
     if (!http.isCurrentWebAccount() || !gFFI.userModel.isLogin) return false;
+    if (_rejectWrite(quiet: !toastIfFail)) return false;
     if (prepareAutomaticMutation == null) pushError.value = '';
     bool ret = false;
     try {
@@ -1246,13 +1200,14 @@ class LegacyAb extends BaseAb {
       String body() => jsonEncode({"data": jsonEncode(_serialize())});
       final resp = await http.post(Uri.parse(api),
           headers: authHeaders,
-          body: prepareAutomaticMutation == null ? body() : null,
-          buildBodyBeforeDispatch: prepareAutomaticMutation == null ? null : () {
-            if (!http.isCurrentWebAccount() || !prepareAutomaticMutation()) {
-              return null;
+          buildBodyBeforeDispatch: () {
+            if (!http.isCurrentWebAccount() ||
+                _rejectWrite(quiet: !toastIfFail)) return null;
+            if (prepareAutomaticMutation != null) {
+              if (!prepareAutomaticMutation()) return null;
+              pushError.value = '';
+              peers.refresh();
             }
-            pushError.value = '';
-            peers.refresh();
             return body();
           });
       if (!http.isCurrentWebAccount()) return false;
@@ -1291,10 +1246,13 @@ class LegacyAb extends BaseAb {
 // #region Peer
   @override
   Future<String?> addPeers(List<Map<String, dynamic>> ps) async {
+    final error = _writeError;
+    if (error != null) return error;
     bool full = false;
     for (var p in ps) {
       if (!isFull()) {
-        p.remove('password'); // legacy ab ignore password
+        p.remove('password');
+        p.remove('hash');
         final index = peers.indexWhere((e) => e.id == p['id']);
         if (index >= 0) {
           _merge(Peer.fromJson(p), peers[index]);
@@ -1332,6 +1290,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
+    if (_rejectWrite()) return false;
     peers.map((e) {
       if (ids.contains(e.id)) {
         e.tags = tags;
@@ -1342,6 +1301,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changeAlias({required String id, required String alias}) async {
+    if (_rejectWrite()) return false;
     final it = peers.where((element) => element.id == id);
     if (it.isEmpty) {
       return false;
@@ -1357,16 +1317,9 @@ class LegacyAb extends BaseAb {
   }
 
   @override
-  Future<bool> changeSharedPassword(String id, String password) async {
-    // no need to implement
-    return false;
-  }
-
-  @override
   Future<void> syncFromRecent(List<Peer> recents) async {
     bool peerSyncEqual(Peer a, Peer b) {
-      return a.hash == b.hash &&
-          a.username == b.username &&
+      return a.username == b.username &&
           a.platform == b.platform &&
           a.hostname == b.hostname &&
           a.alias == b.alias;
@@ -1382,7 +1335,9 @@ class LegacyAb extends BaseAb {
           final index = peers.indexWhere((e) => e.id == r.id);
           if (index < 0) {
             if (!isFull()) {
-              peers.add(r);
+              peers.add(Peer.copy(r)
+                ..hash = ''
+                ..password = '');
               needSync = true;
             }
           } else {
@@ -1399,7 +1354,6 @@ class LegacyAb extends BaseAb {
   }
 
   void _merge(Peer r, Peer p) {
-    p.hash = r.hash.isEmpty ? p.hash : r.hash;
     p.username = r.username.isEmpty ? p.username : r.username;
     p.hostname = r.hostname.isEmpty ? p.hostname : r.hostname;
     p.platform = r.platform.isEmpty ? p.platform : r.platform;
@@ -1407,30 +1361,8 @@ class LegacyAb extends BaseAb {
   }
 
   @override
-  Future<bool> changePersonalHashPassword(String id, String hash,
-      {bool automatic = false}) async {
-    bool update() {
-      final peer = peers.firstWhereOrNull((element) => element.id == id);
-      if (peer == null || peer.hash == hash) return false;
-      peer.hash = hash;
-      return true;
-    }
-
-    if (automatic) {
-      return await pushAb(
-        toastIfSucc: false,
-        toastIfFail: false,
-        prepareAutomaticMutation: () => !automaticAbSyncDenied() && update(),
-      );
-    }
-    if (update()) {
-      return await pushAb(toastIfSucc: false, toastIfFail: false);
-    }
-    return true;
-  }
-
-  @override
   Future<bool> deletePeers(List<String> ids) async {
+    if (_rejectWrite()) return false;
     peers.removeWhere((e) => ids.contains(e.id));
     return await pushAb();
   }
@@ -1440,6 +1372,7 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
+    if (_rejectWrite()) return false;
     for (var e in tagList) {
       if (!tagContainBy(e)) {
         tags.add(e);
@@ -1453,6 +1386,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> renameTag(String oldTag, String newTag) async {
+    if (_rejectWrite()) return false;
     if (tags.contains(newTag)) {
       BotToast.showText(
           contentColor: Colors.red, text: 'Tag $newTag already exists');
@@ -1484,6 +1418,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> setTagColor(String tag, Color color) async {
+    if (_rejectWrite()) return false;
     if (tags.contains(tag)) {
       tagColors[tag] = color.value;
     }
@@ -1492,6 +1427,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> deleteTag(String tag) async {
+    if (_rejectWrite()) return false;
     (isWeb ? selectedTags : gFFI.abModel.selectedTags).remove(tag);
     tags.removeWhere((element) => element == tag);
     tagColors.remove(tag);
@@ -1510,7 +1446,7 @@ class LegacyAb extends BaseAb {
 
   Map<String, dynamic> _serialize() {
     final peersJsonData =
-        peers.map((e) => e.toCustomJson(includingHash: true)).toList();
+        peers.map((e) => e.toCustomJson(includingHash: false)).toList();
     for (var e in tags) {
       if (tagColors[e] == null) {
         tagColors[e] = str2color2(e, existing: tagColors.values.toList()).value;
@@ -1772,12 +1708,9 @@ class Ab extends BaseAb {
         if (isFull()) {
           return translate("exceed_max_devices");
         }
-        if (personal) {
-          removePassword(p);
-        } else {
-          removeHash(p);
-        }
-        String body = jsonEncode(p);
+        final body = jsonEncode(Map.of(p)
+          ..remove('password')
+          ..remove('hash'));
         final resp =
             await http.post(Uri.parse(api), headers: headers, body: body);
         if (!http.isCurrentWebAccount()) return _accountChanged;
@@ -1869,54 +1802,9 @@ class Ab extends BaseAb {
     }
   }
 
-  Future<bool> _setPassword(Object bodyContent, {bool automatic = false}) async {
-    try {
-      final webGuid = isWeb ? profile.guid : null;
-      final api =
-          "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
-      if (!http.isCurrentWebAccount()) return false;
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
-      final resp = await http.put(Uri.parse(api),
-          headers: headers,
-          body: automatic ? null : jsonEncode(bodyContent),
-          buildBodyBeforeDispatch: automatic ? () {
-            if (!http.isCurrentWebAccount() || automaticAbSyncDenied()) return null;
-            return jsonEncode(bodyContent);
-          } : null);
-      if (!http.isCurrentWebAccount()) return false;
-      final errMsg = _jsonDecodeActionResp(resp);
-      if (errMsg.isNotEmpty) {
-        BotToast.showText(contentColor: Colors.red, text: errMsg);
-        return false;
-      }
-      return true;
-    } on http.HttpDispatchCancelled {
-      return false;
-    } catch (err) {
-      debugPrint('changeSharedPassword err: ${err.toString()}');
-      return false;
-    }
-  }
-
-  @override
-  Future<bool> changePersonalHashPassword(String id, String hash,
-      {bool automatic = false}) async {
-    if (!personal) return false;
-    if (!peers.any((e) => e.id == id)) return true;
-    return await _setPassword({"id": id, "hash": hash}, automatic: automatic);
-  }
-
-  @override
-  Future<bool> changeSharedPassword(String id, String password) async {
-    if (personal) return false;
-    return await _setPassword({"id": id, "password": password});
-  }
-
   @override
   Future<void> syncFromRecent(List<Peer> recents) async {
     bool uiUpdate = false;
-    bool saveCache = false;
     final webGuid = isWeb ? profile.guid : null;
     final api =
         "${await bind.mainGetApiServer()}/api/ab/peer/update/${webGuid ?? profile.guid}";
@@ -1946,11 +1834,6 @@ class Ab extends BaseAb {
             p.platform != r.platform) {
           p.platform = r.platform;
           map['platform'] = r.platform;
-        }
-        if (personal && r.hash.isNotEmpty && p.hash != r.hash) {
-          p.hash = r.hash;
-          map['hash'] = r.hash;
-          saveCache = true;
         }
         if (map.isEmpty) return null;
         map['id'] = p.id;
@@ -1986,9 +1869,6 @@ class Ab extends BaseAb {
       // Pull cannot be used for sync to avoid cyclic sync.
       if (uiUpdate && gFFI.abModel.currentName.value == profile.name) {
         peers.refresh();
-      }
-      if (saveCache) {
-        gFFI.abModel._saveCache();
       }
     } catch (err) {
       debugPrint('syncFromRecent err: ${err.toString()}');
@@ -2176,17 +2056,6 @@ class DummyAb extends BaseAb {
 
   @override
   Future<bool> changeNote({required String id, required String note}) async {
-    return false;
-  }
-
-  @override
-  Future<bool> changePersonalHashPassword(String id, String hash,
-      {bool automatic = false}) async {
-    return false;
-  }
-
-  @override
-  Future<bool> changeSharedPassword(String id, String password) async {
     return false;
   }
 

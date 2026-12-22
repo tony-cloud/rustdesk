@@ -629,6 +629,8 @@ pub enum Data {
     HwCodecConfig(Option<String>),
     TrustedDeviceManagement(Box<authority::Request>),
     TrustedDeviceResponse(Result<crate::trusted_devices::authority::Response, String>),
+    ClearRememberedConnections,
+    RememberedConnectionsCleared(Option<bool>),
     SecurityConfigError(String),
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     PrinterData(Vec<u8>),
@@ -840,6 +842,27 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                             }
                                             break;
                                         }
+                                    }
+                                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                                    if matches!(data, Data::ClearRememberedConnections) {
+                                        if !postfix.is_empty() || !crate::is_server_running() {
+                                            break;
+                                        }
+                                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                        if ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(
+                                            stream.peer_pid(), "",
+                                        ).is_err() {
+                                            break;
+                                        }
+                                        let result = match crate::remembered::host::clear().await {
+                                            Ok(synced) => Some(synced),
+                                            Err(_) => {
+                                                log::trace!("Host could not clear remembered connections");
+                                                None
+                                            }
+                                        };
+                                        allow_err!(stream.send(&Data::RememberedConnectionsCleared(result)).await);
+                                        break;
                                     }
                                     #[cfg(feature = "transport-v1")]
                                     if matches!(data, Data::GetTransportV1Profile) {
@@ -2240,7 +2263,9 @@ fn apply_permanent_password_storage_and_salt_payload(payload: Option<&str>) -> R
         bail!("Invalid permanent-password-storage-and-salt payload");
     };
 
-    Config::set_permanent_password_storage_for_sync(storage, salt)?;
+    crate::trusted_devices::config::password_change(|| {
+        Config::set_permanent_password_storage_for_sync(storage, salt)
+    })?;
     Ok(())
 }
 
@@ -2363,6 +2388,23 @@ pub fn get_unlock_pin() -> String {
         v
     } else {
         Config::get_unlock_pin()
+    }
+}
+
+#[cfg(all(
+    feature = "flutter",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub(crate) async fn clear_remembered_connections() -> ResultType<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut connection =
+        unix_credentials::verified_main(1000, unsafe { hbb_common::libc::geteuid() }).await?;
+    #[cfg(windows)]
+    let mut connection = connect(1000, "").await?;
+    connection.send(&Data::ClearRememberedConnections).await?;
+    match connection.next_timeout(15_000).await? {
+        Some(Data::RememberedConnectionsCleared(Some(synced))) => Ok(synced),
+        _ => bail!("Host did not confirm clearing remembered connections"),
     }
 }
 

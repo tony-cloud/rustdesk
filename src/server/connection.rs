@@ -406,6 +406,8 @@ pub struct Connection<'a> {
     stream: &'a mut Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    admission: crate::remembered::host::Admission,
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
@@ -720,6 +722,8 @@ impl Connection<'_> {
             stream,
             server,
             hash,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            admission: Default::default(),
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
@@ -925,6 +929,16 @@ impl Connection<'_> {
                 }
                 _ = login_deadline(conn.authorized, started) => {
                     conn.on_close("Timeout", true).await;
+                    break;
+                }
+                _ = async {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    return conn.admission.revoked().await;
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                    std::future::pending::<()>().await
+                } => {
+                    conn.port_forward_socket.take();
+                    conn.on_close("Session authorization ended", true).await;
                     break;
                 }
                 _event = async {
@@ -1852,6 +1866,12 @@ impl Connection<'_> {
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
             loop {
                 tokio::select! {
+                    _ = async {
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                        return self.admission.revoked().await;
+                        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                        std::future::pending::<()>().await
+                    } => bail!("Session authorization ended"),
                     Some(data) = rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
@@ -2033,6 +2053,12 @@ impl Connection<'_> {
             }
         }
         self.ip = addr.ip().to_string();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.stream.is_secured() {
+            if let Ok(challenge) = crate::remembered::host::challenge().await {
+                self.hash.challenge = challenge;
+            }
+        }
         let mut msg_out = Message::new();
         msg_out.set_hash(self.hash.clone());
         self.send(msg_out).await;
@@ -2441,6 +2467,19 @@ impl Connection<'_> {
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.admission.active() {
+            #[cfg(feature = "transport-v1")]
+            if self.desktop_v1.as_mut().is_some_and(desktop_v1::HostDesktop::defer_authorization) {
+                return true;
+            }
+            let independent = matches!(self.conn_audit_primary_auth,
+                ConnAuditPrimaryAuth::Click | ConnAuditPrimaryAuth::SwitchSides);
+            if self.admission.admit(independent).await.is_err() {
+                self.reject_admission().await;
+                return false;
+            }
+        }
         #[cfg(feature = "transport-v1")]
         if !self.transport_v1_login_ready() {
             return false;
@@ -2589,6 +2628,10 @@ impl Connection<'_> {
             .into();
             let mut msg_out = Message::new();
             res.set_peer_info(pi);
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if !self.finish_admission(&mut res).await {
+                return false;
+            }
             if !self.enroll_trusted_device(&mut res).await {
                 return false;
             }
@@ -2624,7 +2667,7 @@ impl Connection<'_> {
                 let mut msg_out = Message::new();
                 msg_out.set_login_response(res);
                 self.send(msg_out).await;
-                return true;
+                return !self.remembered_auth();
             }
         }
         #[allow(unused_mut)]
@@ -2770,6 +2813,10 @@ impl Connection<'_> {
                 self.on_remote_authorized();
             }
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if !self.finish_admission(&mut res).await {
+            return false;
+        }
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if self.uses_desktop_v1() {
             if !res.has_peer_info() {
@@ -2878,7 +2925,7 @@ impl Connection<'_> {
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
             self.desktop_v1.as_ref().map(desktop_v1::HostDesktop::stop_handle),
         ));
-        if !self.kvm.requested()
+        if !self.kvm.requested() && !self.remembered_auth()
             && self.conn_audit_primary_auth != ConnAuditPrimaryAuth::ManagedDevicePassword
         {
             self.session_last_recv_time = SESSIONS
@@ -3397,10 +3444,14 @@ impl Connection<'_> {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if password::permanent_enabled()
                 && password::approve_mode() != ApproveMode::Click
-                && crate::managed_policy::delivery::device_password::matches(|password| {
-                    self.validate_password_plain(password)
-                })
             {
+                let epoch = crate::managed_policy::delivery::device_password::matched_epoch(
+                    |password| self.validate_password_plain(password),
+                );
+                if epoch.is_none() {
+                    return false;
+                }
+                self.admission.epoch = epoch;
                 self.lr.trusted_device_v2_supported = false;
                 self.lr.trusted_device_v2_token.clear();
                 self.lr.hwid.clear();
@@ -3411,7 +3462,41 @@ impl Connection<'_> {
         false
     }
 
+    fn remembered_auth(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return self.admission.active();
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        false
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    async fn finish_admission(&mut self, res: &mut LoginResponse) -> bool {
+        if self.remembered_auth() && !res.has_peer_info() {
+            self.send_login_error_before_close(res.error()).await;
+            return false;
+        }
+        if self.admission.respond(res).await.is_err() {
+            self.port_forward_socket.take();
+            self.reject_admission().await;
+            return false;
+        }
+        true
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    async fn reject_admission(&mut self) {
+        let message = if self.admission.epoch.is_some() {
+            "Managed access denied. Check the host policy and try again."
+        } else {
+            "Remembered connection denied. Enter the host password again."
+        };
+        self.send_login_error_before_close(message).await;
+    }
+
     fn is_recent_session(&mut self, tfa: bool) -> bool {
+        if self.remembered_auth() || !self.lr.remember_v2.is_empty() {
+            return false;
+        }
         if tfa && self.conn_audit_primary_auth == ConnAuditPrimaryAuth::ManagedDevicePassword {
             return false;
         }
@@ -3786,6 +3871,16 @@ impl Connection<'_> {
             if !self.check_id_whitelist().await {
                 return false;
             }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if self.admission.start(&lr, self.stream.is_secured()).await.is_err() {
+                self.reject_admission().await;
+                return false;
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            if !lr.remember_v2.is_empty() {
+                self.send_login_error_before_close("Remembered connections are unavailable").await;
+                return false;
+            }
             match lr.union {
                 Some(login_request::Union::FileTransfer(ft)) => {
                     if !Self::permission(
@@ -3939,11 +4034,30 @@ impl Connection<'_> {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if lr.password.is_empty() && !lr.remember_v2.is_empty() {
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::None);
+                if self.admission.begin(&self.lr, &self.hash.challenge, false, self.stream.is_secured())
+                    .await.is_err() {
+                    self.reject_admission().await;
+                    return false;
+                }
+                self.lr.remember_v2.clear();
+                self.lr.trusted_device_v2_token.clear();
+                self.lr.trusted_device_v2_supported = false;
+                self.lr.hwid.clear();
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                return true;
+            }
+
             let has_valid_password = || {
                 let valid = password::has_valid_password();
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 if !valid && password::permanent_enabled() {
-                    return crate::managed_policy::delivery::device_password::matches(|_| true);
+                    return crate::managed_policy::delivery::device_password::matched_epoch(|_| true).is_some();
                 }
                 valid
             };
@@ -3996,7 +4110,17 @@ impl Connection<'_> {
                     self.try_start_cm(lr.my_id, lr.my_name, false);
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
-                    if !self.begin_trusted_device().await {
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                    if !lr.remember_v2.is_empty() || self.admission.epoch.is_some_and(|e| e > 0) {
+                        let personal = self.conn_audit_primary_auth == ConnAuditPrimaryAuth::PermanentPassword;
+                        if self.admission.begin(&self.lr, &self.hash.challenge, personal, self.stream.is_secured())
+                            .await.is_err() {
+                            self.reject_admission().await;
+                            return false;
+                        }
+                        self.lr.remember_v2.clear();
+                    }
+                    if !self.remembered_auth() && !self.begin_trusted_device().await {
                         return false;
                     }
                     if !self.send_logon_response_and_keep_alive().await {
@@ -4029,6 +4153,7 @@ impl Connection<'_> {
                             attempt.enroll = tfa.trust_this_device;
                         }
                         if !self.kvm.requested()
+                            && !self.remembered_auth()
                             && self.conn_audit_primary_auth != ConnAuditPrimaryAuth::ManagedDevicePassword
                         {
                             raii::AuthedConnID::set_session_2fa(self.session_key());
