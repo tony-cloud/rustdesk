@@ -60,8 +60,12 @@ def generate_translations():
     )
 
 
+def client_version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+
+
 def generate_metadata():
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    version = client_version()
     config = (ROOT / "libs/hbb_common/src/config.rs").read_text(encoding="utf-8")
 
     def constant(name):

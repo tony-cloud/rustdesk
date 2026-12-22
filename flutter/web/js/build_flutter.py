@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from generate import client_version
 from libav_sources import stage_sources
 
 
@@ -106,6 +107,11 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
             if p.exists():
                 digest.update(p.read_bytes())
         build_id = digest.hexdigest()[:12]
+        # Settings gets the client version from the JS bridge, which uses Cargo.toml.
+        version_file = project / "build/web/version.json"
+        metadata = json.loads(version_file.read_text(encoding="utf-8"))
+        metadata.update(version=client_version(), build_id=build_id)
+        version_file.write_text(json.dumps(metadata), encoding="utf-8")
         index_html = project / "build/web/index.html"
         index_html.write_text(
             index_html.read_text(encoding="utf-8").replace(
