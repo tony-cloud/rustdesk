@@ -12,6 +12,31 @@ on:
       native_quic:
         type: boolean
         default: false
+    secrets:
+      RS_PUB_KEY:
+        required: false
+      RENDEZVOUS_SERVER:
+        required: false
+      API_SERVER:
+        required: false
+      ANDROID_SIGNING_KEY:
+        required: false
+      ANDROID_ALIAS:
+        required: false
+      ANDROID_KEY_STORE_PASSWORD:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+      MACOS_G2_P12_BASE64:
+        required: false
+      MACOS_G2_P12_PASSWORD:
+        required: false
+      TCDESK_NOTARY_KEY_BASE64:
+        required: false
+      TCDESK_NOTARY_KEY_ID:
+        required: false
+      TCDESK_NOTARY_ISSUER_ID:
+        required: false
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!

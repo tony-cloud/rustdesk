@@ -170,7 +170,19 @@ jobs:
     if: ${{ !inputs.windows-msi-smoke-only }}
     needs: [validate, windows-installer-preflight]
     uses: ./.github/workflows/flutter-build.yml
-    secrets: inherit
+    secrets:
+      RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+      RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+      API_SERVER: ${{ secrets.API_SERVER }}
+      ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+      ANDROID_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+      ANDROID_KEY_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      MACOS_G2_P12_BASE64: ${{ secrets.MACOS_G2_P12_BASE64 }}
+      MACOS_G2_P12_PASSWORD: ${{ secrets.MACOS_G2_P12_PASSWORD }}
+      TCDESK_NOTARY_KEY_BASE64: ${{ secrets.TCDESK_NOTARY_KEY_BASE64 }}
+      TCDESK_NOTARY_KEY_ID: ${{ secrets.TCDESK_NOTARY_KEY_ID }}
+      TCDESK_NOTARY_ISSUER_ID: ${{ secrets.TCDESK_NOTARY_ISSUER_ID }}
     with:
       upload-artifact: true
       sign-macos: true
