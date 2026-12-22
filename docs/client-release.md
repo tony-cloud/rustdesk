@@ -4,7 +4,9 @@ The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned
 
 The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
-Built-in clients that check for updates on startup query the latest stable release in `tony-cloud/rustdesk`. On Linux, the Flutter desktop app saves the matching package to your Downloads folder and shows the saved path. On other platforms, the download button opens the package in an external browser. Supported packages include Windows EXE and MSI, macOS DMG, Linux DEB, RPM, Arch Linux packages, Flatpak and AppImage, and signed Android APKs. The button stays hidden if the release has no matching download. Installing an updated package is a separate action. Older builds retain the update endpoint they were built with.
+Built-in clients with startup update checks enabled query the latest stable release in `tony-cloud/rustdesk`. In builds from this revision, **Download** saves the matching package to Downloads and shows its path on Flutter desktop. Windows x64 and ARM64 use EXE or MSI, macOS uses DMG, and Linux supports DEB, RPM, Arch Linux packages, Flatpak and AppImage. Sciter and Android hand the matching package URL to the system. If no package matches, the client hides the button. Installation is still a separate step.
+
+Clients through 1.5.9 may still open the release page. Give those users a direct package link or deploy the matching upgrade once. Version 1.5.10 introduced direct package links. See the [self-update design](client-self-update.md) for the proposed verified installation and enterprise command line.
 
 ## macOS signing and notarization
 
