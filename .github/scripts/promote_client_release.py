@@ -35,6 +35,8 @@ PROMOTER_SCRIPTS = {
 }
 PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
 RETRY_SOURCE = "285b0dd8da8ba04dc3d7341c3ce9c6bb646244ab"
+APPLE_RETRY_SOURCE = "bab5e7020dd0119ef993409bb82b350fdc032798"
+DEFERABLE = {"release-ios": ("iOS", "macos-latest"), "release-macos-x86_64": ("Intel Mac", "macos-15-intel")}
 ARCHES = ("x86_64", "aarch64")
 UPSTREAM_RISCV_JOB = "build / build rustdesk linux riscv64"
 MACOS_NOTARY_STEP = "Notarize and verify macOS releases"
@@ -282,7 +284,9 @@ def verify_source(source_sha, checkout_sha, default_sha, tag):
         addition = status == "A" and path in PROMOTER_FILES and new_mode == "100644"
         retry_update = (source_sha == RETRY_SOURCE and status == "M" and path in PROMOTER_SCRIPTS
                         and old_mode == new_mode == "100644")
-        require(addition or retry_update, f"Unexpected source change {status} {path!r}")
+        apple_update = (source_sha == APPLE_RETRY_SOURCE and status == "M" and path in PROMOTER_FILES
+                        and old_mode == new_mode == "100644")
+        require(addition or retry_update or apple_update, f"Unexpected source change {status} {path!r}")
 
     cargo = tomllib.loads(git("show", f"{source_sha}:Cargo.toml"))
     version = cargo["package"]["version"]
@@ -321,7 +325,7 @@ def timestamp(value, description):
         raise PromotionError(f"Invalid timestamp for {description}") from None
 
 
-def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, successful=True):
+def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, conclusion="success"):
     require(
         run.get("id") == run_id
         and run.get("workflow_id") == workflow_id and run.get("path") == BUILD_WORKFLOW
@@ -330,9 +334,12 @@ def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, successful=True
         and run.get("head_sha") == source_sha and run.get("event") == "workflow_dispatch",
         "Build run does not match the release workflow, repository, event and source SHA",
     )
-    require(run.get("status") == "completed" and run.get("conclusion")
-            and (not successful or run["conclusion"] == "success"),
-            "Build run must have completed successfully" if successful else "Build attempt is incomplete")
+    if conclusion == "success":
+        require(run.get("status") == "completed" and run.get("conclusion") == "success",
+                "Build run must have completed successfully")
+    else:
+        require(run.get("status") == "completed" and run.get("conclusion"), "Build attempt is incomplete")
+        require(conclusion is None or run["conclusion"] == conclusion, f"Expected build conclusion {conclusion!r}")
     require(type(run.get("run_attempt")) is int and run["run_attempt"] > 0,
             "Build run has no valid attempt number")
     branch = run.get("head_branch")
@@ -368,7 +375,7 @@ def is_fresh_execution(job, attempt_start, previous):
     return False
 
 
-def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch):
+def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch, *, conclusion="success"):
     run_path = f"/actions/runs/{run_id}"
     expected_jobs = REQUIRED_JOBS | {"stage-release"}
     executions = {}
@@ -378,7 +385,7 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
         path = f"{run_path}/attempts/{number}"
         attempt_run = api.get(path)
         require(verify_run(attempt_run, run_id, repo_id, workflow_id, source_sha,
-                           successful=number == attempt) == (number, branch),
+                           conclusion=conclusion if number == attempt else None) == (number, branch),
                 f"Build attempt {number} does not match the current run")
         attempt_start = timestamp(attempt_run.get("run_started_at"), f"build attempt {number} start")
         seen = set()
@@ -422,11 +429,24 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
             f"Missing build jobs: {', '.join(sorted(expected_jobs - selected.keys()))}")
     require(all(selected[name]["run_attempt"] > last_skipped_matrix for name in FLATPAK_JOBS),
             "All Flatpak jobs must run after the skipped matrix")
+    eligible = {WRAPPER_PRODUCERS[wrapper]: wrapper for wrapper in DEFERABLE} if conclusion == "failure" else {}
+    deferred = set()
     for name, job in selected.items():
-        conclusion = "skipped" if name == "stage-release" else "success"
+        if name in eligible and job["conclusion"] == "cancelled":
+            wrapper = eligible[name]
+            # GitHub reports zero and empty strings for unassigned runners on this build.
+            require(all(record["conclusion"] == "cancelled" and record.get("steps") == []
+                        and record.get("labels") == [DEFERABLE[wrapper][1]]
+                        and record.get("runner_id") == record.get("runner_group_id") == 0
+                        and record.get("runner_name") == record.get("runner_group_name") == ""
+                        for record in executions.values() if record["name"] == name),
+                    f"Cancelled {name!r} must have no runner or steps in any attempt")
+            deferred.add(wrapper)
+            continue
+        expected = "skipped" if name == "stage-release" else "success"
         require(
-            job.get("conclusion") == conclusion,
-            f"Job {name!r} must be {conclusion} in its latest execution (attempt {job['run_attempt']})",
+            job.get("conclusion") == expected,
+            f"Job {name!r} must be {expected} in its latest execution (attempt {job['run_attempt']})",
         )
         for label in REQUIRED_STEPS.get(name, ()):
             step = successful_step(job, label)
@@ -435,7 +455,8 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                 require(type(step.get("number")) is int and type(upload.get("number")) is int
                         and 0 < step["number"] < upload["number"],
                         f"Job {name!r} must notarize macOS downloads before upload")
-    return attempt_run, selected
+    require(not eligible or deferred, "No Apple jobs eligible for deferral")
+    return attempt_run, selected, deferred
 
 
 def successful_step(job, label):
@@ -590,8 +611,8 @@ def verify_upload_receipts(api, job_id, windows, artifacts):
     require(receipts == windows.keys(), f"Missing upload receipts in job {job_id}")
 
 
-def verify_producers(api, artifacts, selected):
-    require(artifacts.keys() == WRAPPER_PRODUCERS.keys(), "Release wrapper producer map is incomplete")
+def verify_producers(api, artifacts, selected, deferred):
+    require(artifacts.keys() == WRAPPER_PRODUCERS.keys() - deferred, "Release wrapper producer map is incomplete")
     wrappers_by_job = {}
     # The Arch Linux upload follows the deb/rpm upload in the same Linux x86_64 job.
     for name in sorted(artifacts, key=lambda name: (name == "release-archlinux", name)):
@@ -662,10 +683,10 @@ def release_key():
     return key
 
 
-def signed_assets(key, tag, payloads, output):
+def signed_assets(key, tag, payloads, output, *, expected_count=34):
     files = sorted(payloads, key=lambda path: path.name.encode("ascii"))
-    require(len(files) == len({file.name for file in files}) == 34,
-            f"Expected 34 distinct release assets, found {len(files)}")
+    require(len(files) == len({file.name for file in files}) == expected_count,
+            f"Expected {expected_count} distinct release assets, found {len(files)}")
     sums = output / "SHA256SUMS"
     signature = output / "SHA256SUMS.sig"
     hashes = {file.name: sha256(file) for file in files}
@@ -678,7 +699,7 @@ def signed_assets(key, tag, payloads, output):
     return assets
 
 
-def prepare_assets(api, artifacts, expected, work, key, tag):
+def prepare_assets(api, artifacts, expected, work, key, tag, expected_count):
     output = work / "assets"
     output.mkdir()
     remaining = MAX_PROMOTION_BYTES
@@ -691,14 +712,31 @@ def prepare_assets(api, artifacts, expected, work, key, tag):
         require(f"sha256:{sha256(archive)}" == artifact["digest"], f"ZIP SHA-256 mismatch for {name!r}")
         remaining -= extract_archive(archive, output, expected[name], name, remaining)
         archive.unlink()
-    return signed_assets(key, tag, output.iterdir(), output)
+    return signed_assets(key, tag, output.iterdir(), output, expected_count=expected_count)
 
 
 def provenance(run_id, attempt, source_sha):
     return f"<!-- tcdesk-release-promoter repo={REPO} run={run_id} attempt={attempt} sha={source_sha} -->"
 
 
-def draft_notes(marker, run_id, attempt, source_sha):
+def draft_notes(marker, run_id, attempt, source_sha, deferred):
+    apple = ("Apple notarized the included macOS downloads." if deferred
+             else "Apple notarized the signed macOS DMGs and terminal CLI binaries.")
+    if "release-ios" not in deferred:
+        apple += " Sign the unsigned iOS IPA for your device before installing it."
+    if deferred:
+        guide = f"https://github.com/{REPO}/blob/{source_sha}/docs/tcdesk-managed-service.md"
+        apple += "\n\nDeferred downloads (builds pending)\n\n" + "\n".join(
+            f"- {DEFERABLE[wrapper][0]} ({', '.join(f'`{name}`' for name in sorted(names))})"
+            for wrapper, names in sorted(deferred.items())
+        )
+        apple += f"""
+
+On first startup the installed desktop service requests enrollment from the built-in management server, even when **Managed service** is off. A system administrator approves enrollment. The service applies signed settings automatically and keeps the last verified settings offline.
+
+A device administrator can [authorize a separate password for system administrators]({guide}#authorize-a-fleet-password-before-enrollment) before enrollment. Only verified, authorized requests offer password setup. Approval grants no tenant access.
+
+Follow the [migration and image procedure]({guide}#move-or-restore-one-device) before moving, restoring or cloning a device."""
     return f"""{marker}
 TcDesk build from commit `{source_sha}`. [Actions run {run_id}, attempt {attempt}](https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}).
 
@@ -706,7 +744,7 @@ For an interactive terminal, download `rustdesk-cli` for your OS and architectur
 
 Check the downloaded package against `SHA256SUMS`. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages are unsigned.
 
-Apple notarized the signed macOS DMGs and terminal CLI binaries. Sign the unsigned iOS IPA for your device before installing it.
+{apple}
 
 Older builds may contain a shared offline password recoverable from the installer. Check the host access settings for this build before deployment. [Client release notes](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md).
 """
@@ -794,7 +832,11 @@ def stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run, 
     return release_id
 
 
-def promote(api, run_id, source_sha, checkout_sha, tag, work, key):
+def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_apple=False):
+    if defer_apple:
+        require((run_id, source_sha, tag) == (51087604883, APPLE_RETRY_SOURCE, "v1.5.11"),
+                "Apple deferral is restricted to the pinned v1.5.11 build")
+    conclusion = "failure" if defer_apple else "success"
     repo = api.get("")
     require(repo.get("full_name") == REPO and repo.get("default_branch") == DEFAULT_BRANCH,
             f"Promotion requires the default branch of {REPO}")
@@ -803,9 +845,10 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key):
     repo_id, workflow_id = repo["id"], workflow["id"]
     run_path = f"/actions/runs/{run_id}"
     run = api.get(run_path)
-    attempt, branch = verify_run(run, run_id, repo_id, workflow_id, source_sha)
+    attempt, branch = verify_run(run, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion)
     attempt_path = f"{run_path}/attempts/{attempt}"
-    attempt_run, selected = verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch)
+    attempt_run, selected, deferred = verify_job_history(
+        api, run_id, attempt, repo_id, workflow_id, source_sha, branch, conclusion=conclusion)
     attempt_start = timestamp(attempt_run.get("run_started_at"), "build attempt start")
     require(run.get("run_started_at") == attempt_run.get("run_started_at"),
             "Build attempt start does not match the current run")
@@ -818,16 +861,17 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key):
     check_tag(api, tag, source_sha, missing_ok=True)
 
     expected = expected_assets(version)
+    pending = {wrapper: expected.pop(wrapper)[0] for wrapper in deferred}
     artifact_path = f"{run_path}/artifacts"
     metadata_args = (expected, run_id, repo_id, source_sha, branch, attempt_start if attempt == 1 else None)
     artifacts = verify_artifacts(api.pages(artifact_path, "artifacts"), *metadata_args)
     inventory = artifact_inventory(artifacts)
-    if attempt > 1:
-        verify_producers(api, artifacts, selected)
-    files = prepare_assets(api, artifacts, expected, work, key, tag)
+    if attempt > 1 or deferred:
+        verify_producers(api, artifacts, selected, deferred)
+    files = prepare_assets(api, artifacts, expected, work, key, tag, 34 - sum(map(len, pending.values())))
 
     latest_attempt = api.get(attempt_path)
-    require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
+    require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion) == (attempt, branch)
             and latest_attempt.get("run_started_at") == attempt_run.get("run_started_at"),
             "Build attempt changed during artifact verification")
     require(commit_ref(api, f"heads/{branch}") == source_sha, "Build source branch moved")
@@ -837,11 +881,11 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key):
 
     def verify_current_run():
         latest = api.get(run_path)
-        require(verify_run(latest, run_id, repo_id, workflow_id, source_sha) == (attempt, branch)
+        require(verify_run(latest, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion) == (attempt, branch)
                 and latest.get("run_started_at") == attempt_run.get("run_started_at"),
                 "Build attempt changed during artifact verification")
 
-    notes = draft_notes(marker, run_id, attempt, source_sha)
+    notes = draft_notes(marker, run_id, attempt, source_sha, pending)
     release_id = stage_draft(api, source_sha, tag, files, marker, notes, verify_current_run)
     print(f"Verified draft release {release_id} for {tag} with {len(files)} assets from build {run_id}/{attempt}.")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -865,13 +909,16 @@ def main():
     source_sha = os.environ.get("RELEASE_SOURCE_SHA", "")
     checkout_sha = os.environ.get("GITHUB_SHA", "")
     tag = os.environ.get("RELEASE_TAG", "")
+    defer_apple = os.environ.get("RELEASE_DEFER_APPLE", "false")
+    require(defer_apple in ("true", "false"), "Invalid Apple deferral setting")
     token = os.environ.get("GH_TOKEN")
     require(re.fullmatch(r"[1-9][0-9]*", run_id), "Enter a numeric release workflow run ID")
     require(SHA.fullmatch(source_sha) and SHA.fullmatch(checkout_sha), "Enter a full lowercase commit SHA")
     require(TAG.fullmatch(tag), "Enter a release tag in the form vX.Y.Z")
     require(token, "GitHub Actions did not provide the promotion token")
     with tempfile.TemporaryDirectory(prefix="tcdesk-release-", dir=os.environ.get("RUNNER_TEMP")) as work:
-        promote(GitHub(token), int(run_id), source_sha, checkout_sha, tag, Path(work), release_key())
+        promote(GitHub(token), int(run_id), source_sha, checkout_sha, tag, Path(work), release_key(),
+                defer_apple=defer_apple == "true")
 
 
 if __name__ == "__main__":

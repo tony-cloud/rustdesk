@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Successful TcDesk release workflow run ID
+        description: Completed TcDesk release workflow run ID
         required: true
         type: string
       source_sha:
@@ -15,6 +15,10 @@ on:
         description: Release tag (vX.Y.Z)
         required: true
         type: string
+      defer_apple:
+        description: Stage v1.5.11 without Intel Mac or iOS jobs cancelled before runner assignment
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -50,5 +54,6 @@ jobs:
           RELEASE_RUN_ID: ${{ inputs.run_id }}
           RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_DEFER_APPLE: ${{ inputs.defer_apple }}
           TCDESK_RELEASE_ED25519_SEED_BASE64: ${{ secrets.TCDESK_RELEASE_ED25519_SEED_BASE64 }}
         run: /usr/bin/python3 .github/scripts/promote_client_release.py

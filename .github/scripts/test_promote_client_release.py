@@ -30,6 +30,8 @@ CREATED = "2026-01-01T10:05:00Z"
 RETRY_START = "2026-01-01T11:00:00Z"
 UNIVERSAL = "release-android-universal"
 SBOM = "release-sbom"
+APPLE_RETRY = dict(RUN_ID=51087604883, SOURCE="bab5e7020dd0119ef993409bb82b350fdc032798",
+                   TAG="v1.5.11", VERSION="1.5.11")
 # Public test vector 1 from RFC 8032 section 7.1.
 TEST_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 TEST_PUBLIC = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
@@ -249,16 +251,16 @@ class PromotionTests(unittest.TestCase):
     def setUp(self):
         self.key = promoter.Ed25519PrivateKey.from_private_bytes(TEST_SEED)
 
-    def promote(self, api):
+    def promote(self, api, *, defer_apple=False):
         with TemporaryDirectory() as work, patch.object(promoter, "verify_source", return_value=VERSION), \
                 patch.object(promoter, "git"), patch.dict(promoter.os.environ, {"GITHUB_STEP_SUMMARY": ""}), \
                 patch("builtins.print"):
-            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key)
+            promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key, defer_apple=defer_apple)
 
-    def assert_signed(self, api):
+    def assert_signed(self, api, count=36):
         sums = api.uploaded["SHA256SUMS"]
         signature = api.uploaded["SHA256SUMS.sig"]
-        self.assertEqual(len(api.assets), 36)
+        self.assertEqual(len(api.assets), count)
         self.assertEqual(sums, b"".join(
             f"{hashlib.sha256(content).hexdigest()}  {name}\n".encode("ascii")
             for name, content in sorted(api.uploaded.items()) if name not in ("SHA256SUMS", "SHA256SUMS.sig")
@@ -458,6 +460,73 @@ class PromotionTests(unittest.TestCase):
             self.assertIn(f"rustdesk-cli-{VERSION}-macos-{arch}.zip", api.assets)
         self.assertEqual(api.log_calls, [])
 
+    def cancelled_apple(self, wrappers):
+        api = FakeGitHub()
+        api.retry_universal()
+        api.run["conclusion"] = "failure"
+        for wrapper in wrappers:
+            job = api.producer(wrapper)
+            label = "macos-latest" if wrapper == "release-ios" else "macos-15-intel"
+            job.update(conclusion="cancelled", runner_id=0, runner_name="", runner_group_name="", steps=[], labels=[label])
+            api.rosters[RETRY].append(api.rerun(job))
+            api.artifacts.remove(api.artifact(wrapper))
+        return api
+
+    @patch.multiple(__name__, **APPLE_RETRY)
+    def test_only_unstarted_apple_downloads_deferred_from_signed_draft(self):
+        ios, intel = "release-ios", "release-macos-x86_64"
+        for wrappers in ((ios,), (intel,), (ios, intel)):
+            with self.subTest(wrappers=wrappers):
+                api = self.cancelled_apple(wrappers)
+                self.reject(api, "must have completed successfully")
+                self.promote(api, defer_apple=True)
+                self.assertTrue(api.release["draft"])
+                self.assertEqual(api.tag, SOURCE)
+                self.assertIn(promoter.provenance(RUN_ID, RETRY, SOURCE), api.release["body"])
+                self.assertEqual(len(api.log_calls), 21 - len(wrappers))
+                self.assert_signed(api, 36 - (ios in wrappers) - 2 * (intel in wrappers))
+                for wrapper, variants in promoter.expected_assets(VERSION).items():
+                    for name in variants[0]:
+                        self.assertEqual(name in api.assets, wrapper not in wrappers)
+                        if wrapper in wrappers:
+                            self.assertIn(name, api.release["body"])
+                api.release["draft"] = False
+                api.mutations.clear()
+                with self.assertRaisesRegex(promoter.PromotionError, "already exists"):
+                    self.promote(api, defer_apple=True)
+                self.assertEqual(api.mutations, [])
+
+    @patch.multiple(__name__, **APPLE_RETRY)
+    def test_apple_deferral_rejects_other_builds_and_unverified_uploads(self):
+        for field, value in (("RUN_ID", 123), ("SOURCE", CHECKOUT), ("TAG", "v1.5.12")):
+            with self.subTest(field=field), patch(f"{__name__}.{field}", value), \
+                    self.assertRaisesRegex(promoter.PromotionError, "restricted to the pinned"):
+                self.promote(FakeGitHub(), defer_apple=True)
+        job_faults = {"runner_id": 123, "runner_name": "mac", "steps": [{}], "conclusion": "failure"}
+        for fault in (*job_faults, "earlier runner", "stage", "other job", "notary", "receipt", "unexpected upload",
+                      "no cancellation", "run changed"):
+            with self.subTest(fault=fault):
+                api = self.cancelled_apple([] if fault == "no cancellation" else ["release-ios"])
+                if fault in job_faults:
+                    api.producer("release-ios", RETRY)[fault] = job_faults[fault]
+                elif fault == "earlier runner":
+                    api.producer("release-ios")["runner_id"] = 123
+                elif fault == "stage":
+                    next(job for job in api.jobs if job["name"] == "stage-release")["conclusion"] = "cancelled"
+                elif fault == "other job":
+                    api.producer(SBOM)["conclusion"] = "cancelled"
+                elif fault == "notary":
+                    api.producer("release-macos-x86_64")["steps"][0]["conclusion"] = "skipped"
+                elif fault == "receipt":
+                    api.logs.clear()
+                elif fault == "unexpected upload":
+                    api.artifacts.append(FakeGitHub().artifact("release-ios"))
+                elif fault == "run changed":
+                    api.run = api.run | {"conclusion": "cancelled"}
+                with self.assertRaises(promoter.PromotionError):
+                    self.promote(api, defer_apple=True)
+                self.assertEqual(api.mutations, [])
+
     def test_missing_cli_rejected_before_draft(self):
         api = FakeGitHub()
         api.set_archive("release-windows-x86_64", zip_bytes([f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]))
@@ -507,7 +576,7 @@ class PromotionTests(unittest.TestCase):
         api.rosters[2] = [matrix | {"id": 998, "run_attempt": 2}]
         api.rosters[3] = [api.rerun(job) | {"run_attempt": 3} for job in flatpaks]
         args = (api, RUN_ID, 3, 10, 20, SOURCE, BRANCH)
-        _, selected = promoter.verify_job_history(*args)
+        _, selected, _ = promoter.verify_job_history(*args)
         self.assertEqual(set(selected), promoter.REQUIRED_JOBS | {"stage-release"})
         api.rosters[3].pop()
         with self.assertRaisesRegex(promoter.PromotionError, "Missing build jobs"):
@@ -803,6 +872,13 @@ class SourceTests(unittest.TestCase):
                     git("add", "--all")
                     git("commit", "-qm", fault)
                     checkout = git("rev-parse", "HEAD")
+                    with patch.object(promoter, "APPLE_RETRY_SOURCE", candidate), \
+                            patch.object(promoter, "RETRY_SOURCE", "f" * 40):
+                        if fault in ("build workflow", "symlink", "mode"):
+                            with self.assertRaisesRegex(promoter.PromotionError, "Unexpected source change"):
+                                promoter.verify_source(candidate, checkout, checkout, TAG)
+                        elif fault == "release workflow":
+                            self.assertEqual(promoter.verify_source(candidate, checkout, checkout, TAG), VERSION)
                     if fault == "scripts only":
                         self.assertEqual(promoter.verify_source(candidate, checkout, checkout, TAG), VERSION)
                     elif fault == "different source":
