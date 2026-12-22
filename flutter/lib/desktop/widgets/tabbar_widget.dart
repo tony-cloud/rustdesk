@@ -1091,7 +1091,9 @@ class _TabState extends State<_Tab> with RestorationMixin {
           isSelected ? widget.selectedIcon : widget.unselectedIcon,
           size: _kIconSize,
           color: isSelected
-              ? MyTheme.tabbar(context).selectedTabIconColor
+              ? isDesktop && widget.tabType == DesktopTabType.main
+                  ? Theme.of(context).colorScheme.primary
+                  : MyTheme.tabbar(context).selectedTabIconColor
               : MyTheme.tabbar(context).unSelectedTabIconColor,
         ).paddingOnly(right: 5));
     final labelWidget = Obx(() {

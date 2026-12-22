@@ -7,6 +7,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/desktop/managed_appearance.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
@@ -171,7 +172,9 @@ void runMainApp(bool startService) async {
       rustDeskWinManager.registerActiveWindow(kWindowMainId);
     }
     windowManager.setOpacity(1);
-    windowManager.setTitle(getWindowName());
+    // Windows uses the registered title to find an existing main window.
+    windowManager.setTitle(
+        isWindows ? getWindowName() : desktopBranding.value.title);
     // Do not use `windowManager.setResizable()` here.
     setResizable(!bind.isIncomingOnly());
   });
@@ -429,9 +432,37 @@ class App extends StatefulWidget {
 }
 
 class _AppState extends State<App> with WidgetsBindingObserver {
+  static const _brandingEvents = [
+    'managed-policy-changed',
+    'managed-branding-changed',
+  ];
+
+  void _brandingChanged() {
+    if (isDesktop && !isWindows) {
+      windowManager.setTitle(desktopBranding.value.title);
+    }
+    setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (isDesktop && state == AppLifecycleState.resumed) {
+      refreshDesktopBranding();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    if (isDesktop || isWeb) {
+      desktopBranding.addListener(_brandingChanged);
+    }
+    if (isDesktop) {
+      for (final event in _brandingEvents) {
+        platformFFI.registerEventHandler(
+            event, 'branding', (_) async => refreshDesktopBranding());
+      }
+    }
     WidgetsBinding.instance.window.onPlatformBrightnessChanged = () {
       final userPreference = MyTheme.getThemeModePreference();
       if (userPreference != ThemeMode.system) return;
@@ -458,6 +489,14 @@ class _AppState extends State<App> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (isDesktop || isWeb) {
+      desktopBranding.removeListener(_brandingChanged);
+    }
+    if (isDesktop) {
+      for (final event in _brandingEvents) {
+        platformFFI.unregisterEventHandler(event, 'branding');
+      }
+    }
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -501,8 +540,10 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           navigatorKey: globalKey,
           debugShowCheckedModeBanner: false,
           title: isWeb
-              ? '${bind.mainGetAppNameSync()} Web${version.isNotEmpty ? ' v$version' : ''}'
-              : bind.mainGetAppNameSync(),
+              ? '${desktopBranding.value.title} Web${version.isNotEmpty ? ' v$version' : ''}'
+              : isDesktop
+                  ? desktopBranding.value.title
+                  : bind.mainGetAppNameSync(),
           theme: MyTheme.lightTheme,
           darkTheme: MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),
@@ -536,6 +577,12 @@ class _AppState extends State<App> with WidgetsBindingObserver {
                   if ((isDesktop && desktopType == DesktopType.main) ||
                       isWebDesktop) {
                     child = keyListenerBuilder(context, child);
+                  }
+                  if (isDesktop || isWeb) {
+                    child = Theme(
+                      data: desktopBranding.value.theme(Theme.of(context)),
+                      child: child,
+                    );
                   }
                   if (isLinux) {
                     return buildVirtualWindowFrame(context, child);

@@ -9,9 +9,11 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/managed_appearance.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/managed_branding.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -88,16 +90,22 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         !mainGetBoolOptionSync(kOptionStopService);
     final requestEnrollment =
         needsMacService && managedServiceRequestsEnrollment();
+    final isCustomClient = bind.isCustomClient();
     final children = <Widget>[
       if (!isOutgoingOnly) buildPresetPasswordWarning(),
-      if (bind.isCustomClient())
+      if (isCustomClient)
         Align(
           alignment: Alignment.center,
           child: loadPowered(context),
         ),
       Align(
         alignment: Alignment.center,
-        child: loadLogo(),
+        child: isDesktop && !isCustomClient
+            ? ValueListenableBuilder(
+                valueListenable: desktopBranding,
+                builder: (_, branding, __) => DesktopBrandHeader(branding),
+              )
+            : loadLogo(),
       ),
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
@@ -214,7 +222,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         children: [
           Container(
             width: 2,
-            decoration: const BoxDecoration(color: MyTheme.accent),
+            decoration:
+                BoxDecoration(color: Theme.of(context).colorScheme.primary),
           ).marginOnly(top: 5),
           Expanded(
             child: Padding(
@@ -321,7 +330,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           Container(
             width: 2,
             height: 52,
-            decoration: BoxDecoration(color: MyTheme.accent),
+            decoration:
+                BoxDecoration(color: Theme.of(context).colorScheme.primary),
           ),
           Expanded(
             child: Padding(

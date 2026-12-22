@@ -2974,6 +2974,12 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    if key == "managed-branding" {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return SyncReturn(crate::managed_policy::delivery::branding::current());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        return SyncReturn("{}".to_owned());
+    }
     if key == "integrated-server-hosts" {
         return SyncReturn(serde_json::json!(integrated_server_hosts()).to_string());
     }

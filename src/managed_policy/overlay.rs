@@ -156,11 +156,15 @@ pub(crate) fn initialize() {
                 hbb_common::log::trace!("Could not load managed settings: {error}");
             }
             // The service writes the machine record in a different process.
+            #[cfg(feature = "flutter")]
+            let mut watch_branding = super::delivery::branding::watcher();
             if let Err(error) = std::thread::Builder::new()
                 .name("managed-policy".into())
-                .spawn(|| loop {
+                .spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(5));
                     apply_current();
+                    #[cfg(feature = "flutter")]
+                    watch_branding();
                 })
             {
                 hbb_common::log::warn!("Could not watch managed settings: {error}");

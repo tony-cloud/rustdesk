@@ -89,7 +89,9 @@ pub(super) fn installed() -> bool {
     });
 }
 
-pub(super) use machine::{image_marker, initialize_image_identity, prepare_image};
+pub(super) use machine::{
+    branding, image_marker, initialize_image_identity, prepare_image, write_branding,
+};
 
 #[cfg(windows)]
 mod machine {
@@ -134,6 +136,7 @@ mod machine {
     const STATE_KEY: PCWSTR = w!("TonyCloud.TcDesk.ManagedPolicy");
     const STATE_VALUE: PCWSTR = w!("State");
     const BOOTSTRAP: PCWSTR = w!("Bootstrap");
+    const BRANDING: PCWSTR = w!("Branding");
     const IMAGE_KEY: PCWSTR = w!("TonyCloud.TcDesk.Instance");
     const IMAGE: PCWSTR = w!("Instance");
     const IDENTITY_KEY: PCWSTR = w!("TonyCloud.TcDesk.PolicyIdentity");
@@ -171,6 +174,27 @@ mod machine {
         unsafe { RegFlushKey(key.0) }
             .ok()
             .context("Failed to sync managed policy registry key")
+    }
+
+    pub(in crate::managed_policy) fn branding() -> ResultType<Option<Vec<u8>>> {
+        match open_store(STATE_KEY, KEY_READ, None, KEY_READ.0)? {
+            Some(key) => read_value(&key, BRANDING),
+            None => Ok(None),
+        }
+    }
+
+    pub(in crate::managed_policy) fn write_branding(
+        expected: &[u8],
+        bytes: &[u8],
+    ) -> ResultType<()> {
+        require_admin()?;
+        let _lock = lock()?;
+        let key = open_store(STATE_KEY, KEY_READ | KEY_SET_VALUE, None, KEY_READ.0)?
+            .context("Missing managed policy store")?;
+        compare(read_state(&key)?.as_deref(), Some(expected))?;
+        write_binary(&key, BRANDING, bytes)?;
+        unsafe { RegFlushKey(key.0) }.ok()?;
+        Ok(())
     }
 
     pub(super) fn bootstrap() -> ResultType<Option<Vec<u8>>> {
@@ -242,6 +266,7 @@ mod machine {
         if let Some(state) = open_store(STATE_KEY, flags, None, KEY_READ.0)? {
             remove_value(&state, STATE_VALUE)?;
             remove_value(&state, BOOTSTRAP)?;
+            remove_value(&state, BRANDING)?;
         }
         if let Some(key) = open_store(IDENTITY_KEY, flags, None, 0)? {
             remove_value(&key, IDENTITY_VALUE)?;
@@ -285,7 +310,8 @@ mod machine {
                 .context("Failed to sync managed policy registry key"),
             Err(error) if missing(&error) => Ok(()),
             Err(error) => Err(error).context("Failed to clear managed policy state"),
-        }
+        }?;
+        remove_value(&key, BRANDING)
     }
 
     pub(super) fn identity(create: bool) -> ResultType<sign::SecretKey> {
@@ -728,6 +754,7 @@ mod machine {
     const STATE: &CStr = name(b"managed-policy.json\0");
     const IMAGE: &CStr = name(b"tcdesk-instance-id\0");
     const BOOTSTRAP: &CStr = name(b"policy-bootstrap.json\0");
+    const BRANDING: &CStr = name(b"managed-branding.json\0");
     const IDENTITY: &CStr = name(b"policy-identity.key\0");
     const LOCK: &CStr = name(b"managed-policy.lock\0");
     const DIRECTORY_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
@@ -762,6 +789,26 @@ mod machine {
         directory
             .sync_all()
             .context("Failed to sync managed policy directory")
+    }
+
+    pub(in crate::managed_policy) fn branding() -> ResultType<Option<Vec<u8>>> {
+        match directory(false)? {
+            Some(directory) => read_value(&directory, BRANDING),
+            None => Ok(None),
+        }
+    }
+
+    pub(in crate::managed_policy) fn write_branding(
+        expected: &[u8],
+        bytes: &[u8],
+    ) -> ResultType<()> {
+        require_root()?;
+        let directory = directory(false)?.context("Missing managed policy store")?;
+        let _lock = lock(&directory)?;
+        compare(read_state(&directory)?.as_deref(), Some(expected))?;
+        write_file(&directory, BRANDING, bytes, 0o644)?;
+        directory.sync_all()?;
+        Ok(())
     }
 
     pub(super) fn bootstrap() -> ResultType<Option<Vec<u8>>> {
@@ -817,7 +864,7 @@ mod machine {
         let instance = image_directory()?;
         set_marker(&instance, image::PREPARING)?;
         image::scrub_profiles()?;
-        for name in [STATE, BOOTSTRAP, IDENTITY] {
+        for name in [STATE, BOOTSTRAP, IDENTITY, BRANDING] {
             if open_file(&directory, name)?.is_some() {
                 remove_at(&directory, name)?;
             }
@@ -855,6 +902,10 @@ mod machine {
             directory
                 .sync_all()
                 .context("Failed to sync managed policy directory")?;
+        }
+        if open_file(&directory, BRANDING)?.is_some() {
+            remove_at(&directory, BRANDING)?;
+            directory.sync_all()?;
         }
         Ok(())
     }

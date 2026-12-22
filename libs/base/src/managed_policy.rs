@@ -356,6 +356,10 @@ fn verify_bytes(signed: &Signed, public_key: &str, context: &[u8]) -> ResultType
 }
 
 impl Signed {
+    pub fn verify_branding(&self, public_key: &str) -> ResultType<Vec<u8>> {
+        verify_bytes(self, public_key, b"TcDesk/policy/v1/branding\0")
+    }
+
     pub fn verify_recovery_confirmation(&self, public_key: &str) -> ResultType<Vec<u8>> {
         verify_bytes(self, public_key, b"TcDesk/policy/v1/recover-confirmation\0")
     }

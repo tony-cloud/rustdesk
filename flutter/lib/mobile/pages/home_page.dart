@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/desktop/managed_appearance.dart';
+import 'package:flutter_hbb/desktop/widgets/managed_branding.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
+import 'package:flutter_hbb/web/brand_title.dart';
 import 'package:flutter_hbb/web/launch.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
@@ -163,16 +166,22 @@ class WebHomePage extends StatelessWidget {
   Widget build(BuildContext context) {
     stateGlobal.isInMainPage = true;
     handleUnilink(context);
-    return Scaffold(
-      // backgroundColor: MyTheme.grayBg,
-      appBar: AppBar(
-        centerTitle: true,
-        title: Text(version.isNotEmpty
-            ? '${bind.mainGetAppNameSync()} v$version'
-            : bind.mainGetAppNameSync()),
-        actions: connectionPage.appBarActions,
+    return ValueListenableBuilder(
+      valueListenable: desktopBranding,
+      child: connectionPage,
+      builder: (context, brand, child) => Scaffold(
+        appBar: AppBar(
+          backgroundColor: brand.accent,
+          foregroundColor: ManagedBranding.foreground(brand.accent),
+          centerTitle: true,
+          title: WebBrandTitle(brand, version,
+              customLogo: isCustomClient && appName != 'TcDesk'
+                  ? loadLogo()
+                  : null),
+          actions: connectionPage.appBarActions,
+        ),
+        body: child,
       ),
-      body: connectionPage,
     );
   }
 

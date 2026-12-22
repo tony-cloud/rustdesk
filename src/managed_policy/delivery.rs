@@ -24,6 +24,7 @@ use url::Url;
 
 pub(super) mod bootstrap;
 pub(crate) use bootstrap::host::{bootstrap_host_reply, BOOTSTRAP_HOST_PREFIX};
+pub(crate) mod branding;
 pub(crate) mod device_password;
 pub(super) mod recovery;
 #[cfg(all(windows, target_arch = "aarch64"))]
@@ -497,6 +498,7 @@ pub(crate) fn command(args: &[String]) -> ResultType<()> {
         (Some("disable-device-password"), 2) => device_password::disable()?,
         (Some("sync"), 2) => {
             ensure!(sync(false)?, "device is not enrolled");
+            branding::refresh_after_manual_sync();
         }
         (Some("unenroll"), 2) => {
             store::clear(bootstrap::authority().is_some())?;
@@ -516,7 +518,12 @@ pub(crate) fn start_polling() {
         let mut delay = Duration::from_secs(30);
         loop {
             match sync(true) {
-                Ok(_) => delay = Duration::from_secs(30),
+                Ok(applied) => {
+                    delay = Duration::from_secs(30);
+                    if applied {
+                        branding::schedule();
+                    }
+                }
                 Err(_) => delay = (delay * 2).min(Duration::from_secs(600)),
             }
             std::thread::sleep(delay);

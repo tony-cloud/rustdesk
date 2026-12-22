@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/desktop/managed_appearance.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:get/get.dart';
 
@@ -177,6 +178,7 @@ class UserModel {
 
   void retireWebAccount() {
     _webRefreshRevision = null;
+    clearWebBranding();
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
@@ -208,6 +210,7 @@ class UserModel {
     bind.mainSetLocalOption(
         key: 'user_info', value: jsonEncode(user), hint: revision);
     if (isWeb) {
+      unawaited(refreshWebBranding(user.name));
       bind.mainSetLocalOption(
           key: 'verifier', value: user.verifier ?? '', hint: revision);
     }
