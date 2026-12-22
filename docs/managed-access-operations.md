@@ -1,0 +1,88 @@
+# Managed access and appearance in TcDesk
+
+This guide covers client changes from `d5793ba1b` through `3d3070d78` plus the accompanying appearance changes, and server changes from `0aa9e76` through `2c5c9c2`. It describes the source tree. Check each installation’s version and delivery status before relying on a policy. The [design proposal](managed-password-policy-design.md) records the original requirements.
+
+## Activate managed passwords
+
+1. Sign in to the console as a system administrator. Under **Managed settings** open **Devices and groups**. Verify enrollment, approval, tenant and policy group for each intended host. Approving enrollment alone does not activate the new password rules.
+2. Open **Managed passwords**. Select the tenant or policy group. Choose **Inherit** to make no decision, **Allow** to grant access or **Deny** to block it. Among active scopes, either denial wins and at least one scope must allow. The shortest specified interval wins. Allow accepts 1 hour to 30 days, with a 24-hour default if neither scope specifies an interval.
+3. Select **Activate this scope** and **Preview changes**. Check the affected hosts, effective source, changed deadlines and revocations before applying. Saving an inactive scope leaves other active scopes in effect. To block access even when another scope allows it, activate a denial.
+4. Check last contact, delivery and the next rotation for each host. On the installed host use `--policy status` and `--policy sync` to inspect and refresh delivery. An OS administrator can block managed access with `--policy disable-device-password` and clear the block with `--policy enable-device-password`. Local approval and MFA requirements still apply.
+5. Use **Reveal password** only after the host acknowledges delivery. Reveal requires an interactive system administrator or an authorized tenant administrator for the approved tenant. Keep the password out of tickets and logs.
+
+Shortening the interval can make rotation due immediately. Lengthening it takes effect on the next password. Synchronization does not restart the clock. **Rotate password** replaces the managed password while preserving remembered access and open sessions. **Rotate and revoke access** also invalidates managed access and prevents affected sessions from renewing. Neither action rotates the host’s personal password.
+
+Activation stops legacy issuance for affected hosts. Existing legacy leases can remain valid until expiry. Upgrade older hosts or allow those leases to expire before assuming enforcement across the fleet. Deactivation leaves upgraded hosts on the newer protocol. Older controllers can still enter a password where permitted. With an older host, enter the password manually for each connection. Remembering requires support at both ends.
+
+## Remember or forget a connection
+
+In the desktop password dialog, check the destination beside **Remember this connection**. Clear the checkbox before signing in for one-time use. An eligible managed or permanent password login can issue a token. Temporary passwords, approval alone and token reuse do not create new remembered credentials. Address books do not distribute the password or the token.
+
+- **Your account** requires a signed-in user with a qualifying personal or shared address entry. Use the same account on another device. The server checks current access when you connect. Sharing the entry does not grant another user your token.
+- **This device only** uses the controller’s OS profile. Signing in later does not transfer it to the account. The desktop app and CLI need access to the same secure store and matching connection scope. macOS uses Keychain, Windows uses Credential Manager and Linux requires `/usr/bin/secret-tool` and an accessible Secret Service. A locked store, a headless session without that service or an unsupported platform can prevent local remembering. Use a fresh password if saving fails.
+
+Tokens expire after 30 days or 7 days without successful use, whichever comes first. In the session toolbar choose **Forget this connection** for the displayed account or device. If remote revocation is pending, reconnect to complete it. Standalone hosts verify device tokens locally and have no central revocation guarantee.
+
+### CLI
+
+Replace the placeholders with a plain peer ID and the reference printed to standard error during remembering. Keep that reference for the same profile and destination. Enter the password at the prompt.
+
+```text
+rustdesk-cli --profile lab --remember terminal <ID>
+rustdesk-cli --profile lab --saved terminal <ID>
+rustdesk-cli --profile lab forget <ID> device <REFERENCE>
+rustdesk-cli --profile lab forget <ID> account <REFERENCE>
+```
+
+Choose one forget command for the saved destination. Omit `--profile lab` throughout to use the default profile. Put either flag before `terminal`, `files`, `forward`, `camera` or `kvm`. Tokens are scoped to the connection mode. IP addresses and IDs with server suffixes are ineligible. `--saved` stops if the token is unavailable or approval or MFA is required. Start a fresh interactive login in that case.
+
+## Choose what to revoke
+
+| Goal | Action | Effect |
+| --- | --- | --- |
+| Require a user to sign in again | In user management, choose **Sign out everywhere** for the target user. | Invalidates account login sessions only. The account remains active. API keys, both kinds of host token and open remote connections survive. A new account-token request requires sign-in again. |
+| Remove a controller’s remembered access | In **Managed settings** open **Remembered connections** and select **Client tokens**. Review one token or revoke by client ID. | Leaves account tokens and sign-ins intact. The controller can still authenticate with a password. |
+| Remove a user’s remembered account access | Select **Account tokens**. Review one token or revoke by user GUID. | Leaves device tokens and sign-ins intact. |
+| Clear every remembered connection to one host | On that host open desktop security settings and confirm **Clear all remembered connections**. | Disconnects token sessions even offline and invalidates both token types for this host. Passwords, password sessions and policy remain in place. The host reconciles with the server on reconnect. |
+
+Sign-out requires an interactive administrator with user-management permission. Tenant administrators are limited to users they can manage in their tenant. The next account API call with an invalidated login returns HTTP 401. Repeating sign-out is safe.
+
+Central token revocation requires a system administrator. Select one host or all intended hosts. Preview matching registrations, aliases, hosts and token counts before confirming. Refresh and preview again if the targets changed. Server-authorized sessions renew every minute and end on denial or at most five minutes after the last authorization if the server is unreachable. New managed logins and centrally authorized token connections require an online decision.
+
+## Set tenant branding and personal colors
+
+In **Appearance**, a system administrator can select a tenant. A tenant administrator edits their own tenant. Under **Tenant branding**, set the console title and managed client title independently, choose a default accent and save the branding. Titles accept up to 64 characters without control or direction marks. Leaving one blank restores TcDesk. Managed clients receive branding through policy synchronization.
+
+A personal accent takes precedence over the administrator’s tenant default, followed by icon blue `#007ACC`. This also applies to administrators. **My accent color** changes only the current console browser preference for that account, server and tenant. Desktop **Primary Color** uses a local preference scoped to the tenant when assigned. The web client loads its branding on sign-in and clears it on sign-out. Reset the personal color to follow the tenant again. Personal color changes leave titles and logos alone.
+
+Choose a PNG, JPEG or WebP up to 8 MiB, at most 8192 pixels per side and 16 million pixels total. Drag or use arrow keys to position the logo, adjust zoom and confirm the 4:1 crop. The console exports a 1024 × 256 PNG. The API accepts a 4:1 PNG or JPEG up to 4096 × 1024 and 1 MiB, then stores a 512 × 128 PNG capped at 300 KiB. If the crop exceeds the limit, simplify the image. **Use Tonycloud logo** restores the bundled artwork when saved.
+
+## Check the uploaded web client
+
+Open **Settings** and inspect the web client panel after uploading. Compare the hosted version and content build ID with the intended artifact. The build writes the client Settings version and a 12-character content ID to `version.json`. The server compares the version string with stable `1.5.10`. A `1.5.11` test upload therefore shows a mismatch. Two builds with the same version can have different IDs. An unknown version gives no evidence of a match. Uploading a web build does not change the stable release advertised to native clients.
+
+## Change surface
+
+Paths are relative to the named repository. Braces group files that serve the same path through the application.
+
+### Client
+
+- `flutter/lib/{mobile/pages/home_page,models/user_model}.dart` update the web client header and refresh branding when the signed-in account changes.
+
+- `libs/base/{protos/message.proto,src/managed_policy.rs}`, `src/managed_policy/{delivery,delivery/{bootstrap,device_password,recovery},mod,overlay,store}.rs` carry the negotiated login fields, apply signed password updates and retain tenant appearance. New delivery modules handle password v2 and branding.
+- `src/{client,server/connection,server/connection/hardware_kvm,transport_v1/{authority,desktop_ingress,file_wire,host},trusted_devices/{client,config}}.rs` route authentication, authorization and renewal across supported transports. New `src/remembered/` modules own controller proof, host verification, revocation and OS storage.
+- `src/client/{desktop_peer_commit,io_loop/desktop_loop,login_method,terminal_cli/{commands,credentials,session}}.rs` handle credential selection, prevent password persistence and expose CLI token operations. `src/{cli_admin,flutter,flutter_ffi,ipc,lib,ui_interface}.rs` connect host administration and UI actions to the native runtime.
+- Under `flutter/lib/`, `common/widgets/{address_book,dialog,peer_card,toolbar}.dart`, `models/{ab_model,model}.dart` and `web/bridge.dart` cover address-book filtering, login, forget and bridge behavior. `main.dart`, `desktop/pages/{desktop_home_page,desktop_setting_page}.dart` and `desktop/widgets/tabbar_widget.dart` expose host reset, titles, logo and theme through the new desktop appearance helpers. `src/lang/*.rs` supplies UI labels.
+- `flutter/web/js/{build_flutter,generate}.py` stamp web uploads. `.github/workflows/flutter-build.yml`, `Cargo.{toml,lock}`, `flutter/pubspec.yaml`, `libs/portable/Cargo.toml`, `tcdesk-host/Cargo.{toml,lock}`, `tools/native-quic-profile/Cargo.lock`, `appimage/AppImageBuilder-*.yml` and `res/{PKGBUILD,rpm*.spec}` cover build dependencies, packaging and version metadata. Existing test changes are in `flutter/test/{managed_session_ab,shortcut_model}_test.dart`.
+
+### Server
+
+- `crates/api-server/src/{lib,policy,webclient_host}.rs` and `crates/api-utils/src/types.rs` expose administration, sign-out, branding and installed build information. `crates/api-state/src/{database,lib,tenant,policy/{mod,protocol,protocol/{bootstrap,password},store}}.rs` persist scoped decisions, deliver policy and invalidate login sessions separately. New migrations and password, remembered-access and branding modules implement these operations. `Cargo.lock` and `crates/api-server/Cargo.toml` include image processing support.
+- Under `web/console/src/`, `components/{DevicePasswordDialog,DevicesCard,UsersCard,policy/PolicyCard,settings/WebClientPanel}.vue` and `components/policy/policy.ts` expose delivery, user actions, policy tabs and version comparison. New password and token panels provide previews. `components/{BackupCard,DashboardCard,GithubButton}.vue`, `views/{IndexPage,LoginPage}.vue`, `index.css` and `i18n/locales/*/{core,admin,index,policy}.ts` integrate labels, branding and theme with the new appearance controls and store.
+- `README.md`, `crates/api-server/src/policy/tests.rs`, `crates/api-state/src/policy/protocol/tests.rs` and `tests/hbbs_e2e.rs` cover documentation and test expectations. They do not change runtime behavior.
+
+## Default logo provenance
+
+The bundled Tonycloud logo was generated with built-in ImageGen in transparent-background mode. Copies are at `flutter/assets/tonycloud.png` and `../rustdesk-server/web/console/public/tonycloud.png`. The generation prompt was
+
+> Create a modern simple horizontal logo for “Tonycloud” on a genuinely transparent background. A compact geometric cloud symbol incorporating a clear negative-space T sits to the left of the exact word “Tonycloud” in custom semi-bold geometric sans serif lettering. Use the solid blue #007ACC of the TcDesk app icon. Crisp flat vector-like edges, optically balanced spacing, legible at small size. One single landscape lockup, centered, proportions four times wider than tall, minimal padding. No tagline, mockup, gradient, shadow, frame or texture.
