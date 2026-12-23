@@ -40,8 +40,8 @@ if readelf -d "$cli_binary" | grep -q 'NEEDED.*libsciter'; then
     exit 1
 fi
 
-if readelf -d "$host_binary" | grep -Eqi 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|avcodec|avutil|swscale)'; then
-    echo "Unexpected GUI or FFmpeg dependency in $host_binary" >&2
+if readelf -d "$host_binary" | grep -Eqi 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|avcodec|avutil|swscale|ssl|crypto)'; then
+    echo "Unexpected GUI, FFmpeg or dynamic OpenSSL dependency in $host_binary" >&2
     exit 1
 fi
 
@@ -70,6 +70,8 @@ Description: Command-line client and headless remote access service for TcDesk
 EOF
 
 depends=$(cd "$stage" && dpkg-shlibdeps -O "$stage/pkg/usr/bin/tcdesk-cli" "$stage/pkg/usr/bin/tcdesk-host" | sed -n 's/^shlibs:Depends=//p')
+# Ubuntu 18.04 names libgcc_s.so.1's package libgcc1; Debian 11+/Ubuntu 20.04+ renamed it to libgcc-s1.
+depends=$(printf '%s\n' "$depends" | sed -E 's/(^|, )libgcc1( \([^)]+\))?/\1libgcc-s1 | libgcc1\2/g')
 [ -n "$depends" ] || { echo "dpkg-shlibdeps produced empty Depends" >&2; exit 1; }
 
 installed_size=$(du -sk "$stage/pkg/usr" "$stage/pkg/lib" | awk '{sum += $1} END {print sum}')

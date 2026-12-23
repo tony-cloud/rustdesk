@@ -49,7 +49,7 @@ output_dir=$(dirname "$output")
 mkdir -p "$output_dir"
 output="$(cd "$output_dir" && pwd)/$(basename "$output")"
 
-# Ensure tcdesk-host uses its own lockfile, sparse registry, and no GUI/FFmpeg features.
+# Ensure tcdesk-host uses its own lockfile, sparse registry, static OpenSSL, and no GUI/FFmpeg features.
 cargo_home=$(mktemp -d)
 trap 'rm -rf "$cargo_home" "$repo/tcdesk-host/target" "$prefix"' EXIT
 (
@@ -57,6 +57,7 @@ trap 'rm -rf "$cargo_home" "$repo/tcdesk-host/target" "$prefix"' EXIT
     export PATH="$prefix/bin:$PATH"
     export CARGO_HOME="$cargo_home"
     export CARGO_INCREMENTAL=0
+    export OPENSSL_STATIC=1
     unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
     # shellcheck disable=SC2086
     cargo build --locked --release ${HOST_CARGO_JOBS:-}
@@ -65,7 +66,7 @@ trap 'rm -rf "$cargo_home" "$repo/tcdesk-host/target" "$prefix"' EXIT
 install -Dm755 "$repo/tcdesk-host/target/release/tcdesk-host" "$output"
 env -u DISPLAY -u WAYLAND_DISPLAY "$output" --help >/dev/null
 env -u DISPLAY -u WAYLAND_DISPLAY "$output" --version | grep -Eq '^tcdesk-host [0-9]+\.[0-9]+\.[0-9]+$'
-if readelf -d "$output" | grep -Eqi 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|avcodec|avutil|swscale)'; then
-    echo "Unexpected GUI or FFmpeg dependency in $output" >&2
+if readelf -d "$output" | grep -Eqi 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|avcodec|avutil|swscale|ssl|crypto)'; then
+    echo "Unexpected GUI, FFmpeg or dynamic OpenSSL dependency in $output" >&2
     exit 1
 fi
