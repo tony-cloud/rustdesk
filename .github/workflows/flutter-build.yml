@@ -2206,7 +2206,7 @@ jobs:
               flutter test --no-pub --timeout 60s || exit 1
               popd
             fi
-            for name in tcdesk*??.deb; do
+            for name in tcdesk-[0-9]*??.deb; do
               mv "$name" "${name%%.deb}-${{ matrix.job.arch }}.deb"
             done
 
@@ -2265,7 +2265,7 @@ jobs:
           # Resolve by glob, not from env.VERSION: build.py names the deb from Cargo.toml, so a
           # hardcoded name fails with a bare exit 1 the first time those two drift.
           shopt -s nullglob
-          debs=(tcdesk-*-${{ matrix.job.arch }}.deb)
+          debs=(tcdesk-[0-9]*-${{ matrix.job.arch }}.deb)
           if [ "${#debs[@]}" -ne 1 ]; then
             echo "::error::expected one tcdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}"
             exit 1
@@ -2915,7 +2915,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-upload
-          for name in tcdesk*??.deb; do
+          for name in tcdesk-[0-9]*??.deb; do
               # use cp to duplicate deb files to fit other packages.
               cp "$name" "${name%%.deb}-${{ matrix.job.arch }}-sciter.deb"
           done
