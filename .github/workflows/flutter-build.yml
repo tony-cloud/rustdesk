@@ -2110,12 +2110,9 @@ jobs:
               export JOBS=""
             fi
             echo $JOBS
-            cli=()
             if [[ "${{ inputs.upload-artifact }}" == "true" ]]; then
-              cli=(--bin tcdesk-cli)
-            fi
-            cargo build --locked --lib "${cli[@]}" $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
-            if [[ ${#cli[@]} -gt 0 ]]; then
+              # Build the CLI before the Flutter cdylib and without flutter/hwcodec/drm so LTO strips GUI/audio/video libs.
+              cargo build --locked --bin tcdesk-cli $JOBS --features unix-file-copy-paste --release
               mkdir cli
               cp target/release/tcdesk-cli cli/
               cli/tcdesk-cli --help | grep -F 'Usage: tcdesk-cli terminal' || exit 1
@@ -2126,6 +2123,7 @@ jobs:
               HOST_CARGO_JOBS="$JOBS" sh res/cli/build-host.sh "${{ matrix.job.target }}" cli/tcdesk-host || exit 1
               sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
             fi
+            cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 

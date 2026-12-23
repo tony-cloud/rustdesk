@@ -35,15 +35,14 @@ check_machine() {
 check_machine "$cli_binary"
 check_machine "$host_binary"
 
-if readelf -d "$cli_binary" | grep -q 'NEEDED.*libsciter'; then
-    echo "Unexpected libsciter dependency in $cli_binary" >&2
-    exit 1
-fi
-
-if readelf -d "$host_binary" | grep -Eqi 'NEEDED.*lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|avcodec|avutil|swscale|ssl|crypto)'; then
-    echo "Unexpected GUI, FFmpeg or dynamic OpenSSL dependency in $host_binary" >&2
-    exit 1
-fi
+for bin in "$cli_binary" "$host_binary"; do
+    needed=$(readelf -d "$bin" | grep NEEDED || true)
+    if printf '%s\n' "$needed" | grep -Eqi 'lib(X11|xcb|wayland|xkbcommon|gtk|gdk|Qt|flutter|sciter|gstreamer|pulse|avcodec|avutil|swscale|ssl|crypto)'; then
+        printf '%s\n' "$needed" >&2
+        echo "Unexpected GUI, audio, FFmpeg or dynamic OpenSSL dependency in $bin" >&2
+        exit 1
+    fi
+done
 
 output_dir=$(dirname "$output")
 mkdir -p "$output_dir"
