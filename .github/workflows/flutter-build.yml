@@ -2123,7 +2123,8 @@ jobs:
               readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
               test -s cli/libraries.txt || exit 1
               tar czf "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli tcdesk-cli libraries.txt
-              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
+              HOST_CARGO_JOBS="$JOBS" sh res/cli/build-host.sh "${{ matrix.job.target }}" cli/tcdesk-host || exit 1
+              sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
             fi
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
@@ -2895,7 +2896,8 @@ jobs:
               readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
               test -s cli/libraries.txt || exit 1
               tar czf "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" -C cli tcdesk-cli libraries.txt
-              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
+              HOST_CARGO_JOBS="--jobs 1" sh res/cli/build-host.sh "${{ matrix.job.target }}" cli/tcdesk-host || exit 1
+              sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
             fi
             # make debian package
             mkdir -p ./Release
@@ -3072,7 +3074,8 @@ jobs:
             exit 1
           fi
           tar czf "tcdesk-cli-${VERSION}-linux-x86.tar.gz" -C cli tcdesk-cli libraries.txt
-          sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${VERSION}-linux-x86.deb" "${VERSION}"
+          sh res/cli/build-host.sh i686-unknown-linux-gnu cli/tcdesk-host
+          sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${VERSION}-linux-x86.deb" "${VERSION}"
           EOF
 
       - name: Upload release assets

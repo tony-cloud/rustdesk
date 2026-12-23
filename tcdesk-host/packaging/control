@@ -7,7 +7,7 @@ Build-Depends: debhelper-compat (= 13)
 Rules-Requires-Root: no
 
 Package: tcdesk-host
-Architecture: amd64 arm64
+Architecture: amd64 arm64 armhf i386
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: Headless TcDesk host for Linux
  Provides relay access to selected file transfers, terminals and TCP tunnels.

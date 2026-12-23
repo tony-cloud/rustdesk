@@ -231,8 +231,12 @@ View-only streams ignore stdin.
 
 ## Set up a headless Linux gateway
 
-Follow the [gateway setup](../tcdesk-host/README.md) for the regular Debian
-package, password and server key. Choose services together at initialization.
+The `tcdesk-cli-<version>-linux-<arch>.deb` release package (available for
+`x86_64`, `aarch64`, `armv7` and `x86`) includes both `tcdesk-cli` and the
+lightweight `tcdesk-host` systemd service (`tcdesk-host.service`) for headless
+file transfer, console access and optional port forwarding without remote
+desktop. Follow the [gateway setup](../tcdesk-host/README.md) for initialization,
+password setup and server key pinning. Choose services together at initialization.
 For example, add `--terminal --forward 127.0.0.1:8080 --forward 127.0.0.1:8443`
 to the file service example only if you need those privileges. A terminal
 runs as the service account, root by default, outside file and tunnel limits.

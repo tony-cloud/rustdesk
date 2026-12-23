@@ -16,8 +16,8 @@ if readelf -d "$binary" | grep -q 'NEEDED.*libavcodec'; then
 fi
 machine=$(readelf -h "$binary" | sed -n 's/^ *Machine: *//p')
 case "$arch:$machine" in
-    amd64:"Advanced Micro Devices X86-64"|arm64:AArch64) ;;
-    *) echo "Expected a native amd64 or arm64 binary, got '$machine' on $arch" >&2; exit 1 ;;
+    amd64:"Advanced Micro Devices X86-64"|arm64:AArch64|armhf:ARM|i386:"Intel 80386") ;;
+    *) echo "Expected a native amd64, arm64, armhf or i386 binary, got '$machine' on $arch" >&2; exit 1 ;;
 esac
 
 mkdir -p "$output"
