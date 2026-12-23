@@ -8,7 +8,7 @@ fn main() -> ExitCode {
             match librustdesk::init_cli_profile(name, rest) {
                 Ok(lock) => (rest, lock),
                 Err(error) => {
-                    eprintln!("rustdesk-cli: {error}");
+                    eprintln!("tcdesk-cli: {error}");
                     return ExitCode::from(2);
                 }
             }
@@ -20,13 +20,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(args, [version] if matches!(version.as_str(), "--version" | "-V")) {
-        println!("rustdesk-cli {}", librustdesk::VERSION);
+        println!("tcdesk-cli {}", librustdesk::VERSION);
         return ExitCode::SUCCESS;
     }
     match librustdesk::run_cli_admin(args).unwrap_or_else(|| run(args)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("rustdesk-cli: {error}");
+            eprintln!("tcdesk-cli: {error}");
             ExitCode::FAILURE
         }
     }
@@ -40,6 +40,6 @@ async fn run(args: &[String]) -> hbb_common::ResultType<u8> {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() -> ExitCode {
-    eprintln!("rustdesk-cli requires Linux, macOS or Windows.");
+    eprintln!("tcdesk-cli requires Linux, macOS or Windows.");
     ExitCode::FAILURE
 }

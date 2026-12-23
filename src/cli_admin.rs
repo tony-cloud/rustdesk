@@ -9,11 +9,11 @@ use std::{
     sync::{Once, OnceLock},
 };
 
-pub const CLI_ADMIN_USAGE: &str = "rustdesk-cli --build-date | --get-id
-rustdesk-cli discover | wol ID
-rustdesk-cli --profile NAME --config 'host=HOST[:PORT],key=PUBLIC_KEY,api=https://HOST,relay=HOST'
-rustdesk-cli --option custom-rendezvous-server | api-server | relay-server
-rustdesk-cli --policy status
+pub const CLI_ADMIN_USAGE: &str = "tcdesk-cli --build-date | --get-id
+tcdesk-cli discover | wol ID
+tcdesk-cli --profile NAME --config 'host=HOST[:PORT],key=PUBLIC_KEY,api=https://HOST,relay=HOST'
+tcdesk-cli --option custom-rendezvous-server | api-server | relay-server
+tcdesk-cli --policy status
 API and relay are optional. Use a new profile to change the server host or public key.
 Use the installed TcDesk application as an OS administrator to inspect desktop options,
 show the machine identity or change machine policy.";

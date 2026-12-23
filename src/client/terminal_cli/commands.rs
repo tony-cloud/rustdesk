@@ -5,18 +5,18 @@ use std::io::{self, IsTerminal};
 
 pub fn cli_usage() -> String {
     format!(
-        "Usage: rustdesk-cli terminal <ID|127.0.0.1[:port]>\n\
-         rustdesk-cli files <ID> list [REMOTE] | get REMOTE LOCAL | put LOCAL REMOTE\n\
-         rustdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
-         rustdesk-cli forward <ID> [--transport auto|tcp|udp] LOCAL_PORT[/tcp|/udp] REMOTE_HOST REMOTE_PORT [more triples...]\n\
-         rustdesk-cli kvm <ID> [--input] > VIDEO\n\
-         rustdesk-cli forget <ID> device|account <REFERENCE>\n\
-         rustdesk-cli camera <ID> > VIDEO\n\
+        "Usage: tcdesk-cli terminal <ID|127.0.0.1[:port]>\n\
+         tcdesk-cli files <ID> list [REMOTE] | get REMOTE LOCAL | put LOCAL REMOTE\n\
+         tcdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
+         tcdesk-cli forward <ID> [--transport auto|tcp|udp] LOCAL_PORT[/tcp|/udp] REMOTE_HOST REMOTE_PORT [more triples...]\n\
+         tcdesk-cli kvm <ID> [--input] > VIDEO\n\
+         tcdesk-cli forget <ID> device|account <REFERENCE>\n\
+         tcdesk-cli camera <ID> > VIDEO\n\
          {}\n{}\n\
-         rustdesk-cli --version\n\n\
+         tcdesk-cli --version\n\n\
          Put --profile NAME before a command to use separate CLI settings.\n\
          NAME is 1 to 32 ASCII letters or digits. Names are case-insensitive.\n\
-         Example: rustdesk-cli --profile lab kvm 123456789 > video.bin\n\
+         Example: tcdesk-cli --profile lab kvm 123456789 > video.bin\n\
          Put --remember or --saved before terminal, files, forward, camera or kvm (after --profile NAME).\n\
          --remember requests a token after login. --saved uses a token without asking for a password.\n\
          Save the forget reference printed on stderr by --remember. Use it with the same profile.\n\
@@ -99,7 +99,7 @@ pub async fn run_cli(args: &[String]) -> ResultType<u8> {
     let (id, command, mode) = match parse(args) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("rustdesk-cli: {error}\n{}", cli_usage());
+            eprintln!("tcdesk-cli: {error}\n{}", cli_usage());
             return Ok(2);
         }
     };
@@ -116,6 +116,15 @@ pub async fn run_cli(args: &[String]) -> ResultType<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_usage_uses_tcdesk_cli_name() {
+        let usage = cli_usage();
+        assert!(usage.starts_with("Usage: tcdesk-cli terminal "));
+        assert!(usage.contains("tcdesk-cli account login|logout|status"));
+        assert!(usage.contains("tcdesk-cli --policy status"));
+        assert!(!usage.contains("rustdesk-cli"));
+    }
 
     #[test]
     fn service_arguments_require_a_plain_id_and_explicit_kvm_control() {

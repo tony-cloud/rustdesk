@@ -1,6 +1,6 @@
 # TcDesk releases
 
-The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow. The tag build assembles a draft only after the required assets are present. Review all 36 draft assets before publishing the latest stable release. The 34 payloads are listed in `SHA256SUMS`, with a detached signature in `SHA256SUMS.sig`.
+The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow. The tag build assembles a draft only after the required assets are present. Review all 43 draft assets before publishing the latest stable release. The 41 payloads are listed in `SHA256SUMS`, with a detached signature in `SHA256SUMS.sig`.
 
 The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
@@ -33,13 +33,13 @@ Configure these repository-level Actions secrets in `tony-cloud/rustdesk` before
 
 See the [CLI guide](cli.md) for profiles, accounts, file transfers, forwarding and video commands available in builds from this revision.
 
-Download the `rustdesk-cli` file for your system and CPU (`x86_64` or `aarch64`) and verify its hash against `SHA256SUMS`. The CLI uses the same built-in server settings as the app.
+Download the `tcdesk-cli` file for your system and CPU (Windows: `x86_64`, `aarch64` or `x86`; macOS: `x86_64` or `aarch64`; Linux: `x86_64`, `aarch64`, `armv7` or `x86`) and verify its hash against `SHA256SUMS`. The CLI uses the same built-in server settings as the app.
 
-- On Windows, rename the downloaded EXE to `rustdesk-cli.exe` and run `.\rustdesk-cli.exe --help` in PowerShell.
-- On macOS, extract the ZIP and run `./rustdesk-cli --help` in Terminal.
-- On Linux, extract the tar.gz and run `./rustdesk-cli --help`. The archive lists the required shared libraries in `libraries.txt`. If a library is missing, use `ldd ./rustdesk-cli` to identify it and install the corresponding runtime package from your distribution.
+- On Windows, rename the downloaded EXE to `tcdesk-cli.exe` and run `.\tcdesk-cli.exe --help` in PowerShell.
+- On macOS, extract the ZIP and run `./tcdesk-cli --help` in Terminal.
+- On Debian and Ubuntu Linux, install the matching `.deb` package (`tcdesk-cli-<version>-linux-<arch>.deb`) with `sudo apt install ./tcdesk-cli-<version>-linux-<arch>.deb` and run `tcdesk-cli --help`. Alternatively, extract the `.tar.gz` archive and run `./tcdesk-cli --help`. The tar.gz archive lists the required shared libraries in `libraries.txt`. If a library is missing, use `ldd ./tcdesk-cli` to identify it and install the corresponding runtime package from your distribution.
 
-Run `./rustdesk-cli terminal <RustDesk-ID>` (on Windows, `.\rustdesk-cli.exe terminal <RustDesk-ID>`) in an interactive terminal. Enter the password when prompted or press Enter to request approval. Type `exit` to disconnect. The remote desktop host needs version 1.4.1 or later with terminal access enabled.
+Run `./tcdesk-cli terminal <RustDesk-ID>` (or `tcdesk-cli terminal <RustDesk-ID>` when installed from the `.deb`; on Windows, `.\tcdesk-cli.exe terminal <RustDesk-ID>`) in an interactive terminal. Enter the password when prompted or press Enter to request approval. Type `exit` to disconnect. The remote desktop host needs version 1.4.1 or later with terminal access enabled.
 
 ## Host access and release settings
 

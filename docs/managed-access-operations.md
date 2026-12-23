@@ -28,10 +28,10 @@ Tokens expire after 30 days or 7 days without successful use, whichever comes fi
 Replace the placeholders with a plain peer ID and the reference printed to standard error during remembering. Keep that reference for the same profile and destination. Enter the password at the prompt.
 
 ```text
-rustdesk-cli --profile lab --remember terminal <ID>
-rustdesk-cli --profile lab --saved terminal <ID>
-rustdesk-cli --profile lab forget <ID> device <REFERENCE>
-rustdesk-cli --profile lab forget <ID> account <REFERENCE>
+tcdesk-cli --profile lab --remember terminal <ID>
+tcdesk-cli --profile lab --saved terminal <ID>
+tcdesk-cli --profile lab forget <ID> device <REFERENCE>
+tcdesk-cli --profile lab forget <ID> account <REFERENCE>
 ```
 
 Choose one forget command for the saved destination. Omit `--profile lab` throughout to use the default profile. Put either flag before `terminal`, `files`, `forward`, `camera` or `kvm`. Tokens are scoped to the connection mode. IP addresses and IDs with server suffixes are ineligible. `--saved` stops if the token is unavailable or approval or MFA is required. Start a fresh interactive login in that case.

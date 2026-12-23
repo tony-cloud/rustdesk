@@ -110,7 +110,7 @@ Server permissions can further restrict enabled services.
   The file root and tunnel allowlist do not restrict shell commands.
   Detached jobs can keep running after you close the terminal.
   From an interactive terminal on the configured controller, you can also
-  run `rustdesk-cli terminal <ID>`, enter the password and type `exit` to
+  run `tcdesk-cli terminal <ID>`, enter the password and type `exit` to
   disconnect.
 - **TCP/UDP tunneling** requires a separate grant for each protocol and
   destination. Multiplexing is required. Raw forwarding and RDP are unsupported.
@@ -137,7 +137,7 @@ Build both peers from this revision for UDP. On the controller, replace
 `123456789` with the gateway ID and choose a free local port.
 
 ```sh
-rustdesk-cli forward 123456789 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
+tcdesk-cli forward 123456789 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
 ```
 
 Each forwarding window or `forward` command opens its own authenticated

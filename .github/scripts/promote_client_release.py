@@ -74,6 +74,7 @@ REQUIRED_JOBS = {
     "build / build rustdesk linux aarch64-unknown-linux-gnu",
     "build / build-rustdesk-linux-sciter x86_64-unknown-linux-gnu",
     "build / build-rustdesk-linux-sciter armv7-unknown-linux-gnueabihf",
+    "build / build tcdesk-cli linux i686-unknown-linux-gnu",
     "build / Build appimage x86_64-unknown-linux-gnu",
     "build / Build appimage aarch64-unknown-linux-gnu",
     *FLATPAK_JOBS,
@@ -91,6 +92,7 @@ WRAPPER_PRODUCERS = {
     "release-unsigned-desktop": "build / package-unsigned-desktop",
     "release-archlinux": "build / build rustdesk linux x86_64-unknown-linux-gnu",
     "release-flatpak-x86_64-sciter": "build / Build flatpak x86_64-unknown-linux-gnu-sciter",
+    "release-linux-cli-x86": "build / build tcdesk-cli linux i686-unknown-linux-gnu",
     **{f"release-windows-{arch}": f"build / {arch}-pc-windows-msvc" for arch in ARCHES},
     **{f"release-macos-{arch}": f"build / {arch}-apple-darwin" for arch in ARCHES},
     **{f"release-linux-{arch}": f"build / build rustdesk linux {arch}-unknown-linux-gnu" for arch in ARCHES},
@@ -109,6 +111,7 @@ UPLOAD_RECEIPT = re.compile(
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+EXPECTED_PAYLOAD_COUNT = 41
 MAX_RELEASE_ASSET_BYTES = 2 * 1024**3 - 1
 MAX_ARCHIVE_BYTES = 4 * 1024**3
 MAX_ZIP_DIRECTORY_BYTES = 64 * 1024
@@ -471,28 +474,32 @@ def successful_step(job, label):
 
 def expected_assets(version):
     prefix = f"tcdesk-{version}"
+    cli = f"tcdesk-cli-{version}"
     assets = {
         "release-sbom": ({"tcdesk.sbom.json"},),
-        "release-windows-sciter-x86": ({f"{prefix}-x86-sciter.exe"},),
+        "release-windows-sciter-x86": ({f"{prefix}-x86-sciter.exe", f"{cli}-windows-x86.exe"},),
         "release-ios": ({f"{prefix}-aarch64-unsigned.ipa"},),
         "release-unsigned-desktop": ({f"{prefix}-unsigned.tar.gz"},),
         "release-archlinux": ({f"{prefix}-0-x86_64.pkg.tar.zst"},),
         "release-flatpak-x86_64-sciter": ({f"{prefix}-x86_64-sciter.flatpak"},),
+        "release-linux-cli-x86": ({f"{cli}-linux-x86.tar.gz", f"{cli}-linux-x86.deb"},),
     }
     for arch in ARCHES:
         stem = f"{prefix}-{arch}"
-        cli = f"rustdesk-cli-{version}"
         assets[f"release-windows-{arch}"] = ({f"{stem}.exe", f"{stem}.msi", f"{cli}-windows-{arch}.exe"},)
         assets[f"release-macos-{arch}"] = ({f"{stem}.dmg", f"{cli}-macos-{arch}.zip"},)
         assets[f"release-linux-{arch}"] = ({
-            f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm", f"{cli}-linux-{arch}.tar.gz",
+            f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm",
+            f"{cli}-linux-{arch}.tar.gz", f"{cli}-linux-{arch}.deb",
         },)
         assets[f"release-appimage-{arch}"] = ({f"{stem}.AppImage"},)
         assets[f"release-flatpak-{arch}"] = ({f"{stem}.flatpak"},)
     for arch in ("x86_64", "aarch64", "armv7", "universal"):
         assets[f"release-android-{arch}"] = ({f"{prefix}-{arch}-signed.apk"},)
-    for arch in ("x86_64", "armv7"):
-        assets[f"release-linux-sciter-{arch}"] = ({f"{prefix}-{arch}-sciter.deb"},)
+    assets["release-linux-sciter-x86_64"] = ({f"{prefix}-x86_64-sciter.deb"},)
+    assets["release-linux-sciter-armv7"] = ({
+        f"{prefix}-armv7-sciter.deb", f"{cli}-linux-armv7.tar.gz", f"{cli}-linux-armv7.deb",
+    },)
     return assets
 
 
@@ -686,7 +693,7 @@ def release_key():
     return key
 
 
-def signed_assets(key, tag, payloads, output, *, expected_count=34):
+def signed_assets(key, tag, payloads, output, *, expected_count=EXPECTED_PAYLOAD_COUNT):
     files = sorted(payloads, key=lambda path: path.name.encode("ascii"))
     require(len(files) == len({file.name for file in files}) == expected_count,
             f"Expected {expected_count} distinct release assets, found {len(files)}")
@@ -743,7 +750,7 @@ Follow the [migration and image procedure]({guide}#move-or-restore-one-device) b
     return f"""{marker}
 TcDesk build from commit `{source_sha}`. [Actions run {run_id}, attempt {attempt}](https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}).
 
-For an interactive terminal, download `rustdesk-cli` for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
+For an interactive terminal, download `tcdesk-cli` for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
 
 Check the downloaded package against `SHA256SUMS`. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages are unsigned.
 
@@ -850,7 +857,7 @@ def stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_
     # Re-sign the original 33 downloads separately so both published checksum files must match byte for byte.
     completion = (ipa, "SHA256SUMS", "SHA256SUMS.sig")
     previous = signed_assets(key, tag, (file for name, (file, _) in files.items() if name not in completion),
-                             work, expected_count=33)
+                             work, expected_count=EXPECTED_PAYLOAD_COUNT - 1)
     require(release_assets(api, PUBLISHED_RELEASE_ID, previous) == set(previous),
             "Published release assets are incomplete")
     verify_ios_release(api, run_id, source_sha, tag)
@@ -906,7 +913,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
     inventory = artifact_inventory(artifacts)
     if attempt > 1 or deferred:
         verify_producers(api, artifacts, selected, deferred)
-    files = prepare_assets(api, artifacts, expected, work, key, tag, 34 - sum(map(len, pending.values())))
+    files = prepare_assets(api, artifacts, expected, work, key, tag, EXPECTED_PAYLOAD_COUNT - sum(map(len, pending.values())))
 
     latest_attempt = api.get(attempt_path)
     require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion) == (attempt, branch)
@@ -927,7 +934,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
         require(commit_ref(api, f"heads/{DEFAULT_BRANCH}") == checkout_sha, "Promoter branch moved")
         ipa, = expected["release-ios"][0]
         stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_current_run)
-        print(f"Verified {ipa} and signed checksums for all 34 downloads from build {run_id}/{attempt}.")
+        print(f"Verified {ipa} and signed checksums for all {EXPECTED_PAYLOAD_COUNT} downloads from build {run_id}/{attempt}.")
         return
 
     notes = draft_notes(marker, run_id, attempt, source_sha, pending)

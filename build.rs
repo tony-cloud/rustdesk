@@ -156,7 +156,7 @@ fn main() {
         && std::env::var("PROFILE").as_deref() == Ok("release")
     {
         // FFmpeg's static id3v2.o needs uncompress from zlib after the hwcodec archive.
-        println!("cargo:rustc-link-arg-bin=rustdesk-cli=-lz");
+        println!("cargo:rustc-link-arg-bin=tcdesk-cli=-lz");
     }
     println!("cargo:rerun-if-changed=build.rs");
 }

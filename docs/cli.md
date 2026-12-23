@@ -1,12 +1,12 @@
 # TcDesk command line
 
-Use a native `rustdesk-cli` build from this revision on macOS, Windows or Linux.
+Use a native `tcdesk-cli` build from this revision on macOS, Windows or Linux.
 See [release packaging](client-release.md#interactive-terminal) for archive names
 and dependencies. Check `--help` before using these examples. Published 1.5.5
 binaries predate the expanded command set.
 
-On macOS or Linux, run `./rustdesk-cli --help` in a terminal. On Windows, run
-`.\rustdesk-cli.exe --help` in PowerShell. The examples assume the executable
+On macOS or Linux, run `./tcdesk-cli --help` in a terminal. On Windows, run
+`.\tcdesk-cli.exe --help` in PowerShell. The examples assume the executable
 is on PATH. Use Command Prompt for binary redirection on Windows to avoid text
 conversion. Replace `123456789` with the remote ID.
 
@@ -24,13 +24,13 @@ relay, log out and repeat `--config` with the same host and key. Omitting
 the API or relay clears that field.
 
 ```sh
-rustdesk-cli --version
-rustdesk-cli --build-date
-rustdesk-cli --profile lab --config 'host=desk.example.org:21116,key=PUBLIC_KEY,api=https://api.example.org,relay=desk.example.org:21117'
-rustdesk-cli --profile lab --option custom-rendezvous-server
-rustdesk-cli --profile lab --option api-server
-rustdesk-cli --profile lab --option relay-server
-rustdesk-cli --profile lab --get-id
+tcdesk-cli --version
+tcdesk-cli --build-date
+tcdesk-cli --profile lab --config 'host=desk.example.org:21116,key=PUBLIC_KEY,api=https://api.example.org,relay=desk.example.org:21117'
+tcdesk-cli --profile lab --option custom-rendezvous-server
+tcdesk-cli --profile lab --option api-server
+tcdesk-cli --profile lab --option relay-server
+tcdesk-cli --profile lab --get-id
 ```
 
 `--get-id` reports the local ID. The three `--option` examples read the
@@ -40,11 +40,11 @@ inspect desktop settings. Managed settings can restrict these commands.
 ## Sign in and find a host
 
 ```sh
-rustdesk-cli --profile lab account login
-rustdesk-cli --profile lab account status
-rustdesk-cli --profile lab discover
-rustdesk-cli --profile lab wol 123456789
-rustdesk-cli --profile lab account logout
+tcdesk-cli --profile lab account login
+tcdesk-cli --profile lab account status
+tcdesk-cli --profile lab discover
+tcdesk-cli --profile lab wol 123456789
+tcdesk-cli --profile lab account logout
 ```
 
 Account login requires an interactive terminal and HTTPS. Check the displayed
@@ -71,11 +71,11 @@ access to that OS profile can use its saved credentials. If the GUI already
 saved the password for this ID, start with the second command.
 
 ```sh
-rustdesk-cli --remember files 123456789 list
-rustdesk-cli --saved files 123456789 list
-rustdesk-cli --saved terminal 123456789
-rustdesk-cli --profile lab --remember files 123456789 list
-rustdesk-cli --profile lab --saved files 123456789 list
+tcdesk-cli --remember files 123456789 list
+tcdesk-cli --saved files 123456789 list
+tcdesk-cli --saved terminal 123456789
+tcdesk-cli --profile lab --remember files 123456789 list
+tcdesk-cli --profile lab --saved files 123456789 list
 ```
 
 Choose one flag before `files`, `terminal`, `forward`, `camera` or `kvm`.
@@ -107,8 +107,8 @@ Run the desktop host on macOS or Windows with terminal access enabled
 a fresh shell without requesting administrator access, OS login or persistence.
 
 ```sh
-rustdesk-cli --profile lab terminal 123456789
-rustdesk-cli --profile lab terminal 127.0.0.1:21118
+tcdesk-cli --profile lab terminal 123456789
+tcdesk-cli --profile lab terminal 127.0.0.1:21118
 ```
 
 Keep stdin and stdout attached to the terminal. Type `exit` to disconnect.
@@ -124,13 +124,13 @@ start at the directory returned by `list`. On a gateway this is the configured
 file root. Use a new destination for each file or directory transfer.
 
 ```sh
-rustdesk-cli --profile lab files 123456789 list
-rustdesk-cli --profile lab files 123456789 mkdir incoming
-rustdesk-cli --profile lab files 123456789 put report.txt incoming/report.txt
-rustdesk-cli --profile lab files 123456789 list incoming
-rustdesk-cli --profile lab files 123456789 get incoming/report.txt copy.txt
-rustdesk-cli --profile lab files 123456789 rename incoming/report.txt old.txt
-rustdesk-cli --profile lab files 123456789 remove incoming/old.txt
+tcdesk-cli --profile lab files 123456789 list
+tcdesk-cli --profile lab files 123456789 mkdir incoming
+tcdesk-cli --profile lab files 123456789 put report.txt incoming/report.txt
+tcdesk-cli --profile lab files 123456789 list incoming
+tcdesk-cli --profile lab files 123456789 get incoming/report.txt copy.txt
+tcdesk-cli --profile lab files 123456789 rename incoming/report.txt old.txt
+tcdesk-cli --profile lab files 123456789 remove incoming/old.txt
 ```
 
 Listings are JSON on stdout. Progress goes to stderr. Transfers reject links
@@ -144,12 +144,12 @@ Repeat the three mapping arguments for up to 256 services. For more than
 one mapping, the host must support multiple targets per session.
 
 ```text
-rustdesk-cli forward ID [--transport auto|tcp|udp] LOCAL[/tcp|/udp] HOST PORT ...
+tcdesk-cli forward ID [--transport auto|tcp|udp] LOCAL[/tcp|/udp] HOST PORT ...
 ```
 
 ```sh
-rustdesk-cli --profile lab forward 123456789 18080 127.0.0.1 8080 18443 127.0.0.1 8443
-rustdesk-cli --profile lab --saved forward 123456789 --transport tcp 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
+tcdesk-cli --profile lab forward 123456789 18080 127.0.0.1 8080 18443 127.0.0.1 8443
+tcdesk-cli --profile lab --saved forward 123456789 --transport tcp 1053/tcp 127.0.0.1 53 1053/udp 127.0.0.1 53
 ```
 
 The first command listens on TCP ports 18080 and 18443 on the controller's
@@ -194,9 +194,9 @@ Enable camera access on the host. For hardware KVM, connect to the gateway's
 ID. Redirect stdout to a fresh file or a binary-safe player pipe.
 
 ```sh
-rustdesk-cli --profile lab camera 123456789 > camera.bin
-rustdesk-cli --profile lab kvm 123456789 > view.bin
-rustdesk-cli --profile lab kvm 123456789 --input > control.bin
+tcdesk-cli --profile lab camera 123456789 > camera.bin
+tcdesk-cli --profile lab kvm 123456789 > view.bin
+tcdesk-cli --profile lab kvm 123456789 --input > control.bin
 ```
 
 The CLI writes encoded video only, in IVF for VP8/VP9 or Annex B for
@@ -283,7 +283,7 @@ at 128 MiB do not cover KVM.
 
 ## Manage desktop policy
 
-`rustdesk-cli --policy status` prints a JSON summary for the CLI's own scope
+`tcdesk-cli --policy status` prints a JSON summary for the CLI's own scope
 only. It also works with a named profile.
 
 For machine policy on Windows or Linux, run the installed desktop executable

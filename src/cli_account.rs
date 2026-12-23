@@ -10,7 +10,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use url::Url;
 
-pub const CLI_ACCOUNT_USAGE: &str = "rustdesk-cli account login|logout|status";
+pub const CLI_ACCOUNT_USAGE: &str = "tcdesk-cli account login|logout|status";
 const ISSUER: &str = "cli_account_issuer";
 
 pub async fn run_cli_account(args: &[String]) -> Option<ResultType<u8>> {

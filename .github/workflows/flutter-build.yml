@@ -594,10 +594,11 @@ jobs:
         shell: bash
         run: |
           features=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
-          cargo build --locked --release --bin rustdesk-cli --features "$features"
-          cli="SignOutput/rustdesk-cli-$VERSION-windows-${{ matrix.job.arch }}.exe"
-          cp target/release/rustdesk-cli.exe "$cli"
-          "$cli" --help | grep -F 'Usage: rustdesk-cli terminal'
+          cargo build --locked --release --bin tcdesk-cli --features "$features"
+          cli="SignOutput/tcdesk-cli-$VERSION-windows-${{ matrix.job.arch }}.exe"
+          cp target/release/tcdesk-cli.exe "$cli"
+          "$cli" --help | grep -F 'Usage: tcdesk-cli terminal'
+          "$cli" --version | grep -Fx "tcdesk-cli $VERSION"
 
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -608,7 +609,7 @@ jobs:
           path: |
             SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
             SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
-            SignOutput/rustdesk-cli-${{ env.VERSION }}-windows-${{ matrix.job.arch }}.exe
+            SignOutput/tcdesk-cli-${{ env.VERSION }}-windows-${{ matrix.job.arch }}.exe
 
   build-for-windows-sciter:
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
@@ -774,6 +775,15 @@ jobs:
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
 
+      - name: Check the terminal CLI
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        run: |
+          cli="SignOutput/tcdesk-cli-$VERSION-windows-${{ matrix.job.arch }}.exe"
+          cp target/release/tcdesk-cli.exe "$cli"
+          "$cli" --help | grep -F 'Usage: tcdesk-cli terminal'
+          "$cli" --version | grep -Fx "tcdesk-cli $VERSION"
+
       - name: Upload release assets
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -782,6 +792,7 @@ jobs:
           if-no-files-found: error
           path: |
             SignOutput/tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.exe
+            SignOutput/tcdesk-cli-${{ env.VERSION }}-windows-${{ matrix.job.arch }}.exe
 
   build-rustdesk-ios:
     if: ${{ inputs.upload-artifact }}
@@ -1152,16 +1163,17 @@ jobs:
           set -euo pipefail
           mkdir "$RUNNER_TEMP/dmg"
           mv flutter/build/macos/Build/Products/Release/TcDesk.app "$RUNNER_TEMP/dmg/"
-          cp target/release/rustdesk-cli "$RUNNER_TEMP/rustdesk-cli"
-          "$RUNNER_TEMP/rustdesk-cli" --help | grep -F 'Usage: rustdesk-cli terminal'
+          cp target/release/tcdesk-cli "$RUNNER_TEMP/tcdesk-cli"
+          "$RUNNER_TEMP/tcdesk-cli" --help | grep -F 'Usage: tcdesk-cli terminal'
+          "$RUNNER_TEMP/tcdesk-cli" --version | grep -Fx "tcdesk-cli $VERSION"
           echo "DMG=tcdesk-$VERSION-$ARCH$SUFFIX.dmg" >> "$GITHUB_ENV"
-          echo "CLI_ZIP=rustdesk-cli-$VERSION-macos-$ARCH$SUFFIX.zip" >> "$GITHUB_ENV"
+          echo "CLI_ZIP=tcdesk-cli-$VERSION-macos-$ARCH$SUFFIX.zip" >> "$GITHUB_ENV"
 
       - name: Package unsigned nightly builds
         if: inputs.upload-artifact && !inputs.sign-macos
         run: |
           create-dmg --hdiutil-retries 7 --icon "TcDesk.app" 200 190 --hide-extension "TcDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$RUNNER_TEMP/dmg"
-          zip -j "$CLI_ZIP" "$RUNNER_TEMP/rustdesk-cli"
+          zip -j "$CLI_ZIP" "$RUNNER_TEMP/tcdesk-cli"
 
       - name: Notarize and verify macOS releases
         id: notarize
@@ -1235,7 +1247,7 @@ jobs:
           }
 
           app="$RUNNER_TEMP/dmg/TcDesk.app"
-          cli="$RUNNER_TEMP/rustdesk-cli"
+          cli="$RUNNER_TEMP/tcdesk-cli"
           bash .github/scripts/sign-macos-app.sh "$app" "$identity" flutter/macos/Runner/Release.entitlements
           ditto -c -k --keepParent "$app" "$private_dir/TcDesk.zip"
           notarize "$private_dir/TcDesk.zip"
@@ -2100,16 +2112,18 @@ jobs:
             echo $JOBS
             cli=()
             if [[ "${{ inputs.upload-artifact }}" == "true" ]]; then
-              cli=(--bin rustdesk-cli)
+              cli=(--bin tcdesk-cli)
             fi
             cargo build --locked --lib "${cli[@]}" $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
             if [[ ${#cli[@]} -gt 0 ]]; then
               mkdir cli
-              cp target/release/rustdesk-cli cli/
-              cli/rustdesk-cli --help | grep -F 'Usage: rustdesk-cli terminal' || exit 1
-              readelf -d cli/rustdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
+              cp target/release/tcdesk-cli cli/
+              cli/tcdesk-cli --help | grep -F 'Usage: tcdesk-cli terminal' || exit 1
+              cli/tcdesk-cli --version | grep -Fx "tcdesk-cli ${{ env.VERSION }}" || exit 1
+              readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
               test -s cli/libraries.txt || exit 1
-              tar czf "rustdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli rustdesk-cli libraries.txt
+              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli tcdesk-cli libraries.txt
+              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
             fi
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
@@ -2331,7 +2345,8 @@ jobs:
           path: |
             tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
             tcdesk-${{ env.VERSION }}-*.${{ matrix.job.arch }}*.rpm
-            rustdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz
+            tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz
+            tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb
 
       - name: Upload release assets
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
@@ -2872,6 +2887,16 @@ jobs:
               export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
             fi
             cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs 1
+            if [ "${{ matrix.job.arch }}" = "armv7" ]; then
+              mkdir -p cli
+              cp target/release/tcdesk-cli cli/
+              cli/tcdesk-cli --help | grep -F 'Usage: tcdesk-cli terminal' || exit 1
+              cli/tcdesk-cli --version | grep -Fx "tcdesk-cli ${{ env.VERSION }}" || exit 1
+              readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
+              test -s cli/libraries.txt || exit 1
+              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" -C cli tcdesk-cli libraries.txt
+              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
+            fi
             # make debian package
             mkdir -p ./Release
             mv ./target/release/rustdesk ./Release/tcdesk
@@ -2887,10 +2912,16 @@ jobs:
       - name: Rename rustdesk
         shell: bash
         run: |
+          mkdir -p release-upload
           for name in tcdesk*??.deb; do
               # use cp to duplicate deb files to fit other packages.
               cp "$name" "${name%%.deb}-${{ matrix.job.arch }}-sciter.deb"
           done
+          cp "tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb" release-upload/
+          if [ "${{ matrix.job.arch }}" = "armv7" ]; then
+            cp "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" release-upload/
+            cp "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" release-upload/
+          fi
 
       - name: Upload deb
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2898,7 +2929,161 @@ jobs:
         with:
           name: release-linux-sciter-${{ matrix.job.arch }}
           if-no-files-found: error
-          path: tcdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+          path: release-upload/*
+
+  build-tcdesk-cli-linux-x86:
+    if: ${{ inputs.upload-artifact }}
+    name: build tcdesk-cli linux i686-unknown-linux-gnu
+    runs-on: ubuntu-24.04
+    env:
+      RUST_TOOLCHAIN_VERSION: "1.75.0"
+      RUST_I686_SHA256: "107b8d8825deab338f338b15f047829da6225bb34644790847e96f0957c6678f"
+      # Static libvpx and libaom; keep in step with res/vcpkg/libvpx and res/vcpkg/aom.
+      LIBVPX_VERSION: "1.15.2"
+      LIBVPX_SHA512: "824fe8719e4115ec359ae0642f5e1cea051d458f09eb8c24d60858cf082f66e411215e23228173ab154044bafbdfbb2d93b589bb726f55b233939b91f928aae0"
+      AOM_COMMIT: "03087864cf4bea6abb0d28f95cf7843511413d8f" # 3.14.1
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Build and package tcdesk-cli for Linux x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/386 i386/debian:bookworm
+          docker run -i --rm --platform linux/386 \
+            --volume "${PWD}:/workspace" \
+            --workdir /workspace \
+            --env DEBIAN_FRONTEND=noninteractive \
+            --env VERSION \
+            --env RUST_TOOLCHAIN_VERSION \
+            --env RUST_I686_SHA256 \
+            --env LIBVPX_VERSION \
+            --env LIBVPX_SHA512 \
+            --env AOM_COMMIT \
+            --env RENDEZVOUS_SERVER \
+            --env API_SERVER \
+            --env TCDESK_POLICY_AUTHORITY \
+            --env RS_PUB_KEY \
+            i386/debian:bookworm linux32 bash -euo pipefail <<'EOF'
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            dpkg-dev \
+            git \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libclang-dev \
+            libdbus-1-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer1.0-dev \
+            libgtk-3-dev \
+            libopus-dev \
+            libpam0g-dev \
+            libpulse-dev \
+            libssl-dev \
+            libx11-dev \
+            libxcb-randr0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxfixes-dev \
+            libyuv-dev \
+            nasm \
+            ninja-build \
+            perl \
+            pkg-config
+
+          # libyuv-dev ships no pkg-config file.
+          mkdir -p /usr/lib/i386-linux-gnu/pkgconfig
+          cat > /usr/lib/i386-linux-gnu/pkgconfig/libyuv.pc <<'PC'
+          prefix=/usr
+          libdir=${prefix}/lib/i386-linux-gnu
+          includedir=${prefix}/include
+          Name: libyuv
+          Description: YUV conversion and scaling
+          Version: 0.0
+          Libs: -L${libdir} -lyuv
+          Cflags: -I${includedir}
+          PC
+
+          CODECS_PREFIX=/opt/x86-codecs
+          mkdir -p "$CODECS_PREFIX" /tmp/codecs
+          pushd /tmp/codecs
+          curl -fsSL -o libvpx.tar.gz "https://github.com/webmproject/libvpx/archive/v${LIBVPX_VERSION}.tar.gz"
+          echo "$LIBVPX_SHA512  libvpx.tar.gz" | sha512sum -c -
+          mkdir libvpx && tar -xzf libvpx.tar.gz -C libvpx --strip-components=1
+          mkdir vpx-build && pushd vpx-build
+          ../libvpx/configure --target=generic-gnu --prefix="$CODECS_PREFIX" \
+            --enable-static --disable-shared --enable-pic --disable-examples --disable-tools \
+            --disable-docs --disable-unit-tests
+          make -j"$(nproc)" && make install
+          popd
+
+          mkdir aom && pushd aom
+          git init -q && git remote add origin https://aomedia.googlesource.com/aom
+          git fetch -q --depth 1 origin "$AOM_COMMIT" && git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$AOM_COMMIT"
+          popd
+          cmake -S aom -B aom-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i686 \
+            -DCMAKE_INSTALL_PREFIX="$CODECS_PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DAOM_TARGET_CPU=generic \
+            -DENABLE_DOCS=OFF -DENABLE_EXAMPLES=OFF -DENABLE_TESTDATA=OFF -DENABLE_TESTS=OFF \
+            -DENABLE_TOOLS=OFF
+          cmake --build aom-build && cmake --install aom-build
+          popd
+          rm -rf /tmp/codecs
+
+          pushd /opt
+          curl -fsSL -o rust.tar.gz "https://static.rust-lang.org/dist/rust-${RUST_TOOLCHAIN_VERSION}-i686-unknown-linux-gnu.tar.gz"
+          echo "${RUST_I686_SHA256}  rust.tar.gz" | sha256sum -c -
+          tar -xzf rust.tar.gz && rm rust.tar.gz
+          pushd "rust-${RUST_TOOLCHAIN_VERSION}-i686-unknown-linux-gnu"
+          ./install.sh
+          popd
+          rm -rf "rust-${RUST_TOOLCHAIN_VERSION}-i686-unknown-linux-gnu"
+          popd
+
+          git config --global --add safe.directory "*"
+          export PKG_CONFIG_PATH="$CODECS_PREFIX/lib/pkgconfig"
+          export VPX_STATIC=1 AOM_STATIC=1
+          export CARGO_INCREMENTAL=0
+          # Keep peak LLVM link memory within the 32-bit process address space.
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          cargo build --locked --release --bin tcdesk-cli --features linux-pkg-config,unix-file-copy-paste
+
+          mkdir -p cli
+          cp target/release/tcdesk-cli cli/
+          cli/tcdesk-cli --help | grep -F 'Usage: tcdesk-cli terminal'
+          cli/tcdesk-cli --version | grep -Fx "tcdesk-cli ${VERSION}"
+          readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
+          test -s cli/libraries.txt
+          if grep -E 'lib(vpx|aom|sciter)\.so' cli/libraries.txt; then
+            echo "::error::tcdesk-cli unexpectedly links libvpx, libaom or libsciter dynamically"
+            exit 1
+          fi
+          tar czf "tcdesk-cli-${VERSION}-linux-x86.tar.gz" -C cli tcdesk-cli libraries.txt
+          sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${VERSION}-linux-x86.deb" "${VERSION}"
+          EOF
+
+      - name: Upload release assets
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-linux-cli-x86
+          if-no-files-found: error
+          path: |
+            tcdesk-cli-${{ env.VERSION }}-linux-x86.tar.gz
+            tcdesk-cli-${{ env.VERSION }}-linux-x86.deb
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}

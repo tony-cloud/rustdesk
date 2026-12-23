@@ -45,7 +45,7 @@ def stage_tag(api, run_id, source_sha, tag, downloads, key):
     notes = f"""{marker}
 TcDesk build from commit {source_sha}.
 
-For an interactive terminal, download rustdesk-cli for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
+For an interactive terminal, download tcdesk-cli for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
 
 Apple notarized the signed macOS DMGs and terminal CLI binaries. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages and the iOS IPA are unsigned.
 
