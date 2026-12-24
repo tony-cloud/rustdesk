@@ -41,6 +41,8 @@ vcpkg_from_github(
     patch/0013-fix-qsv-encode-timeouts.patch
     patch/0014-fix-qsv-encode-buffer.patch
     patch/0015-fix-hybrid-mp4-finalization.patch
+    patch/0016-dlopen-libva-av1.patch
+    patch/0017-amfenc-av1-query-timeout-and-bitrate.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -86,8 +88,14 @@ set(OPTIONS "\
 --disable-postproc \
 --enable-decoder=h264 \
 --enable-decoder=hevc \
+--enable-decoder=vp8 \
+--enable-decoder=vp9 \
+--enable-decoder=av1 \
 --enable-parser=h264 \
 --enable-parser=hevc \
+--enable-parser=vp8 \
+--enable-parser=vp9 \
+--enable-parser=av1 \
 --enable-bsf=h264_mp4toannexb \
 --enable-bsf=hevc_mp4toannexb  \
 --enable-bsf=h264_metadata \
@@ -118,7 +126,7 @@ if(VCPKG_TARGET_IS_LINUX)
 --enable-libdrm \
 --enable-rkmpp \
 --enable-encoder=h264_rkmpp,hevc_rkmpp \
---enable-decoder=h264_rkmpp,hevc_rkmpp \
+--enable-decoder=h264_rkmpp,hevc_rkmpp,vp8_rkmpp,vp9_rkmpp,av1_rkmpp \
 ")
     endif()
 
@@ -129,15 +137,26 @@ if(VCPKG_TARGET_IS_LINUX)
 --enable-ffnvcodec \
 --enable-encoder=h264_nvenc \
 --enable-encoder=hevc_nvenc \
+--enable-encoder=av1_nvenc \
 --enable-hwaccel=h264_nvdec \
 --enable-hwaccel=hevc_nvdec \
+--enable-hwaccel=vp8_nvdec \
+--enable-hwaccel=vp9_nvdec \
+--enable-hwaccel=av1_nvdec \
 --enable-amf  \
 --enable-encoder=h264_amf \
 --enable-encoder=hevc_amf \
+--enable-encoder=av1_amf \
 --enable-hwaccel=h264_vaapi \
 --enable-hwaccel=hevc_vaapi \
+--enable-hwaccel=vp8_vaapi \
+--enable-hwaccel=vp9_vaapi \
+--enable-hwaccel=av1_vaapi \
 --enable-encoder=h264_vaapi \
 --enable-encoder=hevc_vaapi \
+--enable-encoder=vp8_vaapi \
+--enable-encoder=vp9_vaapi \
+--enable-encoder=av1_vaapi \
 ")
 
         if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
@@ -155,8 +174,12 @@ elseif(VCPKG_TARGET_IS_WINDOWS)
 --enable-d3d11va \
 --enable-hwaccel=h264_d3d11va \
 --enable-hwaccel=hevc_d3d11va \
+--enable-hwaccel=vp9_d3d11va \
+--enable-hwaccel=av1_d3d11va \
 --enable-hwaccel=h264_d3d11va2 \
 --enable-hwaccel=hevc_d3d11va2 \
+--enable-hwaccel=vp9_d3d11va2 \
+--enable-hwaccel=av1_d3d11va2 \
 ")
 
     if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86" OR VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
@@ -165,14 +188,22 @@ elseif(VCPKG_TARGET_IS_WINDOWS)
 --enable-ffnvcodec \
 --enable-hwaccel=h264_nvdec \
 --enable-hwaccel=hevc_nvdec \
+--enable-hwaccel=vp8_nvdec \
+--enable-hwaccel=vp9_nvdec \
+--enable-hwaccel=av1_nvdec \
 --enable-amf \
 --enable-encoder=h264_amf \
 --enable-encoder=hevc_amf \
+--enable-encoder=av1_amf \
 --enable-encoder=h264_nvenc \
 --enable-encoder=hevc_nvenc \
---enable-libmfx \
+--enable-encoder=av1_nvenc \
+--enable-libvpl \
 --enable-encoder=h264_qsv \
 --enable-encoder=hevc_qsv \
+--enable-encoder=vp9_qsv \
+--enable-encoder=av1_qsv \
+--enable-decoder=vp8_qsv \
 ")
     endif()
 
@@ -193,7 +224,7 @@ elseif(VCPKG_TARGET_IS_OSX)
 --disable-autodetect \
 --enable-videotoolbox \
 --enable-encoder=h264_videotoolbox,hevc_videotoolbox \
---enable-hwaccel=h264_videotoolbox,hevc_videotoolbox \
+--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,vp9_videotoolbox \
 ")
 elseif(VCPKG_TARGET_IS_IOS)
     string(APPEND OPTIONS "\
@@ -215,8 +246,14 @@ elseif(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "Android")
 --disable-hwaccels \
 --enable-encoder=h264_mediacodec \
 --enable-encoder=hevc_mediacodec \
+--enable-encoder=vp8_mediacodec \
+--enable-encoder=vp9_mediacodec \
+--enable-encoder=av1_mediacodec \
 --enable-decoder=h264_mediacodec \
 --enable-decoder=hevc_mediacodec \
+--enable-decoder=vp8_mediacodec \
+--enable-decoder=vp9_mediacodec \
+--enable-decoder=av1_mediacodec \
 ")
 endif()
 
@@ -243,8 +280,8 @@ string(APPEND VCPKG_COMBINED_C_FLAGS_DEBUG " -I \"${CURRENT_INSTALLED_DIR}/inclu
 string(APPEND VCPKG_COMBINED_C_FLAGS_RELEASE " -I \"${CURRENT_INSTALLED_DIR}/include\"")
 
 if(VCPKG_TARGET_IS_WINDOWS)
-    string(APPEND VCPKG_COMBINED_C_FLAGS_DEBUG " -I \"${CURRENT_INSTALLED_DIR}/include/mfx\"")
-    string(APPEND VCPKG_COMBINED_C_FLAGS_RELEASE " -I \"${CURRENT_INSTALLED_DIR}/include/mfx\"")
+    string(APPEND VCPKG_COMBINED_C_FLAGS_DEBUG " -I \"${CURRENT_INSTALLED_DIR}/include/vpl\" -I \"${CURRENT_INSTALLED_DIR}/include/mfx\"")
+    string(APPEND VCPKG_COMBINED_C_FLAGS_RELEASE " -I \"${CURRENT_INSTALLED_DIR}/include/vpl\" -I \"${CURRENT_INSTALLED_DIR}/include/mfx\"")
 endif()
 
 # # Setup vcpkg toolchain

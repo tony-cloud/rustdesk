@@ -64,8 +64,16 @@ pub fn rkmpp_codec_format(name: &str) -> Option<CodecFormat> {
     }
     if name.starts_with("h264") {
         Some(CodecFormat::H264)
-    } else {
+    } else if name.starts_with("hevc") {
         Some(CodecFormat::H265)
+    } else if name.starts_with("vp8") {
+        Some(CodecFormat::VP8)
+    } else if name.starts_with("vp9") {
+        Some(CodecFormat::VP9)
+    } else if name.starts_with("av1") {
+        Some(CodecFormat::AV1)
+    } else {
+        None
     }
 }
 
@@ -174,7 +182,9 @@ impl EncoderApi for HwRamEncoder {
             match self.format {
                 DataFormat::H264 => vf.set_h264s(frames),
                 DataFormat::H265 => vf.set_h265s(frames),
-                _ => bail!("unsupported format: {:?}", self.format),
+                DataFormat::VP8 => vf.set_vp8s(frames),
+                DataFormat::VP9 => vf.set_vp9s(frames),
+                DataFormat::AV1 => vf.set_av1s(frames),
             }
             Ok(vf)
         } else {
@@ -267,22 +277,15 @@ impl EncoderApi for HwRamEncoder {
 
 impl HwRamEncoder {
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
         let best = CodecInfo::prioritized(HwCodecConfig::get().ram_encode);
         match format {
-            CodecFormat::H264 => {
-                if let Some(v) = best.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = best.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
+            CodecFormat::H264 => best.h264,
+            CodecFormat::H265 => best.h265,
+            CodecFormat::VP8 => best.vp8,
+            CodecFormat::VP9 => best.vp9,
+            CodecFormat::AV1 => best.av1,
+            CodecFormat::Unknown => None,
         }
-        info
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
@@ -369,35 +372,24 @@ pub struct HwRamDecoder {
 
 impl HwRamDecoder {
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
         let soft = CodecInfo::soft();
-        match format {
-            CodecFormat::H264 => {
-                if let Some(v) = soft.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = soft.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
-        }
+        let mut info = match format {
+            CodecFormat::H264 => soft.h264,
+            CodecFormat::H265 => soft.h265,
+            _ => None,
+        };
         if enable_hwcodec_option() {
             let best = CodecInfo::prioritized(HwCodecConfig::get().ram_decode);
-            match format {
-                CodecFormat::H264 => {
-                    if let Some(v) = best.h264 {
-                        info = Some(v);
-                    }
-                }
-                CodecFormat::H265 => {
-                    if let Some(v) = best.h265 {
-                        info = Some(v);
-                    }
-                }
-                _ => {}
+            let hw = match format {
+                CodecFormat::H264 => best.h264,
+                CodecFormat::H265 => best.h265,
+                CodecFormat::VP8 => best.vp8,
+                CodecFormat::VP9 => best.vp9,
+                CodecFormat::AV1 => best.av1,
+                CodecFormat::Unknown => None,
+            };
+            if hw.is_some() {
+                info = hw;
             }
         }
         info
@@ -652,6 +644,18 @@ impl HwCodecConfig {
                 T {
                     name_prefix: "hevc",
                     data_format: DataFormat::H265,
+                },
+                T {
+                    name_prefix: "vp8",
+                    data_format: DataFormat::VP8,
+                },
+                T {
+                    name_prefix: "vp9",
+                    data_format: DataFormat::VP9,
+                },
+                T {
+                    name_prefix: "av1",
+                    data_format: DataFormat::AV1,
                 },
             ];
             let mut e = vec![];

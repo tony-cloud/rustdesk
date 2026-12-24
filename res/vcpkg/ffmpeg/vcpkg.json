@@ -34,14 +34,14 @@
       ]
     },
     "rkmpp": {
-      "description": "Rockchip MPP H.264 and HEVC codecs",
+      "description": "Rockchip MPP video codecs",
       "supports": "linux & arm64 & static",
       "dependencies": ["rockchip-mpp"]
     },
     "qsv": {
       "description": "Intel QSV Codec",
       "dependencies": [
-        "mfx-dispatch"
+        "libvpl"
       ]
     }
   }

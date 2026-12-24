@@ -50,6 +50,16 @@
       "host": false
     },
     {
+      "name": "libvpl",
+      "host": true,
+      "platform": "(x86 | x64) & windows & !uwp"
+    },
+    {
+      "name": "libvpl",
+      "host": false,
+      "platform": "(x86 | x64) & windows & !uwp"
+    },
+    {
       "name": "mfx-dispatch",
       "host": true,
       "platform": "((x86 | x64) & (android | linux)) | (windows & !uwp)"

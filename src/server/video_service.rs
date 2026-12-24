@@ -1388,23 +1388,75 @@ fn get_encoder_config(
                 keyframe_interval,
             })
         }
-        format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            codec: if format == CodecFormat::VP8 {
-                VpxVideoCodecId::VP8
-            } else {
-                VpxVideoCodecId::VP9
-            },
-            keyframe_interval,
-        }),
-        CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            keyframe_interval,
-        }),
+        format @ (CodecFormat::VP8 | CodecFormat::VP9) => {
+            if !Encoder::prefers_i444(format) {
+                #[cfg(feature = "vram")]
+                if let Some(feature) = VRamEncoder::try_get(&c.device(), format) {
+                    return EncoderCfg::VRAM(VRamEncoderConfig {
+                        device: c.device(),
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        feature,
+                        keyframe_interval,
+                    });
+                }
+                #[cfg(feature = "hwcodec")]
+                if let Some(hw) = HwRamEncoder::try_get(format) {
+                    return EncoderCfg::HWRAM(HwRamEncoderConfig {
+                        name: hw.name,
+                        mc_name: hw.mc_name,
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        keyframe_interval,
+                    });
+                }
+            }
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: c.width as _,
+                height: c.height as _,
+                quality,
+                codec: if format == CodecFormat::VP8 {
+                    VpxVideoCodecId::VP8
+                } else {
+                    VpxVideoCodecId::VP9
+                },
+                keyframe_interval,
+            })
+        }
+        CodecFormat::AV1 => {
+            if !Encoder::prefers_i444(CodecFormat::AV1) {
+                #[cfg(feature = "vram")]
+                if let Some(feature) = VRamEncoder::try_get(&c.device(), CodecFormat::AV1) {
+                    return EncoderCfg::VRAM(VRamEncoderConfig {
+                        device: c.device(),
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        feature,
+                        keyframe_interval,
+                    });
+                }
+                #[cfg(feature = "hwcodec")]
+                if let Some(hw) = HwRamEncoder::try_get(CodecFormat::AV1) {
+                    return EncoderCfg::HWRAM(HwRamEncoderConfig {
+                        name: hw.name,
+                        mc_name: hw.mc_name,
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        keyframe_interval,
+                    });
+                }
+            }
+            EncoderCfg::AOM(AomEncoderConfig {
+                width: c.width as _,
+                height: c.height as _,
+                quality,
+                keyframe_interval,
+            })
+        }
         _ => EncoderCfg::VPX(VpxEncoderConfig {
             width: c.width as _,
             height: c.height as _,

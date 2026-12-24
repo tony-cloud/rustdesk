@@ -1,0 +1,63 @@
+diff --git a/libavcodec/vaapi_encode_av1.c b/libavcodec/vaapi_encode_av1.c
+index 1b350cd..3113220 100644
+--- a/libavcodec/vaapi_encode_av1.c
++++ b/libavcodec/vaapi_encode_av1.c
+@@ -872,6 +872,7 @@ static av_cold int vaapi_encode_av1_init(AVCodecContext *avctx)
+     VAAPIEncodeContext      *ctx = avctx->priv_data;
+     VAAPIEncodeAV1Context  *priv = avctx->priv_data;
+     VAConfigAttrib attr;
++    VAAPIDynLoadFunctions *vaf;
+     VAStatus vas;
+     int ret;
+ 
+@@ -895,15 +896,16 @@ static av_cold int vaapi_encode_av1_init(AVCodecContext *avctx)
+     ret = ff_vaapi_encode_init(avctx);
+     if (ret < 0)
+         return ret;
++    vaf = ctx->hwctx->funcs;
+ 
+     attr.type = VAConfigAttribEncAV1;
+-    vas = vaGetConfigAttributes(ctx->hwctx->display,
++    vas = vaf->vaGetConfigAttributes(ctx->hwctx->display,
+                                 ctx->va_profile,
+                                 ctx->va_entrypoint,
+                                 &attr, 1);
+     if (vas != VA_STATUS_SUCCESS) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to query "
+-               "config attribute: %d (%s).\n", vas, vaErrorStr(vas));
++               "config attribute: %d (%s).\n", vas, vaf->vaErrorStr(vas));
+         return AVERROR_EXTERNAL;
+     } else if (attr.value == VA_ATTRIB_NOT_SUPPORTED) {
+         priv->attr.value = 0;
+@@ -914,13 +916,13 @@ static av_cold int vaapi_encode_av1_init(AVCodecContext *avctx)
+     }
+ 
+     attr.type = VAConfigAttribEncAV1Ext1;
+-    vas = vaGetConfigAttributes(ctx->hwctx->display,
++    vas = vaf->vaGetConfigAttributes(ctx->hwctx->display,
+                                 ctx->va_profile,
+                                 ctx->va_entrypoint,
+                                 &attr, 1);
+     if (vas != VA_STATUS_SUCCESS) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to query "
+-               "config attribute: %d (%s).\n", vas, vaErrorStr(vas));
++               "config attribute: %d (%s).\n", vas, vaf->vaErrorStr(vas));
+         return AVERROR_EXTERNAL;
+     } else if (attr.value == VA_ATTRIB_NOT_SUPPORTED) {
+         priv->attr_ext1.value = 0;
+@@ -932,13 +934,13 @@ static av_cold int vaapi_encode_av1_init(AVCodecContext *avctx)
+ 
+     /** This attr provides essential indicators, return error if not support. */
+     attr.type = VAConfigAttribEncAV1Ext2;
+-    vas = vaGetConfigAttributes(ctx->hwctx->display,
++    vas = vaf->vaGetConfigAttributes(ctx->hwctx->display,
+                                 ctx->va_profile,
+                                 ctx->va_entrypoint,
+                                 &attr, 1);
+     if (vas != VA_STATUS_SUCCESS || attr.value == VA_ATTRIB_NOT_SUPPORTED) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to query "
+-               "config attribute: %d (%s).\n", vas, vaErrorStr(vas));
++               "config attribute: %d (%s).\n", vas, vaf->vaErrorStr(vas));
+         return AVERROR_EXTERNAL;
+     } else {
+         priv->attr_ext2.value = attr.value;

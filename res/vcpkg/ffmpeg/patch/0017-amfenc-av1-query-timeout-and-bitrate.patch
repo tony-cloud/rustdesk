@@ -1,0 +1,37 @@
+diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
+index a53a05b..aa611f8 100644
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -653,6 +653,8 @@ static int reconfig_encoder(AVCodecContext *avctx)
+             AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
+         } else if (avctx->codec->id == AV_CODEC_ID_HEVC) {
+             AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
++        } else if (avctx->codec->id == AV_CODEC_ID_AV1) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, avctx->bit_rate);
+         }
+     }
+     return 0;
+diff --git a/libavcodec/amfenc_av1.c b/libavcodec/amfenc_av1.c
+index 2a7a782..611712d 100644
+--- a/libavcodec/amfenc_av1.c
++++ b/libavcodec/amfenc_av1.c
+@@ -123,6 +123,7 @@ static const AVOption options[] = {
+     { "none",                   "", 0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS          }, 0, 0, VE, .unit = "align" },
+ 
+     { "log_to_dbg",     "Enable AMF logging to debug output",   OFFSET(log_to_dbg), AV_OPT_TYPE_BOOL,{.i64 = 0 }, 0, 1, VE },
++    { "query_timeout",  "Timeout for QueryOutput call in ms",   OFFSET(query_timeout), AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, 1000, VE },
+ 
+     //Pre Analysis options
+     { "preanalysis",                            "Enable preanalysis",                                           OFFSET(preanalysis),                            AV_OPT_TYPE_BOOL,   {.i64 = -1 }, -1, 1, VE },
+@@ -220,6 +221,11 @@ FF_ENABLE_DEPRECATION_WARNINGS
+ 
+     AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_FRAMERATE, framerate);
+ 
++#ifdef AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT
++    if (ctx->query_timeout >= 0)
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, ctx->query_timeout > 50 ? 50 : ctx->query_timeout);
++#endif
++
+     switch (avctx->profile) {
+     case AV_PROFILE_AV1_MAIN:
+         profile = AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN;

@@ -130,15 +130,23 @@ impl<'a> StaticRefresh<'a> {
     ) -> Self {
         let hardware_backend = match encoder_config {
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(config) => match config.name.as_str() {
-                "h264_nvenc" | "hevc_nvenc" => HardwareBackend::Nvenc,
-                "h264_qsv" | "hevc_qsv" => HardwareBackend::Qsv,
-                "h264_amf" | "hevc_amf" => HardwareBackend::Amf,
-                "h264_vaapi" => HardwareBackend::Vaapi,
-                "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
-                "h264_mediacodec" | "hevc_mediacodec" => HardwareBackend::MediaCodec,
-                _ => HardwareBackend::Other,
-            },
+            EncoderCfg::HWRAM(config) => {
+                if config.name.ends_with("_nvenc") {
+                    HardwareBackend::Nvenc
+                } else if config.name.ends_with("_qsv") {
+                    HardwareBackend::Qsv
+                } else if config.name.ends_with("_amf") {
+                    HardwareBackend::Amf
+                } else if config.name.ends_with("_vaapi") {
+                    HardwareBackend::Vaapi
+                } else if config.name.ends_with("_videotoolbox") {
+                    HardwareBackend::VideoToolbox
+                } else if config.name.ends_with("_mediacodec") {
+                    HardwareBackend::MediaCodec
+                } else {
+                    HardwareBackend::Other
+                }
+            }
             #[cfg(feature = "vram")]
             // The FFMPEG VRAM driver selects the encoder from the adapter vendor.
             EncoderCfg::VRAM(config) => match config.feature.vendor {

@@ -45,7 +45,11 @@ impl VideoHandler {
 
 fn starts_with_keyframe(frame: &video_frame::Union) -> bool {
     match frame {
-        video_frame::Union::H264s(frames) | video_frame::Union::H265s(frames) => {
+        video_frame::Union::H264s(frames)
+        | video_frame::Union::H265s(frames)
+        | video_frame::Union::Vp8s(frames)
+        | video_frame::Union::Vp9s(frames)
+        | video_frame::Union::Av1s(frames) => {
             frames.frames.first().is_some_and(|packet| packet.key)
         }
         _ => false,
