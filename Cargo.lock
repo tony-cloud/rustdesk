@@ -3877,7 +3877,7 @@ checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
 [[package]]
 name = "hwcodec"
 version = "0.8.0"
-source = "git+https://github.com/tony-cloud/hwcodec?rev=a31912d5c8bfc06f479354a32e20ea7e19173862#a31912d5c8bfc06f479354a32e20ea7e19173862"
+source = "git+https://github.com/tony-cloud/hwcodec?rev=6eea87a4608b13c9509c71f6d3e650571d383106#6eea87a4608b13c9509c71f6d3e650571d383106"
 dependencies = [
  "bindgen 0.59.2",
  "cc",
