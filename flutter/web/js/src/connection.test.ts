@@ -362,7 +362,7 @@ test('the signed Web session offers saved chroma and samples peer payloads and d
         key: index === 0, data: new Uint8Array(100),
       })) } },
     }) }) + peer.sendFromPeer({ $case: 'audio_frame', value: { data: new Uint8Array(1024) } }) +
-      peer.sendFromPeer({ $case: 'test_delay', value: { time: 0n, from_client: false, last_delay: 26, target_bitrate: 1200 } });
+      peer.sendFromPeer({ $case: 'test_delay', value: { time: 0n, from_client: false, last_delay: 26, target_bitrate: 1200, hw_encode: 0 } });
     now += 2500;
     await jest.advanceTimersByTimeAsync(1000);
     expect(render).toHaveBeenCalledTimes(5);

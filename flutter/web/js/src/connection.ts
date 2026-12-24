@@ -473,7 +473,13 @@ export class BrowserSession {
         if (!command.value.from_client) {
           this.send(command, true);
           this.callbacks.event('update_quality_status', {
-            delay: command.value.last_delay, target_bitrate: command.value.target_bitrate,
+            delay: command.value.last_delay,
+            target_bitrate: command.value.target_bitrate,
+            ...(command.value.hw_encode === 1
+              ? { codec_hw_encode: 'false' }
+              : command.value.hw_encode === 2
+                ? { codec_hw_encode: 'true' }
+                : {}),
           });
         }
         break;
