@@ -255,6 +255,26 @@ class GitHub:
         except URLError:
             raise PromotionError(f"POST {path} could not reach GitHub") from None
 
+    def patch(self, path, values):
+        try:
+            with self.request(
+                path, "PATCH", json.dumps(values).encode(), {"Content-Type": "application/json"}
+            ) as response:
+                return json.load(response)
+        except HTTPError as error:
+            raise PromotionError(f"PATCH {path} failed with HTTP {error.code}") from None
+        except URLError:
+            raise PromotionError(f"PATCH {path} could not reach GitHub") from None
+
+    def delete(self, path):
+        try:
+            with self.request(path, "DELETE"):
+                return None
+        except HTTPError as error:
+            raise PromotionError(f"DELETE {path} failed with HTTP {error.code}") from None
+        except URLError:
+            raise PromotionError(f"DELETE {path} could not reach GitHub") from None
+
     def upload(self, release_id, file):
         path = f"/releases/{release_id}/assets?{urlencode({'name': file.name})}"
         headers = {

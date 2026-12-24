@@ -189,7 +189,12 @@ jobs:
 
   stage-release:
     needs: [validate, build]
-    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.stage-draft)
+    if: >-
+      always() && !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.build.result != 'skipped' &&
+      github.ref_type == 'tag' &&
+      (github.event_name == 'push' || inputs.stage-draft)
     runs-on: ubuntu-latest
     environment: tcdesk-release
     permissions:

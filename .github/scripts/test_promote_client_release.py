@@ -97,6 +97,7 @@ class FakeGitHub:
         self.other_releases = []
         self.list_draft = True
         self.assets = {}
+        self.next_asset_id = 1
         self.uploaded = {}
         self.mutations = []
         self.interrupt_after = None
@@ -236,14 +237,30 @@ class FakeGitHub:
             return self.release
         raise AssertionError(path)
 
+    def patch(self, path, values):
+        self.mutations.append(f"PATCH:{path}")
+        assert path == "/releases/100" and self.release is not None
+        self.release = {**self.release, **values}
+        return self.release
+
+    def delete(self, path):
+        self.mutations.append(f"DELETE:{path}")
+        assert path.startswith("/releases/assets/")
+        asset_id = int(path.removeprefix("/releases/assets/"))
+        name = next(name for name, asset in self.assets.items() if asset["id"] == asset_id)
+        del self.assets[name]
+        self.uploaded.pop(name, None)
+        return None
+
     def upload(self, release_id, file):
-        assert release_id == 100 and self.release["draft"] and file.name not in self.assets
+        assert release_id == 100 and self.release is not None and file.name not in self.assets
         if self.interrupt_after is not None and len(self.assets) == self.interrupt_after:
             raise promoter.PromotionError("Upload interrupted")
         self.mutations.append(file.name)
         self.uploaded[file.name] = file.read_bytes()
-        asset = {"name": file.name, "state": "uploaded", "size": file.stat().st_size,
-                 "digest": f"sha256:{promoter.sha256(file)}"}
+        asset = {"id": self.next_asset_id, "name": file.name, "state": "uploaded",
+                 "size": file.stat().st_size, "digest": f"sha256:{promoter.sha256(file)}"}
+        self.next_asset_id += 1
         self.assets[file.name] = asset
         return asset
 
@@ -316,6 +333,67 @@ class PromotionTests(unittest.TestCase):
         api.mutations.clear()
         with self.assertRaisesRegex(promoter.PromotionError, "different size, digest or state"):
             stage()
+        self.assertEqual(api.mutations, [])
+
+    def test_tag_partial_staging_ignores_missing_targets_and_regenerates_checksums_on_rerun(self):
+        api = FakeGitHub()
+        api.tag = SOURCE
+        expected = promoter.expected_assets(VERSION)
+
+        def stage(skip):
+            with TemporaryDirectory() as work, patch.object(tagged, "git", return_value=(
+                f"{CHECKOUT}\trefs/tags/{TAG}\n{SOURCE}\trefs/tags/{TAG}^{{}}\n"
+            )):
+                for name, variants in expected.items():
+                    if name in skip:
+                        continue
+                    wrapper = Path(work) / name
+                    wrapper.mkdir()
+                    for file in variants[0]:
+                        (wrapper / file).write_bytes(f"payload:{file}".encode("ascii"))
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
+
+        # Initial tag build succeeds without both macOS targets.
+        stage({"release-macos-x86_64", "release-macos-aarch64"})
+        self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT - 4 + 2)
+        self.assertIn("`release-macos-aarch64`, `release-macos-x86_64`", api.release["body"])
+        self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT - 4 + 2)
+        first_sums = api.uploaded["SHA256SUMS"]
+        first_sig = api.uploaded["SHA256SUMS.sig"]
+
+        # Rerun adds macOS ARM64 while draft is still open; SHA256SUMS + sig regenerate.
+        api.mutations.clear()
+        stage({"release-macos-x86_64"})
+        self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT - 2 + 2)
+        self.assertNotIn("`release-macos-aarch64`", api.release["body"])
+        self.assertIn("`release-macos-x86_64`", api.release["body"])
+        self.assertNotEqual(api.uploaded["SHA256SUMS"], first_sums)
+        self.assertNotEqual(api.uploaded["SHA256SUMS.sig"], first_sig)
+        self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT - 2 + 2)
+        self.assertIn("SHA256SUMS", api.mutations)
+        self.assertIn("SHA256SUMS.sig", api.mutations)
+
+        # Even if the partial release was already published, a rerun adding Intel Mac regenerates checksums.
+        api.release["draft"] = False
+        api.mutations.clear()
+        stage(set())
+        self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT + 2)
+        self.assertNotIn("Unavailable targets", api.release["body"])
+        self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT + 2)
+
+    def test_tag_partial_staging_rejects_empty_or_unexpected_wrappers(self):
+        api = FakeGitHub()
+        api.tag = SOURCE
+        with TemporaryDirectory() as work, patch.object(tagged, "git", return_value=(
+            f"{CHECKOUT}\trefs/tags/{TAG}\n{SOURCE}\trefs/tags/{TAG}^{{}}\n"
+        )):
+            with self.assertRaisesRegex(promoter.PromotionError, "No release artifacts were produced"):
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
+            unexpected = Path(work) / "release-unknown"
+            unexpected.mkdir()
+            (unexpected / "foo.bin").write_bytes(b"x")
+            with self.assertRaisesRegex(promoter.PromotionError, "Unexpected release artifacts"):
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
         self.assertEqual(api.mutations, [])
 
     def reject(self, api, message):
