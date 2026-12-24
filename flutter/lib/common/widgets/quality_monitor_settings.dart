@@ -93,6 +93,8 @@ class QualityMonitorSettings extends StatelessWidget {
               delay: '24',
               targetBitrate: '1200',
               codec: 'H264',
+              codecHwDecode: true,
+              codecHwEncode: true,
               chroma: '4:2:0',
             ),
           ),

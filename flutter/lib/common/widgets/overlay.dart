@@ -585,6 +585,8 @@ class QualityMonitor extends StatelessWidget {
           delay: data.delay,
           targetBitrate: data.targetBitrate,
           codec: data.codecFormat,
+          codecHwDecode: data.codecHwDecode,
+          codecHwEncode: data.codecHwEncode,
           chroma: data.chroma,
         );
       },

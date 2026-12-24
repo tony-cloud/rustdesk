@@ -4177,6 +4177,8 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  bool? codecHwDecode;
+  bool? codecHwEncode;
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -4203,7 +4205,13 @@ class QualityMonitorModel with ChangeNotifier {
     return streamType;
   }
 
-  void connectionChanged() => notifyListeners();
+  void connectionChanged() {
+    if (direct == null) {
+      _data.codecHwDecode = null;
+      _data.codecHwEncode = null;
+    }
+    notifyListeners();
+  }
 
   checkShowQualityMonitor(SessionID sessionId) async {
     final show = await bind.sessionGetToggleOption(
@@ -4254,6 +4262,14 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('codec_hw_decode') &&
+          (evt['codec_hw_decode'] as String).isNotEmpty) {
+        _data.codecHwDecode = evt['codec_hw_decode'] == 'true';
+      }
+      if (evt.containsKey('codec_hw_encode') &&
+          (evt['codec_hw_encode'] as String).isNotEmpty) {
+        _data.codecHwEncode = evt['codec_hw_encode'] == 'true';
       }
       notifyListeners();
     } catch (e) {

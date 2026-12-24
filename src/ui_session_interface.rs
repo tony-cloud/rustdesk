@@ -2643,6 +2643,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             self.update_quality_status(QualityStatus {
                 delay: Some(t.last_delay as _),
                 target_bitrate: Some(t.target_bitrate as _),
+                codec_hw_encode: crate::client::decode_hw_encode(t.hw_encode),
                 ..Default::default()
             });
             handle_test_delay(t, peer).await;

@@ -461,6 +461,14 @@ impl HwRamDecoder {
             Err(e) => Err(anyhow!(e)),
         }
     }
+
+    pub fn is_hardware(&self) -> bool {
+        self.info.hwdevice != hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE
+            || self.info.name.ends_with("_rkmpp")
+            || self.info.name.ends_with("_qsv")
+            || self.info.name.ends_with("_cuvid")
+            || self.info.name.ends_with("_mediacodec")
+    }
 }
 
 pub struct HwRamDecoderImage<'a> {

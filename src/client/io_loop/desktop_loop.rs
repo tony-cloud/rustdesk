@@ -500,6 +500,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_queue,
             decode_fps,
             self.chroma.clone(),
+            self.decode_hw.clone(),
             discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
@@ -544,6 +545,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let status = QualityStatus {
                     delay: Some(delay.last_delay as _),
                     target_bitrate: Some(delay.target_bitrate as _),
+                    codec_hw_encode: crate::client::decode_hw_encode(delay.hw_encode),
                     ..Default::default()
                 };
                 self.offer_desktop_control(egress, message, DesktopReceipt::Qos)?;
@@ -856,6 +858,7 @@ impl<T: InvokeUiSession> Remote<T> {
             fps,
             chroma: Some(chroma.to_owned()),
             codec_format: (self.video_format != CodecFormat::Unknown).then_some(self.video_format),
+            codec_hw_decode: *self.decode_hw.read().unwrap(),
             ..Default::default()
         });
         Ok(())

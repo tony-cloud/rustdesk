@@ -4655,6 +4655,7 @@ pub fn start_video_thread<F, T>(
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
+    decode_hw: Arc<RwLock<Option<bool>>>,
     discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
@@ -4663,6 +4664,7 @@ pub fn start_video_thread<F, T>(
 {
     let mut video_callback = video_callback;
     let mut last_chroma = None;
+    let mut last_decode_hw = None;
     let is_view_camera = session.is_view_camera();
 
     std::thread::spawn(move || {
@@ -4775,6 +4777,11 @@ pub fn start_video_thread<F, T>(
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
                                         last_chroma = tmp_chroma;
                                         *chroma.write().unwrap() = tmp_chroma;
+                                    }
+                                    let tmp_decode_hw = Some(handler.decoder.is_hardware());
+                                    if last_decode_hw != tmp_decode_hw {
+                                        last_decode_hw = tmp_decode_hw;
+                                        *decode_hw.write().unwrap() = tmp_decode_hw;
                                     }
 
                                     // fps calculation

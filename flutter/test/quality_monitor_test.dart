@@ -10,7 +10,9 @@ void main() {
       {double width = 760,
       double height = 400,
       bool direct = true,
-      bool desktopToolbar = false}) {
+      bool desktopToolbar = false,
+      bool? codecHwDecode,
+      bool? codecHwEncode}) {
     return MediaQuery(
       data: const MediaQueryData(padding: EdgeInsets.only(top: 24)),
       child: Directionality(
@@ -33,6 +35,8 @@ void main() {
               delay: '18',
               targetBitrate: '1200',
               codec: 'H264',
+              codecHwDecode: codecHwDecode,
+              codecHwEncode: codecHwEncode,
               chroma: '4:2:0',
             ),
           ),
@@ -171,5 +175,28 @@ void main() {
       final saved = QualityMonitorStyle.read((key) => values[key] ?? '');
       expect(saved.size, size < 20 ? 20 : size);
     }
+  });
+
+  testWidgets('Codec color reflects hardware green and software red',
+      (tester) async {
+    final style = QualityMonitorStyle(textOpacity: 100);
+    await tester.pumpWidget(monitor(style, codecHwDecode: true));
+    var codec = tester.widget<Text>(find.text('Codec H264'));
+    var span = codec.textSpan! as TextSpan;
+    expect(span.children!.length, 1);
+    expect(span.children![0].style!.color, QualityMonitorBar.hardwareColor);
+
+    await tester.pumpWidget(monitor(style, codecHwDecode: false));
+    codec = tester.widget<Text>(find.text('Codec H264'));
+    span = codec.textSpan! as TextSpan;
+    expect(span.children![0].style!.color, QualityMonitorBar.softwareColor);
+
+    await tester.pumpWidget(
+        monitor(style, codecHwDecode: false, codecHwEncode: true));
+    codec = tester.widget<Text>(find.text('Codec H264 Enc/Dec'));
+    span = codec.textSpan! as TextSpan;
+    expect(span.children![0].style!.color, QualityMonitorBar.softwareColor);
+    expect(span.children![2].style!.color, QualityMonitorBar.hardwareColor);
+    expect(span.children![4].style!.color, QualityMonitorBar.softwareColor);
   });
 }

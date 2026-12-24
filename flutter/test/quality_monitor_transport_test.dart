@@ -59,4 +59,29 @@ void main() {
     ffi.ffiModel.setConnectionType('peer', true, true, 'WebRTC');
     expect(ffi.qualityMonitorModel.transport, 'WebRTC');
   });
+
+  test('quality status updates and clears codec hardware flags', () async {
+    final ffi = _FakeFFI();
+    final event = ffi.ffiModel.startEventListener(_sessionId, 'peer');
+    final model = ffi.qualityMonitorModel;
+
+    await event({
+      'name': 'connection_ready',
+      'direct': 'true',
+      'stream_type': 'UDP',
+    });
+    await event({
+      'name': 'update_quality_status',
+      'codec_format': 'AV1',
+      'codec_hw_decode': 'false',
+      'codec_hw_encode': 'true',
+    });
+    expect(model.data.codecFormat, 'AV1');
+    expect(model.data.codecHwDecode, isFalse);
+    expect(model.data.codecHwEncode, isTrue);
+
+    ffi.ffiModel.clear();
+    expect(model.data.codecHwDecode, isNull);
+    expect(model.data.codecHwEncode, isNull);
+  });
 }

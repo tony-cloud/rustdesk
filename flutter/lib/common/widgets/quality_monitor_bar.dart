@@ -40,6 +40,9 @@ class QualityMonitorStyle {
 }
 
 class QualityMonitorBar extends StatelessWidget {
+  static const hardwareColor = Color(0xff4ade80);
+  static const softwareColor = Color(0xfff87171);
+
   const QualityMonitorBar({
     super.key,
     required this.style,
@@ -54,6 +57,8 @@ class QualityMonitorBar extends StatelessWidget {
     this.delay,
     this.targetBitrate,
     this.codec,
+    this.codecHwDecode,
+    this.codecHwEncode,
     this.chroma,
   });
 
@@ -69,7 +74,7 @@ class QualityMonitorBar extends StatelessWidget {
       targetBitrate,
       codec,
       chroma;
-  final bool? direct;
+  final bool? direct, codecHwDecode, codecHwEncode;
 
   @override
   Widget build(BuildContext context) {
@@ -88,9 +93,33 @@ class QualityMonitorBar extends StatelessWidget {
       fontWeight: FontWeight.w400,
     );
 
+    TextStyle accelStyle(bool? hardware) => hardware == null
+        ? valueStyle
+        : valueStyle.copyWith(
+            color: (hardware ? hardwareColor : softwareColor)
+                .withAlpha(textAlpha),
+          );
+
     Widget metric(String label, String? value) => Text.rich(
           TextSpan(text: '$label ', style: labelStyle, children: [
             TextSpan(text: value ?? '-', style: valueStyle),
+          ]),
+        );
+
+    Widget codecMetric() => Text.rich(
+          TextSpan(text: '${translate('Codec')} ', style: labelStyle, children: [
+            TextSpan(
+              text: codec ?? '-',
+              style: codec == null ? valueStyle : accelStyle(codecHwDecode),
+            ),
+            if (codec != null && codecHwEncode != null) ...[
+              TextSpan(text: ' ', style: labelStyle),
+              TextSpan(text: 'Enc', style: accelStyle(codecHwEncode)),
+              if (codecHwDecode != null) ...[
+                TextSpan(text: '/', style: labelStyle),
+                TextSpan(text: 'Dec', style: accelStyle(codecHwDecode)),
+              ],
+            ],
           ]),
         );
 
@@ -111,7 +140,7 @@ class QualityMonitorBar extends StatelessWidget {
           translate('Delay'), delay == null ? null : '${idle ? 0 : delay} ms'),
       metric(translate('Target bitrate'),
           targetBitrate == null ? null : '$targetBitrate kb'),
-      metric(translate('Codec'), codec),
+      codecMetric(),
       metric(translate('Chroma'), chroma),
     ];
     final panel = DecoratedBox(

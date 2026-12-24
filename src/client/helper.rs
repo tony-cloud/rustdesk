@@ -11,6 +11,30 @@ pub struct QualityStatus {
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    pub codec_hw_decode: Option<bool>,
+    pub codec_hw_encode: Option<bool>,
+}
+
+#[inline]
+pub fn decode_hw_encode(hw_encode: u32) -> Option<bool> {
+    match hw_encode {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_hw_encode;
+
+    #[test]
+    fn decode_hw_encode_distinguishes_unknown_software_and_hardware() {
+        assert_eq!(decode_hw_encode(0), None);
+        assert_eq!(decode_hw_encode(1), Some(false));
+        assert_eq!(decode_hw_encode(2), Some(true));
+        assert_eq!(decode_hw_encode(3), None);
+    }
 }
 
 #[inline]

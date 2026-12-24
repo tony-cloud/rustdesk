@@ -285,6 +285,7 @@ impl UserData {
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
     support_changing_quality: bool,
+    hardware_encoding: Option<bool>,
 }
 
 // Main QoS controller structure
@@ -382,6 +383,18 @@ impl VideoQoS {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.support_changing_quality = support;
         }
+    }
+
+    pub fn set_hardware_encoding(&mut self, video_service_name: &str, hardware: bool) {
+        if let Some(display) = self.displays.get_mut(video_service_name) {
+            display.hardware_encoding = Some(hardware);
+        }
+    }
+
+    pub fn hardware_encoding(&self) -> Option<bool> {
+        let mut iter = self.displays.values().filter_map(|d| d.hardware_encoding);
+        let first = iter.next()?;
+        Some(first && iter.all(|hw| hw))
     }
 
     // Check if variable bitrate encoding is supported and enabled
@@ -975,6 +988,21 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn hardware_encoding_tracks_active_displays() {
+        let mut qos = VideoQoS::default();
+        assert_eq!(qos.hardware_encoding(), None);
+        qos.new_display("d0".into());
+        assert_eq!(qos.hardware_encoding(), None);
+        qos.set_hardware_encoding("d0", true);
+        assert_eq!(qos.hardware_encoding(), Some(true));
+        qos.new_display("d1".into());
+        qos.set_hardware_encoding("d1", false);
+        assert_eq!(qos.hardware_encoding(), Some(false));
+        qos.remove_display("d1");
+        assert_eq!(qos.hardware_encoding(), Some(true));
     }
 
     mod adaptation;

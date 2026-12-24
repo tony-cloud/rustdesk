@@ -142,6 +142,7 @@ pub struct Remote<T: InvokeUiSession> {
     video_threads: HashMap<usize, VideoThread>,
     last_auto_fps: Option<usize>,
     chroma: Arc<RwLock<Option<Chroma>>>,
+    decode_hw: Arc<RwLock<Option<bool>>>,
     last_record_state: bool,
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
@@ -200,6 +201,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_threads: Default::default(),
             last_auto_fps: None,
             chroma: Default::default(),
+            decode_hw: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
@@ -603,6 +605,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 fps,
                                 chroma,
                                 codec_format,
+                                codec_hw_decode: *self.decode_hw.read().unwrap(),
                                 ..Default::default()
                             });
                         }
@@ -3568,6 +3571,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_queue,
             decode_fps,
             self.chroma.clone(),
+            self.decode_hw.clone(),
             discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,

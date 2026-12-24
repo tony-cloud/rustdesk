@@ -1678,10 +1678,22 @@ impl Connection<'_> {
                     let qos_request_available = true;
                     if qos_request_available && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
+                        let (target_bitrate, hw_encode) = {
+                            let qos = video_service::VIDEO_QOS.lock().unwrap();
+                            (
+                                qos.bitrate(),
+                                match qos.hardware_encoding() {
+                                    Some(true) => 2,
+                                    Some(false) => 1,
+                                    None => 0,
+                                },
+                            )
+                        };
                         let mut msg_out = Message::new();
-                        msg_out.set_test_delay(TestDelay{
+                        msg_out.set_test_delay(TestDelay {
                             last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            target_bitrate,
+                            hw_encode,
                             ..Default::default()
                         });
                         conn.send(msg_out.into()).await;

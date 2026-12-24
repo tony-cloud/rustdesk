@@ -818,11 +818,12 @@ fn run(
     if vs.source.is_monitor() {
         announce_privacy_mode_display(&sp, display_idx, &c)?;
     }
-    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
-    VIDEO_QOS
-        .lock()
-        .unwrap()
-        .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+    {
+        let mut video_qos = VIDEO_QOS.lock().unwrap();
+        video_qos.store_bitrate(encoder.bitrate());
+        video_qos.set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+        video_qos.set_hardware_encoding(&sp.name(), encoder.is_hardware());
+    }
     log::info!("initial quality: {quality:?}");
 
     if sp.is_option_true(OPTION_REFRESH) {

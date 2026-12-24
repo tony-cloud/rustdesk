@@ -635,6 +635,24 @@ impl Decoder {
         self.valid
     }
 
+    pub fn is_hardware(&self) -> bool {
+        #[cfg(feature = "vram")]
+        if self.h264_vram.is_some() || self.h265_vram.is_some() {
+            return true;
+        }
+        #[cfg(feature = "hwcodec")]
+        if self.h264_ram.as_ref().is_some_and(HwRamDecoder::is_hardware)
+            || self.h265_ram.as_ref().is_some_and(HwRamDecoder::is_hardware)
+        {
+            return true;
+        }
+        #[cfg(feature = "mediacodec")]
+        if self.h264_media_codec.is_some() || self.h265_media_codec.is_some() {
+            return true;
+        }
+        false
+    }
+
     #[cfg(all(feature = "rkmpp", target_os = "linux", target_arch = "aarch64"))]
     pub fn new_rkmpp_software(format: CodecFormat) -> Decoder {
         let fallback = match HwRamDecoder::new_rkmpp_fallback(format) {

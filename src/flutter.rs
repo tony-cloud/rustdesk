@@ -900,6 +900,14 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                (
+                    "codec_hw_decode",
+                    &status.codec_hw_decode.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "codec_hw_encode",
+                    &status.codec_hw_encode.map_or(NULL, |it| it.to_string()),
+                ),
             ],
             &[],
         );
