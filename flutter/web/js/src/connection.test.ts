@@ -193,11 +193,16 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
   };
 }
 
-test.each(['confirmed', 'wrong confirmation', 'different host key', 'different issuer', 'other attempt', 'account changed', 'no grant', 'host denied'])(
+test.each(['confirmed', 'wrong confirmation', 'different host key', 'different issuer', 'other attempt', 'account changed', 'no grant', 'host denied',
+  'authority ahead', 'authority behind', 'too old', 'too far ahead'])(
   'the browser uses one managed grant for the verified file session (%s)', async (scenario) => {
     await cryptoReady;
     const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
     const issuer = 'https://account.test';
+    const clockOffset = new Map([
+      ['authority ahead', 600], ['authority behind', -600], ['too old', -700], ['too far ahead', 700],
+    ]).get(scenario) ?? 0;
+    const confirmed = scenario === 'confirmed' || Math.abs(clockOffset) === 600;
     const managementId = crypto.randomUUID();
     const base64 = (bytes: Uint8Array) => sodium.to_base64(bytes, sodium.base64_variants.ORIGINAL);
     const decode = (input: string) => sodium.from_base64(input, sodium.base64_variants.ORIGINAL);
@@ -223,7 +228,7 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
       const payload = encode({
         authority: issuer, source: 'managed', management_id: managementId, user_guid: crypto.randomUUID(),
         attempt_hash: scenario === 'other attempt' ? '0'.repeat(64) : sodium.to_hex(sha256(decode(proof.attempt.payload))),
-        expires_at: Math.floor(Date.now() / 1000) + 30, nonce: nonce(),
+        expires_at: Math.floor(Date.now() / 1000) + clockOffset + 30, nonce: nonce(),
       });
       if (scenario === 'account changed') storage.delete('web-account-credential');
       const grant = { payload: base64(payload), signature: base64(sodium.randombytes_buf(64)) };
@@ -262,7 +267,7 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
       expect(login).toHaveBeenCalledTimes(1);
       const request = login.mock.calls[0][0];
       expect(request.password).toHaveLength(0);
-      if (scenario !== 'confirmed' && scenario !== 'wrong confirmation') {
+      if (!confirmed && scenario !== 'wrong confirmation') {
         expect(events).toContainEqual(expect.objectContaining({ type: 'input-password' }));
         expect(request.remember_v2).toHaveLength(0);
         return;
@@ -291,7 +296,7 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
       expect(events.filter((event) => event.name === 'msgbox').map((event) => event.type)).toEqual(['input-2fa']);
       browser.setByName?.('send_2fa', JSON.stringify({ code: '123456', trust_this_device: true }), null, sessionId);
       await flush();
-      expect(events.some((event) => event.name === 'peer_info')).toBe(scenario === 'confirmed');
+      expect(events.some((event) => event.name === 'peer_info')).toBe(confirmed);
       if (scenario === 'wrong confirmation') {
         expect(events).toContainEqual(expect.objectContaining({ type: 'error' }));
         expect(peer.stats().relayConnections).toBe(1);

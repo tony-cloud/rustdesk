@@ -1,6 +1,6 @@
 use super::{
-    mode_scope, payload_hash, public_key, sign_payload, storage, verify,
-    Advertisement, Attempt, ControllerProof, Receipt, Request, Success,
+    mode_scope, payload_hash, public_key, sign_payload, storage, verify, Advertisement, Attempt,
+    ControllerProof, Receipt, Request, Success, CLOCK_SKEW_SECS,
 };
 use crate::client::{Interface, LoginConfigHandler};
 use base::message_proto::{login_response, LoginRequest, LoginResponse, Message};
@@ -329,9 +329,12 @@ impl Pending {
                     && claims.user_guid == self.user_guid
                     && success.management_id.as_ref() == Some(&claims.management_id)
                     && claims.attempt_hash == payload_hash(&self.proof.attempt)?
-                    && claims.issued_at <= time
-                    && claims.expires_at > time
-                    && claims.expires_at <= claims.issued_at.saturating_add(30)
+                    && claims.issued_at >= time.saturating_sub(CLOCK_SKEW_SECS)
+                    && claims.issued_at <= time.saturating_add(CLOCK_SKEW_SECS)
+                    && matches!(
+                        claims.expires_at.checked_sub(claims.issued_at),
+                        Some(1..=30)
+                    )
                     && super::valid_uuid(&claims.management_id),
                 "The receipt does not match this login"
             );

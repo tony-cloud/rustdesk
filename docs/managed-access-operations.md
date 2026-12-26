@@ -8,7 +8,7 @@ This guide describes the source tree. Check each installation’s version and de
 2. Open **Managed passwords**. Select the tenant or policy group. Choose **Inherit** to make no decision, **Allow** to grant access or **Deny** to block it. Among active scopes, either denial wins and at least one scope must allow. The shortest specified interval wins. Allow accepts 1 hour to 30 days, with a 24-hour default if neither scope specifies an interval.
 3. Select **Activate this scope** and **Preview changes**. Check the affected hosts, effective source, changed deadlines and revocations before applying. Saving an inactive scope leaves other active scopes in effect. To block access even when another scope allows it, activate a denial.
 4. Check last contact, delivery and the next rotation for each host. On the installed host use `--policy status` and `--policy sync` to inspect and refresh delivery. An OS administrator can block managed access with `--policy disable-device-password` and clear the block with `--policy enable-device-password`. Local approval and MFA requirements still apply.
-5. Use **Show password** to view the last version the host confirmed. Only an interactive system administrator or an authorized administrator of the approved tenant can reveal it. Keep the password out of tickets and logs.
+5. Use **Show password** to retrieve the last version the host confirmed. Only an interactive system administrator or an authorized administrator of the approved tenant can reveal it. The console masks it by default. Use **Copy** without displaying it, or **Show** and **Hide** to control visibility. The password stays on the clipboard until you overwrite it. Keep it out of tickets and logs.
 
 ### Rotation and offline access
 
@@ -27,7 +27,11 @@ Connect by ID while signed in to the host’s management server. Supported clien
 - System administrators qualify across tenants. Tenant administrators qualify only for hosts in their own approved tenant.
 - For a device owner, a system administrator must first check the identity and ownership of the listed same-tenant account in **Managed settings** > **Managed passwords**, then choose **Verify owner**. Assignment alone is insufficient. **Revoke owner access** withdraws this permission. Verification grants no right to reveal the password.
 
-A grant is valid for at most 30 seconds to start login. If automatic access is unavailable, use the normal password or approval prompt. **Forget this connection** removes a remembered credential only. To stop automatic access, remove the account’s eligibility or disable managed access.
+A grant covers one login attempt for at most 30 seconds. The host still enforces approval and MFA. If automatic access is unavailable, use the normal password or approval prompt. **Forget this connection** removes a remembered credential only. To stop automatic access, remove the account’s eligibility or disable managed access.
+
+With the server, host and controller upgraded, each device clock can be up to 10 minutes ahead of or behind the server. Managed access checks allow another 30 seconds for transit. This allowance extends neither the grant nor the five-minute renewal grace period. Keep clocks synchronized for TLS certificate checks.
+
+Desktop 1.5.12 can report a generic rejection if an online check fails after a local password match. Check server connectivity and clock settings before rotating the password.
 
 ## Remember or forget a connection
 

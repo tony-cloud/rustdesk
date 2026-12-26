@@ -8,6 +8,9 @@ import { object, parseObject, text } from './settings';
 
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const maxBytes = 32 * 1024;
+const grantLifetimeSeconds = 30;
+// Allow ten minutes of clock skew and 30 seconds in transit. The authority enforces expiry and single use.
+const grantToleranceSeconds = 600 + 30;
 
 function base64(bytes: Uint8Array): string {
   return sodium.to_base64(bytes, sodium.base64_variants.ORIGINAL);
@@ -92,7 +95,8 @@ export class ManagedLogin {
       sodium.from_base64(text(claims.nonce), variant).length !== 32 ||
       claims.authority !== issuer || claims.source !== 'managed' || !uuid.test(managementId) ||
       !uuid.test(text(claims.user_guid)) || !Number.isSafeInteger(claims.expires_at) ||
-      Number(claims.expires_at) <= now || Number(claims.expires_at) > now + 30 ||
+      Number(claims.expires_at) <= now - grantToleranceSeconds ||
+      Number(claims.expires_at) > now + grantToleranceSeconds + grantLifetimeSeconds ||
       claims.attempt_hash !== sodium.to_hex(sha256(sodium.from_base64(proof.attempt.payload, original)))) return;
     const request = sodium.from_string(JSON.stringify({ proof, account_grant: grant, handle: null }));
     if (request.length <= maxBytes) return { request, managementId };

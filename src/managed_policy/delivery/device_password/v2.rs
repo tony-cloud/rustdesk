@@ -33,10 +33,10 @@ pub(crate) struct ManagedHost {
 }
 
 impl ManagedHost {
-    pub(crate) fn lease_active(&self, time: i64) -> bool {
+    pub(crate) fn lease_possible_at(&self, time: i64, skew: i64) -> bool {
         self.managed_enabled
-            && self.lease_expires_at > time
-            && self.lease_expires_at - time <= MAX_LIFETIME as i64
+            && self.lease_expires_at > time.saturating_sub(skew)
+            && self.lease_expires_at <= time.saturating_add(MAX_LIFETIME as i64 + skew)
     }
 }
 

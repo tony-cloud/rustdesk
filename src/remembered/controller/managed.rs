@@ -113,8 +113,7 @@ fn attach(
             && grant.source.as_deref() == Some("managed")
             && remembered::valid_uuid(&grant.user_guid)
             && remembered::valid_nonce(&grant.nonce)
-            && grant.expires_at > time
-            && grant.expires_at <= time + 30,
+            && remembered::plausible_grant_expiry(grant.expires_at, time),
         DENIED
     );
     let login = message.mut_login_request();
@@ -239,6 +238,17 @@ mod tests {
             expires_at: now().unwrap() + 30,
             nonce: remembered::random_nonce().unwrap(),
         };
+        for (skew, accepted) in [(-900, false), (-600, true), (600, true), (900, false)] {
+            let mut shifted = grant.clone();
+            shifted.expires_at += skew;
+            let signed =
+                remembered::sign(b"TcDesk/remember/v2/grant\0", &shifted, &issuer).unwrap();
+            assert_eq!(
+                attach(&mut message.clone(), authority, proof.clone(), signed).is_ok(),
+                accepted,
+                "server clock offset {skew}s"
+            );
+        }
         let signed = remembered::sign(b"TcDesk/remember/v2/grant\0", &grant, &issuer).unwrap();
         let id = attach(&mut message, authority, proof, signed).unwrap();
         let login = message.login_request();

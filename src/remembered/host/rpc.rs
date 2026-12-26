@@ -1,7 +1,7 @@
 use super::{now, Context, ManagedHost, Signed};
 use crate::{
     managed_policy::delivery::device_password::signing_key,
-    remembered::{payload_hash, public_key, random_nonce, sign, verify},
+    remembered::{payload_hash, public_key, random_nonce, sign, verify, CLOCK_SKEW_SECS},
 };
 use hbb_common::{
     anyhow::{anyhow, ensure, Context as _},
@@ -35,26 +35,40 @@ pub(super) struct Decision {
     pub(super) management_id: Option<String>,
     pub(super) issued_at: i64,
     pub(super) expires_at: i64,
-    pub(super) renew_until: i64,
+    renew_until: i64,
 }
 
 pub(super) struct Permit {
     pub(super) decision: Decision,
     pub(super) signed: Signed,
     request_start: Instant,
+    request_wall: i64,
 }
 
 impl Permit {
+    // Wall time counts suspend. Monotonic time keeps rollback from extending the permit.
+    pub(super) fn authority_time(&self, wall: i64) -> Option<i64> {
+        let elapsed = i64::try_from(self.request_start.elapsed().as_secs()).ok()?;
+        self.decision
+            .issued_at
+            .checked_add(elapsed.max(wall.checked_sub(self.request_wall)?))
+    }
+
     fn deadline(&self, until: i64, wall: i64, max: i64) -> Option<Instant> {
         let lifetime = until.checked_sub(self.decision.issued_at)?;
-        if !(1..=max).contains(&lifetime) || until <= wall {
+        if !(1..=max).contains(&lifetime) {
             return None;
         }
-        // Clock skew must not add time to the signed interval, including time spent in transit.
-        let limit = self.request_start + Duration::from_secs(lifetime as u64);
+        let limit = self
+            .request_start
+            .checked_add(Duration::from_secs(lifetime as u64))?;
         let current = Instant::now();
-        let local = current.checked_add(Duration::from_secs(until.abs_diff(wall)))?;
-        (limit > current).then_some(limit.min(local))
+        let remaining = until.checked_sub(self.authority_time(wall)?)?;
+        if remaining <= 0 || limit <= current {
+            return None;
+        }
+        let local = current.checked_add(Duration::from_secs(remaining as u64))?;
+        Some(limit.min(local))
     }
 
     pub(super) fn unexpired(&self, wall: i64) -> bool {
@@ -67,7 +81,7 @@ impl Permit {
 
     fn valid_at(&self, wall: i64) -> bool {
         let d = &self.decision;
-        d.issued_at.abs_diff(wall) <= 30
+        d.issued_at.abs_diff(wall) <= CLOCK_SKEW_SECS as u64
             && self.unexpired(wall)
             && if matches!(d.operation.as_str(), "admit" | "renew") {
                 self.renewal_deadline(wall).is_some()
@@ -127,6 +141,8 @@ pub(super) async fn request(
         .and_then(|s| s.management_id.as_deref());
     let epoch = session.filter(|_| !renewal).and_then(|s| s.epoch);
     let access_generation = session.map(|s| s.access_generation);
+    let request_start = Instant::now();
+    let request_wall = now()?;
     let body = json!({
         "operation":operation,
         "authority":host.authority,
@@ -134,7 +150,7 @@ pub(super) async fn request(
         "peer_guid":host.peer_guid,
         "peer_id":host.peer_id,
         "nonce":random_nonce()?,
-        "issued_at":now()?,
+        "issued_at":request_wall,
         "challenge":session.map(|s| &s.challenge),
         "session_id":session.map(|s| &s.session_id),
         "mode":session.map(|s| &s.mode),
@@ -164,7 +180,6 @@ pub(super) async fn request(
         .no_proxy()
         .timeout(Duration::from_secs(8))
         .build()?;
-    let request_start = Instant::now();
     let mut response = client
         .post(url.join("/api/policy/v2/remembered/host")?)
         .json(&signed_body)
@@ -196,7 +211,7 @@ pub(super) async fn request(
         ensure!(
             denial.authority == host.authority
                 && denial.request_hash == hash
-                && denial.issued_at.abs_diff(time) <= 30,
+                && denial.issued_at.abs_diff(time) <= CLOCK_SKEW_SECS as u64,
             "Invalid denial"
         );
         return Err(anyhow!("Authorization denied"));
@@ -206,6 +221,7 @@ pub(super) async fn request(
         decision: verify(b"TcDesk/remember/v2/decision\0", &signed, &key)?,
         signed,
         request_start,
+        request_wall,
     };
     let d = &permit.decision;
     // The authority may already have staged a new delivery with different deadlines.
@@ -264,13 +280,19 @@ pub(super) async fn request(
 mod tests {
     use super::*;
 
-    fn permit(operation: &str, start: Instant, expires_at: i64, renew_until: i64) -> Permit {
+    fn permit(
+        operation: &str,
+        start: Instant,
+        request_wall: i64,
+        expires_at: i64,
+        renew_until: i64,
+    ) -> Permit {
         Permit {
             decision: serde_json::from_value(json!({
                 "operation": operation, "authority": "https://policy.example",
                 "enrollment_id": "host", "peer_guid": "peer", "request_hash": "hash",
                 "nonce": "nonce", "reset_generation": 1, "personal_generation": 1,
-                "issued_at": 100, "expires_at": expires_at, "renew_until": renew_until,
+                "issued_at": 1000, "expires_at": expires_at, "renew_until": renew_until,
             }))
             .unwrap(),
             signed: Signed {
@@ -278,44 +300,54 @@ mod tests {
                 signature: String::new(),
             },
             request_start: start,
+            request_wall,
         }
     }
 
     #[test]
     fn decision_allows_bounded_clock_skew_without_extending_expiry() {
         let start = Instant::now();
-        let check = permit("check", start, 130, 0);
-        assert!(check.valid_at(99));
-        assert!(check.valid_at(70));
-        assert!(!check.valid_at(69));
-        assert!(!check.valid_at(130));
-        for expires_at in [99, 100, 131, i64::MIN] {
-            assert!(!permit("check", start, expires_at, 70).valid_at(70));
+        for wall in [400, 1600] {
+            let check = permit("check", start - Duration::from_secs(2), wall, 1030, 0);
+            assert!(check.valid_at(wall + 2));
+            assert!(!check.unexpired(wall + 30));
+            let short = permit("check", start - Duration::from_secs(2), wall, 1002, 0);
+            assert!(!short.valid_at(wall - 1));
         }
-        let delayed = start - Duration::from_secs(2);
-        assert!(!permit("check", delayed, 102, 0).valid_at(99));
+        for wall in [370, 1630] {
+            assert!(permit("check", start, wall, 1030, 0).valid_at(wall));
+        }
+        for wall in [369, 1631] {
+            assert!(!permit("check", start, wall, 1030, 0).valid_at(wall));
+        }
+        for expires_at in [999, 1000, 1031, i64::MIN] {
+            assert!(!permit("check", start, 1000, expires_at, 0).valid_at(1000));
+        }
     }
 
     #[test]
     fn renewal_uses_the_earlier_wall_or_signed_deadline() {
         let start = Instant::now();
-        let admit = permit("admit", start, 130, 400);
-        assert!(admit.valid_at(70));
-        assert_eq!(
-            admit.renewal_deadline(70),
-            Some(start + Duration::from_secs(300))
-        );
-        let local = admit.renewal_deadline(120).unwrap();
-        assert!(local >= start + Duration::from_secs(280));
-        assert!(local <= Instant::now() + Duration::from_secs(280));
         for operation in ["admit", "renew"] {
-            for until in [99, 100, 401] {
-                assert!(!permit(operation, start, 130, until).valid_at(70));
+            for wall in [400, 1600] {
+                let admit = permit(operation, start, wall, 1030, 1300);
+                assert!(admit.valid_at(wall));
+                assert_eq!(
+                    admit.renewal_deadline(wall - 1),
+                    Some(start + Duration::from_secs(300))
+                );
+                let local = admit.renewal_deadline(wall + 20).unwrap();
+                assert!(local >= start + Duration::from_secs(280));
+                assert!(local <= Instant::now() + Duration::from_secs(280));
+                assert!(admit.renewal_deadline(wall + 300).is_none());
             }
-            assert!(!permit(operation, start, 130, 110).valid_at(110));
+            for until in [999, 1000, 1301, i64::MIN] {
+                assert!(!permit(operation, start, 1000, 1030, until).valid_at(1000));
+            }
+            assert!(!permit(operation, start, 1000, 1030, 1010).valid_at(1010));
             let delayed = start - Duration::from_secs(2);
-            assert!(!permit(operation, delayed, 130, 102).valid_at(99));
+            assert!(!permit(operation, delayed, 1000, 1030, 1002).valid_at(999));
         }
-        assert!(!permit("check", start, 130, 401).valid_at(99));
+        assert!(!permit("check", start, 1000, 1030, 1301).valid_at(1000));
     }
 }

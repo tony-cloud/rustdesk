@@ -1,6 +1,6 @@
 use super::{
-    mode_scope, payload_hash, public_key, random_nonce, verify, Advertisement, Attempt, Grant,
-    Receipt, Request, Signed, Success,
+    mode_scope, payload_hash, plausible_grant_expiry, public_key, random_nonce, verify,
+    Advertisement, Attempt, Grant, Receipt, Request, Signed, Success, CLOCK_SKEW_SECS,
 };
 use crate::managed_policy::delivery::device_password::{
     current_v2, signing_key, ManagedHost, PasswordVersion,
@@ -94,13 +94,23 @@ struct Context {
 }
 
 impl Context {
-    fn validate_managed(&self, host: &ManagedHost, renewal: bool) -> ResultType<()> {
+    fn validate_managed(
+        &self,
+        host: &ManagedHost,
+        renewal: bool,
+        permit: Option<&rpc::Permit>,
+    ) -> ResultType<()> {
         ensure!(
             host.managed_enabled && host.access_generation == self.access_generation,
             "Managed access revoked"
         );
         if self.saved {
-            ensure!(host.lease_active(now()?), "Managed lease expired");
+            let wall = now()?;
+            let (time, skew) = match permit {
+                Some(p) => (p.authority_time(wall).context("Invalid permit time")?, 0),
+                None => (wall, CLOCK_SKEW_SECS),
+            };
+            ensure!(host.lease_possible_at(time, skew), "Managed lease expired");
         } else if !renewal {
             ensure!(
                 self.epoch == Some(host.password_epoch),
@@ -140,7 +150,10 @@ impl Pending {
         if ctx.epoch.is_some() && ctx.attempt.is_some() {
             let h = host.as_ref().context("Missing host policy")?;
             if expected.is_none()
-                || !now().is_ok_and(|t| h.lease_active(t) && h.password_deadline > t)
+                || !now().is_ok_and(|t| {
+                    h.lease_possible_at(t, CLOCK_SKEW_SECS)
+                        && h.password_deadline > t.saturating_sub(CLOCK_SKEW_SECS)
+                })
             {
                 ctx.request = None;
                 ctx.attempt = None;
@@ -168,7 +181,7 @@ impl Pending {
                 ensure!(
                     grant.authority == h.authority
                         && grant.attempt_hash == payload_hash(&request.proof.attempt)?
-                        && grant.expires_at > now()?
+                        && plausible_grant_expiry(grant.expires_at, now()?)
                         && grant.management_id.is_some() == ctx.saved
                         && grant.source.is_some() == ctx.saved,
                     "Account grant invalid"
@@ -232,9 +245,11 @@ impl Pending {
                 Config::has_permanent_password(),
                 "Personal password removed"
             ),
-            "managed" => {
-                ctx.validate_managed(host.as_ref().context("Missing host policy")?, renewal)?
-            }
+            "managed" => ctx.validate_managed(
+                host.as_ref().context("Missing host policy")?,
+                renewal,
+                self.permit.as_ref(),
+            )?,
             _ => return Err(anyhow!("Invalid password source")),
         }
         if ctx.saved || (!renewal && ctx.attempt.is_some()) {
@@ -339,8 +354,7 @@ impl Pending {
     fn receipt(&self, host: &ManagedHost, id: &str) -> ResultType<Signed> {
         let permit = self.permit.as_ref().context("Missing authorization")?;
         let decision = &permit.decision;
-        let time = now()?;
-        ensure!(permit.unexpired(time), "Authorization expired");
+        ensure!(permit.unexpired(now()?), "Authorization expired");
         let ctx = &self.ctx;
         let claims = Receipt {
             authority: host.authority.clone(),
@@ -361,7 +375,7 @@ impl Pending {
             )?,
             decision_nonce: decision.nonce.clone(),
             user_guid: self.user_guid.clone(),
-            issued_at: time.max(decision.issued_at),
+            issued_at: decision.issued_at,
             expires_at: decision.expires_at,
         };
         rpc::signed(host, b"TcDesk/remember/v2/receipt\0", &claims)
@@ -446,7 +460,7 @@ impl Pending {
             self = self.checked(true).await?;
             if let Some(permit) = &self.permit {
                 ensure!(
-                    permit.decision.renew_until > now()?,
+                    permit.renewal_deadline(now()?).is_some(),
                     "Authorization expired"
                 );
             }
@@ -841,16 +855,21 @@ mod tests {
             request: None,
             attempt: None,
         };
-        ctx.validate_managed(&host, false).unwrap();
+        ctx.validate_managed(&host, false, None).unwrap();
         host.password_epoch += 1;
-        assert!(ctx.validate_managed(&host, false).is_err());
-        ctx.validate_managed(&host, true).unwrap();
+        assert!(ctx.validate_managed(&host, false, None).is_err());
+        ctx.validate_managed(&host, true, None).unwrap();
         host.access_generation += 1;
-        assert!(ctx.validate_managed(&host, true).is_err());
+        assert!(ctx.validate_managed(&host, true, None).is_err());
         ctx.access_generation = host.access_generation;
         ctx.saved = true;
         ctx.epoch = None;
-        assert!(ctx.validate_managed(&host, false).is_err());
-        assert!(ctx.validate_managed(&host, true).is_err());
+        assert!(ctx.validate_managed(&host, false, None).is_err());
+        assert!(ctx.validate_managed(&host, true, None).is_err());
+        assert!(host.lease_possible_at(9600, CLOCK_SKEW_SECS));
+        assert!(!host.lease_possible_at(9000, 0));
+        host.lease_expires_at = 9000 + 7 * 86400;
+        assert!(host.lease_possible_at(8400, CLOCK_SKEW_SECS));
+        assert!(!host.lease_possible_at(8400, 0));
     }
 }

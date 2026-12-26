@@ -185,8 +185,7 @@ pub(super) async fn grant(
             && grant.management_id.as_deref() == management_id
             && grant.source.is_some() == management_id.is_some()
             && remembered::valid_uuid(&grant.user_guid)
-            && grant.expires_at > time
-            && grant.expires_at <= time + 30,
+            && remembered::plausible_grant_expiry(grant.expires_at, time),
         "The account grant does not match this connection"
     );
     Ok((signed, grant.user_guid))

@@ -21,6 +21,8 @@ pub(crate) mod storage;
 
 const MAX_JSON: usize = 32 * 1024;
 const OFFER: &str = "TC2.";
+// Allow ten minutes of clock skew plus thirty seconds in transit.
+const CLOCK_SKEW_SECS: i64 = 600 + 30;
 pub(crate) const CONTROLLER: &[u8] = b"TcDesk/remember/v2/controller\0";
 pub(crate) const REGISTRATION: &[u8] = b"TcDesk/remember/v2/registration\0";
 
@@ -156,6 +158,12 @@ fn valid_nonce(value: &str) -> bool {
 
 fn valid_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+}
+
+// Grants carry only an expiry. The authority checks the actual deadline and single use.
+fn plausible_grant_expiry(expires_at: i64, time: i64) -> bool {
+    expires_at > time.saturating_sub(CLOCK_SKEW_SECS)
+        && expires_at <= time.saturating_add(CLOCK_SKEW_SECS + 30)
 }
 
 pub(crate) fn public_key(value: &str) -> ResultType<sign::PublicKey> {
