@@ -240,7 +240,11 @@ class FakeGitHub:
     def patch(self, path, values):
         self.mutations.append(f"PATCH:{path}")
         assert path == "/releases/100" and self.release is not None
-        self.release = {**self.release, **values}
+        updated = {**self.release, **values}
+        # Mirror GitHub's REST API quirk: patching a draft without tag_name clears it to untagged-*.
+        if self.release["draft"] and "tag_name" not in values:
+            updated["tag_name"] = "untagged-deadbeef"
+        self.release = updated
         return self.release
 
     def delete(self, path):
@@ -324,10 +328,13 @@ class PromotionTests(unittest.TestCase):
         api.interrupt_after = 42
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
             stage()
+        self.assertTrue(api.release["draft"])
         api.interrupt_after = None
         api.mutations.clear()
         stage()
-        self.assertEqual(api.mutations, ["SHA256SUMS.sig"])
+        self.assertEqual(api.mutations, ["SHA256SUMS.sig", "PATCH:/releases/100"])
+        self.assertFalse(api.release["draft"])
+        self.assertEqual(api.release["tag_name"], TAG)
         self.assert_signed(api)
         api.assets["SHA256SUMS.sig"]["digest"] = "sha256:" + "0" * 64
         api.mutations.clear()
@@ -353,17 +360,21 @@ class PromotionTests(unittest.TestCase):
                         (wrapper / file).write_bytes(f"payload:{file}".encode("ascii"))
                 tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
 
-        # Initial tag build succeeds without both macOS targets.
+        # Initial tag build succeeds without both macOS targets -> stays a draft.
         stage({"release-macos-x86_64", "release-macos-aarch64"})
+        self.assertTrue(api.release["draft"])
+        self.assertEqual(api.release["tag_name"], TAG)
         self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT - 4 + 2)
         self.assertIn("`release-macos-aarch64`, `release-macos-x86_64`", api.release["body"])
         self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT - 4 + 2)
         first_sums = api.uploaded["SHA256SUMS"]
         first_sig = api.uploaded["SHA256SUMS.sig"]
 
-        # Rerun adds macOS ARM64 while draft is still open; SHA256SUMS + sig regenerate.
+        # Rerun adds macOS ARM64 while draft is still partial; preserves tag_name and regenerates checksums.
         api.mutations.clear()
         stage({"release-macos-x86_64"})
+        self.assertTrue(api.release["draft"])
+        self.assertEqual(api.release["tag_name"], TAG)
         self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT - 2 + 2)
         self.assertNotIn("`release-macos-aarch64`", api.release["body"])
         self.assertIn("`release-macos-x86_64`", api.release["body"])
@@ -373,13 +384,16 @@ class PromotionTests(unittest.TestCase):
         self.assertIn("SHA256SUMS", api.mutations)
         self.assertIn("SHA256SUMS.sig", api.mutations)
 
-        # Even if the partial release was already published, a rerun adding Intel Mac regenerates checksums.
-        api.release["draft"] = False
+        # Even if GitHub marked the draft untagged-*, a rerun completing all targets reuses and publishes it.
+        api.release["tag_name"] = "untagged-c0674ce9e66e13cd06e8"
         api.mutations.clear()
         stage(set())
+        self.assertFalse(api.release["draft"])
+        self.assertEqual(api.release["tag_name"], TAG)
         self.assertEqual(len(api.assets), promoter.EXPECTED_PAYLOAD_COUNT + 2)
         self.assertNotIn("Unavailable targets", api.release["body"])
         self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT + 2)
+        self.assertNotIn("/releases", api.mutations)
 
     def test_tag_partial_staging_rejects_empty_or_unexpected_wrappers(self):
         api = FakeGitHub()

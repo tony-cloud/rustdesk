@@ -35,9 +35,14 @@ def tag_payloads(downloads, version):
     return payloads, missing
 
 
-def verify_tag_release(release, tag, marker):
+def verify_tag_release(release, tag, marker, *, allow_untagged_draft=False):
+    tag_name = release.get("tag_name")
+    tag_ok = tag_name == tag or (
+        allow_untagged_draft and release.get("draft") is True
+        and isinstance(tag_name, str) and tag_name.startswith("untagged-")
+    )
     require(
-        release.get("tag_name") == tag and isinstance(release.get("draft"), bool)
+        tag_ok and isinstance(release.get("draft"), bool)
         and release.get("prerelease") is False and (release.get("body") or "").splitlines().count(marker) == 1,
         f"Release {tag} already exists without this tag build's provenance",
     )
@@ -47,15 +52,19 @@ def verify_tag_release(release, tag, marker):
 
 
 def find_tag_release(api, tag, marker):
-    releases = [release for release in api.pages("/releases") if release.get("tag_name") == tag]
+    releases = [
+        release for release in api.pages("/releases")
+        if release.get("tag_name") == tag
+        or (release.get("draft") is True and (release.get("body") or "").splitlines().count(marker) == 1)
+    ]
     require(len(releases) <= 1, f"Multiple releases already use tag {tag}")
     if not releases:
         return None
-    release_id = verify_tag_release(releases[0], tag, marker)
+    release_id = verify_tag_release(releases[0], tag, marker, allow_untagged_draft=True)
     return release_id, releases[0]
 
 
-def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag):
+def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *, publish=False):
     found = find_tag_release(api, tag, marker)
     remote_assets = {}
     if found is not None:
@@ -97,7 +106,8 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag):
                 asset_id = remote_assets[name].get("id")
                 require(isinstance(asset_id, int) and asset_id > 0, f"Invalid asset ID for {name!r}")
                 release = api.get(f"/releases/{release_id}")
-                require(verify_tag_release(release, tag, marker) == release_id, "Release ID changed")
+                require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
+                        "Release ID changed")
                 api.delete(f"/releases/assets/{asset_id}")
                 del remote_assets[name]
 
@@ -108,19 +118,38 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag):
         if name in remote_assets:
             continue
         release = api.get(f"/releases/{release_id}")
-        require(verify_tag_release(release, tag, marker) == release_id, "Release ID changed")
+        require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
+                "Release ID changed")
         verify_release_asset(api.upload(release_id, files[name][0]), name, files)
-
-    if existing_release.get("body") != notes:
-        release = api.get(f"/releases/{release_id}")
-        require(verify_tag_release(release, tag, marker) == release_id, "Release ID changed")
-        updated = api.patch(f"/releases/{release_id}", {"body": notes})
-        require(verify_tag_release(updated, tag, marker) == release_id, "Release ID changed")
 
     verify_tag()
     release = api.get(f"/releases/{release_id}")
-    require(verify_tag_release(release, tag, marker) == release_id, "Release ID changed")
+    require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
+            "Release ID changed")
     require(release_assets(api, release_id, files) == set(files), "Release assets are incomplete")
+
+    target_draft = False if publish else existing_release["draft"]
+    needs_patch = (
+        release.get("body") != notes
+        or release.get("tag_name") != tag
+        or release.get("draft") != target_draft
+    )
+    if needs_patch:
+        # Always include tag_name when patching a draft so GitHub does not replace it with untagged-*.
+        updated = api.patch(f"/releases/{release_id}", {
+            "tag_name": tag,
+            "target_commitish": source_sha,
+            "name": f"TcDesk {tag}",
+            "body": notes,
+            "draft": target_draft,
+            "prerelease": False,
+        })
+        require(verify_tag_release(updated, tag, marker) == release_id
+                and updated.get("draft") is target_draft, "Release update failed verification")
+
+    release = api.get(f"/releases/{release_id}")
+    require(verify_tag_release(release, tag, marker) == release_id
+            and release.get("draft") is target_draft, "Release final state failed verification")
     return release_id
 
 
@@ -156,7 +185,7 @@ Check SHA256SUMS against the downloaded asset. If you're upgrading from 1.5.9, y
 
 On first startup, the installed desktop service automatically requests enrollment from the built-in management server. A system administrator approves enrollment once. Enrolled devices apply signed settings automatically. A separate managed password is provisioned only for new, verified enrollments that the device administrator authorized in advance. Upgrading preserves existing enrollment and does not grant password access.
 """
-    return stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag)
+    return stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, publish=not missing)
 
 
 def main():
