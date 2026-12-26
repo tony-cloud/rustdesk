@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       stage-draft:
-        description: Stage a draft release when running on a version tag
+        description: Stage a draft on a version tag without publishing it
         type: boolean
         default: false
       windows-msi-smoke-only:
@@ -47,7 +47,7 @@ jobs:
           fi
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           if [[ "$STAGE_DRAFT" == true && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
-            echo "::error::Draft releases require the v$version tag."
+            echo "::error::Releases require the v$version tag."
             exit 1
           fi
           grep -Fxq "  VERSION: \"$version\"" .github/workflows/flutter-build.yml
@@ -219,7 +219,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends python3-cryptography
           fi
 
-      - name: Sign checksums and stage a draft
+      - name: Sign checksums and publish only complete tag pushes
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}

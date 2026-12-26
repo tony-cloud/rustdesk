@@ -45,6 +45,32 @@ def zip_bytes(files, contents=b"fixture data"):
     return buffer.getvalue()
 
 
+def apple_retry_payloads():
+    # Keep the pinned build fixture independent of the promoter's current inventory.
+    files = {
+        SBOM: ["tcdesk.sbom.json"],
+        "release-windows-sciter-x86": ["tcdesk-1.5.11-x86-sciter.exe"],
+        "release-ios": ["tcdesk-1.5.11-aarch64-unsigned.ipa"],
+        "release-unsigned-desktop": ["tcdesk-1.5.11-unsigned.tar.gz"],
+        "release-archlinux": ["tcdesk-1.5.11-0-x86_64.pkg.tar.zst"],
+        "release-flatpak-x86_64-sciter": ["tcdesk-1.5.11-x86_64-sciter.flatpak"],
+        "release-linux-sciter-x86_64": ["tcdesk-1.5.11-x86_64-sciter.deb"],
+        "release-linux-sciter-armv7": ["tcdesk-1.5.11-armv7-sciter.deb"],
+    }
+    for arch in ("x86_64", "aarch64"):
+        files[f"release-windows-{arch}"] = [
+            f"tcdesk-1.5.11-{arch}.exe", f"tcdesk-1.5.11-{arch}.msi", f"rustdesk-cli-1.5.11-windows-{arch}.exe"]
+        files[f"release-macos-{arch}"] = [f"tcdesk-1.5.11-{arch}.dmg", f"rustdesk-cli-1.5.11-macos-{arch}.zip"]
+        files[f"release-linux-{arch}"] = [
+            f"tcdesk-1.5.11-{arch}.deb", f"tcdesk-1.5.11-0.{arch}.rpm", f"tcdesk-1.5.11-0.{arch}-suse.rpm",
+            f"rustdesk-cli-1.5.11-linux-{arch}.tar.gz"]
+        files[f"release-appimage-{arch}"] = [f"tcdesk-1.5.11-{arch}.AppImage"]
+        files[f"release-flatpak-{arch}"] = [f"tcdesk-1.5.11-{arch}.flatpak"]
+    for arch in ("x86_64", "aarch64", "armv7", "universal"):
+        files[f"release-android-{arch}"] = [f"tcdesk-1.5.11-{arch}-signed.apk"]
+    return files
+
+
 class LogStream(BytesIO):
     def getheader(self, name):
         assert name == "Content-Length"
@@ -52,7 +78,7 @@ class LogStream(BytesIO):
 
 
 class FakeGitHub:
-    def __init__(self):
+    def __init__(self, *, apple_retry=False):
         self.run = {
             "id": RUN_ID, "repository": {"id": 10}, "head_repository": {"id": 10},
             "workflow_id": 20, "path": promoter.BUILD_WORKFLOW, "head_sha": SOURCE,
@@ -61,6 +87,8 @@ class FakeGitHub:
         }
         self.jobs = []
         for job_id, name in enumerate(sorted(promoter.REQUIRED_JOBS | {"stage-release"}), 100):
+            if apple_retry and name == "build / build tcdesk-cli linux i686-unknown-linux-gnu":
+                continue
             wrappers = [wrapper for wrapper, job in promoter.WRAPPER_PRODUCERS.items() if job == name]
             steps = [{"name": label, "status": "completed", "conclusion": "success", "number": n}
                      for n, label in enumerate(promoter.REQUIRED_STEPS.get(name, ()), 1)]
@@ -84,13 +112,15 @@ class FakeGitHub:
         self.rosters = {ATTEMPT: self.jobs}
         self.artifacts = []
         self.archives = {}
-        for index, (name, variants) in enumerate(promoter.expected_assets(VERSION).items(), 1):
+        payloads = apple_retry_payloads() if apple_retry else {
+            name: variants[-1] for name, variants in promoter.expected_assets(VERSION).items()}
+        for index, (name, files) in enumerate(payloads.items(), 1):
             self.artifacts.append({
                 "name": name, "id": index, "expired": False, "created_at": CREATED,
                 "workflow_run": {"id": RUN_ID, "head_branch": BRANCH, "head_sha": SOURCE,
                                  "repository_id": 10, "head_repository_id": 10},
             })
-            self.set_archive(name, zip_bytes(sorted(variants[-1])))
+            self.set_archive(name, zip_bytes(sorted(files)))
         self.artifacts.append({"name": "bridge-artifact"})
         self.tag = None
         self.release = None
@@ -323,7 +353,7 @@ class PromotionTests(unittest.TestCase):
                     wrapper.mkdir()
                     for file in variants[0]:
                         (wrapper / file).write_bytes(b"tag payload")
-                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key, publish=True)
 
         api.interrupt_after = 42
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
@@ -342,6 +372,47 @@ class PromotionTests(unittest.TestCase):
             stage()
         self.assertEqual(api.mutations, [])
 
+    def test_manual_tag_staging_never_publishes_or_modifies_a_published_release(self):
+        api = FakeGitHub()
+        api.tag = SOURCE
+        with TemporaryDirectory() as work, patch.dict(tagged.os.environ, {
+            "GITHUB_REF_NAME": TAG, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_RUN_ID": str(RUN_ID),
+            "GITHUB_REPOSITORY": promoter.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch", "GH_TOKEN": "fixture",
+            "RELEASE_COMMIT": SOURCE, "RELEASE_VERSION": VERSION, "RUNNER_TEMP": work,
+        }), patch.object(tagged, "GitHub", return_value=api), patch.object(tagged, "release_key", return_value=self.key), \
+                patch.object(tagged, "git", side_effect=lambda cmd, *_: SOURCE if cmd == "rev-parse"
+                             else f"{SOURCE}\trefs/tags/{TAG}\n"), patch("builtins.print") as log:
+            downloads = Path(work) / "tcdesk-payloads"
+            for name, variants in promoter.expected_assets(VERSION).items():
+                wrapper = downloads / name
+                wrapper.mkdir(parents=True)
+                for file in variants[0]:
+                    (wrapper / file).write_bytes(b"tag payload")
+            tagged.main()
+            self.assertTrue(api.release["draft"])
+            self.assert_signed(api)
+            log.assert_called_with(f"Verified draft release 100 for {TAG} from build {RUN_ID}.")
+            for name in tagged.CHECKSUM_FILES:
+                (downloads / name).unlink()
+            with patch.dict(tagged.os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                tagged.main()
+            self.assertFalse(api.release["draft"])
+            log.assert_called_with(f"Verified published release 100 for {TAG} from build {RUN_ID}.")
+            for name in tagged.CHECKSUM_FILES:
+                (downloads / name).unlink()
+            api.mutations.clear()
+            (downloads / SBOM / "tcdesk.sbom.json").write_bytes(b"rebuilt payload")
+            with self.assertRaisesRegex(promoter.PromotionError, "published release"):
+                tagged.main()
+            for name in tagged.CHECKSUM_FILES:
+                (downloads / name).unlink()
+            # The release can be published between discovery and the first asset replacement.
+            stale = api.release | {"draft": True}
+            with patch.object(tagged, "find_tag_release", return_value=(100, stale)), \
+                    self.assertRaisesRegex(promoter.PromotionError, "published release"):
+                tagged.main()
+            self.assertEqual(api.mutations, [])
+
     def test_tag_partial_staging_ignores_missing_targets_and_regenerates_checksums_on_rerun(self):
         api = FakeGitHub()
         api.tag = SOURCE
@@ -358,7 +429,7 @@ class PromotionTests(unittest.TestCase):
                     wrapper.mkdir()
                     for file in variants[0]:
                         (wrapper / file).write_bytes(f"payload:{file}".encode("ascii"))
-                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key)
+                tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key, publish=True)
 
         # Initial tag build succeeds without both macOS targets -> stays a draft.
         stage({"release-macos-x86_64", "release-macos-aarch64"})
@@ -407,7 +478,7 @@ class PromotionTests(unittest.TestCase):
                 for file in variants[0]:
                     body = b"rebuilt payload" if file == rebuilt_file else f"payload:{file}".encode("ascii")
                     (wrapper / file).write_bytes(body)
-            tagged.stage_tag(api, RUN_ID + 1, SOURCE, TAG, Path(work), self.key)
+            tagged.stage_tag(api, RUN_ID + 1, SOURCE, TAG, Path(work), self.key, publish=True)
         self.assertNotIn("/releases", api.mutations)
         self.assertIn(rebuilt_file, api.mutations)
         self.assertEqual(api.uploaded[rebuilt_file], b"rebuilt payload")
@@ -595,7 +666,7 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(api.log_calls, [])
 
     def cancelled_apple(self, wrappers):
-        api = FakeGitHub()
+        api = FakeGitHub(apple_retry=True)
         api.retry_universal()
         api.run["conclusion"] = "failure"
         for wrapper in wrappers:
@@ -617,10 +688,11 @@ class PromotionTests(unittest.TestCase):
                 self.assertTrue(api.release["draft"])
                 self.assertEqual(api.tag, SOURCE)
                 self.assertIn(promoter.provenance(RUN_ID, RETRY, SOURCE), api.release["body"])
-                self.assertEqual(len(api.log_calls), 22 - len(wrappers))
-                self.assert_signed(api, 43 - (ios in wrappers) - 2 * (intel in wrappers))
-                for wrapper, variants in promoter.expected_assets(VERSION).items():
-                    for name in variants[0]:
+                self.assertIn("download `rustdesk-cli`", api.release["body"])
+                self.assertEqual(len(api.log_calls), 21 - len(wrappers))
+                self.assert_signed(api, 36 - (ios in wrappers) - 2 * (intel in wrappers))
+                for wrapper, files in apple_retry_payloads().items():
+                    for name in files:
                         self.assertEqual(name in api.assets, wrapper not in wrappers)
                         if wrapper in wrappers:
                             self.assertIn(name, api.release["body"])
@@ -638,7 +710,7 @@ class PromotionTests(unittest.TestCase):
                 self.promote(FakeGitHub(), defer_apple=True)
         job_faults = {"runner_id": 123, "runner_name": "mac", "steps": [{}], "conclusion": "failure"}
         for fault in (*job_faults, "earlier runner", "stage", "other job", "notary", "receipt", "unexpected upload",
-                      "no cancellation", "run changed"):
+                      "no cancellation", "run changed", "new CLI job", "renamed CLI"):
             with self.subTest(fault=fault):
                 api = self.cancelled_apple([] if fault == "no cancellation" else ["release-ios"])
                 if fault in job_faults:
@@ -657,6 +729,13 @@ class PromotionTests(unittest.TestCase):
                     api.artifacts.append(FakeGitHub().artifact("release-ios"))
                 elif fault == "run changed":
                     api.run = api.run | {"conclusion": "cancelled"}
+                elif fault == "new CLI job":
+                    api.jobs.append(FakeGitHub().producer("release-linux-cli-x86"))
+                elif fault == "renamed CLI":
+                    wrapper = "release-macos-x86_64"
+                    api.set_archive(wrapper, zip_bytes(["tcdesk-1.5.11-x86_64.dmg", "tcdesk-cli-1.5.11-macos-x86_64.zip"]))
+                    job = api.producer(wrapper)
+                    api.logs[job["id"]] = api.upload_log(job)
                 with self.assertRaises(promoter.PromotionError):
                     self.promote(api, defer_apple=True)
                 self.assertEqual(api.mutations, [])
@@ -673,7 +752,7 @@ class PromotionTests(unittest.TestCase):
         api.log_calls.clear()
         del api.logs[api.producer("release-ios")["id"]]
 
-        fresh = FakeGitHub()
+        fresh = FakeGitHub(apple_retry=True)
         job = api.rerun(fresh.producer("release-ios")) | {"id": 6000, "run_attempt": 6}
         api.run = api.attempts[6] = api.run | {"run_attempt": 6, "conclusion": "success"}
         api.rosters[6] = [job]
@@ -694,10 +773,10 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(staged[ipa], b"fixture data")
         self.assertEqual(api.mutations, [])
         self.assertEqual(set(api.log_calls), set(api.logs))
-        self.assert_signed(api, 42)
+        self.assert_signed(api, 35)
         api.uploaded.update(staged)
         api.assets[ipa] = {}
-        self.assert_signed(api)
+        self.assert_signed(api, 36)
 
     @patch.multiple(__name__, **APPLE_RETRY, BRANCH="tonycloud/web-policy-rkmpp-20261201")
     def test_ios_completion_rejects_wrong_build_or_changed_public_release(self):
@@ -732,6 +811,7 @@ class PromotionTests(unittest.TestCase):
     def test_missing_cli_rejected_before_draft(self):
         cases = (
             ("release-windows-x86_64", [f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]),
+            ("release-macos-x86_64", [f"tcdesk-{VERSION}-x86_64.dmg", f"rustdesk-cli-{VERSION}-macos-x86_64.zip"]),
             ("release-windows-sciter-x86", [f"tcdesk-{VERSION}-x86-sciter.exe"]),
             ("release-linux-sciter-armv7", [f"tcdesk-{VERSION}-armv7-sciter.deb", f"tcdesk-cli-{VERSION}-linux-armv7.tar.gz"]),
             ("release-linux-cli-x86", [f"tcdesk-cli-{VERSION}-linux-x86.tar.gz"]),

@@ -37,6 +37,7 @@ PROMOTER_FILES = PROMOTER_SCRIPTS | {".github/workflows/release-promote.yml"}
 RETRY_SOURCE = "285b0dd8da8ba04dc3d7341c3ce9c6bb646244ab"
 APPLE_RETRY_SOURCE = "bab5e7020dd0119ef993409bb82b350fdc032798"
 APPLE_RETRY_BRANCH = "tonycloud/web-policy-rkmpp-20261201"
+APPLE_RETRY_PAYLOAD_COUNT = 34
 PUBLISHED_RELEASE_ID = 493362601
 PUBLISHED_ATTEMPT = 5
 DEFERABLE = {"release-ios": ("iOS", "macos-latest"), "release-macos-x86_64": ("Intel Mac", "macos-15-intel")}
@@ -401,9 +402,12 @@ def is_fresh_execution(job, attempt_start, previous):
     return False
 
 
-def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch, *, conclusion="success"):
+def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch, *, conclusion="success",
+                       apple_retry=False):
     run_path = f"/actions/runs/{run_id}"
     expected_jobs = REQUIRED_JOBS | {"stage-release"}
+    if apple_retry:
+        expected_jobs.remove(WRAPPER_PRODUCERS["release-linux-cli-x86"])
     executions = {}
     selected = {}
     last_skipped_matrix = 0
@@ -520,6 +524,23 @@ def expected_assets(version):
     assets["release-linux-sciter-armv7"] = ({
         f"{prefix}-armv7-sciter.deb", f"{cli}-linux-armv7.tar.gz", f"{cli}-linux-armv7.deb",
     },)
+    return assets
+
+
+def apple_retry_assets():
+    # The pinned v1.5.11 build predates standalone Linux CLI packages and the CLI rename.
+    assets = expected_assets("1.5.11")
+    del assets["release-linux-cli-x86"]
+    assets["release-windows-sciter-x86"] = ({"tcdesk-1.5.11-x86-sciter.exe"},)
+    assets["release-linux-sciter-armv7"] = ({"tcdesk-1.5.11-armv7-sciter.deb"},)
+    for arch in ARCHES:
+        stem = f"tcdesk-1.5.11-{arch}"
+        assets[f"release-windows-{arch}"] = ({f"{stem}.exe", f"{stem}.msi", f"rustdesk-cli-1.5.11-windows-{arch}.exe"},)
+        assets[f"release-macos-{arch}"] = ({f"{stem}.dmg", f"rustdesk-cli-1.5.11-macos-{arch}.zip"},)
+        assets[f"release-linux-{arch}"] = ({
+            f"{stem}.deb", f"tcdesk-1.5.11-0.{arch}.rpm", f"tcdesk-1.5.11-0.{arch}-suse.rpm",
+            f"rustdesk-cli-1.5.11-linux-{arch}.tar.gz",
+        },)
     return assets
 
 
@@ -641,8 +662,11 @@ def verify_upload_receipts(api, job_id, windows, artifacts):
     require(receipts == windows.keys(), f"Missing upload receipts in job {job_id}")
 
 
-def verify_producers(api, artifacts, selected, deferred):
-    require(artifacts.keys() == WRAPPER_PRODUCERS.keys() - deferred, "Release wrapper producer map is incomplete")
+def verify_producers(api, artifacts, selected, deferred, *, apple_retry=False):
+    expected = WRAPPER_PRODUCERS.keys() - deferred
+    if apple_retry:
+        expected.remove("release-linux-cli-x86")
+    require(artifacts.keys() == expected, "Release wrapper producer map is incomplete")
     wrappers_by_job = {}
     # The Arch Linux upload follows the deb/rpm upload in the same Linux x86_64 job.
     for name in sorted(artifacts, key=lambda name: (name == "release-archlinux", name)):
@@ -750,6 +774,7 @@ def provenance(run_id, attempt, source_sha):
 
 
 def draft_notes(marker, run_id, attempt, source_sha, deferred):
+    cli = "rustdesk-cli" if deferred else "tcdesk-cli"
     apple = ("Apple notarized the included macOS downloads." if deferred
              else "Apple notarized the signed macOS DMGs and terminal CLI binaries.")
     if "release-ios" not in deferred:
@@ -770,7 +795,7 @@ Follow the [migration and image procedure]({guide}#move-or-restore-one-device) b
     return f"""{marker}
 TcDesk build from commit `{source_sha}`. [Actions run {run_id}, attempt {attempt}](https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}).
 
-For an interactive terminal, download `tcdesk-cli` for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
+For an interactive terminal, download `{cli}` for your OS and architecture. See the [CLI instructions](https://github.com/{REPO}/blob/{source_sha}/docs/client-release.md#interactive-terminal).
 
 Check the downloaded package against `SHA256SUMS`. Android APKs are signed with the TcDesk release key. Windows EXE and MSI packages are unsigned.
 
@@ -877,7 +902,7 @@ def stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_
     # Re-sign the original 33 downloads separately so both published checksum files must match byte for byte.
     completion = (ipa, "SHA256SUMS", "SHA256SUMS.sig")
     previous = signed_assets(key, tag, (file for name, (file, _) in files.items() if name not in completion),
-                             work, expected_count=EXPECTED_PAYLOAD_COUNT - 1)
+                             work, expected_count=APPLE_RETRY_PAYLOAD_COUNT - 1)
     require(release_assets(api, PUBLISHED_RELEASE_ID, previous) == set(previous),
             "Published release assets are incomplete")
     verify_ios_release(api, run_id, source_sha, tag)
@@ -895,6 +920,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
     if defer_apple:
         require((run_id, source_sha, tag) == (51087604883, APPLE_RETRY_SOURCE, "v1.5.11"),
                 "Apple deferral is restricted to the pinned v1.5.11 build")
+    apple_retry = defer_apple or stage_ios_completion
     conclusion = "failure" if defer_apple else "success"
     repo = api.get("")
     require(repo.get("full_name") == REPO and repo.get("default_branch") == DEFAULT_BRANCH,
@@ -907,7 +933,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
     attempt, branch = verify_run(run, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion)
     attempt_path = f"{run_path}/attempts/{attempt}"
     attempt_run, selected, deferred = verify_job_history(
-        api, run_id, attempt, repo_id, workflow_id, source_sha, branch, conclusion=conclusion)
+        api, run_id, attempt, repo_id, workflow_id, source_sha, branch, conclusion=conclusion, apple_retry=apple_retry)
     attempt_start = timestamp(attempt_run.get("run_started_at"), "build attempt start")
     require(run.get("run_started_at") == attempt_run.get("run_started_at"),
             "Build attempt start does not match the current run")
@@ -925,15 +951,16 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
         find_draft(api, tag, marker)
         check_tag(api, tag, source_sha, missing_ok=True)
 
-    expected = expected_assets(version)
+    expected = apple_retry_assets() if apple_retry else expected_assets(version)
+    payload_count = APPLE_RETRY_PAYLOAD_COUNT if apple_retry else EXPECTED_PAYLOAD_COUNT
     pending = {wrapper: expected.pop(wrapper)[0] for wrapper in deferred}
     artifact_path = f"{run_path}/artifacts"
     metadata_args = (expected, run_id, repo_id, source_sha, branch, attempt_start if attempt == 1 else None)
     artifacts = verify_artifacts(api.pages(artifact_path, "artifacts"), *metadata_args)
     inventory = artifact_inventory(artifacts)
     if attempt > 1 or deferred:
-        verify_producers(api, artifacts, selected, deferred)
-    files = prepare_assets(api, artifacts, expected, work, key, tag, EXPECTED_PAYLOAD_COUNT - sum(map(len, pending.values())))
+        verify_producers(api, artifacts, selected, deferred, apple_retry=apple_retry)
+    files = prepare_assets(api, artifacts, expected, work, key, tag, payload_count - sum(map(len, pending.values())))
 
     latest_attempt = api.get(attempt_path)
     require(verify_run(latest_attempt, run_id, repo_id, workflow_id, source_sha, conclusion=conclusion) == (attempt, branch)
@@ -954,7 +981,7 @@ def promote(api, run_id, source_sha, checkout_sha, tag, work, key, *, defer_appl
         require(commit_ref(api, f"heads/{DEFAULT_BRANCH}") == checkout_sha, "Promoter branch moved")
         ipa, = expected["release-ios"][0]
         stage_ios_files(api, run_id, source_sha, tag, files, ipa, work, key, verify_current_run)
-        print(f"Verified {ipa} and signed checksums for all {EXPECTED_PAYLOAD_COUNT} downloads from build {run_id}/{attempt}.")
+        print(f"Verified {ipa} and signed checksums for all {payload_count} downloads from build {run_id}/{attempt}.")
         return
 
     notes = draft_notes(marker, run_id, attempt, source_sha, pending)
