@@ -395,6 +395,43 @@ class PromotionTests(unittest.TestCase):
         self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT + 2)
         self.assertNotIn("/releases", api.mutations)
 
+        # A new workflow run on the same commit reuses the same release and replaces only changed assets.
+        rebuilt_file = f"tcdesk-{VERSION}-x86_64.exe"
+        api.mutations.clear()
+        with TemporaryDirectory() as work, patch.object(tagged, "git", return_value=(
+            f"{CHECKOUT}\trefs/tags/{TAG}\n{SOURCE}\trefs/tags/{TAG}^{{}}\n"
+        )):
+            for name, variants in expected.items():
+                wrapper = Path(work) / name
+                wrapper.mkdir()
+                for file in variants[0]:
+                    body = b"rebuilt payload" if file == rebuilt_file else f"payload:{file}".encode("ascii")
+                    (wrapper / file).write_bytes(body)
+            tagged.stage_tag(api, RUN_ID + 1, SOURCE, TAG, Path(work), self.key)
+        self.assertNotIn("/releases", api.mutations)
+        self.assertIn(rebuilt_file, api.mutations)
+        self.assertEqual(api.uploaded[rebuilt_file], b"rebuilt payload")
+        self.assertIn("SHA256SUMS", api.mutations)
+        self.assertIn("SHA256SUMS.sig", api.mutations)
+        self.assertIn(f"run={RUN_ID + 1} sha={SOURCE}", api.release["body"])
+        self.assert_signed(api, count=promoter.EXPECTED_PAYLOAD_COUNT + 2)
+        # Unchanged assets were not reuploaded.
+        self.assertNotIn("tcdesk.sbom.json", api.mutations)
+
+        # A build from a different commit SHA for the same tag is still rejected.
+        other_sha = "c" * 40
+        api.tag = other_sha
+        api.mutations.clear()
+        with TemporaryDirectory() as work, patch.object(tagged, "git", return_value=(
+            f"{other_sha}\trefs/tags/{TAG}\n"
+        )):
+            wrapper = Path(work) / SBOM
+            wrapper.mkdir()
+            (wrapper / "tcdesk.sbom.json").write_bytes(b"other commit")
+            with self.assertRaisesRegex(promoter.PromotionError, "without this tag build's provenance"):
+                tagged.stage_tag(api, RUN_ID + 2, other_sha, TAG, Path(work), self.key)
+        self.assertEqual(api.mutations, [])
+
     def test_tag_partial_staging_rejects_empty_or_unexpected_wrappers(self):
         api = FakeGitHub()
         api.tag = SOURCE

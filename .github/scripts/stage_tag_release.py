@@ -35,15 +35,25 @@ def tag_payloads(downloads, version):
     return payloads, missing
 
 
-def verify_tag_release(release, tag, marker, *, allow_untagged_draft=False):
+def has_source_marker(body, source_sha):
+    pattern = re.compile(
+        rf"^<!-- tcdesk-tag-release repo={re.escape(REPO)} run=[1-9][0-9]* sha={re.escape(source_sha)} -->$"
+    )
+    return sum(1 for line in (body or "").splitlines() if pattern.fullmatch(line)) == 1
+
+
+def verify_tag_release(release, tag, source_sha, *, marker=None, allow_untagged_draft=False):
     tag_name = release.get("tag_name")
     tag_ok = tag_name == tag or (
         allow_untagged_draft and release.get("draft") is True
         and isinstance(tag_name, str) and tag_name.startswith("untagged-")
     )
+    body = release.get("body") or ""
+    provenance_ok = (body.splitlines().count(marker) == 1 if marker is not None
+                     else has_source_marker(body, source_sha))
     require(
         tag_ok and isinstance(release.get("draft"), bool)
-        and release.get("prerelease") is False and (release.get("body") or "").splitlines().count(marker) == 1,
+        and release.get("prerelease") is False and provenance_ok,
         f"Release {tag} already exists without this tag build's provenance",
     )
     release_id = release.get("id")
@@ -51,21 +61,42 @@ def verify_tag_release(release, tag, marker, *, allow_untagged_draft=False):
     return release_id
 
 
-def find_tag_release(api, tag, marker):
+def find_tag_release(api, tag, source_sha):
     releases = [
         release for release in api.pages("/releases")
         if release.get("tag_name") == tag
-        or (release.get("draft") is True and (release.get("body") or "").splitlines().count(marker) == 1)
+        or (release.get("draft") is True and has_source_marker(release.get("body"), source_sha))
     ]
     require(len(releases) <= 1, f"Multiple releases already use tag {tag}")
     if not releases:
         return None
-    release_id = verify_tag_release(releases[0], tag, marker, allow_untagged_draft=True)
+    release_id = verify_tag_release(releases[0], tag, source_sha, allow_untagged_draft=True)
     return release_id, releases[0]
 
 
+def asset_matches(asset, name, files):
+    if asset.get("name") != name or name not in files:
+        return False
+    file, digest = files[name]
+    return (
+        asset.get("state") == "uploaded"
+        and asset.get("size") == file.stat().st_size
+        and asset.get("digest") == digest
+    )
+
+
+def delete_release_asset(api, release_id, tag, source_sha, remote_assets, name):
+    asset_id = remote_assets[name].get("id")
+    require(isinstance(asset_id, int) and asset_id > 0, f"Invalid asset ID for {name!r}")
+    release = api.get(f"/releases/{release_id}")
+    require(verify_tag_release(release, tag, source_sha, allow_untagged_draft=True) == release_id,
+            "Release ID changed")
+    api.delete(f"/releases/assets/{asset_id}")
+    del remote_assets[name]
+
+
 def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *, publish=False):
-    found = find_tag_release(api, tag, marker)
+    found = find_tag_release(api, tag, source_sha)
     remote_assets = {}
     if found is not None:
         release_id, existing_release = found
@@ -73,15 +104,19 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
             name = asset["name"]
             require(name not in remote_assets, f"Duplicate release asset {name!r}")
             remote_assets[name] = asset
-        for name, asset in remote_assets.items():
+        for name in remote_assets:
             if name not in CHECKSUM_FILES:
-                verify_release_asset(asset, name, files)
+                require(name in files, f"Unexpected release asset {name!r}")
     else:
         release_id = None
         existing_release = None
 
-    added_payloads = [name for name in files if name not in CHECKSUM_FILES and name not in remote_assets]
-    if release_id is not None and not added_payloads:
+    changed_payloads = [
+        name for name in files
+        if name not in CHECKSUM_FILES
+        and (name not in remote_assets or not asset_matches(remote_assets[name], name, files))
+    ]
+    if release_id is not None and not changed_payloads:
         for name in CHECKSUM_FILES:
             if name in remote_assets:
                 verify_release_asset(remote_assets[name], name, files)
@@ -96,20 +131,17 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
             "draft": True,
             "prerelease": False,
         })
-        release_id = verify_tag_release(release, tag, marker)
+        release_id = verify_tag_release(release, tag, source_sha, marker=marker)
         existing_release = release
 
-    if added_payloads:
-        # Remove old checksums before uploading new payloads so retries always regenerate both files cleanly.
+    if changed_payloads:
+        # Remove old checksums before modifying payloads so retries always regenerate both files cleanly.
         for name in reversed(CHECKSUM_FILES):
             if name in remote_assets:
-                asset_id = remote_assets[name].get("id")
-                require(isinstance(asset_id, int) and asset_id > 0, f"Invalid asset ID for {name!r}")
-                release = api.get(f"/releases/{release_id}")
-                require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
-                        "Release ID changed")
-                api.delete(f"/releases/assets/{asset_id}")
-                del remote_assets[name]
+                delete_release_asset(api, release_id, tag, source_sha, remote_assets, name)
+        for name in changed_payloads:
+            if name in remote_assets:
+                delete_release_asset(api, release_id, tag, source_sha, remote_assets, name)
 
     upload_order = [name for name in files if name not in CHECKSUM_FILES] + [
         name for name in CHECKSUM_FILES if name in files
@@ -118,13 +150,13 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
         if name in remote_assets:
             continue
         release = api.get(f"/releases/{release_id}")
-        require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
+        require(verify_tag_release(release, tag, source_sha, allow_untagged_draft=True) == release_id,
                 "Release ID changed")
         verify_release_asset(api.upload(release_id, files[name][0]), name, files)
 
     verify_tag()
     release = api.get(f"/releases/{release_id}")
-    require(verify_tag_release(release, tag, marker, allow_untagged_draft=True) == release_id,
+    require(verify_tag_release(release, tag, source_sha, allow_untagged_draft=True) == release_id,
             "Release ID changed")
     require(release_assets(api, release_id, files) == set(files), "Release assets are incomplete")
 
@@ -144,11 +176,11 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
             "draft": target_draft,
             "prerelease": False,
         })
-        require(verify_tag_release(updated, tag, marker) == release_id
+        require(verify_tag_release(updated, tag, source_sha, marker=marker) == release_id
                 and updated.get("draft") is target_draft, "Release update failed verification")
 
     release = api.get(f"/releases/{release_id}")
-    require(verify_tag_release(release, tag, marker) == release_id
+    require(verify_tag_release(release, tag, source_sha, marker=marker) == release_id
             and release.get("draft") is target_draft, "Release final state failed verification")
     return release_id
 
