@@ -265,9 +265,7 @@ impl Pending {
                     self.permit
                         .as_ref()
                         .context("Missing check")?
-                        .decision
-                        .expires_at
-                        > now()?,
+                        .unexpired(now()?),
                     "Authorization check expired"
                 );
             }
@@ -339,13 +337,10 @@ impl Pending {
     }
 
     fn receipt(&self, host: &ManagedHost, id: &str) -> ResultType<Signed> {
-        let decision = &self
-            .permit
-            .as_ref()
-            .context("Missing authorization")?
-            .decision;
-        let issued_at = now()?;
-        ensure!(issued_at < decision.expires_at, "Authorization expired");
+        let permit = self.permit.as_ref().context("Missing authorization")?;
+        let decision = &permit.decision;
+        let time = now()?;
+        ensure!(permit.unexpired(time), "Authorization expired");
         let ctx = &self.ctx;
         let claims = Receipt {
             authority: host.authority.clone(),
@@ -366,7 +361,7 @@ impl Pending {
             )?,
             decision_nonce: decision.nonce.clone(),
             user_guid: self.user_guid.clone(),
-            issued_at,
+            issued_at: time.max(decision.issued_at),
             expires_at: decision.expires_at,
         };
         rpc::signed(host, b"TcDesk/remember/v2/receipt\0", &claims)
@@ -474,9 +469,10 @@ impl Pending {
         let Some(permit) = &self.permit else {
             return Ok(None);
         };
-        let remaining = permit.decision.renew_until - now()?;
-        ensure!((1..=300).contains(&remaining), "Invalid renewal deadline");
-        Ok(Some(Instant::now() + Duration::from_secs(remaining as u64)))
+        let deadline = permit
+            .renewal_deadline(now()?)
+            .context("Invalid renewal deadline")?;
+        Ok(Some(deadline))
     }
 }
 
@@ -646,7 +642,7 @@ impl Admission {
             let required = pending.ctx.saved || pending.ctx.epoch.is_some();
             if let Some(permit) = pending.permit.as_ref() {
                 ensure!(
-                    !pending.ctx.saved || permit.decision.expires_at > now()?,
+                    !pending.ctx.saved || permit.unexpired(now()?),
                     "Authorization expired"
                 );
             }
