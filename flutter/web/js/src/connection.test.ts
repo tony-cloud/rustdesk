@@ -1,3 +1,4 @@
+import sha256 from 'fast-sha256';
 import sodium from 'libsodium-wrappers';
 import { relayEndpoint } from './endpoints';
 import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
@@ -27,7 +28,8 @@ interface TrustPeer {
 }
 
 function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false,
-  cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string, trust?: TrustPeer) {
+  cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string, trust?: TrustPeer,
+  managed?: { offer: (key: Uint8Array) => string; success: Uint8Array; deny?: boolean }) {
   const server = sodium.crypto_sign_keypair();
   const host = sodium.crypto_sign_keypair();
   const ephemeral = sodium.crypto_box_keypair();
@@ -58,7 +60,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
       if (this.url.pathname === '/ws/id') {
         const request = RendezvousMessage.decode(data).union;
         expect(request?.$case).toBe('punch_hole_request');
-        if (request?.$case === 'punch_hole_request') expect(request.value.token).toBe('');
+        if (request?.$case === 'punch_hole_request') expect(request.value.token).toBe(managed ? 'account-token' : '');
         this.reply(RendezvousMessage.encode({ union: { $case: 'relay_response', value: RelayResponse.fromPartial({
           uuid: '99999999-8888-4777-8666-555555555555', union: { $case: 'pk', value: signedHost },
         }) } }).finish());
@@ -82,11 +84,18 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           this.cipher = new SessionCipher(master);
         }
         sendFromPeer = (union) => this.message(union);
-        this.message({ $case: 'hash', value: { salt, challenge } });
+        this.message({ $case: 'hash', value: { salt, challenge: managed?.offer(host.publicKey) ?? challenge } });
       } else {
         const request = Message.decode(this.cipher.open(data)).union;
         if (request?.$case === 'login_request') {
           onLogin(request.value);
+          if (managed) {
+            if (request.value.remember_v2.length) this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+              union: { $case: 'error', value: managed.deny && relayConnections === 1
+                ? 'Remembered connection denied. Enter the host password again.' : '2FA Required' },
+            }) });
+            return;
+          }
           if (terminalPeer) {
             this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
               union: typeof terminalPeer === 'string' ? { $case: 'error', value: terminalPeer }
@@ -145,6 +154,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
           }
           expect(request.value.trust_this_device).toBe(false);
           this.message({ $case: 'login_response', value: LoginResponse.fromPartial({
+            remember_v2: managed?.success,
             union: { $case: 'peer_info', value: { hostname: peerId, username: 'Tester', current_display: 0, displays: [] } },
           }) });
         }
@@ -182,6 +192,116 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
     },
   };
 }
+
+test.each(['confirmed', 'wrong confirmation', 'different host key', 'different issuer', 'other attempt', 'account changed', 'no grant', 'host denied'])(
+  'the browser uses one managed grant for the verified file session (%s)', async (scenario) => {
+    await cryptoReady;
+    const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
+    const issuer = 'https://account.test';
+    const managementId = crypto.randomUUID();
+    const base64 = (bytes: Uint8Array) => sodium.to_base64(bytes, sodium.base64_variants.ORIGINAL);
+    const decode = (input: string) => sodium.from_base64(input, sodium.base64_variants.ORIGINAL);
+    const encode = (data: unknown) => sodium.from_string(JSON.stringify(data));
+    const url64 = (bytes: Uint8Array) => sodium.to_base64(bytes, sodium.base64_variants.URLSAFE_NO_PADDING);
+    const nonce = () => url64(sodium.randombytes_buf(32));
+    let advertised = '';
+    const login = jest.fn<void, [LoginRequest]>();
+    const peer = pair(peerId, 1, login, false, undefined, undefined, undefined, {
+      deny: scenario === 'host denied',
+      offer: (key) => advertised = 'TC2.' + url64(encode({
+        authority: scenario === 'different issuer' ? 'https://other.test' : issuer,
+        peer_id: peerId, peer_guid: crypto.randomUUID(), enrollment_id: crypto.randomUUID(),
+        peer_public_key: base64(scenario === 'different host key' ? sodium.crypto_sign_keypair().publicKey : key), nonce: nonce(),
+      })),
+      success: encode({ destination: 'account', management_id: scenario === 'wrong confirmation' ? crypto.randomUUID() : managementId }),
+    });
+    const storage = new Map([['web-account-credential', JSON.stringify({
+      token: 'account-token', issuer, rendezvous: 'wss://test.invalid/ws/id', key: peer.key,
+    })]]);
+    const fetch = jest.fn(async (_url: URL, options: RequestInit) => {
+      const { proof } = JSON.parse(String(options.body));
+      const payload = encode({
+        authority: issuer, source: 'managed', management_id: managementId, user_guid: crypto.randomUUID(),
+        attempt_hash: scenario === 'other attempt' ? '0'.repeat(64) : sodium.to_hex(sha256(decode(proof.attempt.payload))),
+        expires_at: Math.floor(Date.now() / 1000) + 30, nonce: nonce(),
+      });
+      if (scenario === 'account changed') storage.delete('web-account-credential');
+      const grant = { payload: base64(payload), signature: base64(sodium.randombytes_buf(64)) };
+      return new Response(JSON.stringify({ grant: scenario === 'no grant' ? null : grant }));
+    });
+    const events: Record<string, string>[] = [];
+    const browser = {
+      localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
+      crypto, fetch, navigator: { userAgent: 'Windows NT' }, location: new URL('https://page.invalid/webui/'),
+      document: { addEventListener: jest.fn() }, addEventListener: jest.fn(),
+      onGlobalEvent: (value: string) => events.push(JSON.parse(value)),
+    } as unknown as RuntimeWindow;
+    const sessionId = 'managed';
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      await installBridge(browser, { 'api-server': issuer, 'custom-rendezvous-server': 'wss://test.invalid', key: peer.key });
+      expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: peerId, sessionId, isFileTransfer: true }))).toBe('');
+      browser.setByName?.('session_start', JSON.stringify({ sessionId }));
+      await flush();
+      expect(fetch).toHaveBeenCalledTimes(scenario.startsWith('different') ? 0 : 1);
+      if (scenario === 'host denied') {
+        expect(peer.stats().relayConnections).toBe(2);
+        expect(login).toHaveBeenCalledTimes(2);
+        const [[first], [manual]] = login.mock.calls;
+        expect(first.remember_v2.length).toBeGreaterThan(0);
+        expect(manual.session_id).not.toBe(first.session_id);
+        expect(manual.remember_v2.length + manual.password.length).toBe(0);
+        expect(events).toContainEqual(expect.objectContaining({ type: 'input-password' }));
+        peer.sendFromPeer({ $case: 'login_response', value: LoginResponse.fromPartial({
+          union: { $case: 'error', value: 'No Password Access' },
+        }) });
+        await flush();
+        expect(events).toContainEqual(expect.objectContaining({ type: 'wait-remote-accept-nook' }));
+        return;
+      }
+      expect(login).toHaveBeenCalledTimes(1);
+      const request = login.mock.calls[0][0];
+      expect(request.password).toHaveLength(0);
+      if (scenario !== 'confirmed' && scenario !== 'wrong confirmation') {
+        expect(events).toContainEqual(expect.objectContaining({ type: 'input-password' }));
+        expect(request.remember_v2).toHaveLength(0);
+        return;
+      }
+      const [url, options] = fetch.mock.calls[0];
+      expect(url.href).toBe(issuer + '/api/policy/v2/remembered/account');
+      expect(options).toMatchObject({ method: 'POST', redirect: 'error', credentials: 'omit' });
+      expect(new Headers(options.headers).get('authorization')).toBe('Bearer account-token');
+      const { proof, account_grant, handle } = JSON.parse(sodium.to_string(request.remember_v2));
+      expect(JSON.parse(String(options.body))).toEqual({ operation: 'managed', proof });
+      expect(handle).toBeNull();
+      expect(account_grant.signature).toBeTruthy();
+      const payload = sodium.to_string(decode(proof.attempt.payload));
+      const attempt = JSON.parse(payload);
+      expect(attempt).toMatchObject({
+        action: 'use', destination: 'account', management_id: null, challenge: advertised, client_id: request.my_id,
+        mode: 'files', session_id: String(request.session_id), scope: url64(sha256(encode(['files', '', []]))),
+      });
+      expect(attempt.client_public_key).not.toBe(attempt.proof_public_key);
+      expect(sodium.crypto_sign_verify_detached(decode(proof.attempt.signature),
+        'TcDesk/remember/v2/controller\0' + payload, decode(attempt.proof_public_key))).toBe(true);
+      expect(sodium.crypto_sign_verify_detached(decode(proof.registration_signature),
+        'TcDesk/remember/v2/registration\0' + payload, decode(attempt.client_public_key))).toBe(true);
+      expect(request.hwid.length + request.trusted_device_v2_token.length).toBe(0);
+      expect(request.trusted_device_v2_supported).toBe(false);
+      expect(events.filter((event) => event.name === 'msgbox').map((event) => event.type)).toEqual(['input-2fa']);
+      browser.setByName?.('send_2fa', JSON.stringify({ code: '123456', trust_this_device: true }), null, sessionId);
+      await flush();
+      expect(events.some((event) => event.name === 'peer_info')).toBe(scenario === 'confirmed');
+      if (scenario === 'wrong confirmation') {
+        expect(events).toContainEqual(expect.objectContaining({ type: 'error' }));
+        expect(peer.stats().relayConnections).toBe(1);
+      }
+      expect([...storage.values()].join('')).not.toContain(managementId);
+      expect(storage.get('peers') ?? '').not.toContain('password');
+    } finally {
+      browser.setByName?.('session_close', sessionId);
+    }
+  });
 
 test('a signed Windows peer can stream on classic WebSocket and waits for all 32 writes before the EOF grant', async () => {
   await cryptoReady;

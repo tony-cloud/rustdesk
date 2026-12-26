@@ -16,6 +16,7 @@ import { ConnType, OnlineRequest, RendezvousMessage } from './generated/rendezvo
 import { languages } from './generated/translations';
 import { BrowserInput, defaultKeyboardSource, flutterKeyboardSource } from './input';
 import { hardwareKvmRequest } from './kvm';
+import { ManagedLogin } from './managed_login';
 import { isAdministratorTerminal } from './peer_controls';
 import { browserPlatform, BrowserSettings, parseObject, previewApiServer, serverAddress, serverOptions, text, webDeviceName } from './settings';
 import { ShortcutMatcher } from './shortcut_matcher';
@@ -278,6 +279,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       } : undefined,
       waitForDownloadCapacity: files ? () => files.waitForDownloadCapacity() : undefined,
       addressBookOwner: () => accountScope.revision === auditRevision ? addressBookOwner : '',
+      managedLogin: addressBookOwner ? new ManagedLogin(accountScope, accountHttp, auditRevision) : undefined,
       trustedDevice: {
         origin: browser.location.origin, owner: addressBookOwner,
         current: () => active?.session === session && accountScope.revision === auditRevision,

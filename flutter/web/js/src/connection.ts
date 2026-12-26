@@ -8,9 +8,10 @@ import {
   PermissionInfo_Permission, SupportedDecoding, type SupportedEncoding, ViewCamera,
 } from './generated/message';
 import {
-  ConnType, NatType, PunchHoleRequest, PunchHoleResponse_Failure, RendezvousMessage, RequestRelay,
+  ConnType, type IdPk, NatType, PunchHoleRequest, PunchHoleResponse_Failure, RendezvousMessage, RequestRelay,
 } from './generated/rendezvous';
 import { HardwareKvmGate, hardwareKvmInput, hardwareKvmRequest, kvmCommand } from './kvm';
+import type { ManagedLogin } from './managed_login';
 import { challengePassword, createSessionKey, passwordHashSize, rendezvousPublicKey, saltedPassword, verifyPeerId } from './peer_auth';
 import { BrowserPeerControls, isAdministratorTerminal, isApprovalLogin } from './peer_controls';
 import { BrowserSettings, text, webDeviceName } from './settings';
@@ -48,6 +49,7 @@ interface SessionCallbacks {
   fileRelayStream?: () => FileRelayStream | undefined;
   waitForDownloadCapacity?: () => Promise<void> | undefined;
   addressBookOwner?: () => string;
+  managedLogin?: ManagedLogin;
   trustedDevice?: { origin: string; owner: string; current: () => boolean };
 }
 
@@ -89,6 +91,7 @@ export class BrowserSession {
   private authenticated = false;
   private administratorSubmitted = false;
   private grant?: BrowserGrant;
+  private managedId?: string;
   private loginRound = 0;
   private advertisedTrust = false;
   private awaitingCode = false;
@@ -223,6 +226,7 @@ export class BrowserSession {
     this.socket = undefined;
     this.challenge = undefined;
     this.grant = undefined;
+    this.managedId = undefined;
     this.clearVerification();
     this.peer = undefined;
     this.connected = false;
@@ -311,12 +315,12 @@ export class BrowserSession {
         this.connected = true;
         this.callbacks.event('connection_ready', { secure: true, direct: false, stream_type: 'WebSocket' });
       }
-      this.receive(message);
+      this.receive(message, peerIdentity);
     }
   }
 
   login(payload: { password: string; osUsername: string; osPassword: string; remember: boolean }): void {
-    if (!this.challenge || this.authenticated) return;
+    if (!this.challenge || this.authenticated || this.managedId) return;
     if (this.isAdministratorTerminal && (!payload.osUsername.trim() ||
       (!isApprovalLogin(this.request.loginMethod) && !payload.password && !this.password))) return;
     if (payload.password && !isApprovalLogin(this.request.loginMethod)) {
@@ -364,6 +368,10 @@ export class BrowserSession {
 
   send2FA(code: string, trust = false): void {
     if (!this.awaitingCode || this.authenticated || !code.trim()) return;
+    if (this.managedId && !this.callbacks.managedLogin?.current()) {
+      this.socket?.close(new Error('The signed-in account changed. Reconnect to continue.'));
+      return;
+    }
     const requested = trust && this.offeredTrust;
     this.awaitingCode = false;
     this.dispatchCredential(false, requested, (supported) => {
@@ -463,11 +471,11 @@ export class BrowserSession {
     this.callbacks.event('msgbox', { type, title, text, link: '', hasRetry, ...(allowLinks ? {} : { allowLinks: false }) });
   }
 
-  private receive(message: Message): void {
+  private receive(message: Message, peerIdentity: IdPk): void {
     const command = message.union;
     switch (command?.$case) {
       case 'hash':
-        this.receiveChallenge(command.value);
+        this.receiveChallenge(command.value, peerIdentity);
         break;
       case 'test_delay':
         if (!command.value.from_client) {
@@ -535,9 +543,11 @@ export class BrowserSession {
     });
   }
 
-  private receiveChallenge(challenge: Hash): void {
+  private receiveChallenge(challenge: Hash, peerIdentity: IdPk): void {
     if (this.authenticated) return;
+    if (this.managedId) throw new Error('The host changed the login challenge');
     if (this.challenge && this.isAdministratorTerminal) return;
+    const initial = !this.challenge;
     this.clearVerification();
     this.challenge = challenge;
     const approval = isApprovalLogin(this.request.loginMethod);
@@ -561,7 +571,10 @@ export class BrowserSession {
       return;
     }
     if (approval) this.msgbox('wait-remote-accept-nook', 'Prompt', 'Please wait for the remote side to accept your session request...');
-    else if (!this.password) this.msgbox('input-password', 'Password Required');
+    else if (initial && !this.password && !this.codeOnly && this.callbacks.managedLogin && challenge.challenge.startsWith('TC2.')) {
+      this.sendLogin('', '', peerIdentity);
+      return;
+    } else if (!this.password) this.msgbox('input-password', 'Password Required');
     this.sendLogin();
   }
 
@@ -591,7 +604,7 @@ export class BrowserSession {
     }
   }
 
-  private sendLogin(osUsername = '', osPassword = ''): void {
+  private sendLogin(osUsername = '', osPassword = '', peerIdentity?: IdPk): void {
     if (!this.challenge) return;
     this.clearVerification();
     const usePassword = !isApprovalLogin(this.request.loginMethod) && this.password;
@@ -627,6 +640,23 @@ export class BrowserSession {
           : { username: '', password: '' };
         break;
     }
+    if (peerIdentity && this.callbacks.managedLogin) {
+      const account = this.callbacks.managedLogin;
+      const round = this.loginRound;
+      const socket = this.socket;
+      void account.prepare(this.challenge.challenge, peerIdentity, login).catch(() => undefined).then((managed) => {
+        if (this.socket !== socket || this.loginRound !== round || this.authenticated) return;
+        if (!managed || !account.current()) {
+          this.msgbox('input-password', 'Password Required');
+          if (this.loginRound === round) this.sendLogin();
+          return;
+        }
+        this.managedId = managed.managementId;
+        login.remember_v2 = managed.request;
+        this.send({ $case: 'login_request', value: login }, true);
+      }).catch(() => socket?.close(new Error('The connection could not send a packet')));
+      return;
+    }
     this.dispatchCredential(password.length > 0, true, (supported, token) => {
       this.advertisedTrust = login.trusted_device_v2_supported = supported;
       if (token) login.trusted_device_v2_token = token;
@@ -648,6 +678,23 @@ export class BrowserSession {
     if (this.authenticated && (this.kvm || this.peerControls)) return;
     if (this.isAdministratorTerminal && !this.administratorSubmitted) return;
     const result = response.union;
+    if (this.managedId) {
+      const account = this.callbacks.managedLogin;
+      if (!account?.current()) throw new Error('The signed-in account changed. Reconnect to continue.');
+      if (result?.$case === 'peer_info') {
+        if (!account.confirmed(response.remember_v2, this.managedId)) throw new Error('The host did not confirm managed access');
+        this.managedId = undefined;
+      } else if (result?.$case === 'error' && result.value === 'Remembered connection denied. Enter the host password again.') {
+        // The host closes this connection on denial. Reconnect without asking for another grant.
+        this.callbacks.managedLogin = undefined;
+        const previous = this.wireSessionId;
+        do { this.wireSessionId = newWireSessionId(); } while (this.wireSessionId === previous);
+        this.reconnect();
+        return;
+      } else if (result?.$case === 'error' && !['2FA Required', 'Wrong 2FA Code', 'No Password Access'].includes(result.value)) {
+        throw new Error(result.value || 'The host denied managed access');
+      }
+    }
     const advertised = this.advertisedTrust;
     const requested = !this.authenticated && this.requestedTrust;
     if (!this.authenticated) this.clearVerification();
