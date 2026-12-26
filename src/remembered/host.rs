@@ -58,6 +58,12 @@ pub(crate) async fn challenge() -> ResultType<String> {
     tokio::task::spawn_blocking(|| offer(current_v2()?.as_ref(), random_nonce()?)?.encode()).await?
 }
 
+fn password_retry_offer(mut offer: Advertisement) -> ResultType<Advertisement> {
+    // The authority can consume the challenge before it rejects an optional save.
+    offer.nonce = random_nonce()?;
+    Ok(offer)
+}
+
 async fn reconcile(host: &ManagedHost, gens: store::Generations) -> ResultType<()> {
     rpc::request(host, "reset", None, gens, None, None).await?;
     tokio::task::spawn_blocking(move || store::synced(gens)).await?
@@ -295,9 +301,7 @@ impl Pending {
         if ctx.saved || ctx.epoch.is_none() || ctx.attempt.is_none() {
             return Ok(None);
         }
-        // The original check spent its challenge, even if the save was later revoked.
-        let mut offer = self.offer.clone();
-        offer.nonce = random_nonce()?;
+        let offer = password_retry_offer(self.offer.clone())?;
         Ok(Some(Self {
             ctx: Context {
                 challenge: offer.encode()?,
@@ -578,7 +582,9 @@ impl Admission {
             Ok(pending) => Some(Box::new(pending)),
             Err(_) if !saved && epoch.is_none() => None,
             Err(err) if !saved && !login.remember_v2.is_empty() => {
-                let mut retry = Pending::preflight(password_context(), None).await?;
+                let mut ctx = password_context();
+                ctx.challenge = password_retry_offer(Advertisement::parse(challenge)?)?.encode()?;
+                let mut retry = Pending::preflight(ctx, None).await?;
                 // A denial needs an independent online decision. Only an outage allows local use.
                 if !err.is::<rpc::Outage>() {
                     retry.authorize("check").await?;
@@ -743,6 +749,16 @@ mod tests {
         let success = Success::parse(&response.remember_v2).unwrap();
         assert!(success.error.is_some() && success.handle.is_none() && success.receipt.is_none());
         assert!(response.has_peer_info());
+    }
+
+    #[test]
+    fn password_retry_changes_only_the_challenge_nonce() {
+        let (_, challenge) = kvm_save();
+        let mut original = Advertisement::parse(&challenge).unwrap();
+        let retry = password_retry_offer(original.clone()).unwrap();
+        assert_ne!(retry.nonce, original.nonce);
+        original.nonce.clone_from(&retry.nonce);
+        assert_eq!(retry.encode().unwrap(), original.encode().unwrap());
     }
 
     #[tokio::test]

@@ -2488,7 +2488,8 @@ impl Connection<'_> {
             }
             let independent = matches!(self.conn_audit_primary_auth,
                 ConnAuditPrimaryAuth::Click | ConnAuditPrimaryAuth::SwitchSides);
-            if self.admission.admit(independent).await.is_err() {
+            if let Err(err) = self.admission.admit(independent).await {
+                self.log_managed_rejection("admit", &err);
                 self.reject_admission().await;
                 return false;
             }
@@ -3489,12 +3490,45 @@ impl Connection<'_> {
             self.send_login_error_before_close(res.error()).await;
             return false;
         }
-        if self.admission.respond(res).await.is_err() {
+        if let Err(err) = self.admission.respond(res).await {
+            self.log_managed_rejection("response", &err);
             self.port_forward_socket.take();
             self.reject_admission().await;
             return false;
         }
         true
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn log_managed_rejection(&self, stage: &'static str, err: &hbb_common::anyhow::Error) {
+        if self.admission.password.is_none() {
+            return;
+        }
+        // External errors can contain URLs or request data. Log only fixed categories.
+        let cause = match err.to_string().as_str() {
+            "Secure connection required" | "Authorization unavailable" => "secure transport required",
+            "Managed password changed" => "password changed",
+            "Managed access revoked" | "Password access is disabled" => "access disabled or revoked",
+            "Host changed" | "Host identity changed" | "Host authorization changed" => "host changed",
+            "Host identity unavailable" | "Missing host policy" => "host policy or identity missing",
+            "Unsupported host" => "host challenge unavailable",
+            "Authorization denied" => "authority denied access",
+            "Authorization service unavailable" => "authority unavailable",
+            "Authorization check expired" | "Authorization expired" => "authorization expired",
+            "Invalid authorization decision" | "Invalid denial" => "invalid authority response",
+            "Invalid remembered connection"
+            | "Invalid remembered connection request"
+            | "Controller proof does not match this connection" => "invalid remember request",
+            "Invalid signature" | "Signature verification failed" => "invalid signature",
+            _ => "authorization failed",
+        };
+        hbb_common::throttled_log!(
+            Duration::from_secs(10),
+            warn,
+            "Managed password rejected at {} ({})",
+            stage,
+            cause
+        );
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -4130,8 +4164,13 @@ impl Connection<'_> {
                     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     if !lr.remember_v2.is_empty() || self.admission.password.is_some() {
                         let personal = self.conn_audit_primary_auth == ConnAuditPrimaryAuth::PermanentPassword;
-                        if self.admission.begin(&self.lr, &self.hash.challenge, personal, self.stream.is_secured())
-                            .await.is_err() {
+                        if let Err(err) = self.admission.begin(
+                            &self.lr,
+                            &self.hash.challenge,
+                            personal,
+                            self.stream.is_secured(),
+                        ).await {
+                            self.log_managed_rejection("begin", &err);
                             self.reject_admission().await;
                             return false;
                         }
