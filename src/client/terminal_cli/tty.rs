@@ -69,8 +69,9 @@ mod platform {
 
     pub struct Mode {
         input: CONSOLE_MODE,
-        stdin: HANDLE,
-        output: Option<(HANDLE, CONSOLE_MODE)>,
+        // Console handles are process-wide. Store their values so the guard is Send.
+        stdin: usize,
+        output: Option<(usize, CONSOLE_MODE)>,
     }
 
     impl Mode {
@@ -84,14 +85,14 @@ mod platform {
                 GetConsoleMode(stdin, &mut input)?;
                 let mut guard = Self {
                     input,
-                    stdin,
+                    stdin: stdin.0 as usize,
                     output: None,
                 };
                 if raw {
                     let stdout = GetStdHandle(STD_OUTPUT_HANDLE)?;
                     let mut output = CONSOLE_MODE::default();
                     GetConsoleMode(stdout, &mut output)?;
-                    guard.output = Some((stdout, output));
+                    guard.output = Some((stdout.0 as usize, output));
                     SetConsoleMode(stdin, ENABLE_VIRTUAL_TERMINAL_INPUT)?;
                     SetConsoleMode(stdout, output | ENABLE_VIRTUAL_TERMINAL_PROCESSING)?;
                 } else {
@@ -105,7 +106,7 @@ mod platform {
     impl Drop for Mode {
         fn drop(&mut self) {
             for (handle, mode) in std::iter::once((self.stdin, self.input)).chain(self.output) {
-                if let Err(error) = unsafe { SetConsoleMode(handle, mode) } {
+                if let Err(error) = unsafe { SetConsoleMode(HANDLE(handle as *mut _), mode) } {
                     eprintln!("Failed to restore terminal: {error}");
                 }
             }
