@@ -129,8 +129,8 @@ the server may retain the credential until expiry. See the
 
 ## Interactive terminal
 
-Build with `cargo build --release --bin rustdesk-cli`. In a terminal run
-`target/release/rustdesk-cli terminal <RustDesk-ID>`. Enter the password or
+Build with `cargo build --release --bin tcdesk-cli`. In a terminal run
+`target/release/tcdesk-cli terminal <RustDesk-ID>`. Enter the password or
 press Enter for host approval. Type `exit` to disconnect. Use a desktop host
 on 1.4.1 or later with terminal access enabled. The CLI opens a fresh shell
 as the logged-in user. Use the app for persistent terminals. Configure custom
