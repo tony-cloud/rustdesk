@@ -21,7 +21,9 @@ use std::{
 
 mod api;
 pub(crate) mod forget;
+mod managed;
 pub(crate) use api::EXPIRED;
+pub(crate) use managed::ManagedAccount;
 
 const ACCOUNT: &str = "account";
 const CLIENT: &str = "client";
@@ -352,6 +354,7 @@ pub(crate) struct Session {
     peer: Option<(String, Vec<u8>)>,
     offer: Option<Box<Offer>>,
     pending: Option<Box<Pending>>,
+    managed_id: Option<String>,
     warning: Option<String>,
 }
 
@@ -419,6 +422,7 @@ impl Session {
     pub(crate) fn start_challenge(&mut self, challenge: &str) -> bool {
         self.offer = None;
         self.pending = None;
+        self.managed_id = None;
         self.warning = None;
         self.peer.is_some() && challenge.starts_with(super::OFFER)
     }
@@ -431,7 +435,23 @@ impl Session {
         automatic: bool,
     ) -> ResultType<Option<Message>> {
         let lc = interface.get_lch();
-        let saved = match self.discover(challenge, message.login_request()).await {
+        let account = if automatic && lc.read().unwrap().other_server.is_none() {
+            ManagedAccount::current()
+        } else {
+            None
+        };
+        let discovered = self.discover(challenge, message.login_request()).await;
+        // Account authorization does not depend on local secure storage being available.
+        if !matches!(discovered, Ok(true)) {
+            if let Some(account) = account {
+                if self.managed(account, challenge, &mut message).await {
+                    self.offer = None;
+                    lc.write().unwrap().remembered.fresh = true;
+                    return Ok(Some(message));
+                }
+            }
+        }
+        let saved = match discovered {
             Ok(saved) => saved,
             Err(error) => {
                 warning(interface, &error.to_string());
@@ -458,6 +478,7 @@ impl Session {
         challenge: &str,
     ) {
         self.pending = None;
+        self.managed_id = None;
         self.warning = None;
         if !remember || message.login_request().password.is_empty() {
             return;
@@ -486,6 +507,10 @@ impl Session {
                 error.as_str(),
                 LOGIN_MSG_2FA_WRONG | REQUIRE_2FA | LOGIN_MSG_NO_PASSWORD_ACCESS
             ) {
+                if self.managed_id.take().is_some() {
+                    lc.write().unwrap().remembered.fresh = true;
+                    return Ok(None);
+                }
                 if self.pending.take().is_some_and(|p| p.saved_id.is_some()) {
                     lc.write().unwrap().remembered.fresh = true;
                     return Err(anyhow!(DENIED));
@@ -495,6 +520,12 @@ impl Session {
             return Ok(None);
         }
         if !response.has_peer_info() {
+            return Ok(None);
+        }
+        if let Some(id) = self.managed_id.take() {
+            let mut lc = lc.write().unwrap();
+            lc.remembered.fresh = !managed::confirmed(&response.remember_v2, &id);
+            ensure!(!lc.remembered.fresh, DENIED);
             return Ok(None);
         }
         if !response.remember_v2.is_empty() && self.pending.is_none() {

@@ -104,41 +104,68 @@ Run `discover` while the peer is online to print LAN IDs and cache addresses.
 `wol` uses a cached MAC address in the same profile. Enable Wake-on-LAN on the
 target. Successful transmission does not confirm the target woke up.
 
-## Reuse a saved host password
+## Choose how to sign in to a host
 
-To reuse a GUI password, use the same OS user and application identity
-(for example, TcDesk for both builds) and omit `--profile`. Anyone with
-access to that OS profile can use its saved credentials. If the GUI already
-saved the password for this ID, start with the second command.
+Without a credential flag, the CLI tries [automatic managed login](managed-access-operations.md#connect-with-a-signed-in-account)
+for a supported peer ID when signed in to the matching server. This requires
+online authorization as a system administrator, an approved tenant administrator
+or a verified device owner. It creates no remembered credential. If unavailable,
+enter the host password or press Enter to request desktop approval. A headless
+gateway requires its password.
+
+Both flags below skip automatic managed login. Put one before `files`,
+`terminal`, `forward`, `camera` or `kvm`. Use a plain ID and a verified
+encrypted connection. Configure a named profile’s host and public key first.
 
 ```sh
 tcdesk-cli --remember files 123456789 list
 tcdesk-cli --saved files 123456789 list
-tcdesk-cli --saved terminal 123456789
-tcdesk-cli --profile lab --remember files 123456789 list
-tcdesk-cli --profile lab --saved files 123456789 list
+tcdesk-cli --profile lab --remember terminal 123456789
+tcdesk-cli --profile lab --saved terminal 123456789
 ```
 
-Choose one flag before `files`, `terminal`, `forward`, `camera` or `kvm`.
-Both flags require a plain ID and a verified encrypted connection. A named
-profile keeps its saved passwords separate from the desktop app. Before
-using either flag in a named profile, set its host and public key explicitly
-with `--config` as shown above.
+- `--remember` prompts for a nonempty password and any required 2FA code.
+  It requests a token after an eligible password login. Check the destination
+  and keep the [forget reference](managed-access-operations.md#cli) printed
+  on standard error. A successful login alone does not confirm saving.
+- `--saved` uses only a remembered token for the matching destination and
+  connection mode. It stops without prompting if the token is unavailable
+  or rejected, or if approval or 2FA is required. To reuse a desktop device
+  token, use the same OS user and application identity and omit `--profile`.
 
-- `--remember` prompts for a nonempty host password and any required 2FA
-  code. It saves the credential after the host reports a successful login.
-  If the host explicitly requests approval, the command stops. Older hosts
-  may report success without distinguishing approval from password acceptance.
-- `--saved` uses only the saved password for that ID. It fails without
-  prompting if the password is missing or rejected, or if the host requests
-  approval or 2FA. It never falls back to the address book or trusted-device
-  login. An interactive shell still requires a terminal (PTY).
-
-Neither command displays the password. Without either flag, enter the host
-password when prompted or press Enter for desktop approval. A headless
-gateway requires its password. Host authorization is separate from account
-login. Keep a controlling terminal for interactive prompts, including 2FA.
+Keep a controlling terminal for interactive prompts, including 2FA.
 When stdin is redirected, prompts read from `/dev/tty` or `CONIN$`.
+
+## Connect over an encrypted LAN
+
+On the installed desktop host, an OS administrator can enable a separate TCP
+listener by setting `secure-direct-access-port` to an unused port different
+from the legacy direct port. For example, run the installed application with
+`tcdesk --option secure-direct-access-port 21128`. Clear the option to turn
+it off. This leaves legacy direct access unchanged. Restrict the port to
+trusted networks.
+
+Enter `lan:192.168.1.8:21128` in the desktop ID field or use a LAN target
+with any of the five CLI commands above. Substitute the host’s LAN address
+and configured port. Quote bracketed IPv6 addresses in the shell.
+
+```sh
+tcdesk-cli terminal lan:192.168.1.8:21128
+tcdesk-cli files 'lan:[fd00::8]:21128' list
+```
+
+On first use, check the endpoint, host ID and fingerprint. Compare them with
+a trusted record if available. As with SSH, trusting an unknown key on first
+use cannot detect an impostor already on the connection. Type `yes` at the
+console or choose **Trust and connect** to save the identity for that endpoint.
+Enter the password manually or request approval. LAN connections skip automatic
+account login and saved credentials, reject both credential flags and never
+fall back to plaintext.
+
+A changed ID or key stops the connection. Investigate before resetting trust.
+After confirming the change, run `tcdesk-cli forget lan:192.168.1.8:21128`
+in the same profile or choose **Forget fingerprint** in the desktop warning.
+Reconnect and check the new fingerprint.
 
 ## Connect to a shell
 
@@ -154,9 +181,8 @@ tcdesk-cli --profile lab terminal 127.0.0.1:21118
 
 Keep stdin and stdout attached to the terminal. Type `exit` to disconnect.
 The second example requires direct access on a local host, no proxy and
-explicit confirmation of unencrypted loopback traffic. Use a plain ID for
-remote connections. Files, forwarding and video require a verified encrypted
-connection by ID.
+explicit confirmation of unencrypted loopback traffic. For remote connections
+use a plain ID or an encrypted LAN target.
 
 ## Transfer files
 
@@ -195,7 +221,7 @@ tcdesk-cli --profile lab --saved forward 123456789 --transport tcp 1053/tcp 127.
 
 The first command listens on TCP ports 18080 and 18443 on the controller's
 `127.0.0.1`. TCP is the default when you omit the suffix. The second command
-uses a saved host password and listens on port 1053 for both TCP and UDP.
+uses a remembered token and listens on port 1053 for both TCP and UDP.
 Each protocol can use a local port once. Both mappings reach port 53 on
 the host's loopback interface. Stop the command with Ctrl+C.
 

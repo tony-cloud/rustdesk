@@ -65,6 +65,7 @@ pub fn init_cli_profile(name: &str, args: &[String]) -> ResultType<Option<File>>
     if login
         || matches!(session, [command, id, ..]
             if matches!(command.as_str(), "terminal" | "--terminal" | "files" | "forward" | "kvm" | "camera")
+                && !crate::client::secure_lan::is_lan_target(id)
                 && !crate::is_direct_ip_access(id))
     {
         verify_profile_servers(login || saved_credentials)?;

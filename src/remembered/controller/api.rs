@@ -18,6 +18,12 @@ use url::Url;
 pub(crate) const EXPIRED: &str = "Sign in again to use your account";
 
 pub(super) fn issuer(authority: &str) -> ResultType<String> {
+    let origin = configured_issuer()?;
+    ensure!(origin == authority, "The host uses a different account server");
+    Ok(origin)
+}
+
+pub(super) fn configured_issuer() -> ResultType<String> {
     let configured = crate::get_api_server(
         Config::get_option(keys::OPTION_API_SERVER),
         Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
@@ -30,11 +36,35 @@ pub(super) fn issuer(authority: &str) -> ResultType<String> {
             && url.password().is_none()
             && url.path() == "/"
             && url.query().is_none()
-            && url.fragment().is_none()
-            && origin == authority,
+            && url.fragment().is_none(),
         "The host uses a different account server"
     );
     Ok(origin)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Managed {
+    grant: Option<Signed>,
+}
+
+pub(super) async fn managed(
+    authority: &str,
+    token: &str,
+    proof: &ControllerProof,
+) -> ResultType<Option<Signed>> {
+    // Saved-login discovery can already take 15 seconds of the host's 30-second login window.
+    let result: Managed = hbb_common::tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        post(
+            authority,
+            "account",
+            Some(token),
+            json!({"operation":"managed","proof":proof}),
+        ),
+    )
+    .await??;
+    Ok(result.grant)
 }
 
 pub(super) fn current_account() -> ResultType<Option<String>> {

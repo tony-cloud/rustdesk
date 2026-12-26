@@ -71,6 +71,8 @@ pub mod input_service {
 }
 
 mod connection;
+pub(crate) mod secure_lan;
+pub(crate) use secure_lan::secure_lan_handshake;
 #[cfg(target_os = "linux")]
 mod hardware_kvm;
 mod login_failure_check;
@@ -92,6 +94,7 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
+    pub(crate) secure_lan: bool,
     #[cfg(feature = "transport-v1")]
     pub(crate) transport_v1: Option<crate::transport_v1::host::HostAdmission>,
     pub is_kcp: bool,
@@ -234,6 +237,13 @@ pub async fn create_tcp_connection(
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
     let handshake = async {
+        if meta.secure_lan {
+            if !secure {
+                bail!("Encrypted LAN requires a secure connection");
+            }
+            let keys = Config::get_existing_key_pair().context("Missing LAN host key")?;
+            return secure_lan_handshake(&mut stream, &Config::get_id_or(String::new()), keys).await;
+        }
         #[cfg(feature = "transport-v1")]
         if let Some(admission) = meta.transport_v1.as_ref() {
             return admission.identity_handshake(&mut stream, secure).await;

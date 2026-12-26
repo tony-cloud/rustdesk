@@ -1,6 +1,6 @@
 use super::{
-    catalog_sha256, now, read_record, store, Authority, Disposition, Host, Proof, Record, Signed,
-    State, MAX_LIFETIME, STANDARD,
+    catalog_sha256, read_record, store, Authority, Disposition, Host, PasswordVersion, Proof,
+    Record, Signed, State, MAX_LIFETIME, STANDARD,
 };
 use crate::managed_policy::delivery::UnsupportedPasswordChallenge;
 use base::managed_policy::revision;
@@ -30,6 +30,14 @@ pub(crate) struct ManagedHost {
     pub(crate) password_deadline: i64,
     pub(crate) activated: bool,
     pub(crate) managed_enabled: bool,
+}
+
+impl ManagedHost {
+    pub(crate) fn lease_active(&self, time: i64) -> bool {
+        self.managed_enabled
+            && self.lease_expires_at > time
+            && self.lease_expires_at - time <= MAX_LIFETIME as i64
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -119,25 +127,17 @@ impl Delivery {
         self.peer_id == host.peer_id && self.peer_public_key == host.peer_public_key
     }
 
-    fn lease_active(&self, time: i64) -> bool {
-        self.enabled
-            && self.lease_expires_at > time
-            && self.lease_expires_at - time <= MAX_LIFETIME as i64
-    }
-
-    pub(super) fn password_active(&self, time: i64) -> bool {
-        self.lease_active(time) && self.password_deadline > time
-    }
-
-    pub(super) fn matched_epoch(
+    pub(super) fn matched_password(
         &self,
-        time: i64,
         key: &sign::SecretKey,
         check: impl FnOnce(&str) -> bool,
-    ) -> Option<i64> {
-        (self.password_active(time)
-            && super::check_password(self.sealed_password.as_deref(), key, check))
-        .then_some(self.password_epoch)
+    ) -> Option<PasswordVersion> {
+        // Only a newer signed delivery can replace the installed password while offline.
+        (self.enabled && super::check_password(self.sealed_password.as_deref(), key, check))
+            .then_some(PasswordVersion {
+                epoch: self.password_epoch,
+                access_generation: self.access_generation,
+            })
     }
 
     fn accept(
@@ -185,9 +185,8 @@ pub(crate) fn current_v2() -> ResultType<Option<ManagedHost>> {
     let d = Delivery::stored(&record)?.context("host registration is unavailable")?;
     let (host, _) = Host::local().context("desktop host identity unavailable")?;
     ensure!(d.bound_to(&host), "host registration changed");
-    let managed_enabled = !record.device_password_disabled
-        && record.password_v2_pinned
-        && d.lease_active(now()? as i64);
+    let managed_enabled =
+        !record.device_password_disabled && record.password_v2_pinned && d.enabled;
     Ok(Some(ManagedHost {
         authority: d.authority,
         device_guid: d.device_guid,
@@ -313,10 +312,6 @@ pub(super) fn sync(
     }
     if d.enabled && !record.device_password_disabled {
         ensure!(
-            d.password_active(now()? as i64),
-            "expired password delivery"
-        );
-        ensure!(
             d.bound_to(&Host::active()?),
             "desktop host identity changed"
         );
@@ -391,9 +386,13 @@ mod tests {
         claims["sealed_password"] = json!(seal(&[b'a'; 24]));
         let first = sign_reply(&claims);
         let active = Delivery::accept(&record, &first, &nonce, &host, Some(initial)).unwrap();
-        assert_eq!(active.matched_epoch(101, &key, |_| true), Some(1));
-        assert!(active.matched_epoch(3700, &key, |_| true).is_none());
-        assert!(active.lease_active(3700));
+        record.password_v2 = Some(first.clone());
+        record.password_v2_pinned = true;
+        assert_eq!(super::super::status(&record, Disposition::Active), "active");
+        let password = active
+            .matched_password(&key, |s| s.as_bytes() == [b'a'; 24])
+            .unwrap();
+        assert_eq!((password.epoch, password.access_generation), (1, 0));
 
         let retry_nonce = URL_SAFE_NO_PAD.encode([2; 32]);
         claims["nonce"] = json!(retry_nonce);
@@ -415,12 +414,13 @@ mod tests {
         claims["delivery_revision"] = json!("2");
         claims["password_epoch"] = json!(2);
         let rotated = next(&claims).unwrap();
+        assert!(rotated
+            .matched_password(&key, |s| s.as_bytes() == [b'a'; 24])
+            .is_none());
         assert_eq!(
-            rotated.matched_epoch(102, &key, |s| s.as_bytes() == [b'a'; 24]),
-            None
-        );
-        assert_eq!(
-            rotated.matched_epoch(102, &key, |s| s.as_bytes() == [b'b'; 24]),
+            rotated
+                .matched_password(&key, |s| s.as_bytes() == [b'b'; 24])
+                .map(|p| p.epoch),
             Some(2)
         );
         assert!(Delivery::accept(&record, &first, &nonce, &host, Some(rotated)).is_err());
@@ -433,9 +433,8 @@ mod tests {
         claims["lease_expires_at"] = json!(0);
         claims["sealed_password"] = json!(null);
         let denied = next(&claims).unwrap();
-        assert!(denied.matched_epoch(103, &key, |_| true).is_none());
+        assert!(denied.matched_password(&key, |_| true).is_none());
         assert!(Delivery::accept(&record, &first, &nonce, &host, Some(denied)).is_err());
-        record.password_v2_pinned = true;
         assert!(!legacy_only(&record));
         assert!(Delivery::accept(&record, &unactivated, &nonce, &host, None).is_err());
     }

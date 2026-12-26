@@ -3200,6 +3200,11 @@ pub fn main_set_common(_key: String, _value: String) {
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if key == "lan-fingerprint" {
+            s.ui_handler.answer_lan_fingerprint(&session_id, &value);
+            return;
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if key == "peer-display-follow-eligible" {
             s.sync_managed_follow_options(value == "Y");
             return;

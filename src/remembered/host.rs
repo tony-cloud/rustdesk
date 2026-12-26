@@ -2,7 +2,9 @@ use super::{
     mode_scope, payload_hash, public_key, random_nonce, verify, Advertisement, Attempt, Grant,
     Receipt, Request, Signed, Success,
 };
-use crate::managed_policy::delivery::device_password::{current_v2, signing_key, ManagedHost};
+use crate::managed_policy::delivery::device_password::{
+    current_v2, signing_key, ManagedHost, PasswordVersion,
+};
 use base::message_proto::{LoginRequest, LoginResponse};
 use hbb_common::{
     anyhow::{anyhow, ensure, Context as _},
@@ -85,6 +87,24 @@ struct Context {
     attempt: Option<Attempt>,
 }
 
+impl Context {
+    fn validate_managed(&self, host: &ManagedHost, renewal: bool) -> ResultType<()> {
+        ensure!(
+            host.managed_enabled && host.access_generation == self.access_generation,
+            "Managed access revoked"
+        );
+        if self.saved {
+            ensure!(host.lease_active(now()?), "Managed lease expired");
+        } else if !renewal {
+            ensure!(
+                self.epoch == Some(host.password_epoch),
+                "Managed password changed"
+            );
+        }
+        Ok(())
+    }
+}
+
 struct Pending {
     ctx: Context,
     host: Option<ManagedHost>,
@@ -98,7 +118,9 @@ struct Pending {
 impl Pending {
     async fn preflight(ctx: Context, gens: Option<store::Generations>) -> ResultType<Self> {
         let mut pending = tokio::task::spawn_blocking(move || Self::prepare(ctx, gens)).await??;
-        pending.authorize("check").await?;
+        if pending.ctx.saved || pending.ctx.attempt.is_some() {
+            pending.authorize("check").await?;
+        }
         Ok(pending)
     }
 
@@ -109,6 +131,15 @@ impl Pending {
             offer(host.as_ref(), ad.nonce.clone())? == ad,
             "Host identity changed"
         );
+        if ctx.epoch.is_some() && ctx.attempt.is_some() {
+            let h = host.as_ref().context("Missing host policy")?;
+            if expected.is_none()
+                || !now().is_ok_and(|t| h.lease_active(t) && h.password_deadline > t)
+            {
+                ctx.request = None;
+                ctx.attempt = None;
+            }
+        }
         let generations = if ctx.attempt.is_some() {
             let generations = store::snapshot()?;
             ensure!(expected == Some(generations), "Remembered access changed");
@@ -155,7 +186,9 @@ impl Pending {
                 ctx.management_id = Some(Uuid::new_v4().to_string());
             }
         }
-        ctx.access_generation = host.as_ref().map_or(0, |h| h.access_generation);
+        if ctx.epoch.is_none() {
+            ctx.access_generation = host.as_ref().map_or(0, |h| h.access_generation);
+        }
         if let Some(token) = &token {
             ensure!(
                 ctx.source != "managed" || token.access_generation == ctx.access_generation,
@@ -184,29 +217,17 @@ impl Pending {
                     == host.as_ref().map(|h| &h.public_key),
             "Host authorization changed"
         );
-        if !renewal || ctx.saved {
-            ensure!(
-                password::permanent_enabled() && password::approve_mode() != ApproveMode::Click,
-                "Password access is disabled"
-            );
-        }
+        ensure!(
+            password::permanent_enabled() && password::approve_mode() != ApproveMode::Click,
+            "Password access is disabled"
+        );
         match ctx.source.as_str() {
             "personal" => ensure!(
                 Config::has_permanent_password(),
                 "Personal password removed"
             ),
             "managed" => {
-                let h = host.as_ref().context("Missing host policy")?;
-                ensure!(
-                    h.managed_enabled && h.access_generation == ctx.access_generation,
-                    "Managed access revoked"
-                );
-                if !renewal && !ctx.saved {
-                    ensure!(
-                        ctx.epoch == Some(h.password_epoch) && h.password_deadline > now()?,
-                        "Managed password expired"
-                    );
-                }
+                ctx.validate_managed(host.as_ref().context("Missing host policy")?, renewal)?
             }
             _ => return Err(anyhow!("Invalid password source")),
         }
@@ -302,6 +323,13 @@ impl Pending {
 
     async fn finish(self) -> ResultType<Self> {
         let mut pending = self.checked(false).await?;
+        if !pending.ctx.saved
+            && pending.ctx.epoch.is_some()
+            && pending.ctx.attempt.is_none()
+            && pending.permit.is_none()
+        {
+            return Ok(pending);
+        }
         pending.authorize("admit").await?;
         pending.checked(false).await
     }
@@ -450,7 +478,7 @@ impl Pending {
 
 #[derive(Default)]
 pub(crate) struct Admission {
-    pub(crate) epoch: Option<i64>,
+    pub(crate) password: Option<PasswordVersion>,
     generations: Option<store::Generations>,
     pending: Option<Box<Pending>>,
     ready: Option<Box<Pending>>,
@@ -500,7 +528,8 @@ impl Admission {
         secured: bool,
     ) -> ResultType<()> {
         let saved = login.password.is_empty();
-        let epoch = self.epoch.filter(|epoch| *epoch > 0);
+        let password = self.password.filter(|_| !saved);
+        let epoch = password.map(|p| p.epoch);
         let password_context = || {
             let (mode, scope) = mode_scope(login);
             Context {
@@ -516,7 +545,7 @@ impl Admission {
                 .into(),
                 saved,
                 epoch,
-                access_generation: 0,
+                access_generation: password.map_or(0, |p| p.access_generation),
                 management_id: None,
                 request: None,
                 attempt: None,
@@ -548,10 +577,14 @@ impl Admission {
         self.pending = match Pending::preflight(ctx, generations).await {
             Ok(pending) => Some(Box::new(pending)),
             Err(_) if !saved && epoch.is_none() => None,
-            // A denied save cannot authorize a login. Check the password independently.
-            Err(_) if !saved && !login.remember_v2.is_empty() => Some(Box::new(
-                Pending::preflight(password_context(), None).await?,
-            )),
+            Err(err) if !saved && !login.remember_v2.is_empty() => {
+                let mut retry = Pending::preflight(password_context(), None).await?;
+                // A denial needs an independent online decision. Only an outage allows local use.
+                if !err.is::<rpc::Outage>() {
+                    retry.authorize("check").await?;
+                }
+                Some(Box::new(retry))
+            }
             Err(err) => return Err(err),
         };
         Ok(())
@@ -578,7 +611,9 @@ impl Admission {
                         return Err(err);
                     };
                     let mut retry = retry.checked(false).await?;
-                    retry.authorize("check").await?;
+                    if !err.is::<rpc::Outage>() {
+                        retry.authorize("check").await?;
+                    }
                     retry.finish().await?
                 }
             };
@@ -605,7 +640,7 @@ impl Admission {
             let required = pending.ctx.saved || pending.ctx.epoch.is_some();
             if let Some(permit) = pending.permit.as_ref() {
                 ensure!(
-                    !required || permit.decision.expires_at > now()?,
+                    !pending.ctx.saved || permit.decision.expires_at > now()?,
                     "Authorization expired"
                 );
             }
@@ -617,8 +652,15 @@ impl Admission {
                 }
             }
             if required {
-                let pending = pending.checked(true).await?;
+                let mut pending = pending;
                 let saved = pending.ctx.saved;
+                if !saved {
+                    // The permit authorized saving. The session proved the installed password.
+                    pending.permit = None;
+                    pending.ctx.attempt = None;
+                    pending.ctx.request = None;
+                }
+                let pending = pending.checked(saved).await?;
                 self.monitor = Some(tokio::spawn(async move {
                     tokio::select! {
                         result = pending.monitor() => result,
@@ -754,5 +796,49 @@ mod tests {
             .begin(&login, "legacy", false, true)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn only_the_installed_password_survives_an_expired_lease() {
+        let mut host = ManagedHost {
+            authority: "https://policy.example".into(),
+            device_guid: "device".into(),
+            enrollment_id: "enrollment".into(),
+            public_key: "authority-key".into(),
+            peer_guid: "peer".into(),
+            peer_id: "host".into(),
+            peer_public_key: "host-key".into(),
+            delivery_revision: "9".into(),
+            password_epoch: 8,
+            access_generation: 3,
+            lease_expires_at: 9000,
+            password_deadline: 3700,
+            activated: true,
+            managed_enabled: true,
+        };
+        let mut ctx = Context {
+            challenge: "challenge".into(),
+            session_id: "1".into(),
+            mode: "desktop".into(),
+            scope: "display".into(),
+            source: "managed".into(),
+            saved: false,
+            epoch: Some(8),
+            access_generation: 3,
+            management_id: None,
+            request: None,
+            attempt: None,
+        };
+        ctx.validate_managed(&host, false).unwrap();
+        host.password_epoch += 1;
+        assert!(ctx.validate_managed(&host, false).is_err());
+        ctx.validate_managed(&host, true).unwrap();
+        host.access_generation += 1;
+        assert!(ctx.validate_managed(&host, true).is_err());
+        ctx.access_generation = host.access_generation;
+        ctx.saved = true;
+        ctx.epoch = None;
+        assert!(ctx.validate_managed(&host, false).is_err());
+        assert!(ctx.validate_managed(&host, true).is_err());
     }
 }

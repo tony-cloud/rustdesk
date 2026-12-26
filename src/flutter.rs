@@ -240,6 +240,8 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<Arc<StreamSink<EventToUI>>>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    lan_fingerprint: Option<(String, hbb_common::tokio::sync::oneshot::Sender<bool>)>,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -614,6 +616,24 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn answer_lan_fingerprint(&self, session_id: &SessionID, value: &str) {
+        let Some((request, decision)) = value.split_once(':') else {
+            return;
+        };
+        let mut handlers = self.session_handlers.write().unwrap();
+        let Some(handler) = handlers.get_mut(session_id) else {
+            return;
+        };
+        if handler.lan_fingerprint.as_ref().is_some_and(|(id, _)| id == request) {
+            if let Some((_, reply)) = handler.lan_fingerprint.take() {
+                if reply.send(decision == "Y").is_err() {
+                    log::trace!("LAN fingerprint prompt already expired");
+                }
+            }
+        }
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///
@@ -807,6 +827,40 @@ impl FlutterHandler {
 }
 
 impl InvokeUiSession for FlutterHandler {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn prompt_lan_fingerprint(
+        &self,
+        request: &str,
+        endpoint: &str,
+        id: &str,
+        fingerprint: &str,
+        changed: bool,
+    ) -> Option<hbb_common::tokio::sync::oneshot::Receiver<bool>> {
+        let mut handlers = self.session_handlers.write().unwrap();
+        if handlers.len() != 1 {
+            return None;
+        }
+        let handler = handlers.values_mut().next()?;
+        let stream = handler.event_stream.as_ref()?;
+        if handler.lan_fingerprint.as_ref().is_some_and(|(_, reply)| !reply.is_closed()) {
+            return None;
+        }
+        let event = json!({
+            "name": "lan_fingerprint",
+            "request": request,
+            "endpoint": endpoint,
+            "id": id,
+            "fingerprint": fingerprint,
+            "changed": changed,
+        });
+        if !stream.add(EventToUI::Event(event.to_string())) {
+            return None;
+        }
+        let (reply, receiver) = hbb_common::tokio::sync::oneshot::channel();
+        handler.lan_fingerprint = Some((request.to_owned(), reply));
+        Some(receiver)
+    }
+
     // On the event stream, so that it keeps its order with the cursor_id events around it.
     fn set_cursor_data(&self, cd: CursorData) {
         let colors = cd.colors.to_vec();
@@ -1799,6 +1853,10 @@ pub fn session_start_(
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
             is_connected = h.event_stream.is_some();
             try_send_close_event(&h.event_stream);
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            {
+                h.lan_fingerprint = None;
+            }
             h.event_stream = Some(Arc::new(event_stream));
             is_found = true;
             break;

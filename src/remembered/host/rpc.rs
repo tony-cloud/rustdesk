@@ -140,7 +140,13 @@ pub(super) async fn request(
         return Err(Outage.into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Outage)? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        if status.is_success() {
+            anyhow!(Outage)
+        } else {
+            anyhow!("Authorization failed")
+        }
+    })? {
         ensure!(
             bytes.len() + chunk.len() <= 32768,
             "Oversized host decision"
@@ -161,6 +167,19 @@ pub(super) async fn request(
     }
     ensure!(status.is_success(), "Authorization failed");
     let d: Decision = verify(b"TcDesk/remember/v2/decision\0", &signed, &key)?;
+    // The authority may already have staged a new delivery with different deadlines.
+    let password_only = matches!(operation, "check" | "admit")
+        && host.managed_enabled
+        && host.password_epoch > 0
+        && epoch == Some(host.password_epoch)
+        && access_generation == Some(host.access_generation)
+        && session.is_some_and(|s| {
+            s.source == "managed"
+                && !s.saved
+                && s.attempt.is_none()
+                && s.request.is_none()
+                && s.management_id.is_none()
+        });
     let assigns_id = operation == "check"
         && session.is_some_and(|s| {
             !s.saved
@@ -195,8 +214,9 @@ pub(super) async fn request(
             && d.expires_at - d.issued_at <= 30
             && d.renew_until <= d.issued_at + 300
             && (!matches!(operation, "renew" | "admit") || d.renew_until > time)
-            && (d.source.as_deref() != Some("managed") || d.expires_at <= host.lease_expires_at)
-            && (epoch.is_none() || d.expires_at <= host.password_deadline),
+            && (password_only
+                || ((d.source.as_deref() != Some("managed") || d.expires_at <= host.lease_expires_at)
+                    && (epoch.is_none() || d.expires_at <= host.password_deadline))),
         "Invalid authorization decision"
     );
     Ok(Permit {

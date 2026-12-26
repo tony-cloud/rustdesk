@@ -1,4 +1,4 @@
-use super::{Client, Data, Interface, LoginConfigHandler};
+use super::{secure_lan, Client, Data, Interface, LoginConfigHandler};
 use crate::trusted_devices::client::Session as Trust;
 use async_trait::async_trait;
 use base::{
@@ -44,6 +44,30 @@ impl Interface for Cli {
 
     fn msgbox(&self, _: &str, title: &str, text: &str, _: &str) {
         eprintln!("{title}: {text}");
+    }
+
+    async fn confirm_lan_fingerprint(
+        self,
+        endpoint: &str,
+        id: &str,
+        fingerprint: &str,
+        changed: bool,
+    ) -> ResultType<bool> {
+        if changed {
+            eprintln!("Changed host at {endpoint}\nHost ID {id:?}\nFingerprint {fingerprint}");
+            if crate::cli_admin::isolated() {
+                eprintln!("After verifying the new key, use the same profile name in place of NAME.");
+                eprintln!("tcdesk-cli --profile NAME forget \"lan:{endpoint}\"");
+            } else {
+                eprintln!("After verifying the new key, remove the old key with tcdesk-cli forget \"lan:{endpoint}\".");
+            }
+            return Ok(false);
+        }
+        eprintln!("First connection to {endpoint}\nHost ID {id:?}\nFingerprint {fingerprint}");
+        eprintln!("Someone on this network could impersonate this host on first use.");
+        eprintln!("Check the fingerprint before accepting. Login may time out after 30 seconds.");
+        let answer = tty::prompt("Trust this host key and save it? Type yes to continue: ").await?;
+        Ok(answer.trim() == "yes")
     }
 
     async fn handle_hash(
@@ -119,8 +143,18 @@ pub async fn run_terminal_cli(id: &str) -> ResultType<u8> {
     if id.contains('@') {
         bail!("Use a plain RustDesk ID. Configure the server in RustDesk first");
     }
+    let lan = secure_lan::is_lan_target(id);
+    if lan {
+        secure_lan::parse(id)?;
+    }
     tty::size()?;
     crate::cli_admin::init_cli_config();
+    if lan
+        || (!crate::common::is_direct_ip_access(id)
+            && crate::remembered::controller::ManagedAccount::current().is_some())
+    {
+        return session::run(id, commands::Command::Terminal, credentials::Mode::Interactive).await;
+    }
     session::interruptible(connect(id)).await
 }
 

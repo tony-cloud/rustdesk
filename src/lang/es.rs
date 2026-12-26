@@ -942,5 +942,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The connection could not be remembered.", ""),
         ("Managed access denied. Check the host policy and try again.", ""),
         ("The destination changed. Reconnect to review where to remember this connection", ""),
+        ("Trust this host?", "¿Confiar en este host?"),
+        ("Trust and connect", "Confiar y conectar"),
+        ("This is the first connection to this address. Only continue if you trust this host.", "Es la primera vez que se conecta a esta dirección. Continúe solo si confía en este host."),
+        ("Host fingerprint changed", "La huella digital del host ha cambiado"),
+        ("The saved fingerprint does not match. If you expected this change, forget the saved fingerprint and reconnect.", "La huella digital guardada no coincide. Si esperaba este cambio, elimine la huella guardada y vuelva a conectarse."),
+        ("Forget fingerprint", "Eliminar huella digital"),
+        ("Saved fingerprint removed. Reconnect to review the new fingerprint.", "Se ha eliminado la huella digital guardada. Vuelva a conectarse para verificar la nueva huella digital."),
     ].iter().cloned().collect();
 }

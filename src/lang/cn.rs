@@ -942,5 +942,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The connection could not be remembered.", "无法记住此连接。"),
         ("Managed access denied. Check the host policy and try again.", "已拒绝托管访问。请检查主机策略后重试。"),
         ("The destination changed. Reconnect to review where to remember this connection", "保存位置已更改。请重新连接以确认保存位置。"),
+        ("Trust this host?", "信任此主机？"),
+        ("Trust and connect", "信任并连接"),
+        ("This is the first connection to this address. Only continue if you trust this host.", "这是首次连接到此地址。请仅在信任此主机时继续。"),
+        ("Host fingerprint changed", "主机指纹已更改"),
+        ("The saved fingerprint does not match. If you expected this change, forget the saved fingerprint and reconnect.", "当前指纹与已保存的指纹不匹配。如果此更改符合预期，请忘记已保存的指纹，然后重新连接。"),
+        ("Forget fingerprint", "忘记指纹"),
+        ("Saved fingerprint removed. Reconnect to review the new fingerprint.", "已移除保存的指纹。请重新连接以核对新指纹。"),
     ].iter().cloned().collect();
 }

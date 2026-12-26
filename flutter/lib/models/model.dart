@@ -474,6 +474,8 @@ class FfiModel with ChangeNotifier {
       var name = evt['name'];
       if (name == 'msgbox') {
         handleMsgBox(evt, sessionId, peerId);
+      } else if (name == 'lan_fingerprint') {
+        unawaited(_promptLanFingerprint(evt, sessionId));
       } else if (name == 'close_connection') {
         closeConnection(id: peerId);
       } else if (name == 'toast') {
@@ -1034,6 +1036,42 @@ class FfiModel with ChangeNotifier {
     final dialogManager = parent.target!.dialogManager;
     final tag = '$sessionId-${evt['tag']}';
     dialogManager.dismissByTag(tag);
+  }
+
+  Future<void> _promptLanFingerprint(
+      Map<String, dynamic> evt, SessionID sessionId) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final request = evt['request'] as String;
+    final changed = evt['changed'] as bool;
+    final title = changed ? 'Host fingerprint changed' : 'Trust this host?';
+    final explanation = changed
+        ? 'The saved fingerprint does not match. If you expected this change, forget the saved fingerprint and reconnect.'
+        : 'This is the first connection to this address. Only continue if you trust this host.';
+    final action = changed ? 'Forget fingerprint' : 'Trust and connect';
+    ffi.dialogManager.dismissAll();
+    final confirmed = await ffi.dialogManager.show<bool>(
+      (setState, close, context) => CustomAlertDialog(
+        title: Text(translate(title)),
+        content: SelectableText(
+          '${translate(explanation)}\n\n${evt['endpoint']}\n'
+          '${translate('ID')}: ${evt['id']}\n'
+          '${translate('Fingerprint')}: ${evt['fingerprint']}',
+        ),
+        actions: [
+          dialogButton('Cancel', onPressed: () => close(false), isOutline: true),
+          dialogButton(action, onPressed: () => close(true)),
+        ],
+        onCancel: () => close(false),
+        onSubmit: () => close(false),
+      ),
+      tag: '$sessionId-$request',
+    );
+    await bind.sessionSetCommon(
+      sessionId: sessionId,
+      key: 'lan-fingerprint',
+      value: '$request:${confirmed == true && !ffi.closed ? 'Y' : 'N'}',
+    );
   }
 
   handleMultipleWindowsSession(

@@ -35,11 +35,15 @@ impl Mode {
                 ensure!(!password.is_empty(), "--remember requires a password");
                 Ok(Credential::Prompted(password))
             }
-            Self::Interactive => Ok(Credential::Prompted(
-                tty::prompt("RustDesk password (Enter to request approval): ").await?,
-            )),
+            Self::Interactive => prompt().await,
         }
     }
+}
+
+pub(super) async fn prompt() -> ResultType<Credential> {
+    Ok(Credential::Prompted(
+        tty::prompt("RustDesk password (Enter to request approval): ").await?,
+    ))
 }
 
 impl Credential {

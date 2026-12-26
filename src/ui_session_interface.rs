@@ -2358,6 +2358,17 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
         None
     }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+    fn prompt_lan_fingerprint(
+        &self,
+        _request: &str,
+        _endpoint: &str,
+        _id: &str,
+        _fingerprint: &str,
+        _changed: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        None
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);
     fn cancel_msgbox(&self, tag: &str);
@@ -2486,6 +2497,29 @@ mod connection_error_tests {
 
 #[async_trait]
 impl<T: InvokeUiSession> Interface for Session<T> {
+    #[cfg(all(feature = "flutter", any(windows, target_os = "linux", target_os = "macos")))]
+    async fn confirm_lan_fingerprint(
+        self,
+        endpoint: &str,
+        id: &str,
+        fingerprint: &str,
+        changed: bool,
+    ) -> hbb_common::ResultType<bool> {
+        let request = Uuid::new_v4().to_string();
+        let Some(reply) = self.ui_handler.prompt_lan_fingerprint(
+            &request, endpoint, id, fingerprint, changed,
+        ) else {
+            return Ok(false);
+        };
+        match tokio::time::timeout(TokioDuration::from_secs(30), reply).await {
+            Ok(Ok(accepted)) => Ok(accepted),
+            _ => {
+                self.ui_handler.cancel_msgbox(&request);
+                Ok(false)
+            }
+        }
+    }
+
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
         return self.lc.clone();
     }
@@ -2508,7 +2542,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         let direct = self.lc.read().unwrap().direct;
         let received = self.lc.read().unwrap().received;
         let retry_for_relay = direct == Some(true) && !received;
-        let retry = check_if_retry(msgtype, title, text, retry_for_relay);
+        let retry = check_if_retry(msgtype, title, text, retry_for_relay)
+            && !crate::client::secure_lan::is_lan_target(self.lc.read().unwrap().get_id());
         let display = connection_error_display(title, text);
         let text = display.as_deref().unwrap_or(text);
         self.ui_handler.msgbox(msgtype, title, text, link, retry);

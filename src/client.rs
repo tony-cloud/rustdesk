@@ -101,7 +101,9 @@ pub(crate) use forward_transport::desktop_protocols;
 use forward_transport::{DesktopPunch, ForwardTransport};
 
 mod forward_transport;
+pub(crate) mod lan_pins;
 mod login_method;
+pub(crate) mod secure_lan;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod terminal_cli;
 mod peer_preferences;
@@ -532,6 +534,10 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         let transport = ForwardTransport::for_connection(conn_type, peer, &interface)?;
+        if secure_lan::is_lan_target(peer) {
+            let (stream, pk) = secure_lan::connect(peer, transport, interface).await?;
+            return Ok(((stream, true, Some(pk), None, "TCP"), (0, String::new())));
+        }
         #[cfg(feature = "transport-v1")]
         let transport_login = interface.get_lch();
         #[cfg(feature = "transport-v1")]
@@ -3136,6 +3142,7 @@ pub(crate) enum PortForwardMode {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    lan_host_id: Option<String>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3261,6 +3268,7 @@ impl LoginConfigHandler {
         }
 
         self.id = id;
+        self.lan_host_id = None;
         self.conn_type = conn_type;
         self.login_method = Default::default();
         if !login_method.is_empty() && !self.set_login_method(login_method) {
@@ -4425,7 +4433,9 @@ impl LoginConfigHandler {
         password: Vec<u8>,
     ) -> Message {
         let my_id = Config::get_id();
-        let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
+        let (my_id, pure_id) = if let Some(id) = &self.lan_host_id {
+            (my_id, id.clone())
+        } else if let Some((id, _, _)) = self.other_server.as_ref() {
             let server = Config::get_rendezvous_server();
             (format!("{my_id}@{server}"), id.clone())
         } else {
@@ -4483,7 +4493,7 @@ impl LoginConfigHandler {
         let my_platform = hbb_common::whoami::platform().to_string();
         #[cfg(target_os = "android")]
         let my_platform = "Android".into();
-        let hwid = if self.get_option("trust-this-device") == "Y" {
+        let hwid = if self.lan_host_id.is_none() && self.get_option("trust-this-device") == "Y" {
             crate::get_hwid()
         } else {
             Bytes::new()
@@ -5657,6 +5667,16 @@ async fn send_switch_login_request(
 /// Interface for client to send data and commands.
 #[async_trait]
 pub trait Interface: Send + Clone + 'static + Sized {
+    async fn confirm_lan_fingerprint(
+        self,
+        _endpoint: &str,
+        _id: &str,
+        _fingerprint: &str,
+        _changed: bool,
+    ) -> ResultType<bool> {
+        Ok(false)
+    }
+
     /// Send message data to remote peer.
     fn send(&self, data: Data);
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str);

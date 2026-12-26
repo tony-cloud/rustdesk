@@ -1,10 +1,13 @@
 use super::{
     commands::Command,
     credentials::{self, Credential, Mode},
-    files, forward, media, receive, two_factor_code, Cli, Client, Interface, LoginConfigHandler,
-    Trust,
+    files, forward, media, receive, secure_lan, two_factor_code, Cli, Client, Interface,
+    LoginConfigHandler, Trust,
 };
-use crate::client::{hc_connection, PortForwardMode, LOGIN_MSG_NO_PASSWORD_ACCESS, REQUIRE_2FA};
+use crate::{
+    client::{hc_connection, PortForwardMode, LOGIN_MSG_NO_PASSWORD_ACCESS, REQUIRE_2FA},
+    remembered::controller::{ManagedAccount, DENIED},
+};
 use base::message_proto::{
     login_response, message, Auth2FA, Message, Misc, PeerInfo, PortForwardTarget,
 };
@@ -94,13 +97,12 @@ fn login_config(id: &str, command: &Command) -> ResultType<LoginConfigHandler> {
     Ok(login)
 }
 
-fn login_message(login: &mut LoginConfigHandler, response: Vec<u8>, mode: Mode) -> Message {
-    // KVM uses the login method to select the hardware target. Approval must keep
-    // that method and must never fall back to a saved password.
-    if response.is_empty() || mode == Mode::Saved {
-        login.config.options.remove("trust-this-device");
-    }
+fn login_message(login: &LoginConfigHandler, response: Vec<u8>, mode: Mode) -> Message {
+    // Keep the KVM target and the trust preference for a possible manual login.
     let mut message = login.create_login_msg(String::new(), String::new(), response);
+    if message.login_request().password.is_empty() || mode == Mode::Saved {
+        message.mut_login_request().hwid.clear();
+    }
     // Client::start may reload the GUI's saved directory while updating direct failures.
     match login.conn_type {
         ConnType::FILE_TRANSFER => {
@@ -114,20 +116,43 @@ fn login_message(login: &mut LoginConfigHandler, response: Vec<u8>, mode: Mode) 
     message
 }
 
+enum Login {
+    Managed(ManagedAccount),
+    Credential(Credential),
+    Lan,
+}
+
 async fn authenticate(
     peer: &mut Stream,
     cli: &Cli,
     mut trust: Trust,
     mode: Mode,
-    password: Credential,
-) -> ResultType<PeerInfo> {
+    password: Login,
+) -> ResultType<Option<PeerInfo>> {
     let mut password = Some(password);
+    let mut managed = false;
     loop {
         match receive(peer).await? {
             Some(message::Union::Hash(hash)) => {
-                let pass = password.take().context("Repeated login challenge")?;
+                let pass = match password.take().context("Repeated login challenge")? {
+                    Login::Credential(pass) => pass,
+                    Login::Lan => credentials::prompt().await?,
+                    Login::Managed(account) => {
+                        let mut message = login_message(&cli.0.read().unwrap(), Vec::new(), mode);
+                        if trust.remembered.managed(account, &hash.challenge, &mut message).await {
+                            peer.send(&message).await?;
+                            managed = true;
+                            continue;
+                        }
+                        let pass = credentials::prompt().await?;
+                        if pass.approval() {
+                            trust = Trust::default();
+                        }
+                        pass
+                    }
+                };
                 let response = pass.answer(&hash);
-                let mut message = login_message(&mut cli.0.write().unwrap(), response, mode);
+                let mut message = login_message(&cli.0.read().unwrap(), response, mode);
                 if mode != Mode::Interactive {
                     if let Err(error) = trust.remembered.cli(
                         &hash.challenge, &mut message, mode == Mode::Saved,
@@ -141,6 +166,10 @@ async fn authenticate(
                 peer.send(&trust.login(message).await?).await?;
             }
             Some(message::Union::LoginResponse(response)) if password.is_none() => {
+                // The host closes on admission denial. Never retry after accepting peer info.
+                if managed && response.error() == DENIED {
+                    return Ok(None);
+                }
                 match trust.respond(response, cli).await.union {
                     Some(login_response::Union::PeerInfo(info)) => {
                         if mode == Mode::Remember {
@@ -151,7 +180,7 @@ async fn authenticate(
                                 eprintln!("Could not update recent connections: {error}");
                             }
                         }
-                        return Ok(info);
+                        return Ok(Some(info));
                     }
                     Some(login_response::Union::Error(error)) => match error.as_str() {
                         LOGIN_MSG_NO_PASSWORD_ACCESS if mode == Mode::Interactive => {
@@ -180,17 +209,30 @@ async fn authenticate(
 }
 
 pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8> {
-    let (mut peer, info, cli, kcp, _heartbeat) = interruptible(async {
+    let lan = secure_lan::is_lan_target(id);
+    let account = if !lan && mode == Mode::Interactive {
+        ManagedAccount::current()
+    } else {
+        None
+    };
+    let connect = |account: Option<ManagedAccount>| interruptible(async {
         if mode != Mode::Interactive {
             let id = id.to_owned();
             tokio::task::spawn_blocking(move || credentials::check_record(&id)).await??;
         }
         let login = login_config(id, &command)?;
-        let password = mode.credential(&login).await?;
+        let password = match account {
+            Some(account) => Login::Managed(account),
+            None if lan => Login::Lan,
+            None => Login::Credential(mode.credential(&login).await?),
+        };
         let kind = login.conn_type;
         let cli = Cli(Arc::new(RwLock::new(login)));
-        let key = crate::get_key(false).await;
-        let token = LocalConfig::get_option("access_token");
+        let (key, token) = if lan {
+            Default::default()
+        } else {
+            (crate::get_key(false).await, LocalConfig::get_option("access_token"))
+        };
         let ((mut peer, direct, pk, kcp, transport), (feedback, server)) =
             Client::start(id, &key, &token, kind, cli.clone()).await?;
         if !peer.is_secured() || pk.is_none() {
@@ -205,10 +247,13 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
         let mut trust = if matches!(command, Command::Terminal) {
             super::prepare_login(
                 &mut cli.0.write().unwrap(),
-                mode == Mode::Saved,
+                lan || mode == Mode::Saved,
                 pk.as_deref(),
             )?
-        } else if password.approval() || mode == Mode::Saved {
+        } else if lan
+            || mode == Mode::Saved
+            || matches!(&password, Login::Credential(pass) if pass.approval())
+        {
             Trust::default()
         } else {
             Trust::new(&cli.0.read().unwrap(), true, pk.as_deref())?
@@ -218,7 +263,9 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
                 id, pk.as_deref().context("Missing host key")?,
             );
         }
-        let info = authenticate(&mut peer, &cli, trust, mode, password).await?;
+        let Some(info) = authenticate(&mut peer, &cli, trust, mode, password).await? else {
+            return Ok(None);
+        };
         if matches!(
             &command,
             Command::Files(_) | Command::Media(media::Media::Camera)
@@ -231,9 +278,12 @@ pub(super) async fn run(id: &str, command: Command, mode: Mode) -> ResultType<u8
             message.set_misc(misc);
             peer.send(&message).await?;
         }
-        Ok((peer, info, cli, kcp, heartbeat))
-    })
-    .await?;
+        Ok(Some((peer, info, cli, kcp, heartbeat)))
+    });
+    let (mut peer, info, cli, kcp, _heartbeat) = match connect(account).await? {
+        Some(session) => session,
+        None => connect(None).await?.context(DENIED)?,
+    };
 
     match command {
         Command::Terminal => {
@@ -336,7 +386,7 @@ mod tests {
             });
             packet.set_login_response(response);
             host.send(&packet).await.unwrap();
-            let result = authenticate(&mut peer, &cli, Trust::default(), mode, password).await;
+            let result = authenticate(&mut peer, &cli, Trust::default(), mode, Login::Credential(password)).await;
             if mode == Mode::Saved {
                 assert!(result.unwrap_err().to_string().contains("does not support"));
                 assert!(host.next_timeout(50).await.is_none());

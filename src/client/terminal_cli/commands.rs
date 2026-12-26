@@ -1,16 +1,17 @@
-use super::{credentials::Mode, files, forward, media::Media, session, tty};
+use super::{credentials::Mode, files, forward, media::Media, secure_lan, session, tty};
 use crate::common::{is_direct_ip_access, is_valid_untrusted_peer_id};
 use hbb_common::{bail, ResultType};
 use std::io::{self, IsTerminal};
 
 pub fn cli_usage() -> String {
     format!(
-        "Usage: tcdesk-cli terminal <ID|127.0.0.1[:port]>\n\
+        "Usage: tcdesk-cli terminal <ID|lan:IP:PORT|127.0.0.1[:port]>\n\
          tcdesk-cli files <ID> list [REMOTE] | get REMOTE LOCAL | put LOCAL REMOTE\n\
          tcdesk-cli files <ID> mkdir REMOTE | rename REMOTE NEW_NAME | remove REMOTE\n\
          tcdesk-cli forward <ID> [--transport auto|tcp|udp] LOCAL_PORT[/tcp|/udp] REMOTE_HOST REMOTE_PORT [more triples...]\n\
          tcdesk-cli kvm <ID> [--input] > VIDEO\n\
          tcdesk-cli forget <ID> device|account <REFERENCE>\n\
+         tcdesk-cli forget lan:<IP>:<PORT>\n\
          tcdesk-cli camera <ID> > VIDEO\n\
          {}\n{}\n\
          tcdesk-cli --version\n\n\
@@ -21,7 +22,10 @@ pub fn cli_usage() -> String {
          --remember requests a token after login. --saved uses a token without asking for a password.\n\
          Save the forget reference printed on stderr by --remember. Use it with the same profile.\n\
          Both require a plain ID. --saved stops if approval or two-factor authentication is required.\n\
-         Enter the host password at the prompt or press Enter for host approval.\n\
+         For encrypted LAN access use the host's secure port, e.g. lan:192.168.1.8:21128 or 'lan:[fd00::8]:21128'.\n\
+         Check the host fingerprint on first use. The forget command removes the saved key for that endpoint.\n\
+         Signed-in accounts can connect automatically to authorized managed hosts by ID.\n\
+         If prompted, enter the host password or press Enter for host approval.\n\
          Type exit to disconnect a shell. Forwarding listens on 127.0.0.1.\n\
          Local ports default to TCP. --transport selects the connection to the host.\n\
          Video output is IVF (VP8/VP9) or Annex B (H.264/H.265).\n\
@@ -49,7 +53,9 @@ fn parse(args: &[String]) -> ResultType<(&str, Command, Mode)> {
     let [name, id, rest @ ..] = args else {
         bail!("Expected a command and a RustDesk ID");
     };
-    if id.starts_with('-')
+    if mode == Mode::Interactive && secure_lan::is_lan_target(id) {
+        secure_lan::parse(id)?;
+    } else if id.starts_with('-')
         || id.contains(['@', ':'])
         || !is_valid_untrusted_peer_id(id)
         || is_direct_ip_access(id)
@@ -89,6 +95,14 @@ pub async fn run_cli(args: &[String]) -> ResultType<u8> {
         .await;
     }
     if let [name, id] = args {
+        if name == "forget" && secure_lan::is_lan_target(id) {
+            let endpoint = secure_lan::parse(id)?;
+            crate::cli_admin::init_cli_config();
+            hbb_common::tokio::task::spawn_blocking(move || crate::client::lan_pins::forget(endpoint))
+                .await??;
+            eprintln!("Forgot the host key for {endpoint}");
+            return Ok(0);
+        }
         if matches!(name.as_str(), "terminal" | "--terminal")
             && !id.starts_with('-')
             && is_valid_untrusted_peer_id(id)
@@ -127,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn service_arguments_require_a_plain_id_and_explicit_kvm_control() {
+    fn service_arguments_allow_interactive_lan_and_require_explicit_kvm_control() {
         let args = |line: &str| {
             line.split_whitespace()
                 .map(str::to_string)
@@ -135,6 +149,9 @@ mod tests {
         };
         for invalid in [
             "files 127.0.0.1 list",
+            "files lan:192.168.1.8 list",
+            "--saved terminal lan:192.168.1.8:21128",
+            "--remember files lan:192.168.1.8:21128 list",
             "forward host:123 22 localhost 22",
             "camera 123@server",
             "kvm 123 --password test",
@@ -149,6 +166,12 @@ mod tests {
             "--saved files BaSe64_YTpi list",
         ] {
             assert!(parse(&args(invalid)).is_err(), "{invalid}");
+        }
+        for target in ["lan:192.168.1.8:21128", "lan:[fd00::8]:21128"] {
+            let command = args(&format!("files {target} list"));
+            let (id, _, mode) = parse(&command).unwrap();
+            assert_eq!(id, target);
+            assert!(mode == Mode::Interactive);
         }
         assert!(matches!(
             parse(&args("--saved terminal 123")),

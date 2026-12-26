@@ -135,12 +135,10 @@ pub(in crate::managed_policy) fn status(record: &Record, disposition: Dispositio
         let Ok(Some(delivery)) = v2::Delivery::stored(record) else {
             return "disabled";
         };
-        return if !delivery.enabled {
-            "disabled"
-        } else if now().is_ok_and(|time| delivery.password_active(time as i64)) {
+        return if delivery.enabled {
             "active"
         } else {
-            "expired"
+            "disabled"
         };
     }
     if let Some(signed) = authorized_lease(record) {
@@ -258,13 +256,18 @@ fn check_password(
 }
 
 pub(crate) fn matches(check: impl FnOnce(&str) -> bool) -> bool {
-    // Boolean-only callers cannot carry a v2 epoch into an online decision.
-    matched_epoch(check) == Some(0)
+    // Boolean-only callers cannot revalidate the v2 password at admission.
+    matched_password(check).is_some_and(|p| p.epoch == 0)
 }
 
-// Epoch zero denotes an approved legacy lease. A v2 proof must retain the exact
-// epoch from this read through both online admission decisions.
-pub(crate) fn matched_epoch(check: impl FnOnce(&str) -> bool) -> Option<i64> {
+#[derive(Clone, Copy)]
+pub(crate) struct PasswordVersion {
+    pub(crate) epoch: i64,
+    pub(crate) access_generation: i64,
+}
+
+// Epoch zero denotes an independently authorized legacy lease.
+pub(crate) fn matched_password(check: impl FnOnce(&str) -> bool) -> Option<PasswordVersion> {
     let State::Applied(_, record, snapshot) = read_record().ok()? else {
         return None;
     };
@@ -272,17 +275,21 @@ pub(crate) fn matched_epoch(check: impl FnOnce(&str) -> bool) -> Option<i64> {
         return None;
     }
     let (host, key) = Host::local()?;
-    let time = now().ok()?;
     if let Some(delivery) = v2::Delivery::stored(&record).ok()? {
         if !delivery.bound_to(&host) {
             return None;
         }
         if delivery.activated {
-            return delivery.matched_epoch(time as i64, &key, check);
+            return delivery.matched_password(&key, check);
         }
     }
     let lease = Lease::verify(&record, authorized_lease(&record)?).ok()?;
-    lease.matches(&host, &key, time, check).then_some(0)
+    lease
+        .matches(&host, &key, now().ok()?, check)
+        .then_some(PasswordVersion {
+            epoch: 0,
+            access_generation: 0,
+        })
 }
 
 fn request(

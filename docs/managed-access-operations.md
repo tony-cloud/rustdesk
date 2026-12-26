@@ -1,6 +1,6 @@
 # Managed access and appearance in TcDesk
 
-This guide covers client changes from `d5793ba1b` through `3d3070d78` plus the accompanying appearance changes, and server changes from `0aa9e76` through `2c5c9c2`. It describes the source tree. Check each installation’s version and delivery status before relying on a policy. The [design proposal](managed-password-policy-design.md) records the original requirements.
+This guide describes the source tree. Check each installation’s version and delivery status before relying on a policy. The [design proposal](managed-password-policy-design.md) records the original requirements.
 
 ## Activate managed passwords
 
@@ -8,15 +8,30 @@ This guide covers client changes from `d5793ba1b` through `3d3070d78` plus the a
 2. Open **Managed passwords**. Select the tenant or policy group. Choose **Inherit** to make no decision, **Allow** to grant access or **Deny** to block it. Among active scopes, either denial wins and at least one scope must allow. The shortest specified interval wins. Allow accepts 1 hour to 30 days, with a 24-hour default if neither scope specifies an interval.
 3. Select **Activate this scope** and **Preview changes**. Check the affected hosts, effective source, changed deadlines and revocations before applying. Saving an inactive scope leaves other active scopes in effect. To block access even when another scope allows it, activate a denial.
 4. Check last contact, delivery and the next rotation for each host. On the installed host use `--policy status` and `--policy sync` to inspect and refresh delivery. An OS administrator can block managed access with `--policy disable-device-password` and clear the block with `--policy enable-device-password`. Local approval and MFA requirements still apply.
-5. Use **Reveal password** only after the host acknowledges delivery. Reveal requires an interactive system administrator or an authorized tenant administrator for the approved tenant. Keep the password out of tickets and logs.
+5. Use **Show password** to view the last version the host confirmed. Only an interactive system administrator or an authorized administrator of the approved tenant can reveal it. Keep the password out of tickets and logs.
 
-Shortening the interval can make rotation due immediately. Lengthening it takes effect on the next password. Synchronization does not restart the clock. **Rotate password** replaces the managed password while preserving remembered access and open sessions. **Rotate and revoke access** also invalidates managed access and prevents affected sessions from renewing. Neither action rotates the host’s personal password.
+### Rotation and offline access
 
-Activation stops legacy issuance for affected hosts. Existing legacy leases can remain valid until expiry. Upgrade older hosts or allow those leases to expire before assuming enforcement across the fleet. Deactivation leaves upgraded hosts on the newer protocol. Older controllers can still enter a password where permitted. With an older host, enter the password manually for each connection. Remembering requires support at both ends.
+**Rotation due** is the scheduled replacement date. Shortening the interval can make rotation due immediately. Lengthening it takes effect on the next password. **Rotate password** requests a replacement and preserves remembered access and open sessions. The host switches passwords when it applies the signed update. During **Rotation pending**, **Show password** still returns the last confirmed version. If the host applied the replacement but its acknowledgment was lost, the previous password will fail. When available, **Show unconfirmed password** displays the candidate separately. The host may still be using the previous version. Refresh after sync.
+
+An upgraded v2 host can check its installed password locally even after the rotation date and online lease expiry. An authorized administrator can still retrieve the last confirmed version from the server while the host is offline and the policy permits access. To connect without the server, use [encrypted LAN access](cli.md#connect-over-an-encrypted-lan) and enter the password manually. Local approval and MFA still apply.
+
+**Rotate and revoke access** also revokes managed tokens, prevents existing online managed sessions from renewing and hides the previous password in the console. Neither rotation action changes personal passwords. A disconnected host can still accept the old password until it receives the change. For immediate protection on that host, run `tcdesk --policy disable-device-password` as an OS administrator. Use an active **Deny** to keep managed access disabled centrally.
+
+Update the API and console together, then upgrade hosts and controllers. Older v2 hosts can still reject expired passwords. Activation stops legacy issuance for affected hosts. Existing v1 consent rules and lease limits still apply to legacy grants. Allow outstanding leases to expire before assuming enforcement across the fleet. Deactivation leaves upgraded hosts on v2. Use manual password entry with older peers where permitted.
+
+## Connect with a signed-in account
+
+Connect by ID while signed in to the host’s management server. Supported clients can request a one-time login grant for a host with enabled, confirmed managed access and a current online lease. No address-book entry or remembered token is required. The server checks the account at login and renewal.
+
+- System administrators qualify across tenants. Tenant administrators qualify only for hosts in their own approved tenant.
+- For a device owner, a system administrator must first check the identity and ownership of the listed same-tenant account in **Managed settings** > **Managed passwords**, then choose **Verify owner**. Assignment alone is insufficient. **Revoke owner access** withdraws this permission. Verification grants no right to reveal the password.
+
+A grant is valid for at most 30 seconds to start login. If automatic access is unavailable, use the normal password or approval prompt. **Forget this connection** removes a remembered credential only. To stop automatic access, remove the account’s eligibility or disable managed access.
 
 ## Remember or forget a connection
 
-In the desktop password dialog, check the destination beside **Remember this connection**. Clear the checkbox before signing in for one-time use. An eligible managed or permanent password login can issue a token. Temporary passwords, approval alone and token reuse do not create new remembered credentials. Address books do not distribute the password or the token.
+In the desktop password dialog, check the destination beside **Remember this connection**. Clear the checkbox before signing in for one-time use. An eligible managed or personal permanent password login can issue a token. Saving managed access requires online authorization even when the host accepts a password offline. Temporary passwords, approval alone and token reuse do not create new remembered credentials. Address books do not distribute the password or the token.
 
 - **Your account** requires a signed-in user with a qualifying personal or shared address entry. Use the same account on another device. The server checks current access when you connect. Sharing the entry does not grant another user your token.
 - **This device only** uses the controller’s OS profile. Signing in later does not transfer it to the account. The desktop app and CLI need access to the same secure store and matching connection scope. macOS uses Keychain, Windows uses Credential Manager and Linux requires `/usr/bin/secret-tool` and an accessible Secret Service. A locked store, a headless session without that service or an unsupported platform can prevent local remembering. Use a fresh password if saving fails.
@@ -34,20 +49,20 @@ tcdesk-cli --profile lab forget <ID> device <REFERENCE>
 tcdesk-cli --profile lab forget <ID> account <REFERENCE>
 ```
 
-Choose one forget command for the saved destination. Omit `--profile lab` throughout to use the default profile. Put either flag before `terminal`, `files`, `forward`, `camera` or `kvm`. Tokens are scoped to the connection mode. IP addresses and IDs with server suffixes are ineligible. `--saved` stops if the token is unavailable or approval or MFA is required. Start a fresh interactive login in that case.
+Choose one forget command for the saved destination. Omit `--profile lab` throughout to use the default profile. Without either flag, the CLI tries eligible signed-in access before prompting. Both flags skip automatic managed login. Put either flag before `terminal`, `files`, `forward`, `camera` or `kvm`. Tokens are scoped to the connection mode. IP addresses and IDs with server suffixes are ineligible. `--saved` stops if the token is unavailable or approval or MFA is required. Start a fresh interactive login in that case.
 
 ## Choose what to revoke
 
 | Goal | Action | Effect |
 | --- | --- | --- |
-| Require a user to sign in again | In user management, choose **Sign out everywhere** for the target user. | Invalidates account login sessions only. The account remains active. API keys, both kinds of host token and open remote connections survive. A new account-token request requires sign-in again. |
+| Require a user to sign in again | In user management, choose **Sign out everywhere** for the target user. | Invalidates account sign-ins. Automatic managed sessions cannot renew. API keys, remembered tokens and independent password sessions survive. Sign in again to request account access. |
 | Remove a controller’s remembered access | In **Managed settings** open **Remembered connections** and select **Client tokens**. Review one token or revoke by client ID. | Leaves account tokens and sign-ins intact. The controller can still authenticate with a password. |
 | Remove a user’s remembered account access | Select **Account tokens**. Review one token or revoke by user GUID. | Leaves device tokens and sign-ins intact. |
 | Clear every remembered connection to one host | On that host open desktop security settings and confirm **Clear all remembered connections**. | Disconnects token sessions even offline and invalidates both token types for this host. Passwords, password sessions and policy remain in place. The host reconciles with the server on reconnect. |
 
 Sign-out requires an interactive administrator with user-management permission. Tenant administrators are limited to users they can manage in their tenant. The next account API call with an invalidated login returns HTTP 401. Repeating sign-out is safe.
 
-Central token revocation requires a system administrator. Select one host or all intended hosts. Preview matching registrations, aliases, hosts and token counts before confirming. Refresh and preview again if the targets changed. Server-authorized sessions renew every minute and end on denial or at most five minutes after the last authorization if the server is unreachable. New managed logins and centrally authorized token connections require an online decision.
+Central token revocation requires a system administrator. Select one host or all intended hosts. Preview matching registrations, aliases, hosts and token counts before confirming. Refresh and preview again if the targets changed. Server-authorized sessions renew every minute and end on denial or at most five minutes after the last authorization if the server is unreachable. Automatic managed login and centrally authorized token use require an online decision. Manual v2 password sessions rely on the host’s installed policy.
 
 ## Set tenant branding and personal colors
 

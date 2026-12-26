@@ -648,6 +648,7 @@ impl Connection<'_> {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            secure_lan: _,
             #[cfg(feature = "transport-v1")]
             transport_v1,
             is_kcp,
@@ -3457,13 +3458,14 @@ impl Connection<'_> {
             if password::permanent_enabled()
                 && password::approve_mode() != ApproveMode::Click
             {
-                let epoch = crate::managed_policy::delivery::device_password::matched_epoch(
-                    |password| self.validate_password_plain(password),
-                );
-                if epoch.is_none() {
+                let Some(password) =
+                    crate::managed_policy::delivery::device_password::matched_password(|password| {
+                        self.validate_password_plain(password)
+                    })
+                else {
                     return false;
-                }
-                self.admission.epoch = epoch;
+                };
+                self.admission.password = (password.epoch > 0).then_some(password);
                 self.lr.trusted_device_v2_supported = false;
                 self.lr.trusted_device_v2_token.clear();
                 self.lr.hwid.clear();
@@ -3497,7 +3499,7 @@ impl Connection<'_> {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     async fn reject_admission(&mut self) {
-        let message = if self.admission.epoch.is_some() {
+        let message = if self.admission.password.is_some() {
             "Managed access denied. Check the host policy and try again."
         } else {
             "Remembered connection denied. Enter the host password again."
@@ -4069,7 +4071,10 @@ impl Connection<'_> {
                 let valid = password::has_valid_password();
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 if !valid && password::permanent_enabled() {
-                    return crate::managed_policy::delivery::device_password::matched_epoch(|_| true).is_some();
+                    return crate::managed_policy::delivery::device_password::matched_password(
+                        |_| true,
+                    )
+                    .is_some();
                 }
                 valid
             };
@@ -4123,7 +4128,7 @@ impl Connection<'_> {
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                    if !lr.remember_v2.is_empty() || self.admission.epoch.is_some_and(|e| e > 0) {
+                    if !lr.remember_v2.is_empty() || self.admission.password.is_some() {
                         let personal = self.conn_audit_primary_auth == ConnAuditPrimaryAuth::PermanentPassword;
                         if self.admission.begin(&self.lr, &self.hash.challenge, personal, self.stream.is_secured())
                             .await.is_err() {
