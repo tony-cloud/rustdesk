@@ -32,18 +32,18 @@ case "$target" in
         ;;
 esac
 
-prefix=/opt/rust-tcdesk-host-$rust_version
-if [ ! -x "$prefix/bin/cargo" ]; then
-    stage=$(mktemp -d)
-    trap 'rm -rf "$stage"' EXIT
-    tarball="$stage/rust.tar.gz"
-    curl -fsSL -o "$tarball" "https://static.rust-lang.org/dist/rust-${rust_version}-${target}.tar.gz"
-    echo "${rust_sha256}  ${tarball}" | sha256sum -c -
-    tar -xzf "$tarball" -C "$stage"
-    "$stage/rust-${rust_version}-${target}/install.sh" --prefix="$prefix" --without=rust-docs
-    rm -rf "$stage"
-    trap - EXIT
-fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+work=$(cd "$work" && pwd)
+prefix="$work/rust"
+stage="$work/install"
+mkdir "$stage"
+tarball="$stage/rust.tar.gz"
+curl -fsSL -o "$tarball" "https://static.rust-lang.org/dist/rust-${rust_version}-${target}.tar.gz"
+echo "${rust_sha256}  ${tarball}" | sha256sum -c -
+tar -xzf "$tarball" -C "$stage"
+"$stage/rust-${rust_version}-${target}/install.sh" --prefix="$prefix" --without=rust-docs
+rm -rf "$stage"
 
 output_dir=$(dirname "$output")
 mkdir -p "$output_dir"
@@ -57,12 +57,11 @@ openssl_include_dir=$(pkg-config --variable=includedir openssl)
     exit 1
 }
 
-cargo_home=$(mktemp -d)
-trap 'rm -rf "$cargo_home" "$repo/tcdesk-host/target" "$prefix"' EXIT
 (
     cd "$repo/tcdesk-host"
     export PATH="$prefix/bin:$PATH"
-    export CARGO_HOME="$cargo_home"
+    export CARGO_HOME="$work/cargo"
+    export CARGO_TARGET_DIR="$work/target"
     export CARGO_INCREMENTAL=0
     export OPENSSL_STATIC=1
     export OPENSSL_NO_PKG_CONFIG=1
@@ -73,7 +72,7 @@ trap 'rm -rf "$cargo_home" "$repo/tcdesk-host/target" "$prefix"' EXIT
     cargo build --locked --release ${HOST_CARGO_JOBS:-}
 )
 
-install -Dm755 "$repo/tcdesk-host/target/release/tcdesk-host" "$output"
+install -Dm755 "$work/target/release/tcdesk-host" "$output"
 env -u DISPLAY -u WAYLAND_DISPLAY "$output" --help >/dev/null
 env -u DISPLAY -u WAYLAND_DISPLAY "$output" --version | grep -Eq '^tcdesk-host [0-9]+\.[0-9]+\.[0-9]+$'
 needed=$(readelf -d "$output" | grep NEEDED || true)

@@ -13,15 +13,23 @@ gives anyone who can log in to the terminal a full root shell.**
 
 ## Install the Debian package
 
-Install the package for your architecture from the directory containing
-the downloaded `.deb`. This example assumes one matching package.
+Keep an existing standalone host when installing the separate CLI. If the
+1.5.12 CLI package owns the host, follow the [bundle migration](../docs/cli.md#upgrade-the-1512-debian-bundle) first.
+
+Download `tcdesk-host-<version>-linux-<arch>.deb` for `x86_64`, `aarch64`,
+`armv7` or `x86`. Run this command in a directory with just that host package.
 
 ```sh
-sudo apt install ./tcdesk-host_*_"$(dpkg --print-architecture)".deb
+sudo apt install ./tcdesk-host-*-linux-*.deb
 ```
 
-Installation enables `tcdesk-host.service` at boot. A fresh install has no
-credentials. The service starts only if `/etc/tcdesk-host/host.toml` exists.
+For the standalone debhelper build, install the downloaded
+`tcdesk-host_<version>_<architecture>.deb` or [KVM variant](../docs/cli.md#set-up-a-headless-linux-gateway)
+instead.
+
+A fresh installation enables `tcdesk-host.service` at boot and starts it
+on systemd if `/etc/tcdesk-host/host.toml` already exists. Otherwise initialize
+the host and start it as shown below.
 For an unprivileged host, skip the root setup and follow
 [Run as a regular user](#run-as-a-regular-user).
 

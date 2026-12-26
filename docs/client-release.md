@@ -1,6 +1,8 @@
 # TcDesk releases
 
-The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow. The tag build assembles a draft only after the required assets are present. Review all 43 draft assets before publishing the latest stable release. The 41 payloads are listed in `SHA256SUMS`, with a detached signature in `SHA256SUMS.sig`.
+The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow.
+
+A complete release has 47 assets. `SHA256SUMS` lists 45 payloads and `SHA256SUMS.sig` holds its detached signature. A matching tag push publishes automatically when the full set passes validation. Missing payloads leave a partial draft. A manual run with `stage-draft` selected creates or updates a draft and never publishes. It refuses to stage over an already published release.
 
 The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
@@ -37,7 +39,10 @@ Download the `tcdesk-cli` file for your system and CPU (Windows: `x86_64`, `aarc
 
 - On Windows, rename the downloaded EXE to `tcdesk-cli.exe` and run `.\tcdesk-cli.exe --help` in PowerShell.
 - On macOS, extract the ZIP and run `./tcdesk-cli --help` in Terminal.
-- On Debian and Ubuntu Linux, install the matching `.deb` package (`tcdesk-cli-<version>-linux-<arch>.deb`) with `sudo apt install ./tcdesk-cli-<version>-linux-<arch>.deb` and run `tcdesk-cli --help`. The `.deb` also installs the lightweight `tcdesk-host` binary and `tcdesk-host.service` systemd unit for headless remote access (file transfer, console terminal and optional port forwarding, without remote desktop); see [tcdesk-host setup](../tcdesk-host/README.md#initialize-the-system-service) to initialize and start the service. Alternatively, extract the `.tar.gz` archive and run `./tcdesk-cli --help`. The tar.gz archive lists the required shared libraries in `libraries.txt`. If a library is missing, use `ldd ./tcdesk-cli` to identify it and install the corresponding runtime package from your distribution.
+- On Debian and Ubuntu, install the matching CLI package with `sudo apt install ./tcdesk-cli-<version>-linux-<arch>.deb` after replacing the placeholders. Run `tcdesk-cli --help`. If you have the 1.5.12 bundle, read the [migration steps](cli.md#upgrade-the-1512-debian-bundle) first.
+- On Linux, you can also extract the `.tar.gz` archive and run `./tcdesk-cli --help`. The tar.gz archive lists the required shared libraries in `libraries.txt`. If a library is missing, use `ldd ./tcdesk-cli` to identify it and install the corresponding runtime package from your distribution.
+
+The CLI package leaves standalone hosts unchanged. For headless access, all four Linux architectures have a separate `tcdesk-host-<version>-linux-<arch>.deb`. See [host installation](../tcdesk-host/README.md#install-the-debian-package) or [KVM setup](cli.md#set-up-a-headless-linux-gateway). Neither package installs the desktop app.
 
 Run `./tcdesk-cli terminal <RustDesk-ID>` (or `tcdesk-cli terminal <RustDesk-ID>` when installed from the `.deb`; on Windows, `.\tcdesk-cli.exe terminal <RustDesk-ID>`) in an interactive terminal. Enter the password when prompted or press Enter to request approval. Type `exit` to disconnect. The remote desktop host needs version 1.4.1 or later with terminal access enabled.
 

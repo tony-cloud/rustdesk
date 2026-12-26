@@ -1164,6 +1164,7 @@ jobs:
           mkdir "$RUNNER_TEMP/dmg"
           mv flutter/build/macos/Build/Products/Release/TcDesk.app "$RUNNER_TEMP/dmg/"
           cp target/release/tcdesk-cli "$RUNNER_TEMP/tcdesk-cli"
+          ln -s tcdesk-cli "$RUNNER_TEMP/rustdesk-cli"
           "$RUNNER_TEMP/tcdesk-cli" --help | grep -F 'Usage: tcdesk-cli terminal'
           "$RUNNER_TEMP/tcdesk-cli" --version | grep -Fx "tcdesk-cli $VERSION"
           echo "DMG=tcdesk-$VERSION-$ARCH$SUFFIX.dmg" >> "$GITHUB_ENV"
@@ -1173,7 +1174,7 @@ jobs:
         if: inputs.upload-artifact && !inputs.sign-macos
         run: |
           create-dmg --hdiutil-retries 7 --icon "TcDesk.app" 200 190 --hide-extension "TcDesk.app" --window-size 800 400 --app-drop-link 600 185 "$DMG" "$RUNNER_TEMP/dmg"
-          zip -j "$CLI_ZIP" "$RUNNER_TEMP/tcdesk-cli"
+          zip -jy "$CLI_ZIP" "$RUNNER_TEMP/tcdesk-cli" "$RUNNER_TEMP/rustdesk-cli"
 
       - name: Notarize and verify macOS releases
         id: notarize
@@ -1265,7 +1266,7 @@ jobs:
 
           codesign --force --timestamp --options runtime --sign "$identity" "$cli"
           codesign --verify --strict "$cli"
-          zip -j "$CLI_ZIP" "$cli"
+          zip -jy "$CLI_ZIP" "$cli" "$RUNNER_TEMP/rustdesk-cli"
           notarize "$CLI_ZIP"
 
       - name: Upload release assets
@@ -2119,9 +2120,11 @@ jobs:
               cli/tcdesk-cli --version | grep -Fx "tcdesk-cli ${{ env.VERSION }}" || exit 1
               readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
               test -s cli/libraries.txt || exit 1
-              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli tcdesk-cli libraries.txt
+              ln -s tcdesk-cli cli/rustdesk-cli || exit 1
+              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz" -C cli tcdesk-cli rustdesk-cli libraries.txt || exit 1
+              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
               HOST_CARGO_JOBS="$JOBS" sh res/cli/build-host.sh "${{ matrix.job.target }}" cli/tcdesk-host || exit 1
-              sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
+              sh res/cli/build-host-deb.sh cli/tcdesk-host "tcdesk-host-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb" "${{ env.VERSION }}" || exit 1
             fi
             cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
             rm -rf target/release/deps target/release/build
@@ -2346,6 +2349,7 @@ jobs:
             tcdesk-${{ env.VERSION }}-*.${{ matrix.job.arch }}*.rpm
             tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.tar.gz
             tcdesk-cli-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb
+            tcdesk-host-${{ env.VERSION }}-linux-${{ matrix.job.arch }}.deb
 
       - name: Upload release assets
         if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
@@ -2893,9 +2897,11 @@ jobs:
               cli/tcdesk-cli --version | grep -Fx "tcdesk-cli ${{ env.VERSION }}" || exit 1
               readelf -d cli/tcdesk-cli | awk -F '[][]' '/NEEDED/ {print $2}' > cli/libraries.txt
               test -s cli/libraries.txt || exit 1
-              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" -C cli tcdesk-cli libraries.txt
+              ln -s tcdesk-cli cli/rustdesk-cli || exit 1
+              tar czf "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" -C cli tcdesk-cli rustdesk-cli libraries.txt || exit 1
+              sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
               HOST_CARGO_JOBS="--jobs 1" sh res/cli/build-host.sh "${{ matrix.job.target }}" cli/tcdesk-host || exit 1
-              sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
+              sh res/cli/build-host-deb.sh cli/tcdesk-host "tcdesk-host-${{ env.VERSION }}-linux-armv7.deb" "${{ env.VERSION }}" || exit 1
             fi
             # make debian package
             mkdir -p ./Release
@@ -2921,6 +2927,7 @@ jobs:
           if [ "${{ matrix.job.arch }}" = "armv7" ]; then
             cp "tcdesk-cli-${{ env.VERSION }}-linux-armv7.tar.gz" release-upload/
             cp "tcdesk-cli-${{ env.VERSION }}-linux-armv7.deb" release-upload/
+            cp "tcdesk-host-${{ env.VERSION }}-linux-armv7.deb" release-upload/
           fi
 
       - name: Upload deb
@@ -3071,9 +3078,46 @@ jobs:
             echo "::error::tcdesk-cli unexpectedly links libvpx, libaom or libsciter dynamically"
             exit 1
           fi
-          tar czf "tcdesk-cli-${VERSION}-linux-x86.tar.gz" -C cli tcdesk-cli libraries.txt
+          ln -s tcdesk-cli cli/rustdesk-cli
+          tar czf "tcdesk-cli-${VERSION}-linux-x86.tar.gz" -C cli tcdesk-cli rustdesk-cli libraries.txt
+          sh res/cli/build-deb.sh cli/tcdesk-cli "tcdesk-cli-${VERSION}-linux-x86.deb" "${VERSION}"
           sh res/cli/build-host.sh i686-unknown-linux-gnu cli/tcdesk-host
-          sh res/cli/build-deb.sh cli/tcdesk-cli cli/tcdesk-host "tcdesk-cli-${VERSION}-linux-x86.deb" "${VERSION}"
+          sh res/cli/build-host-deb.sh cli/tcdesk-host "tcdesk-host-${VERSION}-linux-x86.deb" "${VERSION}"
+
+          # Exercise the packages in this disposable container without starting the service.
+          test ! -d /run/systemd/system
+          dpkg -i "tcdesk-host-${VERSION}-linux-x86.deb"
+          check_host() {
+            local unit=/lib/systemd/system/tcdesk-host.service
+            test "$(dpkg-query -S /usr/bin/tcdesk-host)" = "tcdesk-host: /usr/bin/tcdesk-host"
+            test "$(dpkg-query -S "$unit")" = "tcdesk-host: $unit"
+            cmp cli/tcdesk-host /usr/bin/tcdesk-host
+            cmp tcdesk-host/packaging/tcdesk-host.service "$unit"
+          }
+          for action in install reinstall; do
+            echo "Checking host files after CLI $action"
+            dpkg -i "tcdesk-cli-${VERSION}-linux-x86.deb"
+            test "$(readlink /usr/bin/rustdesk-cli)" = tcdesk-cli
+            check_host
+          done
+          dpkg --purge tcdesk-cli
+          check_host
+
+          # Reproduce the 1.5.12 CLI package's ownership of the host binary.
+          dpkg --purge tcdesk-host
+          dpkg-deb -R "tcdesk-cli-${VERSION}-linux-x86.deb" /tmp/combined
+          sed -i 's/^Version:.*/Version: 1.5.12/' /tmp/combined/DEBIAN/control
+          rm /tmp/combined/DEBIAN/preinst
+          cp cli/tcdesk-host /tmp/combined/usr/bin/
+          dpkg-deb --build /tmp/combined /tmp/combined.deb
+          dpkg -i /tmp/combined.deb
+          if dpkg -i "tcdesk-cli-${VERSION}-linux-x86.deb" 2>/tmp/upgrade.log; then
+            echo "::error::CLI upgrade unexpectedly replaced a combined package"
+            exit 1
+          fi
+          grep -F 'owns TcDesk host files' /tmp/upgrade.log
+          test "$(dpkg-query -S /usr/bin/tcdesk-host)" = "tcdesk-cli: /usr/bin/tcdesk-host"
+          cmp cli/tcdesk-host /usr/bin/tcdesk-host
           EOF
 
       - name: Upload release assets
@@ -3085,6 +3129,7 @@ jobs:
           path: |
             tcdesk-cli-${{ env.VERSION }}-linux-x86.tar.gz
             tcdesk-cli-${{ env.VERSION }}-linux-x86.deb
+            tcdesk-host-${{ env.VERSION }}-linux-x86.deb
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}

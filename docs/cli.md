@@ -10,6 +10,47 @@ On macOS or Linux, run `./tcdesk-cli --help` in a terminal. On Windows, run
 is on PATH. Use Command Prompt for binary redirection on Windows to avoid text
 conversion. Replace `123456789` with the remote ID.
 
+## Migrate from rustdesk-cli
+
+Use `cargo build --release --bin tcdesk-cli` and update scripts to call
+`tcdesk-cli` with the same arguments. Cargo still accepts `--bin rustdesk-cli`.
+The Linux DEB, Linux tarball and macOS ZIP also provide a `rustdesk-cli` alias.
+On Windows, rename the downloaded EXE to `rustdesk-cli.exe` if a script still
+expects that name.
+
+## Upgrade the 1.5.12 Debian bundle
+
+Check ownership with `dpkg-query -S /usr/bin/tcdesk-host`. If a standalone
+`tcdesk-host` package owns the binary, keep that package, including any KVM
+variant. Install the new CLI independently.
+
+If the installed `tcdesk-cli` owns the host binary or service unit, the new
+CLI package refuses the upgrade before unpacking. Use `./tcdesk-cli` from
+the Linux tarball until you can schedule downtime. Removing the old bundle
+can disconnect you. Arrange and test another way to reach the machine first.
+
+If you never initialized the bundled host and only need the CLI, run
+`sudo apt remove tcdesk-cli` without purging it, then go to step 5.
+You can skip host installation and configuration.
+
+1. Record `systemctl is-enabled tcdesk-host` and `systemctl is-active tcdesk-host`.
+   Back up `/etc/tcdesk-host/` in a root-only location, preserving ownership
+   and permissions. The configuration holds the host identity and secrets.
+2. During maintenance, stop the service with `sudo systemctl stop tcdesk-host`.
+   Move `/etc/tcdesk-host/host.toml` to a separate root-only location. Keep
+   it out of the live path during installation because a fresh host package
+   can start a configured service immediately.
+3. Run `sudo apt remove tcdesk-cli` without purging it. If you still need
+   the host, install **one** [host package](#set-up-a-headless-linux-gateway),
+   standard or KVM. Otherwise go to step 5.
+4. Restore the previous boot setting with `sudo systemctl enable tcdesk-host`
+   or `sudo systemctl disable tcdesk-host`. Restore `/etc/tcdesk-host/host.toml`
+   with its original ownership and permissions. Skip `init` to keep the host
+   identity. Run `sudo systemctl start tcdesk-host` only if it was running.
+   Recheck both states and verify access if the host was running.
+5. Install the [CLI DEB](client-release.md#interactive-terminal) and run
+   `tcdesk-cli --help`.
+
 ## Choose a profile
 
 By default the CLI uses the desktop configuration. Put `--profile NAME` first
@@ -231,11 +272,16 @@ View-only streams ignore stdin.
 
 ## Set up a headless Linux gateway
 
-The `tcdesk-cli-<version>-linux-<arch>.deb` release package (available for
-`x86_64`, `aarch64`, `armv7` and `x86`) includes both `tcdesk-cli` and the
-lightweight `tcdesk-host` systemd service (`tcdesk-host.service`) for headless
-file transfer, console access and optional port forwarding without remote
-desktop. Follow the [gateway setup](../tcdesk-host/README.md) for initialization,
+Debian and Ubuntu releases provide two independent packages for `x86_64`,
+`aarch64`, `armv7` and `x86`. Neither requires a GUI.
+
+- `tcdesk-cli-<version>-linux-<arch>.deb` installs the controller only.
+  It leaves standalone hosts and their services alone.
+- `tcdesk-host-<version>-linux-<arch>.deb` installs the headless service for
+  file transfer, console access and optional port forwarding. For hardware
+  KVM, use the separate KVM build below instead.
+
+Follow the [gateway setup](../tcdesk-host/README.md) for initialization,
 password setup and server key pinning. Choose services together at initialization.
 For example, add `--terminal --forward 127.0.0.1:8080 --forward 127.0.0.1:8443`
 to the file service example only if you need those privileges. A terminal

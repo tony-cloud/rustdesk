@@ -112,7 +112,7 @@ UPLOAD_RECEIPT = re.compile(
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
-EXPECTED_PAYLOAD_COUNT = 41
+EXPECTED_PAYLOAD_COUNT = 45
 MAX_RELEASE_ASSET_BYTES = 2 * 1024**3 - 1
 MAX_ARCHIVE_BYTES = 4 * 1024**3
 MAX_ZIP_DIRECTORY_BYTES = 64 * 1024
@@ -499,6 +499,7 @@ def successful_step(job, label):
 def expected_assets(version):
     prefix = f"tcdesk-{version}"
     cli = f"tcdesk-cli-{version}"
+    host = f"tcdesk-host-{version}-linux"
     assets = {
         "release-sbom": ({"tcdesk.sbom.json"},),
         "release-windows-sciter-x86": ({f"{prefix}-x86-sciter.exe", f"{cli}-windows-x86.exe"},),
@@ -506,7 +507,7 @@ def expected_assets(version):
         "release-unsigned-desktop": ({f"{prefix}-unsigned.tar.gz"},),
         "release-archlinux": ({f"{prefix}-0-x86_64.pkg.tar.zst"},),
         "release-flatpak-x86_64-sciter": ({f"{prefix}-x86_64-sciter.flatpak"},),
-        "release-linux-cli-x86": ({f"{cli}-linux-x86.tar.gz", f"{cli}-linux-x86.deb"},),
+        "release-linux-cli-x86": ({f"{cli}-linux-x86.tar.gz", f"{cli}-linux-x86.deb", f"{host}-x86.deb"},),
     }
     for arch in ARCHES:
         stem = f"{prefix}-{arch}"
@@ -514,7 +515,7 @@ def expected_assets(version):
         assets[f"release-macos-{arch}"] = ({f"{stem}.dmg", f"{cli}-macos-{arch}.zip"},)
         assets[f"release-linux-{arch}"] = ({
             f"{stem}.deb", f"{prefix}-0.{arch}.rpm", f"{prefix}-0.{arch}-suse.rpm",
-            f"{cli}-linux-{arch}.tar.gz", f"{cli}-linux-{arch}.deb",
+            f"{cli}-linux-{arch}.tar.gz", f"{cli}-linux-{arch}.deb", f"{host}-{arch}.deb",
         },)
         assets[f"release-appimage-{arch}"] = ({f"{stem}.AppImage"},)
         assets[f"release-flatpak-{arch}"] = ({f"{stem}.flatpak"},)
@@ -522,7 +523,7 @@ def expected_assets(version):
         assets[f"release-android-{arch}"] = ({f"{prefix}-{arch}-signed.apk"},)
     assets["release-linux-sciter-x86_64"] = ({f"{prefix}-x86_64-sciter.deb"},)
     assets["release-linux-sciter-armv7"] = ({
-        f"{prefix}-armv7-sciter.deb", f"{cli}-linux-armv7.tar.gz", f"{cli}-linux-armv7.deb",
+        f"{prefix}-armv7-sciter.deb", f"{cli}-linux-armv7.tar.gz", f"{cli}-linux-armv7.deb", f"{host}-armv7.deb",
     },)
     return assets
 

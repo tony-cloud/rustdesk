@@ -310,7 +310,7 @@ class PromotionTests(unittest.TestCase):
             promoter.promote(api, RUN_ID, SOURCE, CHECKOUT, TAG, Path(work), self.key,
                              defer_apple=defer_apple, stage_ios_completion=stage_ios_completion)
 
-    def assert_signed(self, api, count=43):
+    def assert_signed(self, api, count=47):
         sums = api.uploaded["SHA256SUMS"]
         signature = api.uploaded["SHA256SUMS.sig"]
         self.assertEqual(len(api.assets), count)
@@ -355,7 +355,7 @@ class PromotionTests(unittest.TestCase):
                         (wrapper / file).write_bytes(b"tag payload")
                 tagged.stage_tag(api, RUN_ID, SOURCE, TAG, Path(work), self.key, publish=True)
 
-        api.interrupt_after = 42
+        api.interrupt_after = 46
         with self.assertRaisesRegex(promoter.PromotionError, "Upload interrupted"):
             stage()
         self.assertTrue(api.release["draft"])
@@ -646,7 +646,7 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(set(api.log_calls), set(api.logs))
         self.assertEqual(len(api.log_calls), 22)
         self.assert_signed(api)
-        self.assertEqual(len(api.mutations), 40)
+        self.assertEqual(len(api.mutations), 44)
         self.assertEqual({name: api.assets[name] for name in partial}, partial)
         api.mutations.clear()
         self.promote(api)
@@ -661,6 +661,7 @@ class PromotionTests(unittest.TestCase):
         for arch in ("x86_64", "aarch64", "armv7", "x86"):
             self.assertIn(f"tcdesk-cli-{VERSION}-linux-{arch}.tar.gz", api.assets)
             self.assertIn(f"tcdesk-cli-{VERSION}-linux-{arch}.deb", api.assets)
+            self.assertIn(f"tcdesk-host-{VERSION}-linux-{arch}.deb", api.assets)
         for arch in ("x86_64", "aarch64"):
             self.assertIn(f"tcdesk-cli-{VERSION}-macos-{arch}.zip", api.assets)
         self.assertEqual(api.log_calls, [])
@@ -813,11 +814,26 @@ class PromotionTests(unittest.TestCase):
             ("release-windows-x86_64", [f"tcdesk-{VERSION}-x86_64.{ext}" for ext in ("exe", "msi")]),
             ("release-macos-x86_64", [f"tcdesk-{VERSION}-x86_64.dmg", f"rustdesk-cli-{VERSION}-macos-x86_64.zip"]),
             ("release-windows-sciter-x86", [f"tcdesk-{VERSION}-x86-sciter.exe"]),
-            ("release-linux-sciter-armv7", [f"tcdesk-{VERSION}-armv7-sciter.deb", f"tcdesk-cli-{VERSION}-linux-armv7.tar.gz"]),
-            ("release-linux-cli-x86", [f"tcdesk-cli-{VERSION}-linux-x86.tar.gz"]),
+            ("release-linux-sciter-armv7", [f"tcdesk-{VERSION}-armv7-sciter.deb", f"tcdesk-cli-{VERSION}-linux-armv7.tar.gz",
+                                            f"tcdesk-host-{VERSION}-linux-armv7.deb"]),
+            ("release-linux-cli-x86", [f"tcdesk-cli-{VERSION}-linux-x86.tar.gz", f"tcdesk-host-{VERSION}-linux-x86.deb"]),
         )
         for wrapper, files in cases:
             with self.subTest(wrapper=wrapper):
+                api = FakeGitHub()
+                api.set_archive(wrapper, zip_bytes(files))
+                self.reject(api, "missing, unexpected or duplicate ZIP entries")
+
+    def test_missing_linux_host_deb_rejected_before_draft(self):
+        for arch, wrapper in (("x86_64", "release-linux-x86_64"), ("aarch64", "release-linux-aarch64"),
+                              ("armv7", "release-linux-sciter-armv7"), ("x86", "release-linux-cli-x86")):
+            with self.subTest(wrapper=wrapper):
+                files = [f"tcdesk-cli-{VERSION}-linux-{arch}.tar.gz", f"tcdesk-cli-{VERSION}-linux-{arch}.deb"]
+                if arch in ("x86_64", "aarch64"):
+                    files.extend([f"tcdesk-{VERSION}-{arch}.deb", f"tcdesk-{VERSION}-0.{arch}.rpm",
+                                  f"tcdesk-{VERSION}-0.{arch}-suse.rpm"])
+                elif arch == "armv7":
+                    files.append(f"tcdesk-{VERSION}-armv7-sciter.deb")
                 api = FakeGitHub()
                 api.set_archive(wrapper, zip_bytes(files))
                 self.reject(api, "missing, unexpected or duplicate ZIP entries")
