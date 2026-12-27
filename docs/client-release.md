@@ -2,20 +2,33 @@
 
 The `TcDesk release` workflow builds Windows, macOS, Linux, Android and unsigned iOS packages. TcDesk uses the `org.tonycloud.tcdesk` identifier and the `tcdesk://` link scheme. Its packages have a separate installation and profile from official RustDesk. Run it on a branch to check the build and download Actions artifacts. A tag such as `v1.5.3` must match the version in `Cargo.toml`, `flutter/pubspec.yaml` and the reusable build workflow.
 
-A complete release has 47 assets. `SHA256SUMS` lists 45 payloads and `SHA256SUMS.sig` holds its detached signature. A matching tag push publishes automatically when the full set passes validation. Missing payloads leave a partial draft. A manual run with `stage-draft` selected creates or updates a draft and never publishes. It refuses to stage over an already published release.
+A complete release has 47 assets. `SHA256SUMS` lists 45 payloads and `SHA256SUMS.sig` holds its detached signature. Except for v1.5.13, a matching tag push publishes automatically when the full set passes validation. Missing payloads leave a partial draft. A manual run with `stage-draft` selected creates or updates a draft and never publishes. It refuses to stage over an already published release.
 
 The Windows EXE and MSI packages and the iOS IPA are unsigned. The `tcdesk-<version>-unsigned.tar.gz` archive contains only Windows builds and MSI templates. Public releases require the dedicated TcDesk signing key for every Android APK. The workflow verifies the package identifier and signing certificate before staging each APK.
 
-Built-in clients with startup checks enabled query the latest stable release in `tony-cloud/rustdesk`. Eligible installed Windows clients can offer [**Update**](client-self-update.md) for a matching EXE or MSI once release signing is configured. Otherwise **Download** saves the matching package to Downloads and shows its path on Flutter desktop. macOS uses DMG, and Linux supports DEB, RPM, Arch Linux packages, Flatpak and AppImage. Sciter and Android hand the package URL to the system. If no package matches, the client hides the button.
+Built-in clients with startup checks enabled query the latest stable release in `tony-cloud/rustdesk`. Eligible installations on Windows (EXE or MSI), macOS (DMG) and Linux (DEB, RPM or Arch packages) offer [**Update**](client-self-update.md) to verify, install and reopen TcDesk with OS authorization. **Download** skips verification and installation. Flutter desktop saves the matching package to Downloads and shows its path. Sciter and Android hand the package URL to the system. Portable copies, apps running from a DMG, Flatpak and AppImage require manual installation. If no package matches, the client hides the button.
 
 Clients through 1.5.9 may still open the release page. Version 1.5.10 introduced direct downloads. Give clients without verified installation or the trusted public key a matching bootstrap build by direct download or managed deployment. They must install it once before they can verify a later update.
 
+## Stage v1.5.13 with local Apple builds
+
+The v1.5.13 tag push builds Windows, Linux and Android only. It neither stages nor publishes a release.
+
+1. Build both macOS DMGs, both macOS CLI ZIPs and the unsigned iOS IPA locally from the tagged commit. Verify macOS signing and notarization. Upload the five files to a v1.5.13 draft with **Pre-release** off. Include the following line once in the draft body, replacing `RUN_ID` and `COMMIT_SHA` with the tag push run ID and full commit SHA.
+
+   ```text
+   <!-- tcdesk-tag-release repo=tony-cloud/rustdesk run=RUN_ID sha=COMMIT_SHA -->
+   ```
+
+2. Once the hosted build passes, run **TcDesk release** on v1.5.13 with `stage-draft` enabled. Supply the successful push’s `build-run-id` and `build-run-attempt`, the numeric `draft-id` and `apple-sha256`. The last value is the lowercase SHA-256 of the five local checksum lines sorted by ASCII filename, each with a lowercase hash, two spaces, the filename and LF.
+3. The workflow verifies both sets of downloads and signs the combined checksums. Check all 47 draft assets and the signature, then add the [release notes](releases/1.5.13.md), preserving the marker. Publish manually.
+
 ## Signing release checksums
 
-The [tag workflow](../.github/workflows/flutter-tag.yml) and [promotion workflow](../.github/workflows/release-promote.yml) use a dedicated Ed25519 key to sign release checksums. Windows clients embed the public key at build time. Builds with an empty or invalid pin offer downloads only. A paid Authenticode certificate is unnecessary for this check. Windows can still warn about an unknown publisher.
+The [tag workflow](../.github/workflows/flutter-tag.yml) and [promotion workflow](../.github/workflows/release-promote.yml) use a dedicated Ed25519 key to sign release checksums. Desktop clients embed the public key at build time. Builds with an empty or invalid pin offer downloads only. A paid Authenticode certificate is unnecessary for this check. Windows can still warn about an unknown publisher.
 
 1. Generate a dedicated 32-byte Ed25519 seed securely. Commit only the standard Base64 encoding of the corresponding **raw 32-byte public key** as one line in [res/update/tcdesk-release.pub](../res/update/tcdesk-release.pub), ending in LF or CRLF. Build the bootstrap clients from that commit or a descendant. Plan another trusted bootstrap before replacing the pin.
-2. In `tony-cloud/rustdesk`, configure the protected GitHub Actions environment `tcdesk-release`. Allow the `master` branch for promotion and protected release tags of the form `v<major>.<minor>.<patch>` for tag staging. Restrict who can create these refs and approve deployments. Tag staging runs on a matching tag push or manual dispatch with `stage-draft` selected. The tag must match the build version.
+2. In `tony-cloud/rustdesk`, configure the protected GitHub Actions environment `tcdesk-release`. Allow the `master` branch for promotion and protected release tags of the form `v<major>.<minor>.<patch>` for tag staging. Restrict who can create these refs and approve deployments. Except for v1.5.13, tag staging runs on a matching tag push or manual dispatch with `stage-draft` selected. The tag must match the build version.
 3. Set the **repository-level Actions secret** `TCDESK_RELEASE_ED25519_SEED_BASE64` in `tony-cloud/rustdesk` to the canonical standard Base64 encoding of the raw seed, with padding and no whitespace. Leave the same name unset in `tcdesk-release` to prevent an environment override. Keep the seed out of source files, logs and artifacts. The [signer](../.github/scripts/promote_client_release.py) rejects a missing seed or a public key mismatch.
 
 Only the two draft staging jobs should consume the seed. Pass the reusable build its named build secrets explicitly and omit the seed. Avoid `secrets: inherit`. The `tcdesk-release` environment gates the staging jobs. Other workflows in the repository can still reference a repository secret, so review changes to workflow files before merging.

@@ -9,6 +9,9 @@ on:
       sign-macos:
         type: boolean
         default: false
+      local-apple:
+        type: boolean
+        default: false
       native_quic:
         type: boolean
         default: false
@@ -795,7 +798,7 @@ jobs:
             SignOutput/tcdesk-cli-${{ env.VERSION }}-windows-${{ matrix.job.arch }}.exe
 
   build-rustdesk-ios:
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.local-apple }}
     name: build rustdesk ios ipa
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -924,6 +927,7 @@ jobs:
             tcdesk-${{ env.VERSION }}-aarch64-unsigned.ipa
 
   build-for-macOS:
+    if: ${{ !inputs.local-apple }}
     name: ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]

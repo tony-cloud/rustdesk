@@ -51,6 +51,7 @@ ANDROID_JOBS = (
     "build / build rustdesk android universal apk",
 )
 FLATPAK_MATRIX = "build / Build flatpak ${{ matrix.job.target }}${{ matrix.job.suffix }}"
+APPIMAGE_MATRIX = "build / Build appimage ${{ matrix.job.target }}"
 FLATPAK_JOBS = (
     "build / Build flatpak x86_64-unknown-linux-gnu",
     "build / Build flatpak x86_64-unknown-linux-gnu-sciter",
@@ -104,6 +105,8 @@ WRAPPER_PRODUCERS = {
     **{f"release-android-{arch}": job
        for arch, job in zip(("x86_64", "aarch64", "armv7", "universal"), ANDROID_JOBS, strict=True)},
 }
+LOCAL_APPLE_TAG = "v1.5.13"
+LOCAL_APPLE_WRAPPERS = {"release-ios", "release-macos-aarch64", "release-macos-x86_64"}
 UPLOAD_ACTION = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
 UPLOAD_RECEIPT = re.compile(
     r"Artifact (release-[a-z0-9_-]+) has been successfully uploaded! "
@@ -203,9 +206,12 @@ class GitHub:
                 return
             page += 1
 
-    def download(self, artifact_id, size, output):
+    def download(self, artifact_id, size, output, *, release_asset=False):
         try:
-            response = self.request(f"/actions/artifacts/{artifact_id}/zip")
+            if release_asset:
+                response = self.request(f"/releases/assets/{artifact_id}", headers={"Accept": "application/octet-stream"})
+            else:
+                response = self.request(f"/actions/artifacts/{artifact_id}/zip")
         except HTTPError as error:
             with error:
                 url = error.headers.get("Location", "")
@@ -224,7 +230,7 @@ class GitHub:
             raise PromotionError(f"Artifact {artifact_id} download could not reach GitHub") from None
 
         with response, output.open("xb") as stream:
-            copy_exact(response, stream, size, f"Artifact {artifact_id} ZIP")
+            copy_exact(response, stream, size, f"Artifact {artifact_id}")
 
     def job_log(self, job_id):
         try:
@@ -352,13 +358,15 @@ def timestamp(value, description):
         raise PromotionError(f"Invalid timestamp for {description}") from None
 
 
-def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, conclusion="success"):
+def verify_run(run, run_id, repo_id, workflow_id, source_sha, *, conclusion="success", local_apple=False):
     require(
         run.get("id") == run_id
         and run.get("workflow_id") == workflow_id and run.get("path") == BUILD_WORKFLOW
         and (run.get("repository") or {}).get("id") == repo_id
         and (run.get("head_repository") or {}).get("id") == repo_id
-        and run.get("head_sha") == source_sha and run.get("event") == "workflow_dispatch",
+        and run.get("head_sha") == source_sha
+        and run.get("event") == ("push" if local_apple else "workflow_dispatch")
+        and (not local_apple or run.get("head_branch") == LOCAL_APPLE_TAG),
         "Build run does not match the release workflow, repository, event and source SHA",
     )
     if conclusion == "success":
@@ -403,26 +411,35 @@ def is_fresh_execution(job, attempt_start, previous):
 
 
 def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, branch, *, conclusion="success",
-                       apple_retry=False):
+                       apple_retry=False, local_apple=False):
     run_path = f"/actions/runs/{run_id}"
     expected_jobs = REQUIRED_JOBS | {"stage-release"}
+    skipped_matrices = {UPSTREAM_RISCV_JOB}
+    retry_matrices = {FLATPAK_MATRIX: ("Flatpak", FLATPAK_JOBS)}
+    if local_apple:
+        apple_jobs = {WRAPPER_PRODUCERS[name] for name in LOCAL_APPLE_WRAPPERS}
+        expected_jobs -= apple_jobs
+        # Job conditions can skip Apple matrices before GitHub expands their names.
+        skipped_matrices.update(apple_jobs | {"build / build rustdesk ios ipa", "build / ${{ matrix.job.target }}"})
+        retry_matrices[APPIMAGE_MATRIX] = ("AppImage", tuple(WRAPPER_PRODUCERS[f"release-appimage-{arch}"]
+                                                            for arch in ARCHES))
     if apple_retry:
         expected_jobs.remove(WRAPPER_PRODUCERS["release-linux-cli-x86"])
     executions = {}
     selected = {}
-    last_skipped_matrix = 0
+    last_skipped_matrix = {}
     for number in range(1, attempt + 1):
         path = f"{run_path}/attempts/{number}"
         attempt_run = api.get(path)
         require(verify_run(attempt_run, run_id, repo_id, workflow_id, source_sha,
-                           conclusion=conclusion if number == attempt else None) == (number, branch),
+                           conclusion=conclusion if number == attempt else None, local_apple=local_apple) == (number, branch),
                 f"Build attempt {number} does not match the current run")
         attempt_start = timestamp(attempt_run.get("run_started_at"), f"build attempt {number} start")
         seen = set()
         seen_names = set()
         for job in api.pages(f"{path}/jobs", "jobs"):
             name, job_id, origin = job.get("name"), job.get("id"), job.get("run_attempt")
-            require((name in expected_jobs or name in (UPSTREAM_RISCV_JOB, FLATPAK_MATRIX))
+            require((name in expected_jobs or name in skipped_matrices or name in retry_matrices)
                     and type(job_id) is int and job_id > 0 and job_id not in seen,
                     f"Unexpected or duplicate job {name!r} in build attempt {number}")
             seen.add(job_id)
@@ -430,11 +447,11 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     and job.get("head_branch") == branch and type(origin) is int and 0 < origin <= number
                     and job.get("status") == "completed" and job.get("conclusion"),
                     f"Invalid job {name!r} in build attempt {number}")
-            if name == FLATPAK_MATRIX:
+            if name in retry_matrices:
                 require(origin == number < attempt and attempt_run["conclusion"] == "failure"
                         and job["conclusion"] == "skipped" and job.get("steps") == []
                         and job.get("runner_id", 0) is None and job.get("runner_name", "") is None,
-                        "Invalid skipped Flatpak matrix")
+                        f"Invalid skipped {retry_matrices[name][0]} matrix")
             if origin < number:
                 require(executions.get(job_id) == job, f"Inconsistent prior job {name!r} in build attempt {number}")
                 continue
@@ -442,14 +459,15 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
                     f"Duplicate execution for job {name!r} in build attempt {number}")
             seen_names.add(name)
             executions[job_id] = job
-            if name == FLATPAK_MATRIX:
+            if name in retry_matrices:
                 # A failed dependency can skip the matrix before GitHub expands it.
-                last_skipped_matrix = number
+                last_skipped_matrix[name] = number
                 continue
-            if name == UPSTREAM_RISCV_JOB:
+            if name in skipped_matrices:
+                label = "The upstream RISC-V job" if name == UPSTREAM_RISCV_JOB else f"Job {name!r}"
                 require(job["conclusion"] == "skipped" and job.get("steps") == []
                         and job.get("runner_id") is None and job.get("runner_name") is None,
-                        "The upstream RISC-V job must be skipped without a runner or steps")
+                        f"{label} must be skipped without a runner or steps")
                 continue
             if number == 1 or is_fresh_execution(job, attempt_start, selected.get(name)):
                 selected[name] = job
@@ -457,8 +475,10 @@ def verify_job_history(api, run_id, attempt, repo_id, workflow_id, source_sha, b
 
     require(set(selected) == expected_jobs,
             f"Missing build jobs: {', '.join(sorted(expected_jobs - selected.keys()))}")
-    require(all(selected[name]["run_attempt"] > last_skipped_matrix for name in FLATPAK_JOBS),
-            "All Flatpak jobs must run after the skipped matrix")
+    for matrix, number in last_skipped_matrix.items():
+        label, jobs = retry_matrices[matrix]
+        require(all(selected[name]["run_attempt"] > number for name in jobs),
+                f"All {label} jobs must run after the skipped matrix")
     eligible = {WRAPPER_PRODUCERS[wrapper]: wrapper for wrapper in DEFERABLE} if conclusion == "failure" else {}
     deferred = set()
     for name, job in selected.items():

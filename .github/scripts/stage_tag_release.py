@@ -6,8 +6,8 @@ import re
 import sys
 
 from promote_client_release import (
-    GitHub, MAX_RELEASE_ASSET_BYTES, PromotionError, REPO, SHA, TAG, expected_assets,
-    git, release_assets, release_key, require, signed_assets, verify_release_asset,
+    EXPECTED_PAYLOAD_COUNT, GitHub, MAX_RELEASE_ASSET_BYTES, PromotionError, REPO, SHA, TAG, expected_assets,
+    git, release_assets, release_key, require, signed_assets, verify_draft, verify_release_asset,
 )
 
 
@@ -85,9 +85,11 @@ def asset_matches(asset, name, files):
     )
 
 
-def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *, publish=False):
+def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *, publish=False, draft_id=None):
     def writable_release():
         release = api.get(f"/releases/{release_id}")
+        if draft_id is not None:
+            require(verify_draft(release, tag, marker) == draft_id, "Local Apple draft changed")
         require(verify_tag_release(release, tag, source_sha, allow_untagged_draft=True) == release_id,
                 "Release ID changed")
         require(publish or release["draft"], f"Cannot stage a draft over published release {tag}")
@@ -101,6 +103,9 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
         del remote_assets[name]
 
     found = find_tag_release(api, tag, source_sha)
+    if draft_id is not None:
+        require(not publish and found and verify_draft(found[1], tag, marker) == draft_id,
+                "Local Apple draft is missing or changed")
     remote_assets = {}
     if found is not None:
         release_id, existing_release = found
@@ -183,7 +188,7 @@ def stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, *,
     return release_id
 
 
-def stage_tag(api, run_id, source_sha, tag, downloads, key, *, publish=False):
+def stage_tag(api, run_id, source_sha, tag, downloads, key, *, publish=False, draft_id=None):
     def verify_tag():
         # Annotated tags advertise a separate peeled commit after the tag object.
         ref = f"refs/tags/{tag}"
@@ -194,6 +199,8 @@ def stage_tag(api, run_id, source_sha, tag, downloads, key, *, publish=False):
 
     verify_tag()
     payloads, missing = tag_payloads(downloads, tag[1:])
+    if draft_id is not None:
+        require(not missing and len(payloads) == EXPECTED_PAYLOAD_COUNT, "Incomplete local Apple release")
     files = signed_assets(key, tag, payloads, downloads, expected_count=len(payloads))
     # Re-running the staging job increments the attempt but keeps the run and commit.
     marker = f"<!-- tcdesk-tag-release repo={REPO} run={run_id} sha={source_sha} -->"
@@ -216,7 +223,8 @@ Check SHA256SUMS against the downloaded asset. If you're upgrading from 1.5.9, y
 On first startup, the installed desktop service automatically requests enrollment from the built-in management server. A system administrator approves enrollment once. Enrolled devices apply signed settings automatically. A separate managed password is provisioned only for new, verified enrollments that the device administrator authorized in advance. Upgrading preserves existing enrollment and does not grant password access.
 """
     publish = publish and not missing
-    release_id = stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag, publish=publish)
+    release_id = stage_tag_release(api, source_sha, tag, files, marker, notes, verify_tag,
+                                   publish=publish, draft_id=draft_id)
     state = "published" if publish else "draft"
     print(f"Verified {state} release {release_id} for {tag} from build {run_id}.")
     return release_id
