@@ -36,6 +36,7 @@ var service_stopped = managed_service ? !handler.is_managed_service_running() : 
 var disable_udp = handler.get_option("disable-udp") == "Y";
 var using_public_server = handler.using_public_server();
 var software_update_url = "";
+var update_status = "";
 var key_confirmed = tmp[1];
 var system_error = "";
 
@@ -743,7 +744,7 @@ class App: Reactor.Component
                         {!outgoing_only && <PasswordArea />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && (is_win || !disable_installation) && !show_install_daemon ? <UpdateMe /> : ""}
+                    {update_status || (software_update_url && (is_win || !disable_installation) && !show_install_daemon) ? <UpdateMe /> : ""}
                     {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
@@ -837,17 +838,26 @@ class UpgradeMe: Reactor.Component {
 
 class UpdateMe: Reactor.Component {
     function render() {
+        if (update_status) {
+            return <div .install-me>
+                <div>{translate('Status')}</div>
+                <div>{translate(update_status)}</div>
+            </div>;
+        }
         return <div .install-me>
             <div>{translate('Status')}</div>
             <div>There is a newer version of {handler.get_app_name()} ({handler.get_new_version()}) available.</div>
-            {is_win && handler.can_install_fork_update(software_update_url) ?
+            {handler.can_install_fork_update(software_update_url) ?
                 <div #install-update.link>{translate('Update')}</div> :
                 <div #install-me.link>{translate('Click to download')}</div>}
         </div>;
     }
 
     event click $(#install-update) {
+        if (update_status) return;
+        update_status = "Preparing for installation ...";
         handler.install_fork_update(software_update_url);
+        this.update();
     }
 
     event click $(#install-me) {
@@ -1446,6 +1456,14 @@ function checkConnectStatus() {
         if (tmp != software_update_url) {
             software_update_url = tmp;
             app.update();
+        }
+        if (update_status) {
+            var result = handler.get_fork_update_result();
+            if (result) {
+                update_status = result == "ok" ? "Installing ..." : "";
+                app.update();
+                if (result != "ok") msgbox("custom-error", translate("Error"), <div>{result}</div>);
+            }
         }
         if (handler.recent_sessions_updated()) {
             stdout.println("recent sessions updated");

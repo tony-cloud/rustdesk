@@ -101,6 +101,30 @@ fn protected_install_parameters(script: &InstallCommandScript) -> ResultType<Str
     Ok(parameters)
 }
 
+// The installer terminates the GUI. Keep its directory guards and update permit alive
+// until that happens, or return the waiter's error if elevation or setup fails first.
+pub(super) fn run_update(
+    cmds: InstallCommands,
+    mut waiter: std::process::Command,
+) -> ResultType<()> {
+    validate_install_app_name(&crate::get_app_name())?;
+    let mut script = write_install_script(cmds, &directory::path()?.with_extension("bat"))?;
+    let cmd = get_system_executable(CMD_RELATIVE_PATH)?;
+    waiter
+        .current_dir(get_system_executable("")?)
+        .env("TCDESK_CMD", cmd)
+        .env("TCDESK_CMD_ARGS", protected_install_parameters(&script)?);
+    directory::create(&script.file.path().with_extension("bat.dir"))?;
+    script.release_files();
+    let status = waiter.status()?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(1223) => bail!("Update cancelled"),
+        Some(1641 | 3010) => bail!("Restart Windows to finish the update"),
+        _ => bail!("Update failed ({status})"),
+    }
+}
+
 pub(super) fn run_cmds(cmds: impl Into<InstallCommands>, show: bool, tip: &str) -> ResultType<()> {
     validate_install_app_name(&crate::get_app_name())?;
     let path = directory::path()?.with_extension("bat");

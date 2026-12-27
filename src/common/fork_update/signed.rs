@@ -62,7 +62,10 @@ fn canonical_sha256(hash: &str) -> bool {
 
 impl Offer {
     pub(super) fn select(release: &Release, package: &Asset) -> Option<Self> {
-        if !package.name.ends_with(".exe") && !package.name.ends_with(".msi") {
+        if ![".exe", ".msi", ".dmg", ".deb", ".rpm", ".pkg.tar.zst"]
+            .iter()
+            .any(|suffix| package.name.ends_with(*suffix))
+        {
             return None;
         }
         let tag = &release.tag_name;
@@ -180,6 +183,12 @@ async fn transfer(
         b"MZ"
     } else if asset.name.ends_with(".msi") {
         b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    } else if asset.name.ends_with(".deb") {
+        b"!<arch>\n"
+    } else if asset.name.ends_with(".rpm") {
+        b"\xed\xab\xee\xdb"
+    } else if asset.name.ends_with(".pkg.tar.zst") {
+        b"\x28\xb5\x2f\xfd"
     } else {
         b""
     };
@@ -315,6 +324,36 @@ mod tests {
         assert!(offer
             .verify(&key, sums.as_bytes(), signature.as_bytes())
             .is_err());
+    }
+
+    #[test]
+    fn selects_signed_offers_only_for_matching_desktop_installers() {
+        let release = release().to_string();
+        for (suffix, package) in [
+            ("aarch64.dmg", "aarch64.dmg"),
+            ("x86_64.deb", "x86_64.deb"),
+            ("armv7-sciter.deb", "armv7-sciter.deb"),
+            (".aarch64.rpm", "0.aarch64.rpm"),
+            (".x86_64-suse.rpm", "0.x86_64-suse.rpm"),
+            ("-x86_64.pkg.tar.zst", "0-x86_64.pkg.tar.zst"),
+        ] {
+            let name = format!("tcdesk-1.5.11-{package}");
+            let select = |name: &str| {
+                select_update(release.replace(PACKAGE, name).as_bytes(), "1.5.10", suffix)
+                    .unwrap()
+                    .signed
+            };
+            assert_eq!(select(&name).unwrap().package.name, name);
+            assert!(select(&name.replace("1.5.11", "1.5.12")).is_none());
+            for variant in ["tcdesk-cli-", "tcdesk-host-"] {
+                assert!(select(&name.replace("tcdesk-", variant)).is_none());
+            }
+        }
+        for suffix in ["x86_64.AppImage", "x86_64.flatpak", "aarch64-signed.apk"] {
+            let body = release.replace("x86_64.exe", suffix);
+            let update = select_update(body.as_bytes(), "1.5.10", suffix).unwrap();
+            assert!(!update.download.is_empty() && update.signed.is_none());
+        }
     }
 
     #[test]

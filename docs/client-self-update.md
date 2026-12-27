@@ -1,16 +1,41 @@
 # TcDesk self-update
 
-Windows has two installation paths in this revision. Administrators can run a verified local EXE under an elevated account. Users can click **Update** on an eligible installed client for a [signed release](client-release.md#signing-release-checksums). Builds without a valid embedded public key offer downloads only. Install a trusted build with the correct key once to enable verification of later updates. There is no scheduled installer. Enrollment does not authorize an update.
+## Update from the desktop
 
-## Update from Windows
+With `enable-check-update` enabled, the standard TcDesk client checks `tony-cloud/rustdesk` for a newer stable release. Custom clients are excluded. If your client predates one-click updates on your platform or lacks the correct embedded public key, install a trusted current build once through your usual deployment channel.
 
-With `enable-check-update` enabled, the built-in client checks for a newer stable release in `tony-cloud/rustdesk`. Custom clients are excluded. [Flutter](../flutter/lib/desktop/pages/desktop_home_page.dart) and [Sciter](../src/ui/index.tis) offer **Update** only when the running executable matches the installed path, registered product, installer family and version, and the release has the required assets and digest metadata. Flutter keeps the application's x64 or ARM64 architecture and EXE or MSI family. Sciter uses `x86-sciter.exe`. Portable clients and other ineligible matches keep the download action.
+1. Close all incoming and outgoing sessions, including transfers and tunnels. On macOS and Linux, end persistent terminal sessions even if you have already disconnected. Keep the machine idle until TcDesk reopens. The client checks activity before and after staging the package, but a new connection after the last check can still be interrupted.
+2. Click **Update** on the home screen. TcDesk downloads and verifies the package. Installation policy still applies. If a running host cannot confirm that it is idle, the update stops.
+3. Approve the operating system's authorization prompt if it appears. Cancelling or denying authorization stops the update. Enrollment does not grant permission to install, and TcDesk never schedules this action.
+4. Wait for TcDesk to restart. If it stays closed, check for a restart prompt or installation error before reopening it manually. Confirm the version, service state, device ID, enrollment and connectivity before resuming remote work.
 
-Close sessions first. [The installer](../src/platform/windows/verified_update/click.rs) checks policy and local activity and requires an explicit idle reply from the host over IPC. It repeats those checks after staging, before requesting Windows authorization. A busy or unreachable host stops the update. These checks do not reserve the host. A session starting during the UAC prompt can still be disconnected. Keep the machine idle until installation finishes.
+**Download** (Sciter's **Click to download**) only retrieves a package or opens the download link. It does not run the in-app verifier or installer. TcDesk offers download only for portable copies, apps running from a DMG, Flatpak, AppImage and Linux packages whose owner or variant it cannot verify. Missing signatures or digest metadata also prevent in-app installation. A matching download may be unavailable. Check the package against your installed channel and the [signed checksums](client-release.md#signing-release-checksums) before manual installation. On Linux the download suggestion can rely on distribution hints alone.
 
-On click, the [verifier](../src/common/fork_update/signed.rs) fetches the latest offer again and requires the same package URL under `https://github.com/tony-cloud/rustdesk/releases/download/<tag>/`. It allows one HTTPS redirect to GitHub's release asset hosts. It checks the size and GitHub SHA-256 digest of the checksums, signature and installer. The pinned Ed25519 key authenticates the tag and checksum list independently. The signed package hash must match GitHub's digest and the downloaded bytes. Verification failure stops installation.
+## Installation requirements
 
-The protected runner marks the final copy as an Internet download and invokes the EXE with `--update --silent` or Windows Installer in quiet mode. Approve UAC if prompted. The EXE update restarts a previously running service. Reopen TcDesk manually if needed. The MSI path suppresses automatic restart and accepts reboot results as success, so check for a pending reboot.
+### [Windows](../src/platform/windows/verified_update/click.rs)
+
+Launch TcDesk without elevation. Windows PowerShell must be available and the host must answer the idle check. The executable must match the registered installation path, product, version and installer family. Flutter preserves the architecture (x64 or ARM64) and installer family (EXE or MSI). Sciter uses `x86-sciter.exe`.
+
+After UAC approval, the protected runner marks the installer as an Internet download and runs the EXE with `--update --silent` or Windows Installer in quiet mode. The restart helper checks registration, version and prior service state before reopening TcDesk as the original user. If MSI reports a required reboot, restart Windows to finish.
+
+### [macOS](../src/platform/macos/click_update.rs)
+
+Open the Flutter app from `/Applications/TcDesk.app` as the only logged-in user. The DMG matches the running architecture, including Intel under Rosetta.
+
+After administrator approval, the [helper](../src/platform/privileges_scripts/update.scpt) checks the DMG and app signatures, notarization, Team ID `43FN6K7B4C`, app identifier `org.tonycloud.tcdesk`, version and executables. If the launch daemon and user agent are both active and enabled, the helper stops them, replaces the bundle and restores both jobs. If both are unloaded, they stay unloaded. A partial or inconsistent pair blocks the update. Stop any separate server running from the installed app before updating.
+
+### [Linux](../src/platform/linux/verified_update.sh)
+
+Launch the installed desktop client as a normal user without arguments. A window opened from the tray can inherit the systemd control group of `tcdesk.service`. In that case only **Download** is available. Close the window and launch TcDesk from the applications menu.
+
+A single `tcdesk` system package must own `/usr/share/tcdesk/tcdesk`. The updater needs systemd, `pkexec`, a desktop authorization agent and the matching package manager. Flutter supports x86_64 and aarch64 DEBs (APT) and RPMs (DNF or Zypper for SUSE), plus x86_64 Arch packages (pacman). Sciter supports x86_64 and armv7 DEBs. RKMPP builds are excluded.
+
+Stop any separate server using the installed executable before updating. After authorization the updater checks activity again, rehashes the package and checks its identity, architecture, version and UI variant. It uses the package manager's trust settings and restores and checks the previous running and enabled states of `tcdesk.service`. If restoration fails, check the installed version and service before retrying.
+
+### Release verification
+
+When you click **Update**, the [verifier](../src/common/fork_update/signed.rs) fetches the latest offer again and requires the same package URL under `https://github.com/tony-cloud/rustdesk/releases/download/<tag>/`. It allows one HTTPS redirect to GitHub's release asset hosts. It checks the size and GitHub SHA-256 digest of the checksums, signature and installer. The pinned Ed25519 key authenticates the tag and checksum list independently. The signed package hash must match GitHub's digest and the downloaded bytes. Verification failure stops installation.
 
 ## Deploy a Windows package
 
@@ -52,18 +77,15 @@ Upgrade in place to keep the device ID, keys, enrollment, profiles and access se
 
 The [first run](https://github.com/tony-cloud/rustdesk/actions/runs/51009656789) passed 435 of 436 tests. The privacy test passed on its own afterward. The full suite was not rerun. Signature tests used synthetic signatures. The **Update** button with a production-signed release and the Windows ARM64 installer remain untested.
 
-## Proposed support for other platforms
+## Proposed support for other channels
 
 These installation paths are proposals. Keep the existing download or distribution channel until each path has been tested. Match the installed package architecture, owner and variant, including Intel builds under Rosetta. Avoid switching channels when detection fails.
 
-The [tag workflow](../.github/workflows/flutter-tag.yml) and [promotion inventory](../.github/scripts/promote_client_release.py) define the filenames. Unless a full name is given, prefix the suffix with `tcdesk-<version>-`. Here `A` means `x86_64` or `aarch64` and `N` is the numeric package release.
+The [tag workflow](../.github/workflows/flutter-tag.yml) and [promotion inventory](../.github/scripts/promote_client_release.py) define the filenames. Unless a full name is given, prefix the suffix with `tcdesk-<version>-`. Here `A` means `x86_64` or `aarch64`.
 
 | Installation | Package or channel | Proposed action |
 | --- | --- | --- |
-| macOS app | `A.dmg` | Verify the disk image and enclosed app, mount read-only and replace the installed bundle through the authorized helper. Leave copies running from a DMG in download-only mode. |
-| Linux Flutter, system package | `A.deb`, `N.A.rpm`, `N.A-suse.rpm` or `N-x86_64.pkg.tar.zst` | Confirm which package owns the executable. Use [APT](https://www.debian.org/doc/manuals/debian-handbook/sect.apt-get.en.html), [DNF](https://dnf.readthedocs.io/en/latest/command_ref.html), [Zypper](https://manpages.opensuse.org/Tumbleweed/zypper/zypper.8.en.html) or [pacman](https://man.archlinux.org/man/pacman.8.en), respectively. Preserve RPM variant and package-manager trust settings. |
-| Linux Flutter, Flatpak or AppImage | `A.flatpak` or `A.AppImage` | Update the installed [Flatpak](https://docs.flatpak.org/en/latest/flatpak-command-reference.html) ref from its existing trusted remote, or hand a verified bundle to the host installer for a local bundle install. Preserve user/system scope. Replace a writable, user-owned AppImage atomically after exit, keeping its mode. Otherwise offer download only. |
-| Linux Sciter | `x86_64-sciter.deb`, `armv7-sciter.deb` or `x86_64-sciter.flatpak` | Follow the corresponding Linux manager path. Never substitute a Flutter package. |
+| Linux Flatpak or AppImage | `A.flatpak`, `x86_64-sciter.flatpak` or `A.AppImage` | Update the installed [Flatpak](https://docs.flatpak.org/en/latest/flatpak-command-reference.html) ref from its existing trusted remote, or hand a verified bundle to the host installer for a local bundle install. Preserve user/system scope. Replace a writable, user-owned AppImage atomically after exit, keeping its mode. Otherwise offer download only. |
 | Terminal CLI | `tcdesk-cli-<version>-windows-{x86_64,aarch64,x86}.exe`, `tcdesk-cli-<version>-macos-A.zip`, `tcdesk-cli-<version>-linux-{x86_64,aarch64,armv7,x86}.tar.gz` or `.deb` | An explicit CLI update fetches only the CLI. Validate archive or package contents and replace the owned executable after exit. Leave managed paths to the deployment tool. Follow the [1.5.12 bundle migration](cli.md#upgrade-the-1512-debian-bundle) if the CLI package owns host files. |
 | Headless Linux host | `tcdesk-host-<version>-linux-{x86_64,aarch64,armv7,x86}.deb` or the separate [host workflow](../.github/workflows/tcdesk-host.yml) for standard or KVM builds on `x86_64` and `aarch64` | Administrators deploy the matching host package or archive separately. Preserve the installed variant and channel during CLI updates. |
 | Android sideload | `x86_64-signed.apk`, `aarch64-signed.apk`, `armv7-signed.apk` or `universal-signed.apk` | Match the installed ABI or universal track. Check [package ID, signing lineage and increasing version code](https://developer.android.com/google/play/app-updates). Split APK version offsets can make the universal build older. Use [PackageInstaller](https://developer.android.com/reference/android/content/pm/PackageInstaller.Session) and honor any required user action. |

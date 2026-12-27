@@ -1,4 +1,17 @@
-on run {user, cur_pid, source_path, expected_sha256}
+on run argv
+  if (count argv) is not in {4, 8} then error "Invalid update arguments"
+  set {user, cur_pid, source_path, expected_sha256} to items 1 thru 4 of argv
+  set fork_update to (count argv) is 8
+  set verified_parent to "/tmp"
+  set verify_image to ""
+  if fork_update then
+      set {installed_version, expected_version, expected_arch, expected_uid} to items 5 thru 8 of argv
+      if expected_sha256 is "" then error "Missing update checksum"
+      -- Keep both the staged app and its rollback copy on the Applications volume.
+      set verified_parent to "/Applications"
+      set developer_requirement to "anchor apple generic and certificate leaf[subject.OU] = \"43FN6K7B4C\" and notarized"
+      set verify_image to "/usr/bin/codesign --verify --strict -R=" & quoted form of developer_requirement & " \"$verified_dmg\"; /usr/sbin/spctl --assess --type open --context context:primary-signature \"$verified_dmg\";"
+  end if
 
   -- TcDesk identifiers in this script are templates. correct_app_name()
   -- rewrites them for the installed client before osascript executes it.
@@ -32,7 +45,7 @@ on run {user, cur_pid, source_path, expected_sha256}
 
   set check_source to "if [ -n " & expected_sha256_q & " ]; then test -f " & source_path_q & "; else test -d " & source_path_q & "; fi;"
   -- Rehash the root-owned copy in a clean environment before staging bytes.
-  set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d /tmp/.tcdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/TcDesk.app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi; dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; " & attach_dmg & "; /usr/bin/ditto \"$dmg_mount/TcDesk.app\" \"$verified_app\"; " & detach_dmg & "; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
+  set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d " & verified_parent & "/.tcdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/TcDesk.app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi;" & verify_image & "dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; " & attach_dmg & "; /usr/bin/ditto \"$dmg_mount/TcDesk.app\" \"$verified_app\"; " & detach_dmg & "; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
   set validate_verified_app to "installed_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' " & installed_info_q & "); candidate_bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$verified_app/Contents/Info.plist\"); if [ -z \"$installed_bundle_id\" ] || [ -z \"$candidate_bundle_id\" ] || [ \"$installed_bundle_id\" != \"$candidate_bundle_id\" ]; then echo 'Update app bundle identifier mismatch' >&2; exit 1; fi;"
   set resolve_uid to "uid=$(id -u " & quoted form of user & ");"
   set unload_agent to "if [ -n \"$uid\" ]; then launchctl bootout gui/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl bootout user/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl unload -w " & quoted form of agent_plist & " || true; else launchctl unload -w " & quoted form of agent_plist & " || true; fi;"
@@ -68,11 +81,46 @@ on run {user, cur_pid, source_path, expected_sha256}
   -- A stale socket still passes -S; inspect open sockets without triggering IPC authentication.
   set check_service to "service_info=$(launchctl print " & daemon_target_q & " 2>/dev/null || true); printf '%s\n' \"$service_info\" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && [ -S " & quoted form of daemon_socket & " ] && /usr/sbin/lsof -a -U -- " & quoted form of daemon_socket & " >/dev/null"
   set check_agent to "agent_info=$(launchctl print \"gui/$uid/$agent_label\" 2>/dev/null || launchctl print \"user/$uid/$agent_label\" 2>/dev/null || launchctl print \"system/$agent_label\" 2>/dev/null || true); printf '%s\n' \"$agent_info\" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && [ -S \"/tmp/TcDesk-$uid/ipc\" ] && /usr/sbin/lsof -a -U -- \"/tmp/TcDesk-$uid/ipc\" >/dev/null"
+  if fork_update then
+      set check_agent to "agent_info=$(launchctl print \"gui/$uid/$agent_label\" 2>/dev/null || true); printf '%s\n' \"$agent_info\" | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null && [ -S \"/tmp/TcDesk-$uid/ipc\" ] && /usr/sbin/lsof -a -U -- \"/tmp/TcDesk-$uid/ipc\" >/dev/null"
+  end if
   set wait_for_service to "service_ready=0; for _ in $(/usr/bin/seq 1 " & readiness_attempts & "); do if " & check_service & "; then service_ready=1; break; fi; sleep 1; done; [ \"$service_ready\" -eq 1 ];"
   set wait_for_agent to "agent_ready=0; for _ in $(/usr/bin/seq 1 " & readiness_attempts & "); do if " & check_agent & "; then agent_ready=1; break; fi; sleep 1; done; [ \"$agent_ready\" -eq 1 ];"
   set verify_readiness to check_service & " || exit 1;" & check_agent & " || exit 1;"
   set restore_service to "launchctl load -w " & daemon_plist_q & " || rollback_status=1;"
   set restore_agent to "if [ -n \"$uid\" ]; then launchctl bootstrap gui/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl bootstrap user/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl load -w " & quoted form of agent_plist & " || rollback_status=1; else launchctl load -w " & quoted form of agent_plist & " || rollback_status=1; fi;"
+  if fork_update then
+      set installed_exe to app_bundle & "/Contents/MacOS/TcDesk"
+      set application_requirement to developer_requirement & " and identifier \"org.tonycloud.tcdesk\""
+      set verify_signature to "/usr/bin/codesign --verify --deep --strict \"$verified_app\"; /usr/bin/codesign --verify --strict -R=" & quoted form of application_requirement & " \"$verified_app\"; /usr/sbin/spctl --assess --type execute \"$verified_app\";"
+      set verify_binaries to "for binary in TcDesk service; do exe=\"$verified_app/Contents/MacOS/$binary\"; test -f \"$exe\"; test -x \"$exe\"; test ! -L \"$exe\"; /usr/bin/codesign --display --architecture " & quoted form of expected_arch & " \"$exe\"; done;"
+      set verify_version to "test \"$candidate_bundle_id\" = org.tonycloud.tcdesk; test \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$verified_app/Contents/Info.plist\")\" = TcDesk; test \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \"$verified_app/Contents/Info.plist\")\" = " & quoted form of expected_version & "; test \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' " & installed_info_q & ")\" = " & quoted form of installed_version & ";"
+      set validate_verified_app to validate_verified_app & verify_signature & verify_binaries & verify_version
+      set resolve_uid to resolve_uid & "test \"$uid\" = " & quoted form of expected_uid & "; test ! -L " & quoted form of app_bundle & "; test ! -L " & quoted form of installed_exe & "; test -x " & quoted form of installed_exe & ";"
+      -- Keep stopped or absent jobs untouched. A partial installation cannot be restored safely.
+      set check_enabled to "check_enabled() { disabled=$(launchctl print-disabled \"$1\") || return 1; if printf '%s\n' \"$disabled\" | grep -F \"\\\"$2\\\"\" | grep -E '=>[[:space:]]*(disabled|true)' >/dev/null; then echo 'TcDesk job is disabled' >&2; return 1; fi; }; check_enabled system " & quoted form of daemon_label & "; check_enabled \"gui/$uid\" \"$agent_label\";"
+      set check_jobs to "update_service=0; if launchctl print " & daemon_target_q & " >/dev/null 2>&1; then test -f " & daemon_plist_q & "; test ! -L " & daemon_plist_q & "; test -f " & quoted form of agent_plist & "; test ! -L " & quoted form of agent_plist & ";" & check_enabled & verify_readiness & "update_service=1; elif launchctl print \"gui/$uid/$agent_label\" >/dev/null 2>&1; then echo 'TcDesk service is unavailable' >&2; exit 1; fi;"
+      set check_server to "installed_exe=" & quoted form of installed_exe & "; for pid in $(/usr/bin/pgrep -x TcDesk || true); do args=$(/bin/ps -ww -p \"$pid\" -o args= || true); case \"$args\" in *' --server'|*' --server '*) if /usr/sbin/lsof -a -p \"$pid\" -d txt -- \"$installed_exe\" >/dev/null 2>&1; then if [ \"$update_service\" -ne 1 ] || ! printf '%s\n' \"$agent_info\" | grep -E \"^[[:space:]]*pid = $pid[[:space:]]*$\" >/dev/null; then echo 'Stop the separate TcDesk server before updating' >&2; exit 1; fi; fi ;; esac; done;"
+      set prepare_swap_paths to "temp_bundle=\"$verified_app\"; old_bundle=\"$verified_dir/previous.app\";" & agent_label_cmd & check_jobs & check_server
+      set cleanup_swap_paths to ""
+      set stage_bundle to ""
+      set protect_staged_bundle to ""
+      set if_active to "if [ \"$update_service\" -eq 1 ]; then "
+      set backup_plists to if_active & backup_plists & "fi;"
+      set unload_agent to if_active & "launchctl bootout \"gui/$uid/$agent_label\" 2>/dev/null || true; fi;"
+      set unload_service to if_active & "launchctl bootout " & daemon_target_q & " 2>/dev/null || true; fi;"
+      set check_stopped to if_active & "if launchctl print " & daemon_target_q & " >/dev/null 2>&1 || launchctl print \"gui/$uid/$agent_label\" >/dev/null 2>&1; then echo 'TcDesk service could not stop' >&2; exit 1; fi; fi;"
+      -- Match the installed executable inode and only GUI roles, never a same-named copy or CLI.
+      set kill_others to check_stopped & "for pid in $(/usr/bin/pgrep -u \"$uid\" -x TcDesk || true); do [ \"$pid\" != " & quoted form of cur_pid & " ] || continue; args=$(/bin/ps -ww -p \"$pid\" -o args= || true); case \"$args\" in \"$installed_exe\"|\"$installed_exe --tray\"|\"$installed_exe --cm\") if /usr/sbin/lsof -a -p \"$pid\" -d txt -- \"$installed_exe\" >/dev/null 2>&1; then kill -KILL \"$pid\" 2>/dev/null || true; fi ;; esac; done;"
+      set rollback_plists to if_active & rollback_plists & "fi;"
+      set load_service to "launchctl bootstrap system " & daemon_plist_q & ";"
+      set load_agent to "launchctl bootstrap \"gui/$uid\" " & quoted form of agent_plist & ";"
+      set restore_service to if_active & "launchctl bootstrap system " & daemon_plist_q & " || rollback_status=1; fi;"
+      set restore_agent to if_active & "launchctl bootstrap \"gui/$uid\" " & quoted form of agent_plist & " || rollback_status=1;" & wait_for_service & wait_for_agent & "if [ \"$service_ready\" -ne 1 ] || [ \"$agent_ready\" -ne 1 ]; then rollback_status=1; fi; fi;"
+      set write_new_plists to if_active & write_new_plists
+      set verify_readiness to verify_readiness & "fi;"
+  end if
+
   set rollback_update to "status=$?; trap - EXIT; set +e; cleanup_status=0; if [ \"${transaction_started:-0}\" -eq 1 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then rollback_status=0;" & unload_agent & unload_service & rollback_bundle & rollback_plists & restore_service & restore_agent & "if [ \"$rollback_status\" -ne 0 ]; then status=1; fi; fi; if [ \"${rollback_status:-0}\" -eq 0 ]; then " & cleanup_verified & "fi; if [ \"$cleanup_status\" -ne 0 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then status=1; elif [ \"$cleanup_status\" -ne 0 ]; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi; exit \"$status\";"
   set commit_update to "transaction_committed=1; if ! rm -rf \"$old_bundle\"; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi;"
 

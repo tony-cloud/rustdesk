@@ -2,6 +2,7 @@
 // https://github.com/servo/core-foundation-rs
 // https://github.com/rust-windowing/winit
 
+mod click_update;
 mod update_temp;
 mod verified_dmg;
 
@@ -41,6 +42,9 @@ use std::{
     sync::Mutex,
 };
 pub use update_temp::try_remove_temp_update_dir;
+pub(crate) use click_update::{
+    can_install_fork_update, fork_update_requires_host_ipc, install_fork_update,
+};
 use update_temp::{copy_dmg_to_update_temp_file, get_update_temp_dir_string};
 use verified_dmg::{
     attach_dmg, copy_and_verify_dmg_file, extract_dmg_inner, verified_dmg_path, verify_stored_dmg,
@@ -329,6 +333,11 @@ enum UpdateSource {
         path: String,
         expected_sha256: String,
     },
+    ForkDmg {
+        path: String,
+        expected_sha256: String,
+        version: String,
+    },
 }
 
 fn log_update_cleanup_warning(output: &std::process::Output) {
@@ -341,13 +350,18 @@ fn log_update_cleanup_warning(output: &std::process::Output) {
 }
 
 impl UpdateSource {
-    fn into_script_args(self) -> (String, String) {
+    fn into_script_args(self) -> (String, String, Option<String>) {
         match self {
-            Self::AppDir(path) => (path, String::new()),
+            Self::AppDir(path) => (path, String::new(), None),
             Self::VerifiedDmg {
                 path,
                 expected_sha256,
-            } => (path, expected_sha256),
+            } => (path, expected_sha256, None),
+            Self::ForkDmg {
+                path,
+                expected_sha256,
+                version,
+            } => (path, expected_sha256, Some(version)),
         }
     }
 }
@@ -362,9 +376,9 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
     };
 
     let current_pid = std::process::id().to_string();
-    let (update_source_path, expected_sha256) = update_source.into_script_args();
+    let (update_source_path, expected_sha256, fork_version) = update_source.into_script_args();
     let func = move || -> ResultType<()> {
-        let mut binding = std::process::Command::new("osascript");
+        let mut binding = std::process::Command::new("/usr/bin/osascript");
         let cmd = binding
             .arg("-e")
             .arg(update_script_body)
@@ -372,6 +386,12 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
             .arg(&current_pid)
             .arg(update_source_path)
             .arg(expected_sha256);
+        if let Some(version) = fork_version {
+            cmd.arg(crate::VERSION)
+                .arg(version)
+                .arg(click_update::process_arch()?)
+                .arg(unsafe { hbb_common::libc::geteuid() }.to_string());
+        }
         match cmd.output() {
             Err(e) => {
                 log::error!("run osascript failed: {}", e);
@@ -1087,6 +1107,11 @@ fn update_me_from_app_dir(app_dir: String) -> ResultType<()> {
 fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
+    if matches!(update_source, UpdateSource::ForkDmg { .. }) {
+        let agent = format!("/Library/LaunchAgents/{}_server.plist", crate::get_full_name());
+        update_daemon_agent(agent, update_source)?;
+        return relaunch_after_update_exit(&app_name);
+    }
     let is_installed_daemon = is_installed_daemon(false);
     let option_stop_service = "stop-service";
     let is_service_stopped = hbb_common::config::option2bool(
@@ -1105,7 +1130,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
         let agent_plist_file = format!("/Library/LaunchAgents/{}", agent);
         update_daemon_agent(agent_plist_file, update_source)?;
     } else {
-        let (update_source_path, expected_sha256) = update_source.into_script_args();
+        let (update_source_path, expected_sha256, _) = update_source.into_script_args();
         let expected_bundle_id = get_bundle_id()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("client bundle identifier is missing"))?;

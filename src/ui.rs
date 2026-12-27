@@ -103,14 +103,14 @@ pub fn start(args: &mut [String]) {
     if args.is_empty() {
         std::thread::spawn(move || check_zombie());
         crate::common::check_software_update();
-        frame.event_handler(UI {});
+        frame.event_handler(UI::default());
         frame.sciter_handler(UIHostHandler {});
         page = "index.html";
         // Start pulse audio local server.
         #[cfg(target_os = "linux")]
         std::thread::spawn(crate::ipc::start_pa);
     } else if args[0] == "--install" {
-        frame.event_handler(UI {});
+        frame.event_handler(UI::default());
         frame.sciter_handler(UIHostHandler {});
         page = "install.html";
     } else if args[0] == "--cm" {
@@ -193,7 +193,10 @@ pub fn start(args: &mut [String]) {
     frame.run_app();
 }
 
-struct UI {}
+#[derive(Default)]
+struct UI {
+    update_worker: Option<std::thread::JoinHandle<hbb_common::ResultType<()>>>,
+}
 
 impl UI {
     fn recent_sessions_updated(&self) -> bool {
@@ -522,20 +525,29 @@ impl UI {
         crate::MANUAL_DOWNLOAD_URL.lock().unwrap().clone()
     }
 
-    fn can_install_fork_update(&self, _url: String) -> bool {
-        #[cfg(windows)]
-        return crate::platform::windows::can_install_fork_update(&_url);
-        #[cfg(not(windows))]
-        false
+    fn can_install_fork_update(&self, url: String) -> bool {
+        crate::platform::can_install_fork_update(&url)
     }
 
-    fn install_fork_update(&self, _url: String) {
-        #[cfg(windows)]
-        std::thread::spawn(move || {
-            if let Err(err) = run_update_ui_worker(&_url) {
-                crate::platform::windows::message_box(&format!("Update failed.\n{err:#}!"));
-            }
-        });
+    fn install_fork_update(&mut self, url: String) {
+        if self.update_worker.is_none() {
+            self.update_worker = Some(std::thread::spawn(move || run_update_ui_worker(&url)));
+        }
+    }
+
+    fn get_fork_update_result(&mut self) -> String {
+        let Some(worker) = self.update_worker.take() else {
+            return String::new();
+        };
+        if !worker.is_finished() {
+            self.update_worker = Some(worker);
+            return String::new();
+        }
+        match worker.join() {
+            Ok(Ok(())) => "ok".to_owned(),
+            Ok(Err(err)) => format!("{err:#}"),
+            Err(_) => "Installation failed!".to_owned(),
+        }
     }
 
     fn get_new_version(&self) -> String {
@@ -796,6 +808,7 @@ impl sciter::EventHandler for UI {
         fn get_software_update_url();
         fn can_install_fork_update(String);
         fn install_fork_update(String);
+        fn get_fork_update_result();
         fn get_new_version();
         fn get_version();
         fn get_fingerprint();

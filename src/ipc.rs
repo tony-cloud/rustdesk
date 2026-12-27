@@ -645,7 +645,7 @@ pub enum Data {
     #[cfg(target_os = "windows")]
     PortForwardSessionCount(Option<usize>),
     SocksWs(Option<Box<(Option<config::Socks5Server>, String)>>),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     HasNoActiveConns(Option<bool>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
@@ -1480,15 +1480,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         Data::HasNoActiveConns(None) => {
-            allow_err!(
-                stream
-                    .send(&Data::HasNoActiveConns(Some(
-                        crate::updater::has_no_active_conns()
-                    )))
-                    .await
-            );
+            #[cfg(windows)]
+            let idle = crate::updater::has_no_active_conns();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let idle = crate::common::fork_update::idle_for_installation();
+            allow_err!(stream.send(&Data::HasNoActiveConns(Some(idle))).await);
         }
         #[cfg(all(
             feature = "flutter",

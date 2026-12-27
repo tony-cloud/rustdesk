@@ -25,6 +25,22 @@ extern "C" uint32_t majorVersion() {
     return version.majorVersion;
 }
 
+extern "C" bool IsTcDeskUpdateBundle(const char *version) {
+    @autoreleasepool {
+        NSBundle *bundle = NSBundle.mainBundle;
+        return [bundle.bundleIdentifier isEqualToString:@"org.tonycloud.tcdesk"] &&
+               [bundle.infoDictionary[@"CFBundleExecutable"] isEqualToString:@"TcDesk"] &&
+               [bundle.infoDictionary[@"CFBundleShortVersionString"]
+                   isEqualToString:[NSString stringWithUTF8String:version]];
+    }
+}
+
+extern "C" void QuitAfterForkUpdate() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp terminate:nil];
+    });
+}
+
 extern "C" bool IsCanScreenRecording(bool prompt) {
     #ifdef NO_InputMonitoringAuthStatus
     return false;

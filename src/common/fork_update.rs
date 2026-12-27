@@ -1,9 +1,9 @@
 use hbb_common::{anyhow::Context, bail, ResultType};
 use serde::Deserialize;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod signed;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) use signed::{download_verified_update, signed_offer_available, signing_available};
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/tony-cloud/rustdesk/releases/latest";
@@ -22,13 +22,16 @@ struct Release {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(any(windows, test), derive(Clone))]
+#[cfg_attr(
+    any(windows, target_os = "macos", target_os = "linux", test),
+    derive(Clone)
+)]
 struct Asset {
     name: String,
     browser_download_url: String,
     state: String,
     size: u64,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     digest: Option<serde_json::Value>,
 }
 
@@ -36,7 +39,7 @@ struct Asset {
 pub(super) struct Update {
     pub page: String,
     pub download: String,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     signed: Option<signed::Offer>,
 }
 
@@ -79,6 +82,9 @@ fn package_suffix() -> Option<String> {
                 return Some(format!("{arch}{sciter}.flatpak"));
             }
             if std::env::var_os("APPIMAGE").is_none() && crate::platform::is_installed() {
+                if let Some(suffix) = crate::platform::installed_fork_update_suffix() {
+                    return Some(suffix);
+                }
                 let deb_arch = match ARCH {
                     "x86_64" => "amd64",
                     "aarch64" => "arm64",
@@ -160,7 +166,7 @@ fn select_update(body: &[u8], installed: &str, suffix: &str) -> ResultType<Updat
             return Ok(Update {
                 page,
                 download,
-                #[cfg(any(windows, test))]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
                 signed: signed::Offer::select(&release, asset),
             });
         }
@@ -169,9 +175,13 @@ fn select_update(body: &[u8], installed: &str, suffix: &str) -> ResultType<Updat
 }
 
 pub(super) async fn latest_update(installed: &str) -> ResultType<Update> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     signed::remember_offer(None);
-    let Some(suffix) = package_suffix() else {
+    #[cfg(target_os = "linux")]
+    let suffix = hbb_common::tokio::task::spawn_blocking(package_suffix).await?;
+    #[cfg(not(target_os = "linux"))]
+    let suffix = package_suffix();
+    let Some(suffix) = suffix else {
         return Ok(Update::default());
     };
     let mut response = crate::hbbs_http::create_release_check_client()?
@@ -195,11 +205,71 @@ pub(super) async fn latest_update(installed: &str) -> ResultType<Update> {
         body.extend_from_slice(&chunk);
     }
     let update = select_update(&body, installed, &suffix)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if signing_available() {
         signed::remember_offer(update.signed.as_ref());
     }
     Ok(update)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn idle_for_installation() -> bool {
+    // A disconnected terminal can still have a running shell that the user can resume.
+    crate::updater::has_no_active_conns()
+        && crate::terminal_service::list_services()
+            .iter()
+            .all(|service| service.terminal_count == 0)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn check_installation(
+    runtime: &hbb_common::tokio::runtime::Runtime,
+    url: &str,
+) -> ResultType<()> {
+    use crate::ipc;
+    use std::io::{Error, ErrorKind};
+
+    if hbb_common::config::is_disable_installation() {
+        bail!("Installation is disabled by policy");
+    }
+    if crate::is_custom_client() || !crate::platform::can_install_fork_update(url) {
+        bail!("This update is no longer available");
+    }
+    #[cfg(feature = "flutter")]
+    if !crate::flutter::sessions::get_sessions().is_empty() {
+        bail!("Close active sessions before updating");
+    }
+    if !idle_for_installation() {
+        bail!("Close active sessions before updating");
+    }
+    const TIMEOUT_MS: u64 = 1500;
+    let mut host = match runtime.block_on(ipc::connect(TIMEOUT_MS, "")) {
+        Ok(host) => host,
+        Err(err) => {
+            // A GUI without a host can update even when there is no IPC listener.
+            let no_listener = matches!(
+                err.downcast_ref::<Error>().map(Error::kind),
+                Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+            );
+            if no_listener && !crate::platform::fork_update_requires_host_ipc() {
+                return Ok(());
+            }
+            return Err(err).context("Could not connect to the host to check for active sessions");
+        }
+    };
+    let reply = runtime
+        .block_on(async {
+            host.send(&ipc::Data::HasNoActiveConns(None)).await?;
+            host.next_timeout(TIMEOUT_MS).await
+        })
+        .context("Could not confirm that the host is idle")?;
+    match reply {
+        Some(ipc::Data::HasNoActiveConns(Some(true))) => Ok(()),
+        Some(ipc::Data::HasNoActiveConns(Some(false))) => {
+            bail!("Close active sessions before updating")
+        }
+        _ => bail!("The host could not confirm that all sessions are closed"),
+    }
 }
 
 #[cfg(test)]

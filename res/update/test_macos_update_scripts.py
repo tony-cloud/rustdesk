@@ -1,4 +1,6 @@
 import plistlib
+import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,6 +33,41 @@ def write_bundle_id(app, bundle_id):
 
 
 class MacosUpdateScriptTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
+    def test_clicked_update_requires_the_offered_bundle_and_architecture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / "installed.app"
+            candidate = root / "candidate.app"
+            for app, version in ((installed, "1.5.12"), (candidate, "1.5.13")):
+                (app / "Contents/MacOS").mkdir(parents=True)
+                (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleIdentifier": "org.tonycloud.tcdesk",
+                    "CFBundleExecutable": "TcDesk",
+                    "CFBundleShortVersionString": version,
+                }))
+            for binary in ("TcDesk", "service"):
+                shutil.copy("/usr/bin/true", candidate / "Contents/MacOS" / binary)
+            script = DAEMON_SCRIPT.split("  set sh to", 1)[0]
+            script = script.replace("/Applications/TcDesk.app", str(installed))
+            script += "  return verify_version & verify_binaries\nend run\n"
+            for version, arch, accepted in (
+                ("1.5.13", platform.machine(), True),
+                ("1.5.14", platform.machine(), False),
+                ("1.5.13", "ppc", False),
+            ):
+                with self.subTest(version=version, arch=arch):
+                    checks = subprocess.check_output([
+                        "osascript", "-e", script, "test", "0", "", "0" * 64,
+                        "1.5.12", version, arch, "501",
+                    ], text=True, timeout=10)
+                    result = subprocess.run([
+                        "/bin/sh", "-c", 'set -e; verified_app="$1"; '
+                        'candidate_bundle_id=org.tonycloud.tcdesk; ' + checks,
+                        "update-test", str(candidate),
+                    ], text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
     def test_managed_uninstall_targets_tcdesk_jobs_in_each_login_domain(self):
         script = MANAGED_UNINSTALL_SCRIPT.replace(

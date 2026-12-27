@@ -96,7 +96,11 @@ fn launch_verified_exe(exe: &str, expected_sha256: &str) -> ResultType<()> {
     )
 }
 
-fn verified_msi_install_commands(msi: &Path, quiet: bool, internet: bool) -> ResultType<String> {
+fn verified_msi_install_commands(
+    msi: &Path,
+    quiet: bool,
+    click_update: bool,
+) -> ResultType<String> {
     use windows::Win32::Foundation::{
         ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED,
     };
@@ -104,10 +108,16 @@ fn verified_msi_install_commands(msi: &Path, quiet: bool, internet: bool) -> Res
     // The input is already verified and protected, including its parent path.
     // Execute the copy from the protected runner to exclude adjacent untrusted files.
     let source = path_for_cmd_environment(msi)?;
-    let origin = if internet {
+    let origin = if click_update {
         click::mark_internet_origin("RUSTDESK_VERIFIED_MSI")
     } else {
         String::new()
+    };
+    // The click waiter must not reopen files pending replacement on reboot.
+    let reboot_result = if click_update {
+        "%RUSTDESK_MSI_EXIT_CODE%".to_owned()
+    } else {
+        ERROR_SUCCESS.0.to_string()
     };
     let quiet_args = if quiet { " /qn LAUNCH_TRAY_APP=N" } else { "" };
     let app_name = crate::get_app_name();
@@ -131,10 +141,9 @@ fn verified_msi_install_commands(msi: &Path, quiet: bool, internet: bool) -> Res
          copy /B /Y \"%RUSTDESK_VERIFIED_MSI_SOURCE%\" \"%RUSTDESK_VERIFIED_MSI%\" > nul || exit /b {VERIFIED_UPDATE_COPY_FAILURE_EXIT_CODE}\r\n\
          {origin}msiexec.exe /i \"%RUSTDESK_VERIFIED_MSI%\"{quiet_args}{printer_args} REBOOT=ReallySuppress /norestart\r\n\
          set \"RUSTDESK_MSI_EXIT_CODE=%ERRORLEVEL%\"\r\n\
-         if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_initiated}\" exit /b {success}\r\n\
-         if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_required}\" exit /b {success}\r\n\
+         if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_initiated}\" exit /b {reboot_result}\r\n\
+         if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{reboot_required}\" exit /b {reboot_result}\r\n\
          exit /b %RUSTDESK_MSI_EXIT_CODE%",
-        success = ERROR_SUCCESS.0,
         reboot_initiated = ERROR_SUCCESS_REBOOT_INITIATED.0,
         reboot_required = ERROR_SUCCESS_REBOOT_REQUIRED.0,
     ))

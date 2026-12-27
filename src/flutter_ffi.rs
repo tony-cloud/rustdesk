@@ -2880,7 +2880,7 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if let Some(url) = key.strip_prefix("install-fork-update:") {
         return match ui_interface::run_update_ui_worker(url) {
             Ok(()) => "ok".to_owned(),
@@ -2981,9 +2981,9 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if let Some(url) = key.strip_prefix("can-install-fork-update:") {
-        return SyncReturn(crate::platform::windows::can_install_fork_update(url).to_string());
+        return SyncReturn(crate::platform::can_install_fork_update(url).to_string());
     }
     if key == "managed-branding" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

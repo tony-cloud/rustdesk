@@ -128,13 +128,13 @@ pub fn update_me(_path: String) {
     goto_install();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) fn run_update_ui_worker(url: &str) -> hbb_common::ResultType<()> {
     // Both desktop UIs dispatch this entry point on a synchronous worker thread.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    crate::platform::windows::install_fork_update(&runtime, url)
+    crate::platform::install_fork_update(&runtime, url)
 }
 
 #[inline]

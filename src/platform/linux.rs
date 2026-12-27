@@ -4,6 +4,11 @@ use desktop::Desktop;
 pub use base::platform::linux::*;
 
 pub(crate) mod terminal;
+mod verified_update;
+pub(crate) use verified_update::{
+    can_install_fork_update, fork_update_requires_host_ipc, install_fork_update,
+    installed_fork_update_suffix,
+};
 
 #[cfg(feature = "drm")]
 pub fn dispatch_wayland_display_probe() {

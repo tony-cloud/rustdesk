@@ -55,7 +55,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
   bool isCardClosed = false;
-  bool _downloadingUpdate = false;
+  String? _updateStatus;
 
   final RxBool _editHover = false.obs;
   final RxBool _block = false.obs;
@@ -460,8 +460,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Future<void> _downloadDesktopUpdate(String url) async {
-    if (_downloadingUpdate) return;
-    setState(() => _downloadingUpdate = true);
+    if (_updateStatus != null) return;
+    setState(() => _updateStatus = 'Downloading {$appName}');
     final client = http.Client();
     String message;
     var success = false;
@@ -493,7 +493,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       message = translate('Network error');
     } finally {
       client.close();
-      if (mounted) setState(() => _downloadingUpdate = false);
+      if (mounted) setState(() => _updateStatus = null);
     }
     if (!mounted) return;
     gFFI.dialogManager.show((setState, close, context) => CustomAlertDialog(
@@ -503,18 +503,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ));
   }
 
-  Future<void> _installWindowsUpdate(String url) async {
-    if (_downloadingUpdate) return;
-    setState(() => _downloadingUpdate = true);
+  Future<void> _installDesktopUpdate(String url) async {
+    if (_updateStatus != null) return;
+    setState(() => _updateStatus = 'Preparing for installation ...');
     String result;
     try {
       result = await bind.mainGetCommon(key: 'install-fork-update:$url');
     } catch (error) {
       result = error.toString();
-    } finally {
-      if (mounted) setState(() => _downloadingUpdate = false);
     }
-    if (!mounted || result == 'ok') return;
+    if (!mounted) return;
+    setState(() => _updateStatus = result == 'ok' ? 'Installing ...' : null);
+    if (result == 'ok') return;
     gFFI.dialogManager.show((setState, close, context) => CustomAlertDialog(
           title: Text(translate('Error')),
           content: SelectableText(result),
@@ -523,6 +523,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildHelpCards(String updateUrl, {required bool offerMacService}) {
+    final updateStatus = _updateStatus;
+    if (updateStatus != null) {
+      return buildInstallCard('Status', updateStatus, '', () {});
+    }
     if (isWindows &&
         !_managedService &&
         !bind.isDisableInstallation() &&
@@ -536,10 +540,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       });
     }
     if (!bind.isCustomClient() && updateUrl.isNotEmpty && !isCardClosed) {
-      if (_downloadingUpdate) {
-        return buildInstallCard('Status', 'Downloading {$appName}', '', () {});
-      }
-      final install = isWindows &&
+      final install = (isWindows || isMacOS || isLinux) &&
           bind.mainGetCommonSync(key: 'can-install-fork-update:$updateUrl') ==
               'true';
       return buildInstallCard(
@@ -548,7 +549,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           install ? 'Update' : 'Download',
           () async {
             if (install) {
-              await _installWindowsUpdate(updateUrl);
+              await _installDesktopUpdate(updateUrl);
               return;
             }
             if (isLinux || isWindows || isMacOS) {
