@@ -71,11 +71,23 @@ Direct MSI deployment returns Windows Installer codes, including `3010` when a r
 
 Upgrade in place to keep the device ID, keys, enrollment, profiles and access settings. Never run `--prepare-image` or `--register-as-new` as an upgrade step. Check the installed version, service, saved settings and connectivity after deployment.
 
-## Windows validation
+## Update and restart validation
+
+1. Start with the installed service running and no active sessions. On macOS, enable and start both the launch daemon and user agent, then run `open /Applications/TcDesk.app` without `-n` while the server is running.
+2. Confirm there is one foreground window. Privately record the device ID, key fingerprints and a nondefault setting. Click **Update** once and approve any system prompt.
+3. Wait for exactly one window to reopen automatically as the same user. Check the new version, confirm the service or both jobs are running again and compare the ID, keys and setting with the originals.
+
+### macOS
+
+Public 1.5.12 offered only **Download**. On macOS 15.7.7 ARM64, a 1.5.12 development build enabled **Update** with the shipped updater. Stopping the server also killed the GUI because they shared a process group. A build of `601340ac5` with the [process group fix](../src/platform/macos/click_update.rs) passed the checks above when updating to signed public 1.5.13. The starting client needs the fix. Public 1.5.13 does not include it.
+
+### Windows
+
+On Windows Server 2022 x64, [public 1.5.12](https://github.com/tony-cloud/rustdesk/actions/runs/52128186609) installed the public 1.5.13 EXE through **Update** but had not reopened after 45 seconds. With the [restart helper from `601340ac5`](https://github.com/tony-cloud/rustdesk/actions/runs/52132554384), the starting client verified the same EXE against signed checksums and reopened once as the original user. All 105 installed files matched, the service recovered and the device ID, keys and preference were preserved. The runner granted administrator consent automatically. These runs did not cover manual UAC approval, MSI or ARM64.
 
 [Run 51021403600](https://github.com/tony-cloud/rustdesk/actions/runs/51021403600) tested `78725ea7d` on Windows Server 2022 x64. All 8 launcher tests and 27 focused tests passed. The packaged EXE passed a fresh install, a simulated upgrade, `--silent-install` and `--update --silent`. The checks confirmed that settings and service state were preserved and that failures returned the expected codes `2`, `3`, `5` and `6`.
 
-The [first run](https://github.com/tony-cloud/rustdesk/actions/runs/51009656789) passed 435 of 436 tests. The privacy test passed on its own afterward. The full suite was not rerun. Signature tests used synthetic signatures. The **Update** button with a production-signed release and the Windows ARM64 installer remain untested.
+The [first run](https://github.com/tony-cloud/rustdesk/actions/runs/51009656789) passed 435 of 436 tests. The privacy test passed on its own afterward. The full suite was not rerun. Signature tests in that suite used synthetic signatures.
 
 ## Proposed support for other channels
 

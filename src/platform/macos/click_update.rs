@@ -97,6 +97,13 @@ pub(crate) fn install_fork_update(runtime: &Runtime, url: &str) -> ResultType<()
         let verified = copy_and_verify_dmg_file(&download, &hash, None)?;
         fs::remove_file(&download)?;
         check_installation(runtime, url)?;
+        // Stopping the launch agent kills its process group, which the GUI can inherit.
+        unsafe {
+            if libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Could not separate the updater from the TcDesk service");
+            }
+        }
         update_me_from_source(UpdateSource::ForkDmg {
             path: verified_dmg_path(&verified)?.to_owned(),
             expected_sha256: hash,
