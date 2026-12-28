@@ -7,7 +7,7 @@ pub(crate) mod terminal;
 mod verified_update;
 pub(crate) use verified_update::{
     can_install_fork_update, fork_update_requires_host_ipc, install_fork_update,
-    installed_fork_update_suffix,
+    installed_fork_update_suffix, wait_for_update_host,
 };
 
 #[cfg(feature = "drm")]

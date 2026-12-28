@@ -1,12 +1,13 @@
 use crate::common::fork_update;
 use hbb_common::{
     anyhow::{ensure, Context},
-    bail, config, libc, log,
-    tokio::{runtime::Runtime, sync::Semaphore},
+    bail, config, libc, log, timeout,
+    tokio::{self, runtime::Runtime, sync::Semaphore},
     users, ResultType,
 };
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read},
     os::unix::{
@@ -16,11 +17,61 @@ use std::{
     path::Path,
     process::{self, Command, Stdio},
     sync::Mutex,
+    time::Duration,
 };
 
 const EXE: &str = "/usr/share/tcdesk/tcdesk";
 const SCRIPT: &str = include_str!("verified_update.sh");
 static SUFFIX: Mutex<Option<String>> = Mutex::new(None);
+
+fn is_update_relaunch(
+    uid: u32,
+    group_leader: bool,
+    args: impl Iterator<Item = OsString>,
+    exe: Option<&Path>,
+) -> bool {
+    uid != 0 && group_leader && args.eq([OsString::from(EXE)]) && exe == Some(Path::new(EXE))
+}
+
+// The 1.5.14 updater execs the absolute path in a new process group without
+// a marker. The service can still be starting its per-user server at first IPC.
+pub(crate) async fn wait_for_update_host(
+) -> Option<crate::ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
+    if !is_update_relaunch(
+        users::get_effective_uid(),
+        unsafe { libc::getpgrp() } as u32 == process::id(),
+        env::args_os(),
+        env::current_exe().ok().as_deref(),
+    ) {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::new("/usr/bin/systemctl");
+    cmd.kill_on_drop(true)
+        .args(["is-active", "--quiet", "tcdesk.service"]);
+    match timeout(1000, cmd.status()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(_)) => return None,
+        Ok(Err(err)) => {
+            log::debug!("Could not check tcdesk.service: {err}");
+            return None;
+        }
+        Err(_) => {
+            log::debug!("Timed out checking tcdesk.service");
+            return None;
+        }
+    }
+    timeout(15_000, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match crate::ipc::connect(1000, "").await {
+                Ok(conn) => break conn,
+                Err(err) => log::trace!("Waiting for TcDesk host IPC: {err}"),
+            }
+        }
+    })
+    .await
+    .ok()
+}
 
 fn command(mode: &str) -> Command {
     let mut cmd = if mode == "install" {
@@ -247,6 +298,20 @@ pub(crate) fn install_fork_update(runtime: &Runtime, url: &str) -> ResultType<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_startup_grace_matches_the_updater_relaunch() {
+        let installed = Some(Path::new(EXE));
+        let launch = |uid, leader, args: &[&str], exe: Option<&Path>| {
+            is_update_relaunch(uid, leader, args.iter().copied().map(OsString::from), exe)
+        };
+        assert!(launch(1000, true, &[EXE], installed));
+        assert!(!launch(1000, true, &["tcdesk"], installed));
+        assert!(!launch(1000, true, &[EXE, "--server"], installed));
+        assert!(!launch(0, true, &[EXE], installed));
+        assert!(!launch(1000, false, &[EXE], installed));
+        assert!(!launch(1000, true, &[EXE], Some(Path::new("/tmp/tcdesk"))));
+    }
 
     #[test]
     fn update_must_match_the_installed_linux_build() {
