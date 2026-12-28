@@ -33,6 +33,8 @@ A single `tcdesk` system package must own `/usr/share/tcdesk/tcdesk`. The update
 
 Stop any separate server using the installed executable before updating. After authorization the updater checks activity again, rehashes the package and checks its identity, architecture, version and UI variant. It uses the package manager's trust settings and restores and checks the previous running and enabled states of `tcdesk.service`. If restoration fails, check the installed version and service before retrying.
 
+Starting with 1.5.15, the Linux client allows time for the host to start after an update. The 1.5.14 updater launches `/usr/share/tcdesk/tcdesk` as a regular user with no arguments in a new process group. If the client leads that group, its first IPC connection fails and `tcdesk.service` is active, it retries for up to 15 seconds before falling back to starting a local server. A manual launch with the same process and argument settings can also trigger the wait.
+
 ### Release verification
 
 When you click **Update**, the [verifier](../src/common/fork_update/signed.rs) fetches the latest offer again and requires the same package URL under `https://github.com/tony-cloud/rustdesk/releases/download/<tag>/`. It allows one HTTPS redirect to GitHub's release asset hosts. It checks the size and GitHub SHA-256 digest of the checksums, signature and installer. The pinned Ed25519 key authenticates the tag and checksum list independently. The signed package hash must match GitHub's digest and the downloaded bytes. Verification failure stops installation.
