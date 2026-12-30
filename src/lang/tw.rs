@@ -949,5 +949,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The saved fingerprint does not match. If you expected this change, forget the saved fingerprint and reconnect.", "目前的指紋與已儲存的指紋不符。如果這項變更符合預期，請忘記已儲存的指紋，然後重新連線。"),
         ("Forget fingerprint", "忘記指紋"),
         ("Saved fingerprint removed. Reconnect to review the new fingerprint.", "已移除儲存的指紋。請重新連線以核對新指紋。"),
+        ("USB devices", "USB 裝置"),
+        ("No USB devices available", "沒有可用的 USB 裝置"),
+        ("Share", "分享"),
+        ("Attach", "連接"),
+        ("Detach", "中斷連接"),
+        ("Hide the debugger storage volume", "隱藏偵錯器的儲存卷"),
+        ("Storage may be slow. Disconnecting during a write can corrupt the file system.", "儲存裝置的讀寫速度可能較慢。寫入時中斷連接可能會損毀檔案系統。"),
+        ("Paired Bluetooth keyboards and mice will disconnect from the sharing computer.", "分享此裝置的電腦將中斷與已配對的藍牙鍵盤和滑鼠的連線。"),
+        ("Audio or video from this USB device may stutter or stop.", "此 USB 裝置的音訊或視訊可能會卡頓或中斷。"),
     ].iter().cloned().collect();
 }

@@ -1488,9 +1488,15 @@ pub fn start_os_service() {
 
     let mut cm0 = false;
     let mut last_restart = Instant::now();
+    #[cfg(feature = "usb-tunnel")]
+    let usb_service = tcdesk_usb::broker::start();
     #[cfg(feature = "drm")]
     let mut drm_capture = DrmCaptureSwitch::new();
     while running.load(Ordering::SeqCst) {
+        #[cfg(feature = "usb-tunnel")]
+        if usb_service.as_ref().is_some_and(|service| service.terminated()) {
+            break;
+        }
         #[cfg(feature = "drm")]
         if drm_capture.poll() {
             log::info!(

@@ -1952,6 +1952,8 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        self.lc.write().unwrap().revoke_usb();
         #[cfg(feature = "transport-v1")]
         self.cancel_transport_v1_setup();
         if self.hardware_kvm.as_ref().and_then(|kvm| kvm.close()).is_some() {

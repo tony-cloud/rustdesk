@@ -124,6 +124,7 @@ message Features {
   bool port_forward_mux = 3;
   bool port_forward_multi_target = 4;
   bool port_forward_udp = 5;
+  uint32 usb_tunnel = 6;
 }
 
 message CodecAbility {
@@ -1076,6 +1077,26 @@ message PortForwardChannel {
   }
 }
 
+// A separate record keeps legacy receivers from treating USB as a desktop login.
+message UsbBootstrap {
+  enum Kind {
+    Unknown = 0;
+    Request = 1;
+    Grant = 2;
+    Redeem = 3;
+    Ready = 4;
+    Reject = 5;
+  }
+  Kind kind = 1;
+  uint32 version = 2;
+  uint32 role = 3; // 0 control, 1 device
+  uint64 device = 4;
+  uint32 generation = 5;
+  uint32 direction = 6; // 0 control, 1 viewer exports, 2 host exports
+  bytes ticket = 7; // 32 bytes, only on Grant and Redeem
+  string peer_id = 8;
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1113,5 +1134,6 @@ message Message {
     OSLogin os_login = 34;
     HardwareKvmInput hardware_kvm_input = 35;
     KvmStatus hardware_kvm_status = 36;
+    UsbBootstrap usb_bootstrap = 37;
   }
 }

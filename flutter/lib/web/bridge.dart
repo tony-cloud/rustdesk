@@ -1341,6 +1341,14 @@ class RustdeskImpl {
     throw UnimplementedError("sessionCloseVoiceCall");
   }
 
+  Future<String> sessionUsbRequest(
+          {required UuidValue sessionId, required String request, dynamic hint}) async =>
+      '{"available":false,"unsupported":true}';
+
+  Future<String> cmUsbRequest(
+          {required int id, required String request, dynamic hint}) async =>
+      '{"available":false,"unsupported":true}';
+
   Future<void> cmHandleIncomingVoiceCall(
       {required int id, required bool accept, dynamic hint}) {
     throw UnimplementedError("cmHandleIncomingVoiceCall");

@@ -1,0 +1,19 @@
+[package]
+name = "usb-tunnel-proxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+
+[dependencies]
+usb-tunnel-proto = { path = "../usb-tunnel-proto" }
+usb-tunnel-policy = { path = "../usb-tunnel-policy" }
+usb-tunnel-platform = { path = "../usb-tunnel-platform" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["test-util"] }
+
+[[example]]
+name = "vhci_probe"
+test = true

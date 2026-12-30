@@ -949,5 +949,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("The saved fingerprint does not match. If you expected this change, forget the saved fingerprint and reconnect.", "L’empreinte enregistrée ne correspond pas. Si vous vous attendiez à ce changement, oubliez l’empreinte enregistrée et reconnectez-vous."),
         ("Forget fingerprint", "Oublier l’empreinte"),
         ("Saved fingerprint removed. Reconnect to review the new fingerprint.", "L’empreinte enregistrée a été supprimée. Reconnectez-vous pour vérifier la nouvelle empreinte."),
+        ("USB devices", ""),
+        ("No USB devices available", ""),
+        ("Share", ""),
+        ("Attach", ""),
+        ("Detach", ""),
+        ("Hide the debugger storage volume", ""),
+        ("Storage may be slow. Disconnecting during a write can corrupt the file system.", ""),
+        ("Paired Bluetooth keyboards and mice will disconnect from the sharing computer.", ""),
+        ("Audio or video from this USB device may stutter or stop.", ""),
     ].iter().cloned().collect();
 }

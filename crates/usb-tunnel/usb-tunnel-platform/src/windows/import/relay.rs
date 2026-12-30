@@ -1,0 +1,285 @@
+//! IPC can disappear before the desktop proxy's final completions reach UDE.
+//! Keep ownership here through the last local write.
+use super::invalid;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{mpsc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{duplex, split, DuplexStream},
+    sync::oneshot,
+    task::unconstrained,
+    time::{timeout_at, Instant},
+};
+use usb_tunnel_proto::{
+    read_command, read_reply, write_urb, Pending, TunnelStream, CMD_SUBMIT, CMD_UNLINK, RET_UNLINK,
+};
+
+const WRITE_LIMIT: Duration = Duration::from_millis(100);
+const MAX_PENDING: usize = 512;
+
+pub(super) struct Drain {
+    stop: oneshot::Sender<()>,
+    done: mpsc::Receiver<io::Result<()>>,
+}
+
+impl Drain {
+    pub fn finish(self) -> io::Result<()> {
+        // The relay can already have completed after an IPC EOF.
+        let _ = self.stop.send(());
+        self.done
+            .recv_timeout(Duration::from_millis(275))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDE drain did not finish"))?
+    }
+}
+
+pub(super) fn start(driver: impl TunnelStream) -> (DuplexStream, Drain) {
+    let (client, ipc) = duplex(128 * 1024);
+    let (stop, cancelled) = oneshot::channel();
+    let (tx, done) = mpsc::channel();
+    tokio::spawn(async move {
+        let result = relay(driver, ipc, cancelled).await;
+        if let Err(e) = &result {
+            log::trace!("UDE relay stopped: {e}");
+        }
+        let _ = tx.send(result);
+    });
+    (client, Drain { stop, done })
+}
+
+async fn relay(
+    driver: impl TunnelStream,
+    ipc: DuplexStream,
+    mut cancelled: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let (mut input, mut output) = split(driver);
+    let (mut replies, mut requests) = split(ipc);
+    let pending = Mutex::new(HashMap::new());
+    let mut drain_deadline = None;
+    let write_deadline = || Instant::now() + WRITE_LIMIT;
+    let outcome = {
+        let forward = async {
+            loop {
+                let command = read_command(&mut input).await?;
+                {
+                    let mut live = pending.lock().unwrap();
+                    if live.contains_key(&command.seqnum) {
+                        return Err(invalid("duplicate UDE request"));
+                    }
+                    live.insert(command.seqnum, Pending::from(&command));
+                    if live.len() > MAX_PENDING {
+                        return Err(invalid("too many outstanding UDE requests"));
+                    }
+                }
+                write_urb(&mut requests, &command).await?;
+            }
+        };
+        tokio::pin!(forward);
+        loop {
+            // A cooperative yield between the header and payload must not look
+            // like an empty IPC queue at stop. Only one record bypasses the budget.
+            let reply = read_reply(&mut replies, |seq| {
+                pending.lock().unwrap().get(&seq).cloned()
+            });
+            let response = tokio::select! {
+                biased;
+                reply = unconstrained(reply) => {
+                    match reply {
+                        Ok(response) => response,
+                        Err(e) => break Err(e),
+                    }
+                }
+                _ = async {}, if drain_deadline.is_some() => break Ok(()),
+                _ = &mut cancelled => break Ok(()),
+                result = &mut forward => break result,
+            };
+            // Ready replies take priority over stop, but share the final drain's
+            // budget so a slow driver cannot restart the timeout for each one.
+            if drain_deadline.is_none()
+                && !matches!(
+                    cancelled.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                )
+            {
+                drain_deadline = Some(write_deadline());
+            }
+            // Never append another record to a partially written USB/IP reply.
+            // If the driver itself stalls, proceed directly to bounded detach.
+            let deadline = drain_deadline.unwrap_or_else(write_deadline);
+            timeout_at(deadline, write_urb(&mut output, &response)).await??;
+            let mut live = pending.lock().unwrap();
+            if let Some(request) = live.remove(&response.seqnum) {
+                if response.command == RET_UNLINK && matches!(response.status, -104 | -2) {
+                    live.remove(&request.unlink_seqnum);
+                }
+            }
+        }
+    };
+    let mut pending = pending.into_inner().unwrap();
+    timeout_at(drain_deadline.unwrap_or_else(write_deadline), async {
+        // A successful unlink retires its target without a second completion.
+        let unlinks: Vec<_> = pending
+            .values()
+            .filter(|p| p.command == CMD_UNLINK)
+            .cloned()
+            .collect();
+        for unlink in unlinks {
+            pending.remove(&unlink.seqnum);
+            let target = unlink.unlink_seqnum;
+            let status = if pending
+                .get(&target)
+                .is_some_and(|p| p.command == CMD_SUBMIT)
+            {
+                pending.remove(&target);
+                -104
+            } else {
+                -2
+            };
+            write_urb(&mut output, &unlink.completion(status, Vec::new())).await?;
+        }
+        for submit in pending.into_values() {
+            write_urb(&mut output, &submit.completion(-104, Vec::new())).await?;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    match outcome {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+    use usb_tunnel_proto::{Urb, DIR_IN};
+
+    fn command(seqnum: u32, unlink_seqnum: u32) -> Urb {
+        Urb {
+            command: if unlink_seqnum == 0 {
+                CMD_SUBMIT
+            } else {
+                CMD_UNLINK
+            },
+            seqnum,
+            unlink_seqnum,
+            devid: 0x10001,
+            ep: 1,
+            direction: DIR_IN,
+            length: if unlink_seqnum == 0 { 32 } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ipc_loss_drains_once_even_with_interleaved_unlinks() {
+        let (mut kernel, driver) = duplex(1024);
+        let (mut client, ipc) = duplex(1024);
+        let (_stop, rx) = oneshot::channel();
+        let task = tokio::spawn(relay(driver, ipc, rx));
+        let mut pending = HashMap::new();
+        for request in [
+            command(1, 0),
+            command(2, 0),
+            command(3, 1),
+            command(4, 0),
+            command(5, 2),
+        ] {
+            write_urb(&mut kernel, &request).await.unwrap();
+            let forwarded = read_command(&mut client).await.unwrap();
+            pending.insert(forwarded.seqnum, Pending::from(&forwarded));
+        }
+        write_urb(&mut client, &pending[&2].completion(0, vec![42]))
+            .await
+            .unwrap();
+        drop(client);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let reply = read_reply(&mut kernel, |s| pending.get(&s).cloned())
+                .await
+                .unwrap();
+            seen.push((reply.seqnum, reply.status));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [(2, 0), (3, -104), (4, -104), (5, -2)]);
+        assert!(kernel.read_u8().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_queued_completions_without_forwarding_new_requests() {
+        let (mut kernel, driver) = duplex(128 * 1024);
+        let (mut client, ipc) = duplex(128 * 1024);
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::spawn(relay(driver, ipc, rx));
+        let mut batch = Vec::new();
+        for seq in 1..=MAX_PENDING as u32 {
+            write_urb(&mut kernel, &command(seq, 0)).await.unwrap();
+            let forwarded = read_command(&mut client).await.unwrap();
+            let reply = forwarded.completion(0, seq.to_be_bytes().to_vec());
+            write_urb(&mut batch, &reply).await.unwrap();
+        }
+        // Start with a fresh poll budget so the full batch, next request and
+        // stop are all ready when the current-thread relay next runs.
+        tokio::task::yield_now().await;
+        client.write_all(&batch).await.unwrap();
+        write_urb(&mut kernel, &command(MAX_PENDING as u32 + 1, 0))
+            .await
+            .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        for seq in 1..=MAX_PENDING as u32 {
+            let reply = read_reply(&mut kernel, |s| Some(Pending::from(&command(s, 0))))
+                .await
+                .unwrap();
+            assert_eq!((reply.seqnum, reply.status), (seq, 0));
+            assert_eq!(reply.data, seq.to_be_bytes());
+        }
+        assert!(client.read_u8().await.is_err());
+        assert!(kernel.read_u8().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_driver_does_not_extend_detach_or_receive_a_duplicate() {
+        let (mut kernel, driver) = duplex(16);
+        let (mut client, ipc) = duplex(1024);
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::spawn(relay(driver, ipc, rx));
+        write_urb(&mut kernel, &command(1, 0)).await.unwrap();
+        let request = read_command(&mut client).await.unwrap();
+        write_urb(&mut client, &request.completion(0, vec![42]))
+            .await
+            .unwrap();
+        let mut first = [0; 8];
+        kernel.read_exact(&mut first).await.unwrap();
+        stop.send(()).unwrap();
+        let error = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let mut tail = Vec::new();
+        kernel.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.len() <= 16);
+    }
+}

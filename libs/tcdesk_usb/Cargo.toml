@@ -1,0 +1,51 @@
+[package]
+name = "tcdesk_usb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+publish = false
+
+[features]
+share-cli = ["dep:base"]
+
+[[bin]]
+name = "tcdesk-usb-share"
+path = "src/bin/tcdesk-usb-share.rs"
+required-features = ["share-cli"]
+
+[dependencies]
+async-trait = "0.1"
+base = { path = "../base", optional = true }
+hbb_common = { path = "../hbb_common" }
+log = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+usb-tunnel-platform = { path = "../../crates/usb-tunnel/usb-tunnel-platform" }
+usb-tunnel-policy = { path = "../../crates/usb-tunnel/usb-tunnel-policy" }
+usb-tunnel-proto = { path = "../../crates/usb-tunnel/usb-tunnel-proto" }
+usb-tunnel-proxy = { path = "../../crates/usb-tunnel/usb-tunnel-proxy" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+signal-hook = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

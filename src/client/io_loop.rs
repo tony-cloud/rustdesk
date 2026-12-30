@@ -111,6 +111,8 @@ use std::{
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     round: u32,
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    usb: Option<super::usb::Round>,
     kvm: super::hardware_kvm::Round,
     kvm_native: Option<Arc<super::hardware_kvm::native::NativeRound>>,
     audio_sender: MediaSender,
@@ -176,6 +178,8 @@ impl<T: InvokeUiSession> Remote<T> {
         Self {
             handler,
             round: 0,
+            #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+            usb: None,
             kvm,
             kvm_native: None,
             audio_sender: crate::client::start_audio_thread(),
@@ -216,6 +220,11 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.is_current_round() {
             return;
         }
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        self.current_round_allows(|| {
+            self.handler.lc.write().unwrap().revoke_usb();
+            true
+        });
         if let Some(session) = &self.handler.hardware_kvm {
             let state = self.handler.connection_round_state.lock().unwrap();
             if state.is_round_gt(round) {
@@ -293,6 +302,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         return;
                     }
                     state.set_connected();
+                    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                    if conn_type == ConnType::DEFAULT_CONN && kcp.is_none() && !self.kvm.requested() {
+                        self.usb = super::usb::Round::begin(
+                            &self.handler, &peer, direct, pk.as_deref(), key, token,
+                        );
+                    }
                 }
                 let is_secured = peer.is_secured();
                 #[cfg(feature = "transport-v1")]
@@ -611,6 +626,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                drop(self.usb.take());
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 if let Some(native) = &self.kvm_native {
                     native.retire();
@@ -1145,6 +1162,8 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         match data {
             Data::Close => {
+                #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                drop(self.usb.take());
                 self.send_close_reason(peer, "").await;
                 if peer.is_webrtc() {
                     // Reconnect starts the next round without waiting for this one, and that
@@ -2221,6 +2240,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                Some(message::Union::UsbBootstrap(reply)) => {
+                    if let Some(usb) = &self.usb {
+                        usb.receive(reply);
+                    }
+                }
                 Some(message::Union::Hash(hash)) => {
                     if !self
                         .handler
@@ -2311,6 +2336,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(feature = "transport-v1")]
                         if !self.file_publication_current() {
                             return false;
+                        }
+                        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                        if let Some(usb) = &mut self.usb {
+                            usb.authorized(&pi, &self.sender);
                         }
                         handler
                             .as_ref()

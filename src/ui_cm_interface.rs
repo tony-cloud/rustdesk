@@ -252,6 +252,15 @@ lazy_static::lazy_static! {
     static ref CLIENTS: RwLock<HashMap<i32, Client>> = Default::default();
 }
 
+#[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+mod usb;
+#[cfg(all(
+    feature = "usb-tunnel",
+    feature = "flutter",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub(crate) use usb::usb_request;
+
 static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone)]
@@ -1011,6 +1020,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::ClickTime(ms) => {
                                     CLICK_TIME.store(ms, Ordering::SeqCst);
                                 }
+                                #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                                Data::UsbResponse { nonce, response } => {
+                                    usb::reply(&self.tx, nonce, response);
+                                }
                                 Data::ChatMessage { text } => {
                                     self.cm.new_message(self.conn_id, text);
                                 }
@@ -1175,6 +1188,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
                 Some(data) = self.rx.recv() => {
+                    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                    if let Data::UsbRequest { nonce, .. } = &data {
+                        if !self.stream.is_trusted_usb_host() || !usb::pending(&self.tx, *nonce) {
+                            usb::reply(&self.tx, *nonce, usb::UNAVAILABLE.to_owned());
+                            continue;
+                        }
+                    }
                     // For FileBlockFromCM, data is sent separately via send_raw (data field has #[serde(skip)]).
                     // This avoids JSON encoding overhead for large binary data.
                     // This mirrors the WriteBlock pattern in start_ipc (see rx_to_cm handler).

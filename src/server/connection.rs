@@ -79,6 +79,8 @@ mod hardware_kvm;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+#[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+mod usb;
 mod windowed_read;
 #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
 mod desktop_v1;
@@ -420,6 +422,8 @@ pub struct Connection<'a> {
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    usb: usb::Host,
     #[cfg(feature = "transport-v1")]
     transport_v1: Option<crate::transport_v1::host::HostAdmission>,
     #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
@@ -737,6 +741,8 @@ impl Connection<'_> {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+            usb: usb::Host::new(is_kcp),
             #[cfg(feature = "transport-v1")]
             transport_v1,
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
@@ -880,7 +886,14 @@ impl Connection<'_> {
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        let mut pending_input = (!conn.uses_file_v1() && !conn.uses_desktop_v1())
+            .then_some((_rx_input, tx_cloned));
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos"))
+        )))]
         if !conn.uses_file_v1() && !conn.uses_desktop_v1() {
             std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
         }
@@ -1047,6 +1060,13 @@ impl Connection<'_> {
                             conn.send(msg_out).await;
                             conn.chat_unanswered = false;
                         }
+                        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                        ipc::Data::UsbCmLost => conn.usb = usb::Host::Disabled,
+                        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                        ipc::Data::UsbRequest { nonce, request } => {
+                            let response = conn.usb.dispatch(&request);
+                            conn.send_to_cm(ipc::Data::UsbResponse { nonce, response });
+                        }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                             if enabled && managed_denials.blocks_switch(&name) {
@@ -1066,6 +1086,8 @@ impl Connection<'_> {
                                 continue;
                             }
                             log::info!("Change permission {} -> {}", name, enabled);
+                            #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                            conn.usb.revoke();
                             // Android broadcasts these to every connection; only remote sessions use them.
                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
                                 continue;
@@ -1431,6 +1453,36 @@ impl Connection<'_> {
                                     drop(bytes);
                                 }
                                 if let Ok(msg_in) = parsed {
+                                    #[cfg(all(feature = "usb-tunnel", target_os = "linux"))]
+                                    if !conn.usb.allows_cli(&msg_in, conn.authorized, conn.login_scope.is_some()) {
+                                        break;
+                                    }
+                                    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                                    if !conn.authorized && msg_in.has_usb_bootstrap() {
+                                        // A switch-sides login can start input without setting login_scope.
+                                        if pending_input.is_none() {
+                                            break;
+                                        }
+                                        drop(pending_input);
+                                        drop(_raii_id);
+                                        // Only the parent contributes desktop permissions to IPC.
+                                        drop(_raii_control_permissions_id);
+                                        #[cfg(feature = "unix-file-copy-paste")]
+                                        {
+                                            // The USB pump never drains desktop clipboard events.
+                                            drop(rx_clip);
+                                            drop(rx_clip_holder);
+                                        }
+                                        conn.serve_usb(msg_in.usb_bootstrap()).await;
+                                        return (None, None);
+                                    }
+                                    // Starting or stopping the input worker can reset keys in another session.
+                                    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                                    if pending_input.is_some() && usb::starts_login(&msg_in) {
+                                        if let Some((receiver, tx)) = pending_input.take() {
+                                            std::thread::spawn(move || Self::handle_input(receiver, tx));
+                                        }
+                                    }
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -2847,6 +2899,8 @@ impl Connection<'_> {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        self.advertise_usb(&mut res).await;
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
@@ -3836,6 +3890,10 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
+        #[cfg(all(feature = "usb-tunnel", target_os = "linux"))]
+        if crate::usb_host_cli::scoped() {
+            return;
+        }
         #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
         if self.uses_file_v1() {
             self.begin_file_v1_cm();
@@ -3843,9 +3901,11 @@ impl Connection<'_> {
         }
         if let Some(p) = self.start_cm_ipc_para.take() {
             tokio::spawn(async move {
-                #[cfg(windows)]
+                #[cfg(any(windows, all(feature = "usb-tunnel", any(target_os = "linux", target_os = "macos"))))]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
+                    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                    let _ = tx_from_cm_clone.send(Data::UsbCmLost);
                     #[cfg(windows)]
                     let _ = tx_from_cm_clone.send(Data::WindowedReadCmLost);
                     log::warn!("ipc to connection manager exit: {}", err);
@@ -3884,6 +3944,10 @@ impl Connection<'_> {
             }
             if let Some(message) = self.authorized_scope_violation(&msg) {
                 return self.handle_authorized_scope_violation(message).await;
+            }
+            #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+            if let Some(message::Union::UsbBootstrap(request)) = &msg.union {
+                return self.request_usb(request).await;
             }
             #[cfg(all(feature = "transport-v1", any(windows, target_os = "linux", target_os = "macos")))]
             if self.uses_file_v1() {
@@ -6569,6 +6633,8 @@ impl Connection<'_> {
     }
 
     async fn on_close(&mut self, reason: &str, lock: bool) {
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        self.usb.revoke();
         if self.closed {
             return;
         }
@@ -7823,6 +7889,9 @@ async fn start_ipc(
                     }
                     Ok(Some(data)) => {
                         match data {
+                            #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                            ipc::Data::UsbRequest { ref request, .. }
+                                if request.len() > 65536 || !stream.is_trusted_usb_cm().await => {}
                             ipc::Data::ClickTime(_)=> {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
@@ -8950,6 +9019,52 @@ mod test {
         let (accepted, addr) = listener.accept().await.unwrap();
         let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
         (served, controller, addr)
+    }
+
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn usb_unknown_ticket_closes_encrypted_connection_before_login() {
+        use hbb_common::sodiumoxide::crypto::secretbox::Key;
+
+        let (mut served, mut viewer, addr) = stalled_incoming().await;
+        served.set_key(Key([17; 32]));
+        viewer.set_key(Key([17; 32]));
+        // Start after the identity handshake, outside the shared admission-count tests.
+        let guard = UnauthorizedID {
+            id: 2_000_001,
+            shared: Arc::new(UnauthorizedShared {
+                evicted: AtomicBool::new(false),
+                notify: Default::default(),
+            }),
+        };
+        let host = Box::pin(Connection::start(
+            addr,
+            served,
+            guard.id,
+            Default::default(),
+            Default::default(),
+            guard,
+        ));
+        let dial = async {
+            let hash = viewer.next().await.unwrap().unwrap();
+            assert!(Message::parse_from_bytes(&hash).unwrap().has_hash());
+            let mut request = Message::new();
+            request.set_usb_bootstrap(UsbBootstrap {
+                kind: usb_bootstrap::Kind::Redeem.into(),
+                version: 1,
+                ticket: vec![42; 32].into(),
+                peer_id: "viewer".into(),
+                ..Default::default()
+            });
+            viewer.send(&request).await.unwrap();
+            while let Some(bytes) = viewer.next().await {
+                let message = Message::parse_from_bytes(&bytes.unwrap()).unwrap();
+                assert!(message.has_test_delay() || message.misc().has_permission_info());
+            }
+        };
+        timeout(5000, async { tokio::join!(host, dial) })
+            .await
+            .unwrap();
     }
 
     // Live connections, not bookkeeping: with the limit reached by connections stalled in the

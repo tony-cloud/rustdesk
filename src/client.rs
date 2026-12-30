@@ -104,6 +104,8 @@ mod forward_transport;
 pub(crate) mod lan_pins;
 mod login_method;
 pub(crate) mod secure_lan;
+#[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+mod usb;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod terminal_cli;
 mod peer_preferences;
@@ -534,6 +536,8 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         let transport = ForwardTransport::for_connection(conn_type, peer, &interface)?;
+        #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+        let (transport, usb_dial) = usb::select_transport(transport, &interface)?;
         if secure_lan::is_lan_target(peer) {
             let (stream, pk) = secure_lan::connect(peer, transport, interface).await?;
             return Ok(((stream, true, Some(pk), None, "TCP"), (0, String::new())));
@@ -581,6 +585,10 @@ impl Client {
                 }
             }
             Ok(x) => {
+                #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+                if usb_dial {
+                    return Ok((x.0, x.1));
+                }
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
@@ -3142,6 +3150,8 @@ pub(crate) enum PortForwardMode {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    usb: usb::Slot,
     lan_host_id: Option<String>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,

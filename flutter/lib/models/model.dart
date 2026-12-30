@@ -1735,6 +1735,7 @@ class FfiModel with ChangeNotifier {
       }
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
+      _pi.features.usbTunnel = features['usb_tunnel'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -4949,6 +4950,7 @@ class Resolution {
 
 class Features {
   bool privacyMode = false;
+  bool usbTunnel = false;
 }
 
 const kInvalidDisplayIndex = -1;

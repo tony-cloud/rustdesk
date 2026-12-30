@@ -1858,6 +1858,27 @@ pub fn session_close_voice_call(session_id: SessionID) {
     }
 }
 
+#[allow(unused_variables)]
+pub fn session_usb_request(session_id: SessionID, request: String) -> String {
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        let key = session.lc.read().unwrap().usb_key();
+        return match key {
+            Some(key) => tcdesk_usb::dispatch(&key, &request),
+            None => r#"{"available":false,"eligible":true}"#.to_owned(),
+        };
+    }
+    r#"{"available":false,"unsupported":true}"#.to_owned()
+}
+
+#[allow(unused_variables)]
+pub fn cm_usb_request(id: i32, request: String) -> String {
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    return crate::ui_cm_interface::usb_request(id, request);
+    #[cfg(not(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos"))))]
+    r#"{"available":false,"unsupported":true}"#.to_owned()
+}
+
 pub fn session_get_conn_token(session_id: SessionID) -> SyncReturn<Option<String>> {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         SyncReturn(session.get_conn_token())

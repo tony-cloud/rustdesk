@@ -694,6 +694,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
 
+    #[cfg(feature = "usb-tunnel")]
+    let usb_service = tcdesk_usb::broker::start();
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
@@ -805,6 +807,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         unsafe { CloseHandle(h_process) };
     }
 
+    #[cfg(feature = "usb-tunnel")]
+    drop(usb_service);
     status_handle.set_service_status(ServiceStatus {
         service_type: SERVICE_TYPE,
         current_state: ServiceState::Stopped,

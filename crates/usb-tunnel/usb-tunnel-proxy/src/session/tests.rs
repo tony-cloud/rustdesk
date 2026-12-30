@@ -1,0 +1,855 @@
+use super::*;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+use tokio::io::{duplex, DuplexStream};
+use usb_tunnel_platform::{descriptor_facts, Attached, Captured, Lease};
+use usb_tunnel_proto::{
+    read_command, read_reply, write_urb, BoxStream, Descriptor, DescriptorSnapshot, Pending,
+    StreamRole, Urb, CMD_SUBMIT, DIR_OUT,
+};
+
+#[derive(Default)]
+struct Lab {
+    connect_delay: Duration,
+    unbind_delay: Duration,
+    links: Mutex<HashMap<StreamRole, DuplexStream>>,
+    waiting: tokio::sync::Notify,
+    watching: tokio::sync::Notify,
+    physical: Mutex<Option<DuplexStream>>,
+    virtual_port: Mutex<Option<DuplexStream>>,
+    arrived: Mutex<Vec<DeviceInfo>>,
+    releases: Arc<AtomicUsize>,
+    captured: Mutex<Vec<String>>,
+    attached: Mutex<Vec<u16>>,
+}
+
+impl Lab {
+    fn lease(&self, delay: Duration) -> Lease {
+        let count = self.releases.clone();
+        Lease::new(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl StreamProvider for Lab {
+    async fn open(&self, role: StreamRole) -> io::Result<BoxStream> {
+        if !self.connect_delay.is_zero() {
+            time::sleep(self.connect_delay).await;
+        }
+        let (a, b) = duplex(2048);
+        assert!(self.links.lock().unwrap().insert(role, b).is_none());
+        self.waiting.notify_one();
+        Ok(Box::new(a))
+    }
+
+    async fn accept(&self, role: StreamRole) -> io::Result<BoxStream> {
+        loop {
+            if let Some(stream) = self.links.lock().unwrap().remove(&role) {
+                return Ok(Box::new(stream));
+            }
+            self.waiting.notified().await;
+        }
+    }
+}
+
+const CAPTURE_NIC: u8 = 10;
+
+fn snapshot(pid: u8) -> DescriptorSnapshot {
+    let mut snapshot = DescriptorSnapshot {
+        devid: 0x10002,
+        speed: 3,
+        descriptors: vec![
+            Descriptor {
+                kind: 1,
+                index: 0,
+                w_index: 0,
+                data: vec![
+                    18, 1, 0, 2, 0, 0, 0, 64, 0x3a, 0x30, pid, 0, 0, 1, 0, 0, 0, 1,
+                ],
+            },
+            Descriptor {
+                kind: 2,
+                index: 0,
+                w_index: 0,
+                data: vec![
+                    9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 255, 0, 0, 0, 7, 5, 2, 2, 0, 2,
+                    0,
+                ],
+            },
+        ],
+    };
+    if pid == CAPTURE_NIC {
+        snapshot.descriptors[1].data[14..17].copy_from_slice(&[2, 6, 0]);
+    }
+    snapshot
+}
+
+fn device(port: &str, pid: u8) -> DeviceInfo {
+    let mut facts = descriptor_facts(&snapshot(pid)).unwrap();
+    facts.virtual_bus = Some(false);
+    facts.network.complete = true;
+    DeviceInfo {
+        id: format!("board-{pid}"),
+        port: port.into(),
+        label: "Board".into(),
+        facts,
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for Lab {
+    async fn enumerate(&self) -> io::Result<Vec<DeviceInfo>> {
+        Ok(vec![device("1-2", 1)])
+    }
+
+    async fn capture(&self, device: &DeviceInfo, approval: &Approval) -> io::Result<Captured> {
+        approval.check(device)?;
+        self.captured.lock().unwrap().push(device.id.clone());
+        let (stream, driver) = duplex(1024);
+        *self.physical.lock().unwrap() = Some(driver);
+        Ok(Captured {
+            snapshot: snapshot(device.facts.pid as u8),
+            stream: Box::new(stream),
+            lease: self.lease(self.unbind_delay),
+        })
+    }
+
+    async fn attach(&self, snapshot: &DescriptorSnapshot) -> io::Result<Attached> {
+        self.attached.lock().unwrap().push(snapshot.vid_pid()?.1);
+        let (stream, driver) = duplex(1024);
+        *self.virtual_port.lock().unwrap() = Some(driver);
+        Ok(Attached {
+            stream: Box::new(stream),
+            lease: self.lease(Duration::ZERO),
+        })
+    }
+
+    async fn wait_for_arrival(&self, _port: &str) -> io::Result<DeviceInfo> {
+        self.watching.notify_one();
+        let next = self.arrived.lock().unwrap().pop();
+        match next {
+            Some(device) => Ok(device),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn config(dialer: bool) -> SessionConfig {
+    SessionConfig {
+        dialer,
+        platform: Platform::Linux,
+        export: true,
+        import: true,
+        lz4: dialer,
+    }
+}
+
+async fn event(rx: &mut mpsc::Receiver<Event>) -> Event {
+    time::timeout(Duration::from_secs(4), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn share(
+    session: &Session,
+    peer: &Session,
+    peer_events: &mut mpsc::Receiver<Event>,
+    device_id: u64,
+) {
+    session
+        .send(Command::Share {
+            request_id: None,
+            export: Export {
+                device_id,
+                device: device("1-2", 1),
+                approval: Approval::default(),
+                options: PumpOptions::default(),
+            },
+        })
+        .await
+        .unwrap();
+    let Event::Offer {
+        request_id,
+        device,
+        squelch: None,
+    } = event(peer_events).await
+    else {
+        panic!("expected an offer");
+    };
+    assert_eq!(device.device_id, device_id);
+    peer.send(Command::Accept {
+        request_id,
+        options: PumpOptions::default(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn bulk_out(importer: &Lab, exporter: &Lab, seqnum: u32, data: &[u8]) {
+    let mut host = importer.virtual_port.lock().unwrap().take().unwrap();
+    let mut physical = exporter.physical.lock().unwrap().take().unwrap();
+    let request = Urb {
+        command: CMD_SUBMIT,
+        devid: 0x10002,
+        seqnum,
+        direction: DIR_OUT,
+        ep: 2,
+        length: data.len() as u32,
+        data: data.to_vec(),
+        ..Default::default()
+    };
+    write_urb(&mut host, &request).await.unwrap();
+    assert_eq!(read_command(&mut physical).await.unwrap(), request);
+    let completion = request.completion(0, vec![]);
+    write_urb(&mut physical, &completion).await.unwrap();
+    let reply = read_reply(&mut host, |seq| {
+        (seq == seqnum).then(|| Pending::from(&request))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, completion);
+    *importer.virtual_port.lock().unwrap() = Some(host);
+    *exporter.physical.lock().unwrap() = Some(physical);
+}
+
+#[tokio::test]
+async fn storage_override_is_scoped_to_the_offered_device() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab::default());
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab, config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    for (device_id, squelch) in [(1, Some(true)), (3, None)] {
+        let mut board = device("1-2", 1);
+        board
+            .facts
+            .interfaces
+            .push(usb_tunnel_policy::InterfaceFacts {
+                configuration: 1,
+                number: 1,
+                class: 8,
+                subclass: 6,
+                protocol: 0x50,
+                ..Default::default()
+            });
+        client
+            .send(Command::Share {
+                request_id: None,
+                export: Export {
+                    device_id,
+                    device: board,
+                    approval: Approval::default(),
+                    options: PumpOptions {
+                        squelch_composite_msc: squelch,
+                        ..Default::default()
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let Event::Offer {
+            request_id,
+            squelch: received,
+            ..
+        } = event(&mut remote).await
+        else {
+            panic!("expected offer");
+        };
+        assert_eq!(received, squelch);
+        server.send(Command::Reject { request_id }).await.unwrap();
+        assert!(
+            matches!(event(&mut local).await, Event::Failure { device_id: Some(id), .. } if id == device_id)
+        );
+    }
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_exports_cycle_only_the_matching_port_and_release_on_close() {
+    let (left, right) = duplex(128);
+    let links = Arc::new(Lab::default());
+    let a = Arc::new(Lab::default());
+    let b = Arc::new(Lab::default());
+    let (client, mut local, first) = start(left, links.clone(), a.clone(), config(true));
+    let (server, mut remote, second) = start(right, links, b.clone(), config(false));
+    assert!(matches!(
+        event(&mut local).await,
+        Event::Ready { lz4: false, .. }
+    ));
+    assert!(matches!(
+        event(&mut remote).await,
+        Event::Ready { lz4: false, .. }
+    ));
+    share(&client, &server, &mut remote, 1).await;
+    for rx in [&mut local, &mut remote] {
+        assert!(matches!(
+            event(rx).await,
+            Event::Active {
+                device_id: 1,
+                generation: 1,
+                ..
+            }
+        ));
+    }
+    share(&server, &client, &mut local, 2).await;
+    for rx in [&mut local, &mut remote] {
+        assert!(matches!(
+            event(rx).await,
+            Event::Active {
+                device_id: 2,
+                generation: 1,
+                ..
+            }
+        ));
+    }
+    time::timeout(DEADLINE, async {
+        tokio::join!(
+            bulk_out(&b, &a, 11, b"to client"),
+            bulk_out(&a, &b, 22, b"to server board"),
+        );
+    })
+    .await
+    .unwrap();
+    *a.arrived.lock().unwrap() = vec![device("1-2", 3), device("1-20", 2)];
+    a.physical.lock().unwrap().take();
+    for rx in [&mut local, &mut remote] {
+        let next = event(rx).await;
+        assert!(
+            matches!(
+                next,
+                Event::Active {
+                    device_id: 1,
+                    generation: 2,
+                    device: Device {
+                        vid: 0x303a,
+                        pid: 3,
+                        ..
+                    }
+                }
+            ),
+            "{next:?}"
+        );
+    }
+    assert_eq!(*a.captured.lock().unwrap(), ["board-1", "board-3"]);
+    assert_eq!(*b.attached.lock().unwrap(), [1, 3]);
+    assert_eq!(b.releases.load(Ordering::SeqCst), 1);
+    drop(local);
+    let _closed = tokio::try_join!(first, second).unwrap();
+    assert_eq!(a.releases.load(Ordering::SeqCst), 3);
+    assert_eq!(b.releases.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_control_writer_cannot_postpone_liveness_deadline() {
+    let (left, _unread) = duplex(1);
+    let lab = Arc::new(Lab::default());
+    let (_handle, _events, task) = start(left, lab.clone(), lab, config(true));
+    let now = Instant::now();
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(now.elapsed() <= Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn idle_capture_nic_requires_both_local_opt_ins_and_never_rebinds() {
+    for accept_nic in [false, true] {
+        let (left, right) = duplex(256);
+        let lab = Arc::new(Lab::default());
+        let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+        let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+        assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+        assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+        let mut nic = device("1-2", CAPTURE_NIC);
+        nic.facts.network.is_nic = true;
+        let mut approval = Approval::default();
+        approval.config.allow_unrouted_capture_nic = true;
+        client
+            .send(Command::Share {
+                request_id: None,
+                export: Export {
+                    device_id: 1,
+                    device: nic.clone(),
+                    approval,
+                    options: PumpOptions::default(),
+                },
+            })
+            .await
+            .unwrap();
+        let Event::Offer { request_id, .. } = event(&mut remote).await else {
+            panic!("expected idle NIC offer");
+        };
+        let mut options = PumpOptions::default();
+        options.import_policy.allow_unrouted_capture_nic = accept_nic;
+        server
+            .send(Command::Accept {
+                request_id,
+                options,
+            })
+            .await
+            .unwrap();
+        if accept_nic {
+            assert!(matches!(event(&mut remote).await, Event::Active { .. }));
+            assert!(matches!(event(&mut local).await, Event::Active { .. }));
+            lab.arrived.lock().unwrap().push(nic);
+            lab.physical.lock().unwrap().take();
+            assert!(matches!(event(&mut local).await, Event::Failure { .. }));
+            assert_eq!(*lab.attached.lock().unwrap(), [u16::from(CAPTURE_NIC)]);
+        } else {
+            assert!(matches!(event(&mut remote).await, Event::Failure { .. }));
+            assert!(lab.attached.lock().unwrap().is_empty());
+        }
+        assert_eq!(lab.captured.lock().unwrap().len(), 1);
+        client.close();
+        let _closed = tokio::try_join!(first, second).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn blocked_replacement_is_never_recaptured() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab::default());
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    let mut nic = device("1-2", 9);
+    nic.facts.network.is_nic = true;
+    client
+        .send(Command::Share {
+            request_id: None,
+            export: Export {
+                device_id: 3,
+                device: nic.clone(),
+                approval: Approval::default(),
+                options: PumpOptions::default(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        event(&mut local).await,
+        Event::Failure {
+            device_id: Some(3),
+            ..
+        }
+    ));
+    share(&client, &server, &mut remote, 1).await;
+    assert!(matches!(event(&mut local).await, Event::Active { .. }));
+    lab.arrived.lock().unwrap().push(nic);
+    lab.physical.lock().unwrap().take();
+    let Event::Failure { error, .. } = event(&mut local).await else {
+        panic!("expected replacement denial");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(*lab.captured.lock().unwrap(), ["board-1"]);
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
+    assert_eq!(lab.releases.load(Ordering::SeqCst), 2);
+}
+
+async fn peer(stream: &mut DuplexStream, id: u64, op: Op) {
+    let frame = Frame {
+        device_id: 0,
+        generation: 0,
+        body: Body::Control(Control { request_id: id, op }),
+    };
+    write_frame(stream, &frame, false, false).await.unwrap();
+}
+
+async fn handshake(stream: &mut DuplexStream, events: &mut mpsc::Receiver<Event>) {
+    peer(
+        stream,
+        1,
+        Op::Hello {
+            version: 1,
+            platform: Platform::Linux,
+            export: true,
+            import: true,
+            lz4: false,
+        },
+    )
+    .await;
+    peer(stream, 1, Op::Ack).await;
+    assert!(matches!(event(events).await, Event::Ready { .. }));
+    for _ in 0..2 {
+        read_frame(stream, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn detach_crossing_replacement_accept_keeps_the_session_open() {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab.clone(), config(true));
+    handshake(&mut remote, &mut events).await;
+    let mut board = describe(2, 1, &device("1-2", 1), &Approval::default()).unwrap();
+    peer(&mut remote, 2, Op::Offer(board.clone())).await;
+    let Event::Offer { request_id, .. } = event(&mut events).await else {
+        panic!("expected offer");
+    };
+    session
+        .send(Command::Accept {
+            request_id,
+            options: PumpOptions::default(),
+        })
+        .await
+        .unwrap();
+    let role = |generation| StreamRole::Data {
+        device_id: 2,
+        generation,
+    };
+    let mut stream = lab.accept(role(1)).await.unwrap();
+    let frame = Frame {
+        device_id: 2,
+        generation: 1,
+        body: Body::Snapshot(snapshot(1)),
+    };
+    write_frame(&mut stream, &frame, false, false)
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut events).await, Event::Active { .. }));
+    drop(stream);
+    board.generation = 2;
+    peer(&mut remote, 3, Op::Offer(board)).await;
+    let _pending = time::timeout(DEADLINE, lab.accept(role(2)))
+        .await
+        .unwrap()
+        .unwrap();
+    peer(
+        &mut remote,
+        4,
+        Op::Detach {
+            device_id: 2,
+            generation: 1,
+        },
+    )
+    .await;
+    assert!(matches!(
+        event(&mut events).await,
+        Event::Detached { generation: 2, .. }
+    ));
+    peer(&mut remote, 5, Op::List).await;
+    assert!(matches!(event(&mut events).await, Event::List { .. }));
+    session.close();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn revoked_offer_cannot_capture_on_late_accept() {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab.clone(), config(true));
+    handshake(&mut remote, &mut events).await;
+    session
+        .send(Command::Share {
+            request_id: None,
+            export: Export {
+                device_id: 1,
+                device: device("1-2", 1),
+                approval: Approval::default(),
+                options: PumpOptions::default(),
+            },
+        })
+        .await
+        .unwrap();
+    let Body::Control(Control {
+        request_id,
+        op: Op::Offer(_),
+    }) = read_frame(&mut remote, false).await.unwrap().0.body
+    else {
+        panic!("expected offer");
+    };
+    session
+        .send(Command::Detach {
+            device_id: 1,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        event(&mut events).await,
+        Event::Detached { device_id: 1, .. }
+    ));
+    peer(
+        &mut remote,
+        request_id,
+        Op::Accept {
+            device_id: 1,
+            generation: 1,
+        },
+    )
+    .await;
+    peer(&mut remote, 2, Op::List).await;
+    assert!(matches!(event(&mut events).await, Event::List { .. }));
+    session.close();
+    task.await.unwrap().unwrap();
+    assert!(lab.captured.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disallowed_snapshots_with_matching_vid_pid_never_attach() {
+    for (class, subclass) in [(8, 0), (9, 0), (2, 6), (3, 0)] {
+        let mut spoof = snapshot(1);
+        let config = &mut spoof.descriptors[1].data;
+        config[14] = class;
+        config[15] = subclass;
+        if class == 3 {
+            config[2] += 9;
+            config.splice(18..18, [9, 0x21, 0x11, 1, 0, 1, 0x22, 7, 0]);
+            deny_snapshot(spoof.clone()).await;
+            spoof.descriptors.push(Descriptor {
+                kind: 0x22,
+                index: 0,
+                w_index: 0,
+                data: vec![5, 1, 9, 6, 0xa1, 1, 0xc0],
+            });
+        }
+        deny_snapshot(spoof).await;
+    }
+}
+
+async fn deny_snapshot(spoof: DescriptorSnapshot) {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab.clone(), config(true));
+    handshake(&mut remote, &mut events).await;
+    peer(
+        &mut remote,
+        2,
+        Op::Offer(Device {
+            device_id: 2,
+            generation: 1,
+            label: "Board".into(),
+            vid: 0x303a,
+            pid: 1,
+            warnings: 0,
+        }),
+    )
+    .await;
+    let Event::Offer { request_id, .. } = event(&mut events).await else {
+        panic!("expected offer")
+    };
+    session
+        .send(Command::Accept {
+            request_id,
+            options: PumpOptions::default(),
+        })
+        .await
+        .unwrap();
+    let mut stream = lab
+        .accept(StreamRole::Data {
+            device_id: 2,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    let frame = Frame {
+        device_id: 2,
+        generation: 1,
+        body: Body::Snapshot(spoof),
+    };
+    write_frame(&mut stream, &frame, false, false)
+        .await
+        .unwrap();
+    let Event::Failure { error, .. } = event(&mut events).await else {
+        panic!("expected denial")
+    };
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    session.close();
+    task.await.unwrap().unwrap();
+    assert!(lab.attached.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sticky_watch_includes_slow_unbind_in_its_ten_seconds() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab {
+        unbind_delay: Duration::from_millis(1600),
+        ..Lab::default()
+    });
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    share(&client, &server, &mut remote, 1).await;
+    assert!(matches!(event(&mut local).await, Event::Active { .. }));
+    let disconnected = Instant::now();
+    lab.physical.lock().unwrap().take();
+    time::timeout(DEADLINE, lab.watching.notified())
+        .await
+        .unwrap();
+    // Let both native release threads finish before advancing simulated time.
+    time::timeout(DEADLINE, async {
+        while lab.releases.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    time::pause();
+    let Event::Failure { error, .. } = time::timeout(Duration::from_secs(11), local.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected sticky timeout");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!((10..11).contains(&disconnected.elapsed().as_secs()));
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
+}
+
+#[tokio::test]
+async fn lost_control_heartbeat_releases_an_active_export_within_five_seconds() {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab.clone(), config(true));
+    handshake(&mut remote, &mut events).await;
+    session
+        .send(Command::Share {
+            request_id: None,
+            export: Export {
+                device_id: 1,
+                device: device("1-2", 1),
+                approval: Approval::default(),
+                options: PumpOptions::default(),
+            },
+        })
+        .await
+        .unwrap();
+    let Body::Control(Control {
+        request_id,
+        op: Op::Offer(_),
+    }) = read_frame(&mut remote, false).await.unwrap().0.body
+    else {
+        panic!("expected offer");
+    };
+    peer(
+        &mut remote,
+        request_id,
+        Op::Accept {
+            device_id: 1,
+            generation: 1,
+        },
+    )
+    .await;
+    let mut stream = lab
+        .accept(StreamRole::Data {
+            device_id: 1,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    let (mut frame, _) = read_frame(&mut stream, false).await.unwrap();
+    assert!(matches!(frame.body, Body::Snapshot(_)));
+    frame.body = Body::Pong(0);
+    write_frame(&mut stream, &frame, false, false)
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut events).await, Event::Active { .. }));
+    let keep_data_alive = async {
+        while let Ok((mut ping, _)) = read_frame(&mut stream, false).await {
+            let Body::Ping(n) = ping.body else {
+                panic!("expected data ping")
+            };
+            ping.body = Body::Pong(n);
+            if write_frame(&mut stream, &ping, false, false).await.is_err() {
+                break;
+            }
+        }
+    };
+    let (outcome, ()) = time::timeout(Duration::from_secs(5), async {
+        tokio::join!(task, keep_data_alive)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(lab.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab, config(true));
+    assert!(session.rtt() > Duration::from_millis(25));
+    let _hello = read_frame(&mut remote, false).await.unwrap();
+    time::advance(Duration::from_millis(160)).await;
+    peer(
+        &mut remote,
+        1,
+        Op::Hello {
+            version: 1,
+            platform: Platform::Linux,
+            export: true,
+            import: true,
+            lz4: false,
+        },
+    )
+    .await;
+    peer(&mut remote, 1, Op::Ack).await;
+    assert!(matches!(event(&mut events).await, Event::Ready { .. }));
+    assert_eq!(session.rtt(), Duration::from_millis(160));
+    let _ack = read_frame(&mut remote, false).await.unwrap();
+    let (mut ping, _) = read_frame(&mut remote, false).await.unwrap();
+    let Body::Ping(nonce) = ping.body else {
+        panic!("expected ping")
+    };
+    time::advance(Duration::from_millis(20)).await;
+    ping.body = Body::Pong(nonce);
+    write_frame(&mut remote, &ping, false, false).await.unwrap();
+    peer(&mut remote, 2, Op::List).await;
+    assert!(matches!(event(&mut events).await, Event::List { .. }));
+    assert_eq!(session.rtt(), Duration::from_millis(20));
+    session.close();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_relay_delays_initial_capture_and_allows_sticky_replacement() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab {
+        connect_delay: Duration::from_secs(4),
+        ..Lab::default()
+    });
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    share(&client, &server, &mut remote, 1).await;
+    time::sleep(Duration::from_millis(3200)).await;
+    assert!(lab.captured.lock().unwrap().is_empty());
+    assert!(matches!(event(&mut local).await, Event::Active { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Active { .. }));
+    time::resume();
+    lab.arrived.lock().unwrap().push(device("1-2", 2));
+    lab.physical.lock().unwrap().take();
+    for rx in [&mut local, &mut remote] {
+        let next = time::timeout(Duration::from_secs(6), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(next, Event::Active { generation: 2, .. }),
+            "{next:?}"
+        );
+    }
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
+    assert_eq!(lab.releases.load(Ordering::SeqCst), 4);
+}

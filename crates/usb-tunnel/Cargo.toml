@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "usb-tunnel-proto",
+    "usb-tunnel-policy",
+    "usb-tunnel-platform",
+    "usb-tunnel-proxy",
+]

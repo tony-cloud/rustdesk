@@ -18,11 +18,15 @@ pub fn start_standalone_service() {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn start_os_service() {
     managed_policy::delivery::start_polling();
+    #[cfg(all(feature = "usb-tunnel", target_os = "macos"))]
+    let _usb_service = tcdesk_usb::broker::start();
     platform::start_os_service();
 }
 #[cfg(not(any(target_os = "ios")))]
 /// cbindgen:ignore
 mod server;
+#[cfg(all(feature = "usb-tunnel", target_os = "linux"))]
+pub mod usb_host_cli;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
 mod client;

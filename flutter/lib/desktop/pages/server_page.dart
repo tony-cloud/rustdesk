@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/desktop/widgets/usb_sharing.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -521,6 +522,7 @@ class _CmHeaderState extends State<_CmHeader>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final clientId = client.id;
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
@@ -623,6 +625,25 @@ class _CmHeaderState extends State<_CmHeader>
               ],
             ),
           ),
+          if (isDesktop &&
+              client.authorized &&
+              !client.disconnected &&
+              client.type_() == ClientType.remote)
+            UsbSharingButton(
+              key: ValueKey(clientId),
+              request: (request) =>
+                  bind.cmUsbRequest(id: clientId, request: request),
+              checkClick: (action) => checkClickTime(clientId, action),
+              translate: translate,
+              builder: (open, incoming) => IconButton(
+                tooltip: translate('USB devices'),
+                onPressed: open,
+                icon: Badge(
+                  isLabelVisible: incoming,
+                  child: const Icon(Icons.usb, color: Colors.white),
+                ),
+              ),
+            ),
           Offstage(
             offstage: !client.authorized ||
                 (client.type_() != ClientType.remote &&

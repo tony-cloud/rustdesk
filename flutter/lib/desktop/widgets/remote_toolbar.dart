@@ -25,6 +25,7 @@ import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
+import './usb_sharing.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
@@ -874,6 +875,31 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
     }
     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+    if (isDesktop && widget.ffi.connType == ConnType.defaultConn) {
+      final sessionId = widget.ffi.sessionId;
+      toolbarItems.add(Selector<FfiModel, bool>(
+        selector: (_, model) => model.pi.features.usbTunnel,
+        builder: (_, supported, __) => !supported
+            ? const SizedBox.shrink()
+            : UsbSharingButton(
+                key: ValueKey(sessionId),
+                request: (request) => bind.sessionUsbRequest(
+                    sessionId: sessionId, request: request),
+                translate: translate,
+                builder: (open, incoming) => _IconMenuButton(
+                  tooltip: 'USB devices',
+                  icon: Badge(
+                    isLabelVisible: incoming,
+                    child: Icon(Icons.usb,
+                        color: Colors.white, size: _ToolbarTheme.buttonSize),
+                  ),
+                  onPressed: open,
+                  color: _ToolbarTheme.blueColor,
+                  hoverColor: _ToolbarTheme.hoverBlueColor,
+                ),
+              ),
+      ));
+    }
     if (!isWeb) {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }

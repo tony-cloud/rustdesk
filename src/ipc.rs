@@ -1,5 +1,8 @@
 #[path = "ipc/auth.rs"]
 mod ipc_auth;
+#[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+#[path = "ipc/usb_cm.rs"]
+mod usb_cm;
 #[cfg(all(
     feature = "transport-v1",
     any(windows, target_os = "linux", target_os = "macos")
@@ -441,6 +444,13 @@ pub enum Data {
     },
     #[cfg(target_os = "linux")]
     HardwareKvmStatus { capture: i32, input: i32 },
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    UsbRequest { nonce: u64, request: String },
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    UsbResponse { nonce: u64, response: String },
+    #[cfg(all(feature = "usb-tunnel", any(windows, target_os = "linux", target_os = "macos")))]
+    #[serde(skip)]
+    UsbCmLost,
     ChatMessage {
         text: String,
     },

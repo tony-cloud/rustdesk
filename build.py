@@ -124,6 +124,8 @@ def make_parser():
              'Available: [Not used for now]. Special value is "ALL" and empty "". Default is empty.')
     parser.add_argument('--flutter', action='store_true',
                         help='Build flutter package', default=False)
+    parser.add_argument('--usb-tunnel', action='store_true',
+                        help='Enable USB sharing in Flutter desktop builds (macOS 13+, Linux, Windows)')
     parser.add_argument(
         '--hwcodec',
         action='store_true',
@@ -329,6 +331,8 @@ def get_features(args):
         features.append('vram')
     if args.flutter:
         features.append('flutter')
+        if args.usb_tunnel:
+            features.append('usb-tunnel')
     if args.unix_file_copy_paste:
         features.append('unix-file-copy-paste')
     # The backend is off at runtime until the user turns on allow-drm-capture, so every Linux
@@ -860,10 +864,15 @@ def build_deb_from_folder(version, binary_folder):
 
 
 def build_flutter_dmg(version, features):
+    # The ARM64 workflow rewrites literal deployment target assignments to 12.3.
+    target_key = 'MACOSX_DEPLOYMENT_TARGET'
+    usb_target = f'{target_key}=13.0' if 'usb-tunnel' in features.split(',') else None
     if not skip_cargo:
-        # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
-        system2(
-            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --release')
+        if usb_target:
+            system2(f'{usb_target} cargo build --locked --features {features} --release')
+        else:
+            system2(
+                f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --release')
     # copy dylib
     system2(
         "cp target/release/liblibrustdesk.dylib target/release/librustdesk.dylib")
@@ -872,7 +881,9 @@ def build_flutter_dmg(version, features):
     # so the universal-by-default ARCHS_STANDARD doesn't try to link a missing slice.
     # FLUTTER_XCODE_* env vars are forwarded to xcodebuild as build settings.
     mac_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    xcode_target = f'FLUTTER_XCODE_{usb_target} ' if usb_target else ''
     system2(
+        f'{xcode_target}'
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/TcDesk.app/Contents/MacOS/')
     '''
@@ -969,6 +980,11 @@ def main():
     global skip_cargo, flutter_build_dir, flutter_build_dir_2
     parser = make_parser()
     args = parser.parse_args()
+
+    if args.usb_tunnel:
+        linux_flutter = platform.system() == 'Linux' and linux_packaging_branch() in ('deb', 'pacman')
+        if not args.flutter or not (windows or osx or linux_flutter):
+            parser.error('--usb-tunnel requires a Flutter desktop build on macOS, Windows or Linux (deb or pacman)')
 
     if args.rkmpp and (platform.system() != 'Linux' or platform.machine() != 'aarch64'
                        or not args.flutter or args.skip_cargo or args.package):

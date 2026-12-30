@@ -1,0 +1,621 @@
+# Bidirectional USB sharing
+
+TcDesk can offer a USB device from either side of an authenticated desktop session. The exporter leases a physical port. The importer presents a virtual port to its operating system. The viewer opens the control connection and every device connection, including when the controlled computer exports the device. Both directions can operate concurrently.
+
+The target is stable operation above 150 ms RTT, with local descriptor and buffered-read responses below 1 ms and native driver restoration within five seconds of link loss. These are hardware qualification goals. The simulations, build checks and driver prerequisites below do not establish those timings on a physical device.
+
+## Quick start
+
+Use Rust 1.81 or newer for the standalone workspace and USB-enabled application. The protocol package uses `lz4_flex` 0.11.6 or a compatible patched release. The application still declares Rust 1.75 with USB disabled. From the repository root, run the standalone suite first.
+
+```sh
+cargo test --manifest-path crates/usb-tunnel/Cargo.toml
+```
+
+With the application's native build dependencies installed, run the adapter and desktop integration tests separately.
+
+```sh
+cargo test --locked -p tcdesk_usb
+cargo test --locked --lib --features usb-tunnel usb
+```
+
+USB sharing is off by default. Build the Flutter desktop app and service for both computers using the [build script](../build.py).
+
+```sh
+python3 build.py --flutter --usb-tunnel
+```
+
+The flag requires `--flutter` on macOS 13+, Windows or a Linux deb or pacman build. On macOS it sets the deployment target to 13.0 for both Cargo and Flutter's Xcode build. Add `--print-features` to inspect the Cargo feature list without building. `--skip-cargo` reuses the existing native artifacts and `--package <folder>` packages a staged Debian build. Both require artifacts already built with `usb-tunnel`. The optional `--rkmpp` combination requires a native Linux ARM64 build without either reuse flag.
+
+Install the appropriate [native drivers and helpers](#native-deployment) and verify that the installed service recognizes the local console process. A portable binary alone cannot acquire a privileged lease.
+
+1. Connect using an encrypted TCP desktop session with a verified host identity. Use Auto or TCP in the connection settings. Open **USB devices** in the viewer toolbar or the host connection manager.
+2. On the computer with the physical device, refresh the local list and check the peer and device. For an eligible composite device, you can change [debugger storage visibility](#debugger-storage) before sharing. For a Tier 4 device with no warnings, select **Share** once. The importer accepts automatically, even when its USB dialog is closed.
+3. If the device has warnings, review them and confirm **Share**. On the receiving computer, review the offer and select **Decline** or confirm **Attach** in the warning dialog.
+4. Wait for **Connected** before using the device. To stop sharing, finish any writes, safely eject mounted storage and select **Detach**. Select **Cancel** to stop a pending connection.
+
+If an action is unavailable, check the feature on both builds, the negotiated route, broker identity and driver support for the requested direction. Neither peer can override a blocked device.
+
+### Headless Windows export to Linux
+
+The [Windows viewer](../libs/tcdesk_usb/src/bin/tcdesk-usb-share/viewer.rs) selects and shares one device with the [Linux host](../src/usb_host_cli.rs) in one invocation. Both ends require `Allow`. No one needs to click **Share** or **Attach**. Use the desktop UI for warnings. Protected and blocked devices remain unavailable. The Linux supervisor checks descriptors assuming three seconds of RTT, so it rejects isochronous devices even on a fast LAN. Each run permits one login, one device and one generation. Restart both commands after disconnect or re-enumeration.
+
+Use trusted, isolated guests on a private LAN. Restrict the Linux TCP port to the Windows guest, disable writable host shares and pass through only the approved idle device. Close local applications using it. The Linux guest gets ordinary USB access, including writes and resets. Install the [patched Windows export service and signed drivers](#windows-10-and-11) and load `vhci-hcd` on Linux with a free virtual port. These commands use their own privileged lease owners instead of the installed desktop broker.
+
+Build as an ordinary user from each repository root with the native dependencies installed. On Linux with system codec libraries, run
+
+```sh
+cargo build --locked -p rustdesk --features inline,usb-tunnel,linux-pkg-config --bin tcdesk-usb-host
+```
+
+On Windows, run
+
+```powershell
+cargo build --locked -p tcdesk_usb --features share-cli --bin tcdesk-usb-share
+```
+
+Stage the executables from `target/debug` in administrator-controlled directories. Start an isolated X11 display such as Xvfb with TCP disabled and a private Xauthority cookie readable by a dedicated non-root account. Use its numeric UID and GID, display number and absolute authority path below. The root supervisor owns VHCI and runs the desktop child without supplementary groups. The CLI disables desktop control permissions. Replace the example LAN address and four-digit hexadecimal VID and PID on both ends. Keep the flags in the order shown.
+
+```sh
+sudo /usr/local/sbin/tcdesk-usb-host --listen 192.168.50.2:21118 --vid 1a86 --pid 55d3 \
+  --uid 1001 --gid 1001 --display :99 --xauthority /run/usb-display/Xauthority \
+  --credentials /run/tcdesk-usb-login
+```
+
+Wait for `host_ready` on stderr. The host creates a new root-only file (mode `0600`) and waits up to 120 seconds for the first connection. Transfer its three lines through a separate authenticated, confidential channel to a trusted elevated Windows launcher. Keep credentials and device paths out of logs, arguments and shell history. Have the launcher start this command with a private stdin pipe and read stdout concurrently.
+
+```powershell
+.\tcdesk-usb-share.exe --peer 192.168.50.2:21118 --vid 1a86 --pid 55d3 --timeout 300
+```
+
+Write five newline-terminated UTF-8 lines in order, flush and keep the pipe open. A terminal is rejected.
+
+1. Host ID from the file.
+2. Base64 host public key from the file, pinned on every TCP connection.
+3. Temporary password from the file, exactly as written.
+4. The physical device's **Device instance path** from Windows Device Manager.
+5. Its first **Location paths** entry.
+
+Exactly one enumerated device must match the VID/PID. The [Windows selector](../libs/tcdesk_usb/src/headless/windows.rs) ignores ASCII case in the device instance path and requires an exact location path. The viewer prints `desktop_ready` after login and the first encoded keyframe. Wait for `usb_active` before using the device. Video and USB traffic can run concurrently on separate encrypted connections. The viewer tracks changes in encoded frame bytes without decoding or rendering the desktop.
+
+Finish I/O, then write `stop` plus a newline as line six and flush. Sending `stop` before `usb_active`, closing stdin early or exceeding the overall viewer timeout fails the run. The timeout in seconds includes initial input and login. The viewer reports `video_frames_during_usb` on stop. Check for `usb_stopped` on viewer stdout and `host_stopped` on host stderr. Require both exit codes to be zero because `usb_stopped` can also follow a failure. To abort on Linux, send SIGINT or SIGTERM to the supervisor. Verify VHCI release and Windows driver restoration even on failure. The supervisor removes the credentials file on exit. Remove any private copies and check for leftovers after an abrupt termination.
+
+## Code and ownership
+
+[The standalone workspace](../crates/usb-tunnel/Cargo.toml) uses Cargo resolver 2, edition 2021 and its own lock file. It is excluded from the application workspace. Its packages have no dependency on TcDesk configuration, Flutter, hbb_common, librustdesk or scrap.
+
+| Package | Responsibilities | Local dependencies |
+| --- | --- | --- |
+| [usb-tunnel-proto](../crates/usb-tunnel/usb-tunnel-proto/src/lib.rs) | USB/IP operations and URBs, WAN framing, descriptors and stream interfaces | None |
+| [usb-tunnel-policy](../crates/usb-tunnel/usb-tunnel-policy/src/lib.rs) | Local evidence, HID report parsing, classification and warnings | None |
+| [usb-tunnel-platform](../crates/usb-tunnel/usb-tunnel-platform/src/lib.rs) | Enumeration, capture, virtual ports, arrival events and driver cleanup | Proto and policy |
+| [usb-tunnel-proxy](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) | Control session, device pumps, cache, cancellation, read-ahead, reattachment and watchdog | All three above |
+| [tcdesk_usb](../libs/tcdesk_usb/src/lib.rs) | Desktop session lifetime, stream tickets, encrypted transport, broker IPC and UI requests | All four standalone packages and application dependencies |
+
+The standalone API accepts the caller's Tokio runtime. `TunnelStream` covers `AsyncRead + AsyncWrite + Unpin + Send + 'static`. `StreamProvider::open` and `accept` return `BoxStream` for `Control` or `Data { device_id, generation }`. The embedding application supplies authenticated, confidential, ordered, full-duplex streams. `session::start` takes the control stream, provider, backend and `SessionConfig`. It returns the command handle, event receiver and task handle. The caller monitors the task result for shutdown failures.
+
+`Backend::enumerate` returns local `DeviceInfo` records with an opaque ID, topology path, display label and policy facts. `capture` returns a USB/IP stream, `DescriptorSnapshot` and `Lease`. `attach_approved` takes a validated snapshot and approved offer and returns a stream and lease. The broker rejects unscoped `attach`. The native backend repeats local identity and policy checks before changing a binding. `Lease::release` and drop start the same one-time cleanup action. A cancelled waiter cannot cancel a restoration thread.
+
+## Desktop authentication and transport
+
+[The bootstrap protocol](../libs/base/protos/message.proto) adds `Features.usb_tunnel` at field 6 and `Message.usb_bootstrap` at field 37. Version 1 uses a separate message because earlier receivers can interpret an unknown login variant as a desktop login. A peer with no matching advertisement receives no USB request. The rendezvous protocol and normal login defaults are unchanged.
+
+1. [The host](../src/server/connection/usb.rs) advertises version 1 after remote desktop authorization, with a nonempty viewer ID, an eligible connection and a responsive local broker. The viewer checks the version, display list and its own broker. At login each side allows 300 ms for an authenticated local broker Ping. This checks only broker presence. During [USB session setup](../libs/tcdesk_usb/src/session.rs), each side checks both driver capabilities and stops if neither export nor import is available. The capability checks and control stream setup share a 10-second deadline.
+2. [The viewer](../src/client/usb.rs) sends one Request on the parent desktop. The host issues a Grant for the control stream, then one grant per approved device generation. [Each ticket](../libs/tcdesk_usb/src/tickets.rs) is 32 random bytes scoped to a waiting parent, peer ID and stream role. Device ID and generation are both zero for control. Odd IDs belong to viewer exports and even nonzero IDs to host exports. Claims expire after 10 seconds and are removed atomically on redemption. A grant alone cannot start a dial.
+3. The viewer uses a fresh `Client::start` session. It checks the original host public key, LAN identity and relay restrictions. After the server's Hash it sends Redeem and waits for a matching Ready without the ticket. Only prelogin permission records and server delay probes may intervene. Invalid scope, expiry or rejection closes USB setup. This connection never joins desktop, file, input or forwarding services.
+4. [The transport adapter](../libs/tcdesk_usb/src/transport.rs) requires encrypted concrete TCP with a connected peer address. It excludes KCP, WebSocket, WebRTC, QUIC, Transport v1 admission and wrappers that cannot expose a concrete TCP peer. TCP constructors request TCP_NODELAY before erasing the socket type. The adapter cannot query that setting later. Direct and relay connections must both pass the same checks.
+5. The adapter splits the existing framed codec, retaining buffered login bytes, the original cipher for sends and a clone at the negotiated receive counter. Both halves run concurrently. It skips plaintext keepalives of at most one byte, decrypts each other record and caps ciphertext at 64 KiB plus the authentication tag. Each direction uses 64 KiB chunks and a bounded 256 KiB duplex stream. The handoff is terminal. `set_raw` would clear encryption. Video and USB data have separate TCP queues but share network capacity.
+
+Closing or replacing the desktop session revokes its USB access, removes the `Parent` from the registry and cancels pending and active work. In desktop mode, a permission switch accepted by the host revokes active sharing. Loss of the connection-manager channel disables USB for that connection. Device actions carry a session identifier so a confirmation from an earlier login cannot authorize a reused device ID. Tickets and broker data tokens stay out of Flutter and saved configuration. After reconnecting, select **Share** again.
+
+## Local service and device authorization
+
+The installed service starts the [broker](../libs/tcdesk_usb/src/broker/service.rs) on its own thread. The broker owns native leases. The existing Unix `_service` SyncConfig allowlist stays unchanged.
+
+| System | Local endpoint | Identity checks |
+| --- | --- | --- |
+| Ubuntu | `/run/tcdesk-usb-v1.sock` | Root service PID from systemd, socket credentials, installed executable and the active local logind seat |
+| macOS | `/private/var/db/tcdesk/usb/tcdesk-usb-v1.sock` | Root service, audit token, installed executable, console user and local graphical login session |
+| Windows | `\\.\pipe\TcDesk-USB-v1` | Local-only pipe, SYSTEM owner, TcDesk service PID, installed executable, active console and logon token |
+
+Broker control messages use a big-endian u32 length and at most 512 KiB of JSON. Each [device authorization](../libs/tcdesk_usb/src/broker/service/approval.rs) uses an authenticated control channel. The broker verifies the local caller, checks the peer ID format, re-enumerates the selected export and reserves its port exclusively. It checks policy again before capture. A single-use token opens the driver data stream. The broker admits up to 128 concurrent connections.
+
+During forwarding the client sends heartbeat byte 1 each second on the control channel. Byte 0 requests release. A three-second read timeout, EOF, logout or service stop ends forwarding independently of stalled driver I/O. The broker checks the caller's console session again before changing a driver and periodically during use. It closes the data stream and waits up to two seconds for native cleanup.
+
+The [desktop widget](../flutter/lib/desktop/widgets/usb_sharing.dart) uses `session_usb_request` for a live viewer UUID and `cm_usb_request` for a verified [connection-manager channel](../src/ipc/usb_cm.rs). On Unix the host verifies the manager's executable and requires the current non-root user or, for a root host, the active console user. The manager checks its host peer. Linux permits a distinct root host PID because an unprivileged manager cannot inspect its executable. Windows reuses the file-transfer peer checks.
+
+The [adapter](../libs/tcdesk_usb/src/session/ui.rs) returns JSON snapshots with local, offered, pending and active rows. The request limit is 1 KiB and the queue holds 16 commands. Refresh enumerates locally. TcDesk returns an empty catalogue to remote List requests and rejects unsolicited requests for devices. Only **Share** discloses an offer. Mobile, web and feature-off builds have no USB backend exposed through this UI.
+
+The adapter checks the selected device, generation and warning mask. It sends valid first-generation offers with no warnings directly to the import broker for authorization. Offers with warnings wait for confirmation on the receiving computer. The adapter allows five seconds for each broker authorization. The importer still validates the actual descriptors before attaching the device.
+
+## Safety decisions
+
+The [classifier](../crates/usb-tunnel/usb-tunnel-policy/src/lib.rs) checks the whole device across configurations and alternate settings. Before capture, the native backend compares the current enumeration ID, port, VID/PID, device class fields and interface facts with the selection, then reruns policy. The [local broker's JSON](../libs/tcdesk_usb/src/broker/mod.rs) carries each interface's `identity` as `[configuration, number, alternate]`. A missing identity defaults to three zeros, meaning the configuration is unknown. The importer reads these fields from the USB descriptors, so the offer needs no interface identity fields.
+
+1. `HardBlocked` covers hubs, virtual USB/IP devices, unknown ancestry, missing interfaces, incomplete network evidence, network adapters by default and unknown HID functions.
+2. `ProtectedInput` covers boot keyboards and mice, top-level Generic Desktop Pointer, Mouse, Keyboard and Keypad applications (page 01, usages 01, 02, 06, 07) and all Digitizer applications (page 0d). A vendor-defined or FIDO application alone does not trigger input protection.
+3. `AllowWithWarning` combines the warning bits below. The UI checks the selection and displayed warning mask. The core checks the current RTT and importer platform again at capture and attachment. Unknown bits or newly required warnings prevent attachment.
+4. `Allow` requires no device-specific warning. Vendor HID, serial adapters, debuggers and bootloader modes qualify by their evidence. Neither Apple VID 05ac nor built-in status alone blocks a device.
+
+| Bit | Condition | User impact |
+| --- | --- | --- |
+| 1 | Standalone mass storage (class 08) | WAN throughput may be low. A disconnect during writes can corrupt the filesystem. |
+| 2 | Bluetooth controller e0/01/01, internal or external | Locally paired Bluetooth keyboards and mice will disconnect. |
+| 4 | Isochronous endpoint with either RTT above 25 ms or a macOS importer | Audio or video may stutter or stop. |
+
+Any storage interface triggers bit 1 unless it has a class 02, 03 or ff companion on a **different interface number** at alternate setting zero in the **same known configuration**. An alternate of the storage interface cannot qualify. A class 08 device with no class 08 interface also triggers the warning.
+
+The UI uses the control stream's measured RTT and the importer OS negotiated in Hello. RTT starts at three seconds until a measurement arrives. The broker also uses three seconds if the supplied RTT is zero. The importing proxy and broker independently derive required warnings from the snapshot and their local OS. They refuse an attachment if the offer omits a required warning. The broker checks the approved ID, generation, initial label and VID/PID, then matches each snapshot's VID/PID to its offer. A replacement must advance exactly one generation and may only retain or drop warning bits.
+
+### Network adapters
+
+TcDesk denies recognized network adapters on both sides. Export requires complete OS network evidence for every device. Any assigned IP address, route or interface carrying the session blocks capture, even when the OS has not identified the device as a NIC. Both sides check device and interface descriptors against these hexadecimal values.
+
+| Match | Values |
+| --- | --- |
+| Class/subclass/protocol (`*` means any protocol) | `02/06/*`, `02/0d/*`, `02/0e/*`, `02/0c/07`, `02/02/ff`, `e0/01/03`, `ef/01/01`, `ef/04/01` |
+| VID and PID alone | `0bda` with `8050`, `8053`, `8152`, `8153`, `8155` through `8157`, `815a` or `8176`. `0b95` with `7720`, `772b` or `1780`. |
+| VID and PID with a matching function | `0b95:1790` or `0b95:178a` with `ff/ff/00` at device or interface level. `2c7c:0125` with an `ff/ff/ff` interface. |
+
+Standalone callers can approve an idle capture NIC for generation 1. Set `PolicyConfig.allow_unrouted_capture_nic` in the exporter's `Approval.config`. The OS must positively identify the NIC and all activity checks must pass. A descriptor match alone cannot authorize capture. On the importer, set the same flag in `PumpOptions.import_policy` for that offer's `Command::Accept`. The importer can check descriptors but cannot verify the remote OS network state. Only grant this exception to an exporter you trust to perform those checks. Both sides revert to the default denial on replacement.
+
+## Wire protocol
+
+Local drivers use [USB/IP 1.1.1](https://docs.kernel.org/usb/usbip_protocol.html) over anonymous stream sockets or IPv4 loopback. The 8-byte operation prefix contains version 0x0111, operation and status. DEVLIST permits up to 256 devices. IMPORT uses a 32-byte bus ID. No listener on a LAN or WAN interface is required.
+
+The 48-byte URB header contains command, sequence, device, direction, endpoint and 28 command-specific bytes. SUBMIT and UNLINK each have a distinct reply type. OUT submits and IN completions carry payload, followed by up to 1,024 ISO packet records of 16 bytes each. The USB setup packet keeps its little-endian fields. The local reply decoder restores omitted routing information from the pending request. WAN replies include those fields and are checked against that request's length and packet layout.
+
+### WAN records
+
+[Version 1](../crates/usb-tunnel/usb-tunnel-proto/src/frame.rs) uses a 28-byte big-endian header. Each reader owns a complete frame until delivery or stream closure.
+
+| Offset | Width | Meaning |
+| --- | --- | --- |
+| 0 | 4 | ASCII `USBT` |
+| 4 | 1 | Major version 1 |
+| 5 | 1 | 1 Control, 2 Snapshot, 3 Urb, 4 Ping, 5 Pong, 6 Reset, 7 ReadAhead |
+| 6 | 2 | Bit 0 selects an LZ4 block. Other bits must be zero. |
+| 8 | 8 | Device ID |
+| 16 | 4 | Generation |
+| 20 | 4 | Wire body length |
+| 24 | 4 | Decoded body length |
+
+* Control uses zero device ID and generation. Its body starts with a nonzero u64 request ID and u8 operation tag. Request IDs increase strictly within each direction. Replies echo the request ID. Hello negotiates version, OS, export, import and LZ4. Other operations are List, Devices, Offer, Request, Accept, Reject, Detach, Ack and Error. The maximum is 64 KiB with up to 256 list entries and 1,024 bytes per UTF-8 text field.
+* A [standard Offer](../crates/usb-tunnel/usb-tunnel-proto/src/control.rs) uses operation tag 4. Only a change from the local storage default sends OfferWithSquelch (tag 11), which appends one byte to the device record (0 to show the volume, 1 to hide it). The receiver accepts this operation only for generation 1 with no warnings. Older USB prototypes that lack tag 11 can close the USB session on an unknown operation. Leave the default unchanged with those peers.
+* Device records require nonzero ID and generation. A snapshot has u32 device number, u32 speed, u16 record count and up to 4,096 descriptors within 1 MiB. Each record contains kind and index bytes, u16 wIndex, u32 length and bytes. HID reports use the interface number as wIndex. Strings use the language ID.
+* Urb carries one transfer. ReadAhead carries an IN endpoint byte, signed i32 status and packet or credit data. Either body is limited to 4 MiB. Negotiated LZ4 applies only to qualifying Bulk data over 128 bytes when the compressed body is smaller. Decoding must produce exactly the bounded declared size.
+* Ping and Pong carry a u64 nonce on control or data streams. Reset has an empty body. A wrong generation, wrong scope, unsupported flag or malformed length terminates the affected stream.
+
+## Attachment, recovery and WAN behavior
+
+Both peers exchange Hello and Ack before the session becomes ready. Up to 64 requests may be pending, with at most 32 live devices and 4,096 distinct device IDs per session. Initial offers use generation 1 and expire after 60 seconds. Rejection, cancellation and detach release reservations.
+
+Once the importer accepts, both peers establish the first dedicated data stream while the physical device still has its native driver. The exporter then captures the device and sends its snapshot. The importer verifies the descriptors and warnings, attaches a virtual port and sends `Pong(0)`. The exporter requires this acknowledgment before starting its pump. Data heartbeat nonces start at 1.
+
+### Local operations
+
+* **EP0 cache.** The exporter gathers device and configuration descriptors, BOS, HID reports and common strings as available. The importer answers matching standard IN GET_DESCRIPTOR requests locally, truncating to the requested length. Misses and reads after cache invalidation go to the exporter. For successful standard device, configuration and HID report descriptor reads, the [importer](../crates/usb-tunnel/usb-tunnel-proxy/src/edge.rs) checks the reply against the approved snapshot truncated to the requested length. An unapproved descriptor or byte mismatch ends the generation before the reply reaches the virtual driver.
+* **Cancellation.** Unlink U targets submit S. If S already completed, the importer returns `RET_SUBMIT(S)` once and `RET_UNLINK(U, 0)`. If cancellation wins, it returns only `RET_UNLINK(U, -104)` and removes the local waiter. The WAN mapping survives until completion or confirmed cancellation. Valid late serial and ADB Bulk IN bytes stay in submission order per endpoint. A later request consumes only what fits and leaves the remainder buffered. OUT transfers are never replayed.
+* **Read-ahead.** A successful nonzero SET_CONFIGURATION or the first eligible IN request starts a subscription. The importer sends a status-zero ReadAhead with one depth byte. Depth defaults to 2, accepts 2 through 4, and can be disabled with 0 while retaining ordered late reads. The exporter uses the smaller configured depth, posts one maximum-size packet per read and tracks internal sequences separately. The sum of outstanding and uncredited packets cannot exceed 256 per endpoint. The importer returns one empty status-zero ReadAhead credit only after consuming a full packet, including a zero-length completion. An empty record in the opposite direction is a completion.
+* **Limits.** The pumps bound ordinary pending requests to 256 and reserve up to 16 MiB for outstanding data. Under pressure the importer can return -EAGAIN. A malformed credit or exhausted link queue fails the stream instead of overwriting buffered bytes.
+
+### Serial and ADB reads
+
+The [endpoint selector](../crates/usb-tunnel/usb-tunnel-proxy/src/edge.rs) starts read-ahead automatically for CDC-ACM data and known serial bridges on stable interfaces. A stable interface has no alternate settings and the device has one configuration. ADB and multifunction FTDI devices (`0403:6010`, `0403:6011`, `0403:6014`) retain late data without automatic read-ahead. A standalone caller can explicitly select eligible FTDI pipes in `PumpOptions.streaming_endpoints`.
+
+Even with multiple configurations or alternate settings, the importer can retain late Bulk IN data for eligible serial and ADB endpoints. CDC data requires an ACM control interface in the same configuration. If an endpoint address recurs, every occurrence must qualify and have the same class, subclass, protocol and maximum packet size. Reused addresses never use read-ahead or compression.
+
+For Windows exports, cancelling a monitored read removes the local waiter and lets a retry reuse the outstanding transfer. Sending an unlink to usbipd-win could abort the whole pipe and lose completed bytes. Sessions get the exporter's platform from Hello. Direct callers of `run_importer` should set `PumpOptions.exporter_platform` to `Some(Platform::Windows)` for Windows exports.
+
+For FTDI VID `0403`, the exporter suppresses a repeated two-byte status report if it arrives less than one second after the last one it forwarded on that read-ahead pipe. Status changes, errors and payload pass immediately. When a short read splits a buffered packet, the [importer](../crates/usb-tunnel/usb-tunnel-proxy/src/import.rs) repeats that packet's two status bytes on each continuation. For example, a packet with status `AB` and payload `xyz` can return `ABx` then `AByz`. If the buffer cannot fit the header and at least one pending payload byte, the read returns -EOVERFLOW and keeps the bytes for a retry.
+
+### Control requests and resets
+
+When the [pumps](../crates/usb-tunnel/usb-tunnel-proxy/src/lib.rs) see one of these controls, the importer drops buffered bytes and cancels waiters on the affected Bulk IN pipes. The exporter queues unlinks for outstanding monitored reads before forwarding the control. Until it completes, new reads on affected pipes can return -EAGAIN. Other pipes can continue.
+
+| Control | Affected reads |
+| --- | --- |
+| CLEAR_FEATURE(ENDPOINT_HALT) | The named IN endpoint. A stall stops read-ahead refills and returns any accompanying data once. |
+| FTDI reset or RX purge | The selected channel's inputs. Channel 1 maps to interface 0. A TX-only purge leaves receive data intact. |
+| SET_INTERFACE | Inputs of the selected interface in the current configuration. Before selection the pumps consider that interface across configurations. |
+| SET_CONFIGURATION or Linux USB/IP port reset | All monitored inputs. Both controls also invalidate the descriptor cache and clear pending storage emulation. |
+
+The [Linux USB/IP host](https://github.com/torvalds/linux/blob/master/drivers/usb/usbip/stub_rx.c#L46-L63) recognizes a port reset with setup bytes starting `23 03 04 00`. The pumps only see it if it reaches the USB/IP stream. [Linux VHCI](https://github.com/torvalds/linux/blob/master/drivers/usb/usbip/vhci_hcd.c#L576-L600) handles ordinary virtual root-hub resets locally. [usbip-win2 v.0.9.8.1](https://github.com/vadimgrn/usbip-win2/blob/v.0.9.8.1/drivers/ude/device.cpp#L492-L505) leaves its device reset callback disabled. On macOS a post-enumeration reset ends the generation. A WAN `Reset` frame also ends the generation. Neither a virtual reset nor a WAN frame guarantees an electrical reset.
+
+### Debugger storage
+
+`PumpOptions.squelch_composite_msc` defaults to automatic selection. Before one-click sharing, the exporting computer offers **Hide the debugger storage volume** for allowed devices with no warnings and a SCSI Bulk-Only storage interface (`08/06/50`). The box is checked for DAPLink `0d28:0204` and ST-Link `0483:374b`, `0483:374e` and `0483:374f`. Other eligible models show it unchecked under **Settings**. Changing the selection still allows automatic acceptance on the receiving computer.
+
+When Bluetooth or isochronous warnings require confirmation, the receiving computer offers the same choice and defaults at **Attach**. A storage warning hides the option and disables storage hiding. Offers carry no interface layout, so the importer checks for a companion disk using the snapshot.
+
+After attachment, the importer requires one configuration, a stable class 02, 03 or ff companion and exactly one stable SCSI Bulk-Only mass storage interface (`08/06/50`) with one unique Bulk IN and one unique Bulk OUT endpoint. Other layouts pass through. For a match, TEST UNIT READY and READ CAPACITY receive failed status wrappers. A following REQUEST SENSE for the same logical unit reports NOT READY / Medium Not Present (`02/3a/00`). Other commands, including writes, and other interfaces use the ordinary path. This option does not provide write protection.
+
+### Timeouts and restoration
+
+| Event | Behavior |
+| --- | --- |
+| Broker after authorization | The broker waits up to 75 seconds for the initial capture request and three seconds for a replacement capture request after arrival. It waits 15 seconds for the first import attach request and 28 seconds for each replacement request. Each import snapshot has a separate three-second receive deadline. |
+| Initial connection | Both peers allow ten seconds to establish the first data stream. Capture has a separate three-second limit. |
+| Physical disconnect | Only a physical `NotConnected` starts a ten-second watch on the same topology port, including release time. The importer releases the old port before waiting up to 13 seconds for a replacement offer. |
+| Replacement | The exporter increments the generation, clears any explicit streaming endpoint list and rechecks policy. It captures within three seconds before reoffering. It then allows three seconds for acceptance. Both peers have a separate ten seconds to establish the new stream. The importer also clears explicit endpoint selection. A bootloader can change the label and VID/PID. |
+| Every snapshot | Once the data stream and capture are ready, the exporter allows three seconds to send the snapshot and receive `Pong(0)`. The importer allows three seconds to receive, validate and attach, then up to three seconds to send the acknowledgment. The earlier deadline wins. |
+| Lost control or data stream | Each sends pings every second with a three-second valid-pong deadline. EOF and explicit cancellation start cleanup immediately. Losing control stops all device workers. Losing a data stream ends that generation. |
+| Pending local transfers | The importer attempts local completions with -ECONNRESET for submits and -ENOENT for unlinks before releasing the virtual port. Its final write drain is limited to 250 ms. |
+| Shutdown | The session allows two seconds for restoration. The exporter allows two seconds for lease release. The importer reserves 600 ms for pump drain and 1.4 seconds for release. Overdue or failed restoration reports an error. Cleanup already running may outlive the waiter. |
+
+The ten-second replacement window includes the initial port check and any retries. All three platforms recheck the same port while the OS publishes missing HID collections or network evidence. Linux listens for netlink uevents and retries the sysfs path after 100 ms without an event. Windows uses Configuration Manager notifications and macOS uses IOKit. Both retry after 200 ms without a notification. A definitive denial returns immediately. Neither a delayed notification nor missing evidence extends the window.
+
+The five-second goal depends on a running broker and responsive OS drivers. Losing the desktop process closes its IPC channel. On Linux, SIGTERM stops the service supervisor, signals broker shutdown and joins the broker thread. Abrupt broker death such as SIGKILL can interrupt cleanup. There is no persistent lease journal or automatic startup repair for abandoned bindings. Check native driver and port ownership before manual recovery.
+
+## Native deployment
+
+### Ubuntu on x86_64 and ARM64
+
+Install the kernel's USB/IP modules and load them before starting the service. A generic Ubuntu kernel may need the following packages.
+
+```sh
+sudo apt install linux-tools-generic "linux-modules-extra-$(uname -r)"
+sudo modprobe usbip-core
+sudo modprobe usbip-host
+sudo modprobe vhci-hcd
+```
+
+To load the modules at boot, list `usbip-core`, `usbip-host` and `vhci-hcd` on separate lines in `/etc/modules-load.d/tcdesk-usb.conf`.
+
+The broker expects `tcdesk.service`, the installed `/usr/bin/tcdesk` executable, access to usbfs and writable sysfs controls. The [Linux backend](../crates/usb-tunnel/usb-tunnel-platform/src/linux.rs) reads descriptors, HID reports, USB interface network links, addresses and routes. It rejects virtual ancestry and already reserved devices. The physical port is the bus and hub chain, for example `1-2.3`.
+
+Capture unbinds the generic USB driver, adds the host match, binds usbip-host, marks the match for removal and injects the socket-pair FD through `usbip_sockfd`. Import writes a free speed-compatible port, FD, device number and speed to VHCI attach. Neither path launches usbip or usbipd. Release unbinds, reprobes and checks the original driver and kernel match. A stale `match_busid` entry can block recapture. A failing kernel unbind or retained match requires local inspection.
+
+### Windows 10 and 11
+
+Follow the [driver packaging guide](../crates/usb-tunnel/usb-tunnel-platform/src/windows/README.md). Export requires a dedicated [patched usbipd-win 5.3.0 service](../crates/usb-tunnel/usb-tunnel-platform/src/windows/usbipd-win-5.3.0.patch) with signed VBoxUSB and VBoxUSBMon drivers. It binds only to `127.0.0.1:3240`, omits the subnet firewall rule and issues a fresh connection GUID matched to a volatile registry entry. The stock wildcard service is rejected. This installation occupies the normal usbipd service slot and changes access for WSL and other clients.
+
+The backend follows the hub port chain and CfgMgr32 device tree, checks HID collections with `HidP_GetCaps` and correlates network devices with `GetAdaptersAddresses` and `GetIpForwardTable2`. Check the registry ACL and confirm the UDE port disappears on detach. If both services die, volatile binding keys may remain until reboot.
+
+Import uses the architecture-matched signed [usbip-win2](https://github.com/vadimgrn/usbip-win2) UDE driver and protected `%ProgramFiles%\USBip\usbip.exe` in low-latency mode against an ephemeral loopback listener. Detach targets the returned port. Windows 10 x64 requires version 1903 or later. ARM64 import requires Windows 11. **Windows 10 ARM64 import is unsupported.** The Rust build does not install either driver package.
+
+The [Windows import relay](../crates/usb-tunnel/usb-tunnel-platform/src/windows/import/relay.rs) permits 512 outstanding requests. At shutdown it accepts no new requests and delivers complete queued replies before cancelling outstanding work. It completes unlinks first, returning `-104` for a pending submit and `-2` for a missing target. Remaining submits get `-104`.
+
+A driver write already in progress has a 100 ms timeout. Once the relay observes stop, queued replies and cancellation responses share another 100 ms. A failed or timed-out write ends the relay immediately because another reply after a partial write would corrupt the stream. [Cleanup](../crates/usb-tunnel/usb-tunnel-platform/src/windows/import.rs) waits up to 275 ms for the relay, then attempts detach on the identified port even if draining failed. It keeps the socket open until detach finishes. It gives the detach process 900 ms before requesting termination.
+
+### macOS 13+ on Intel and Apple Silicon
+
+For a fresh installation, verify the publisher and signatures of the installer package and app. Use a trusted installer package to deploy a clean, protected `/Applications/TcDesk.app` before enabling the root LaunchDaemon. Never promote a user-writable copy by changing its ownership in place. The [initial service installer](../src/platform/privileges_scripts/install.scpt) protects the plists and leaves app deployment to the installer.
+
+The [broker](../libs/tcdesk_usb/src/broker/auth/macos.rs) verifies that the non-root local console user runs `Contents/MacOS/TcDesk` and that the root service runs `Contents/MacOS/service` or `Contents/MacOS/TcDesk` in that bundle. Verify that the executables and enclosing directories through the app bundle are root-owned, contain no symlinks along those paths and deny group and other writes. The socket's parent directories require the same protection. Recheck permissions after [updates](../src/platform/macos.rs).
+
+The root LaunchDaemon registers IONotificationPort arrival monitoring before [IOUSBHost device capture](https://developer.apple.com/documentation/iousbhost/iousbhostobjectinitoptions/devicecapture). It uses locationID for topology, IORegistry DeviceUsagePairs for HID classification and IONetworkInterface, BSD interfaces, addresses and routes for network evidence. Normal `-destroy` resets the device and re-registers native drivers. DeviceSurrender skips both steps. Export is independent of controller signing and requires no kext or dext.
+
+Before forwarding a [control that clears reads](#control-requests-and-resets), the [macOS exporter](../crates/usb-tunnel/usb-tunnel-platform/src/macos/host.rs) asks IOUSBHost to abort pending IN transfers synchronously on the affected pipes. An FTDI RX purge targets only Bulk IN pipes on the selected interface. If the abort fails, the stream ends so an old read cannot consume new data. This path still needs verification on physical FTDI hardware.
+
+Import requires the separately packaged [USB host controller helper](../crates/usb-tunnel/usb-tunnel-platform/platform/macos/README.md) at `/Library/PrivilegedHelperTools/usb-tunnel-macos-import.app`. Its [entitlement template](../crates/usb-tunnel/usb-tunnel-platform/platform/macos/import.entitlements) requests `com.apple.developer.usb.host-controller-interface`. A valid signed grant, protected installation and successful controller probe are required. The broker passes a private duplex socket to one helper per import. A development probe on an already configured test host cannot enable production import. USB 3 nonzero bulk stream IDs are unsupported. Isochronous transfers use exporter timing.
+
+The [macOS controller](../crates/usb-tunnel/usb-tunnel-platform/src/macos/controller.m) permits a virtual enumeration reset before device creation and I/O. A later in-place reset returns `NotPermitted`, disconnects the virtual port and ends the generation. Reattach to start a new session with the device. An electrical reset requires physical reattachment.
+
+## Verification and release gates
+
+To build USB-enabled Windows, macOS and Linux Flutter clients, manually run [CI](../.github/workflows/ci.yml) with `usb_tunnel` enabled. The `usb-tunnel-desktop` job calls [flutter-build.yml](../.github/workflows/flutter-build.yml) with `upload-artifact: false`. The build flag defaults to off and stays off for artifact uploads. Hosted builds do not test physical device sharing.
+
+The [Ubuntu 24.04 x86_64 workflow](../.github/workflows/ci.yml) specifies the standalone suite and USB-enabled root library tests filtered by `usb`. The root workspace suite covers the adapter. When artifact uploads are disabled, the [Windows x86_64 and macOS ARM64 test steps](../.github/workflows/flutter-build.yml) run the standalone suite, adapter library tests and USB-filtered root tests. The Linux job also checks the host binary with `cargo check --locked -p rustdesk --target=${{ matrix.job.target }} --features usb-tunnel --bin tcdesk-usb-host`. The Windows job checks the viewer with `cargo check --locked --release -p tcdesk_usb --features share-cli --bin tcdesk-usb-share`. Hosted execution remains unverified. CI scheduled no runs for three verification pushes.
+
+### Local verification
+
+The latest macOS ARM64 run includes three `vhci_probe` checks. The earlier Rust 1.81 and Rosetta runs include only the original two probe checks. Of the two Windows standalone runs, only x64 predates the test for a detach crossing acceptance of a replacement generation. The Debian x86_64 run included that test and the Linux change to wait for missing HID and network evidence.
+
+| Environment | Local results |
+| --- | --- |
+| macOS ARM64 | 68 standalone, 19 adapter and 11 Flutter widget tests passed. The USB-enabled root library passed 11 tests matching `usb`. Earlier runs covered the root library with and without Flutter. The Flutter build passed all five admission tests with USB enabled and all four with USB disabled. |
+| macOS ARM64 minimum toolchain | With Rust and Cargo 1.81.0, `cargo test --locked --manifest-path crates/usb-tunnel/Cargo.toml` passed all 64 standalone tests, exited 0 and left the lockfile unchanged. |
+| macOS ARM64 Rust release build | In a clean temporary workspace with Rust 1.90.0 and `MACOSX_DEPLOYMENT_TARGET=13.0`, `cargo build --locked --release --lib --bin service --features flutter,usb-tunnel` succeeded. The build linked IOUSBHost and emitted no USB warnings. |
+| macOS x86_64 under Rosetta | 64 standalone tests passed. |
+| Windows 11 ARM64 in Parallels | 70 native standalone tests passed, including FTDI and configuration cases. The ordinary run skipped one opt-in [signed UDE driver test](#reproduce-windows-ude-import-over-a-simulated-wan), which passed separately in all three final runs. In 20 runs on an earlier build, the in-memory relay delivered all 512 successful replies queued at stop and forwarded no new request. The in-memory relay checks used no signed driver. All 17 adapter tests passed in an isolated locked workspace whose dependency versions, sources and checksums matched the root lockfile. Before the non-isochronous IOCTL fix, all 1,561 selected managed tests passed, including lease GUID isolation and disconnect cleanup over real loopback connections with an isolated registry key. |
+| Windows x64 under Windows 11 ARM64 emulation | 69 standalone tests passed without drivers, including FTDI and configuration cases. |
+| [Patched usbipd-win 5.3.0](../crates/usb-tunnel/usb-tunnel-platform/src/windows/README.md#export) | With the earlier patch, locked NuGet restore with default settings, managed Release builds and local Native AOT publishing passed for x64 and ARM64 using .NET SDK 10.0.405 and Native AOT runtime 10.0.16. |
+| Ubuntu ARM64 in Parallels | 50 standalone and 17 isolated adapter tests passed. The separate [kernel WAN test](#reproduce-the-linux-kernel-wan-test) used a synthetic endpoint. |
+| Ubuntu 24.04.5 ARM64 under QEMU/HVF | With Rust 1.90.0 and locked offline dependencies, 67 standalone tests passed and three opt-in tests were skipped. The latest Linux runs passed 21 adapter tests and 14 root tests matching `usb`, including two CLI tests and two unrelated matches. Separate runs exercised the [service](#ubuntu-service-access-under-qemuhvf) and [kernel VHCI](#reproduce-the-linux-kernel-wan-test). |
+| Debian x86_64 under QEMU 11.1.3 TCG | On kernel `6.12.117+deb13-amd64`, 67 ordinary tests and all three opt-in kernel tests passed with Rust 1.90.0 targeting `x86_64-unknown-linux-musl`. USB devices were synthetic. VHCI Bulk OUT took 181.93 ms and IN took 181.23 ms. A read with a 50 ms timeout cancelled after 60.88 ms and retries recovered both replies in order. Port release took 26.62 ms. The slowest native driver restoration took 1.017 seconds. After each kernel test, the native driver was back, `match_busid` was empty, VHCI ports were free and kernel taint was zero. The kernel logged `recv a header` (0 and -512), `lock for reset` and `vhci_device speed not set` during teardown. There was no kernel WARNING, oops or panic. |
+| Debian ARM64 under QEMU/HVF | On kernel `6.12.107+deb13-arm64`, 67 ordinary tests and three opt-in tests passed, including [capture and recovery](#reproduce-linux-capture-and-recovery). A separate [two-session test](#linux-capture-to-vhci-over-a-simulated-wan) verified same-port reattachment. |
+| [WAN simulation](../crates/usb-tunnel/usb-tunnel-proxy/tests/wan.rs) | Paused Tokio time modeled 160 to 186 ms RTT, 17-byte fragments and blocked writes. The harness covers descriptor hits, both unlink outcomes, byte ordering, FTDI filtering, heartbeat and disconnect cleanup. A zero simulated delay shows that the response avoided a WAN round trip. Wall-clock latency needs separate measurement. |
+| [Session simulation](../crates/usb-tunnel/usb-tunnel-proxy/src/session/tests.rs) | In-memory peers exported concurrently and exchanged Bulk OUT payloads in both directions. Only the matching port reattached with a new PID and generation. Closing the session released both sides' leases. |
+| [Encrypted loopback streams](../libs/tcdesk_usb/src/tickets/tests.rs) | 100 runs passed with three TCP sockets for control and opposite-direction exports. The test reordered grants, exchanged bytes both ways and checked replay rejection, revocation and cleanup. It used preset keys and in-process ticket redemption without a live desktop login. |
+| [VHCI probe gate](../crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/gate.rs) | The [proxy manifest](../crates/usb-tunnel/usb-tunnel-proxy/Cargo.toml) includes three simulated driver checks in the ordinary standalone suite. Two cover allowed control reads and rejection of line control, data and malformed requests. The [Windows probe test](../crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/windows.rs) checks that only two configuration reads reach an unconfigured adapter. Physical probing remains opt-in. |
+| [Windows ARM64 physical export](#reproduce-windows-physical-export) | The corrected service passed three focused managed tests and two control reads from the RK3506 adapter in one capture. The Windows x64 Rust probe cross-compiled. |
+| macOS physical export | IOUSBHost captured the RK3506 serial adapter (`1a86:55d3`) at 1,500,000 baud, 8N1. The first two attempts timed out while idle. On the third, one byte passed through both local in-memory pumps before the intended output began. Its content was unverified. Lease release took about 65 ms and the native ACM driver returned. |
+
+The unsigned macOS Flutter Release bundle built with Flutter 3.47.7 and Xcode 27.0 in a temporary checkout. This diagnostic build used the CI ARM64 patch, four dependency updates and a temporary C header matching the Rust exports because the generated host header was missing. The bundled dylib and service matched the hashes of their Rust release artifacts.
+
+The executable references `wire_session_usb_request` and `wire_cm_usb_request` and resolves `@rpath/liblibrustdesk.dylib` through `@executable_path/../Frameworks`. The absolute checkout dependency seen in the debug build was absent. All three binaries and the app manifest target macOS 13.0. The check excluded standard CI code generation, signing, installation and launch.
+
+Before the IOCTL fix, unsigned x64 and ARM64 usbipd Release MSIs built without warnings from the pinned source using .NET SDK 10.0.405 and WiX 6.0.2. Both packages configure `usbipd.exe server` to start automatically with a dependency on `VBoxUsbMon`. Neither contains a firewall table or firewall action. The service hashes matched the publish outputs for that earlier patch only. The driver files matched upstream.
+
+On both architectures, SignTool `/pa /all` verified the embedded Oracle and Microsoft signatures on both SYS files. Standalone `/kp` checked only the primary Oracle signature and reported an untrusted root. SignTool rejected combining `/kp` with `/all` or `/ds`. On all four files, SignTool from SDK 10.0.26100.0 also rejected `/kp /ms` before evaluating signatures, both with and without a target OS. Kernel-policy catalog verification passed for the VBoxUSB SYS and INF. The catalog excludes VBoxUSBMon. Windows subsequently loaded the monitor under normal signature enforcement on ARM64. The x64 MSI and drivers have no runtime verification here.
+
+Release MSI signing and qualification remain open. The RK3506 control-read probe used an in-process importer. It did not test serial payloads on the physical adapter, a real remote consumer or a full desktop session over a WAN.
+
+### Physical ST-LINK through a deployed relay
+
+The TcDesk CLI shared a physical ST-LINK/V2 (`0483:3748`) from Windows 11 ARM64 in Parallels to Ubuntu 24.04.5 ARM64 in a restricted QEMU guest. Temporary private socket bridges opened three independent TCP `RequestRelay` pairs on a deployed `hbbr` server. One carried the encrypted desktop session. The other two carried the ticket-authorized USB control and device streams. There was no direct fallback. The relay needed no server changes. This test bypassed `hbbs` discovery and the GUI. It queried the probe firmware version without debugging or flashing a target.
+
+Windows initially reported Code 28 and no device class. The safety check blocked capture with `IncompleteNetwork`. Binding Microsoft's signed inbox WinUSB driver to that instance inside the Windows VM supplied the missing class information. With the [instance ID case fix](../libs/tcdesk_usb/src/headless/windows.rs), normal capture switched the device to signed VBoxUSB.
+
+The second run returned the version and then failed a heartbeat after about six seconds. The cause remains unknown. The repeat stayed active for about 44 seconds and counted 166 changed encoded video frames. A 16-byte Bulk OUT to endpoint `0x02` took 26.4 ms. A six-byte Bulk IN from `0x81` took 63.3 ms and confirmed `V2J40S7`. Both commands exited with status 0 after a clean stop. Windows restored WinUSB in 506 ms.
+
+With 80 ms added each way on the same relay route, the version matched again. Bulk OUT took 192.5 ms and Bulk IN took 191.3 ms. Cutting only the device stream caused the expected session failures. The Linux guest observed a free VHCI port after about 7 ms. Windows reported zero leases after 249 ms and a healthy WinUSB binding after 580 ms.
+
+### Headless Windows export to Linux VHCI
+
+**The RK3506 boot log reached Ubuntu only with a diagnostic Windows setup.** The physical WCH adapter (`1a86:55d3`) uses 115,200 baud, 8N1. Three earlier sessions at 1,500,000 baud received no bytes. A native macOS read at the corrected speed recorded 41,772 bytes and 660 newlines.
+
+With the production driver switch on Windows 11 ARM64 in Parallels 27.1.0, all nine control transfers succeeded but Windows Bulk IN reads stayed pending. macOS AppleUSBACM reclaimed both interfaces when Windows issued `SET_CONFIGURATION`. Delaying that request by two seconds shifted the rebind by two seconds. Skipping the hub cycle alone did not prevent it.
+
+For the diagnostic run, the signed VBoxUSB driver was preselected for the exact physical device instance. After a temporary Parallels reconnect, a guest-only service checked the bus and device identity and skipped both `RestartingDevice` scopes for that instance. It retained the volatile lease GUID and issued the real `SET_CONFIGURATION`. Parallels kept both interfaces.
+
+The encrypted headless TcDesk CLI desktop session received 1,783 video frames during USB sharing. On Ubuntu 24.04.5 ARM64, `vhci_hcd` and `cdc_acm` exposed `/dev/ttyACM0`. After one user reset, Windows recorded 743 successful Bulk IN completions on endpoint `0x82` totaling 41,829 bytes. Ubuntu `usbmon` matched both counts. The tty reader received 41,829 bytes with 661 newlines, 99.928% printable or whitespace characters, and DDR, RK3506, U-Boot and Linux boot markers. No Bulk OUT transfers occurred. No payload was retained, so only counts were compared.
+
+Teardown cleared all pending requests and removed the lease. VBoxUSB remained selected until an explicit unforce restored a healthy native WCH driver with a different COM port number. This run did not verify native driver recovery within five seconds, the standard Windows capture path, the UI or WAN operation.
+
+### Ubuntu service access under QEMU/HVF
+
+A transient, network-isolated `tcdesk.service` ran the production binary as root with `--service`. The socket peer PID matched systemd's `MainPID`. From a non-root PAM login on `seat0` at `tty1`, an installed diagnostic probe linked against the production Rust library queried both capabilities and the device inventory. With the drivers unloaded, both capabilities were false and the inventory was empty.
+
+The service denied both queries from root over SSH and from a byte-identical copy on the same seat with a different inode. The installed probe succeeded again. This check did not exercise the shipped GUI, attach a device or use external USB hardware.
+
+### Older RustDesk peers on Linux ARM64
+
+In a disposable Ubuntu 24.04.5 ARM64 guest under QEMU/HVF, Rust 1.90 built TcDesk with `cargo build --offline --locked -p rustdesk --features inline,usb-tunnel,linux-pkg-config --bin rustdesk`. The tests used these official RustDesk ARM64 packages.
+
+| Version | SHA-256 of the .deb | Digest source |
+| --- | --- | --- |
+| 1.2.3 | `b6c8a99f294e28840db618fcdac56f8fdcf2c9278c40c0ebb828d0a8572c6580` | Computed from the official download |
+| 1.5.5 | `3d9e5f106b7844a306f6b7041075c47510693b62b3aff3b37d69edb99e5d2520` | Matched the published release digest |
+
+Both RustDesk viewers connected to the TcDesk host. In the reverse direction, the TcDesk viewer crashed before dialing (SIGSEGV in Sciter 4.4.9.3 `set_attributes` while loading HTML). A probe linked to the same TcDesk rlib called the production `SciterSession::reconnect` method against both RustDesk hosts. All four sessions completed login, established a desktop session and carried video messages and a `test_delay` reply. None advertised USB tunneling or started USB bootstrap.
+
+A separate fixture added only `Features.usb_tunnel=1` to the host reply. Both official viewer sessions continued after two video messages. The capture showed 23 matching `test_delay` replies after video for 1.2.3 and 22 for 1.5.5. Neither started USB bootstrap.
+
+All sessions used direct plaintext connections on isolated loopback. These checks did not verify GUI rendering, encrypted negotiation or physical USB operation.
+
+### Local response latency
+
+On macOS ARM64, a release build ran the production proxy pumps with in-memory endpoints. Each row covers 10,240 warm samples timed with `Instant` from the host request through decoding the local reply. All samples took less than 1 ms. This check excluded physical hardware, kernel drivers and network transport.
+
+| Local operation | p50 (µs) | p95 (µs) | p99 (µs) | Maximum (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Cached EP0 GET_DESCRIPTOR, 8 bytes | 13.292 | 15.459 | 19.959 | 50.250 |
+| Bulk IN from the recovered FIFO, 1 byte | 13.292 | 16.084 | 20.209 | 40.042 |
+
+### Regression surface in existing files
+
+| Existing files | Why the path changes |
+| --- | --- |
+| `Cargo.toml`, `Cargo.lock`, `tools/native-quic-profile/Cargo.lock` | Declare the optional adapter and gate the Linux host binary on `usb-tunnel`. The new adapter manifest gates the Windows viewer on `share-cli`. The native QUIC profile uses its own lockfile, so both locks must resolve the optional dependencies for locked builds. QUIC transport code is unchanged. |
+| `.github/workflows/ci.yml`, `.github/workflows/flutter-build.yml` | Add USB tests and an opt-in manual Flutter desktop build on Linux, Windows and macOS. Release build options and packaging remain unchanged. |
+| `build.py` | Validate the Flutter desktop option, pass the opt-in Cargo feature and raise the macOS deployment target only for USB builds. |
+| `libs/base/protos/message.proto`, `src/client.rs`, `src/client/io_loop.rs`, `src/ui_session_interface.rs` | Negotiate USB capability, authenticate dedicated TCP streams and revoke them with the desktop session. |
+| `src/server/connection.rs` | Authenticate USB sockets before login. With USB enabled, the host waits for the first login request or Flutter switch-sides login before starting the desktop input worker. Dedicated USB sockets skip that worker so they cannot reset another session's keyboard state. Only the Linux CLI listener restricts incoming desktop messages to its login, USB and video session and skips connection-manager startup and the input worker. Default builds keep the original startup path. |
+| `src/ipc.rs`, `src/ipc/windows.rs`, `src/ui_cm_interface.rs` | Route connection-manager requests and replies through verified peers and reuse Windows peer checks. |
+| `src/lib.rs`, `src/platform/linux.rs`, `src/platform/windows.rs` | Tie broker startup and cleanup to the macOS, Linux and Windows services respectively. `src/lib.rs` also exposes the Linux CLI host module only with USB enabled. |
+| `src/flutter.rs`, `src/flutter_ffi.rs`, `flutter/lib/models/model.dart`, `flutter/lib/web/bridge.dart` | Pass the capability and session-scoped actions to Flutter and report unsupported web requests. |
+| `flutter/lib/desktop/pages/server_page.dart`, `flutter/lib/desktop/widgets/remote_toolbar.dart`, `src/lang/*.rs` | Expose host and viewer controls, incoming offers and localized safety warnings. |
+
+### Reproduce Linux capture and recovery
+
+Use a disposable diskless Linux guest with no physical or emulated USB controllers. Load `dummy_hcd` first so the sole [test gadget](../crates/usb-tunnel/usb-tunnel-platform/tests/linux_capture.rs) appears at `1-1` under `dummy_hcd.0`. The Ubuntu `6.8.0-163-generic` installation we tried lacked `dummy_hcd`.
+
+Build from the repository root on a compatible Linux system. Copy the test executable Cargo reports and its required libraries into the guest image, naming the executable `/linux_capture`.
+
+```sh
+cargo test --locked --manifest-path crates/usb-tunnel/Cargo.toml \
+  -p usb-tunnel-platform --test linux_capture --no-run
+```
+
+Run as root in the fresh guest with sysfs mounted and matching kernel modules available. The test unbinds and rebinds the gadget. Discard the guest after inspecting the kernel log.
+
+```sh
+set -e
+for module in dummy_hcd libcomposite usb_f_ss_lb usbip_host; do
+  modprobe "$module"
+done
+mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config
+mkdir /sys/kernel/config/usb_gadget/rdtest
+cd /sys/kernel/config/usb_gadget/rdtest
+echo 0x1d6b >idVendor
+echo 0x0104 >idProduct
+echo 0x0200 >bcdUSB
+echo 0x0100 >bcdDevice
+mkdir strings/0x409
+echo 'USB Tunnel' >strings/0x409/manufacturer
+echo Loopback >strings/0x409/product
+echo RDTEST001 >strings/0x409/serialnumber
+mkdir configs/c.1 functions/Loopback.usb0
+ln -s "$PWD/functions/Loopback.usb0" configs/c.1/
+echo dummy_udc.0 >UDC
+sleep 1
+USB_TUNNEL_TEST_DUMMY_HCD=1 /linux_capture --ignored --exact capture_release_and_unplug --nocapture
+cat /proc/sys/kernel/tainted
+dmesg
+```
+
+Three initial runs on Debian ARM64 kernel `6.12.107+deb13-arm64` passed four USB/IP GET_DESCRIPTOR reads each. The native driver returned after release with the stream open and after stream loss. The slowest restoration after stream loss took 1.026 seconds. Simulated unplug cleared the USB/IP match, and the replacement could be captured and released again. The kernel logged priority 3 USB/IP messages during teardown, including `recv header` (-512 or 0) and `lock for reset`. There was no kernel WARNING, oops or taint.
+
+### Reproduce the Linux kernel WAN test
+
+Use a disposable Ubuntu ARM64 guest with writable VHCI sysfs controls and access to usbfs. The [ignored test](../crates/usb-tunnel/usb-tunnel-proxy/tests/linux_vhci.rs) runs as root and attaches a synthetic endpoint to the real kernel. Run from the repository root with a trusted checkout.
+
+```sh
+sudo modprobe vhci-hcd
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=sudo \
+  cargo test --locked --target aarch64-unknown-linux-gnu \
+  --manifest-path crates/usb-tunnel/Cargo.toml -p usb-tunnel-proxy \
+  --test linux_vhci -- --ignored --exact vhci_bulk_over_wan --nocapture
+```
+
+Both Ubuntu ARM64 guests ran the test three times with 80 ms delay each way. In each guest, a usbfs read with a 50 ms timeout expired, retries returned both payloads in order and dropping the simulated link reset the outstanding read.
+
+In the earlier Parallels runs, Bulk IN and OUT took 167.38 to 169.14 ms. Port release took 0.48 to 12.72 ms.
+
+Ubuntu 24.04.5 under QEMU/HVF used signed `usbip-core` and `vhci-hcd` modules on kernel `6.8.0-139-generic`. Bulk OUT took 165.84 to 172.34 ms and IN took 166.14 to 177.95 ms. The read timed out after 51.58 to 57.95 ms. Port release took 0.408 to 0.442 ms. All 16 VHCI ports were free after teardown and kernel taint was zero. The guest lacked `dummy_hcd`, so this test covered import only.
+
+### Reproduce Windows physical export
+
+Windows 11 ARM64 build 22621 in Parallels ran the corrected usbipd-win 5.3.0 service from a locally built unsigned test MSI. Locked restore used .NET SDK 10.0.405. All three [focused tests](../crates/usb-tunnel/usb-tunnel-platform/src/windows/README.md#export) passed, including the regression for failed and cancelled non-isochronous IOCTLs. Both now return `-EIO` with zero bytes. Windows loaded the Oracle- and Microsoft-signed VBoxUSB and VBoxUSBMon drivers under normal signature enforcement. The service listened only on `127.0.0.1:3240`, with a restricted Devices registry ACL and no usbipd firewall rule.
+
+One inspection and one capture used the WCH serial adapter connected to the RK3506 console (`1a86:55d3`). The [probe](../crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/windows.rs) connected a synthetic in-process consumer through the production importer and exporter pumps with 80 ms added each way. Two fixed, read-only `GET_CONFIGURATION` requests each returned one byte, `0` (unconfigured), in 223 and 186 ms. Both pumps observed EOF when the relay closed. The probe never opened the COM port or sent serial data or CDC writes.
+
+Lease release took 119 ms. At the check 33 ms after process exit, the native WCH `CH343SER_M64` driver and COM port were healthy. No lease keys or active USB/IP connections remained. Kernel-PnP logged event 411 for VBoxUSB with problem code 0 and status `0xc00000e5`. SetupAPI recorded success 8 ms later and Code Integrity logged no errors. After handback to macOS, AppleUSBACM was idle.
+
+Use an isolated, snapshotted Windows 11 ARM64 guest with no existing usbipd bindings. Follow the [packaging guide](../crates/usb-tunnel/usb-tunnel-platform/src/windows/README.md#export). Do not deploy unsigned builds or disable signature enforcement. Verify the driver signatures, loopback listener, registry permissions and absence of a firewall exception before attaching hardware. Build the trusted checkout as an ordinary user from the repository root.
+
+```powershell
+cargo build --locked --manifest-path crates/usb-tunnel/Cargo.toml --target-dir crates/usb-tunnel/target -p usb-tunnel-proxy --example vhci_probe
+if ($LASTEXITCODE -ne 0) { throw 'Probe build failed' }
+```
+
+Pass through only the approved idle adapter. Close serial consoles first. Capture and release can cycle the USB port and reset the device. In Device Manager, verify the physical USB device's **Device instance path** and first **Location paths** entry against the approved device and port. Keep these values private. From an elevated PowerShell in the same trusted checkout, enter both strings exactly.
+
+```powershell
+$probe = '.\crates\usb-tunnel\target\debug\examples\vhci_probe.exe'
+$env:USB_PROBE_INSTANCE = Read-Host 'Approved PnP instance'
+$env:USB_PROBE_LOCATION = Read-Host 'Approved location path'
+& $probe --inspect
+if ($LASTEXITCODE -ne 0) { throw 'Inspection failed' }
+```
+
+Proceed only if inspection reports exactly one approved adapter. Inspection does not capture it. Run the following command once in the same shell.
+
+```powershell
+& $probe --windows-export
+if ($LASTEXITCODE -ne 0) { throw 'Export probe failed' }
+```
+
+Expect two matching one-byte replies, each taking at least 150 ms, then EOF on both pumps and lease release. On success or failure, check the native driver and COM port without opening it. Verify that `HKLM\SOFTWARE\usbipd-win\Devices` has no lease keys and TCP 3240 has no established connections. Review PnP, SetupAPI and Code Integrity logs before returning the adapter to its host and restoring the snapshot.
+
+### Reproduce Windows UDE import over a simulated WAN
+
+On Windows 11 ARM64 build 22621 in Parallels with Rust 1.90.0, Authenticode verification passed for the usbip-win2 v.0.9.8.1 installer. Both drivers’ SYS and CAT files verified against Microsoft Windows Hardware Compatibility Publisher. Compact setup requested a restart. The UDE controller and filter were running, and all tests ran before any restart.
+
+During installation, Windows logged two Kernel-PnP event 411 errors for `USBHUB3` and `usbip2_ude` with status `0xc00000e5`. Both later reported problem code 0. There were no bugchecks or Code Integrity errors, and no PnP errors during testing.
+
+Windows detected the synthetic USB CDC ACM device before its COM port was ready. With 80 ms of delay each way, all three final runs without instrumentation echoed all 256 bytes unchanged through the COM port in 220, 197 and 290 ms, respectively. Each link drop aborted the pending read with an I/O error and both pumps reported `UnexpectedEof`. The PnP device and UDE port disappeared in 142, 116 and 228 ms, respectively. No virtual devices or ports remained.
+
+Use an idle, isolated Windows 11 ARM64 guest with no physical USB passthrough or writable host shares. Keep the trusted checkout and build output on the guest disk. Take a VM snapshot before installation. The [upstream installer](https://github.com/vadimgrn/usbip-win2/blob/v.0.9.8.1/userspace/innosetup/setup.iss) adds the `usbip2_filter` upper filter and UDE driver. [Setup restarts all USB 3.0 hubs](https://github.com/vadimgrn/usbip-win2/blob/v.0.9.8.1/README.md#install-usbip), briefly interrupting connected devices.
+
+Download `USBip-0.9.8.1-arm64.exe` from the [official usbip-win2 release](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1). Check its SHA-256 against `cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800`. Install the client with Microsoft-signed drivers in the default directory and reboot the guest. Stop if Windows rejects the drivers. Leave Secure Boot and signature enforcement intact, keep test signing off and do not import test certificates.
+
+In guest PowerShell, confirm that `usbip.exe port` lists no attachments before running the [ignored test](../crates/usb-tunnel/usb-tunnel-proxy/tests/windows_ude.rs) from the repository root.
+
+```powershell
+& "$env:ProgramFiles\USBip\usbip.exe" port
+$env:USB_TUNNEL_TEST_WINDOWS_UDE = '1'
+cargo test --locked --manifest-path crates/usb-tunnel/Cargo.toml -p usb-tunnel-proxy `
+  --test windows_ude -- --ignored --exact ude_bulk_over_wan --nocapture
+```
+
+Expect one loopback UDE attachment and a 256-byte echo through the synthetic CDC device's `usbser` COM port in at least 150 ms. When the test cuts the simulated link, the pending read must fail with an I/O error, both pumps must report `UnexpectedEof` and the PnP device and UDE port must disappear within five seconds. Record the timings and confirm one test passed. This exercises Windows import with an in-memory link. Physical USB capture and desktop transport remain separate checks. Restore the pre-install snapshot after the run, including on failure.
+
+### Linux capture to VHCI over a simulated WAN
+
+A temporary test on Debian ARM64 used `LinuxBackend` to capture the `dummy_hcd` Loopback gadget and import it through kernel VHCI. Two production `session::start` instances communicated over in-memory control and data relays with 80 ms of delay each way. The test ran outside a desktop login and used no physical USB device.
+
+Bulk OUT and IN through usbfs preserved every byte at payload sizes of 1, 31, 511, 513, 1023, 4095 and 4096 bytes. Each operation took 165.9 to 314.5 ms. Cutting both relays during an outstanding IN produced `ECONNRESET` and `UnexpectedEof`. After 1.033 seconds the native driver was back, `match_busid` was empty and the VHCI port was free. The kernel logged the same priority 3 USB/IP teardown messages as in the capture test. Its taint value remained zero.
+
+A separate run with the same injected delay tested same-port reattachment after the Linux arrival and detach fixes. The test disconnected the dummy USB device controller during an active IN and reconnected the gadget on the same topology port after 588 ms. The exporter automatically captured the new enumeration and both peers reached generation 2 in 1.371 seconds, using VHCI port 0. All seven payload sizes matched byte for byte before and after reattachment. Within 7.85 ms of relay loss the native driver was back, the virtual port was free and `match_busid` was empty. The kernel logged USB/IP receive messages and remained untainted.
+
+### Emulated FTDI serial port on Ubuntu ARM64
+
+A temporary harness on Ubuntu 24.04.5 ARM64 under QEMU/HVF (kernel `6.8.0-139-generic`) used an emulated FTDI device (`0403:6001`) backed by a private Unix socket echo service. `LinuxBackend` captured the device from `ftdi_sio` through `usbip-host` and imported it through kernel VHCI. The production pumps used the default read-ahead of two requests with 80 ms of delay each way. The test used no physical device or desktop session.
+
+Binary payloads of 1, 31, 128, 257, 512 and 1024 bytes echoed byte for byte directly, through the tunnel and after driver restoration. Tunneled echoes took 165 to 345 ms. Release with the TTY closed took 11.7 ms.
+
+In a separate run with the TTY open, ten syscall samples confirmed a pending read. Cutting the simulated WAN produced EOF and `POLLHUP | POLLERR`. The reader exited within 4.89 ms. Within 2.75 ms of the cut, `ftdi_sio` was back, `match_busid` was empty and all 16 VHCI ports were free. The kernel logged `speed not set` and endpoint 0 stalls during enumeration, then `recv a header` (0) and a flow-control URB error at disconnect. Kernel taint remained zero.
+
+### Encrypted TCP with Linux capture and VHCI
+
+A separate temporary macOS harness ran three independent loopback TCP relays with 80 ms of delay each way. Each pair used the signed `secure_lan` handshake with fresh session keys, verified the host identity and public key, checked `TCP_NODELAY` and used the [encrypted transport adapter](../libs/tcdesk_usb/src/transport.rs). In a paced transport-only run, all six directions delivered 174,326,140 bytes each without a mismatch in 62.68 seconds.
+
+Three fresh pairs measured 164.58 to 168.18 ms RTT. A private virtio channel connected the Mac relays to two production sessions in one QEMU Linux guest. One TCP pair carried control traffic and two carried successive device generations. The viewer exported a synthetic Loopback gadget through `LinuxBackend` and the host imported it through kernel VHCI. This test used no physical device, desktop login, privileged broker or external WAN.
+
+| Generation | Verified Bulk OUT/IN pairs | OUT p95 | IN p95 |
+| --- | ---: | ---: | ---: |
+| 1 | 89 | 176.18 ms | 171.87 ms |
+| 2 | 87 | 198.62 ms | 188.86 ms |
+
+Forced unplug returned `EPROTO` on the pending read, matching the kernel's USB/IP completion status of `-71`. The harness reconnected the gadget after 590 ms. Automatic recapture on the same port took 1.314 seconds from unplug.
+
+Cutting the relays during another pending read returned `ECONNRESET`. At cutoff, 36 bytes of the generation 2 host-to-viewer stream were outstanding. Their contents are unknown. The native USB driver returned, `match_busid` cleared and the VHCI port was free within 1.017 seconds. Kernel taint remained zero.
+
+### Probe macOS export to Linux VHCI
+
+The opt-in [vhci_probe example](../crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/main.rs) tests two one-byte GET_CONFIGURATION reads through the proxy pumps and a real Linux virtual port. It runs outside TcDesk, without desktop login, broker authorization or encrypted transport. Use a trusted, disposable Parallels guest with authenticated `prlctl exec` access. The [relay](../crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/relay.py) simulates WAN delay by adding 80 ms each way over local pipes.
+
+Build as an ordinary user in both checkouts. From each repository root run the following command.
+
+```sh
+cargo build --locked --manifest-path crates/usb-tunnel/Cargo.toml \
+  --target-dir crates/usb-tunnel/target -p usb-tunnel-proxy --example vhci_probe
+```
+
+In the x86_64 or ARM64 guest, load `vhci-hcd` and ensure a free port, writable VHCI controls and usbfs access. Stage the trusted Linux binary in a private root-owned directory. From the Mac, set `vm` to the guest name and `guest` to the guest checkout's absolute path. Use plain paths without spaces or shell metacharacters. The three descriptors must be separate binary-clean FIFOs with no terminal or login banner.
+
+```sh
+prlctl exec "$vm" 'stat -Lc "%F" /dev/stdin /dev/stdout /dev/stderr'
+guest_dir=$(prlctl exec "$vm" 'umask 077; mktemp -d /tmp/usb-exec.XXXXXXXX')
+prlctl exec "$vm" "install -m 700 '${guest:?}/crates/usb-tunnel/target/debug/examples/vhci_probe' '${guest_dir:?}/vhci_probe'"
+```
+
+In the first Mac terminal, run the relay as the logged-in desktop user. Start with `mode=--synthetic`. The final argument is one guest command. The relay prints a private socket path after the importer signals readiness.
+
+```sh
+mode=--synthetic
+python3 crates/usb-tunnel/usb-tunnel-proxy/examples/vhci_probe/relay.py "$mode" -- \
+  prlctl exec "$vm" "exec env -i HOME=$guest_dir PATH=/bin:/usr/bin timeout 175 $guest_dir/vhci_probe --import"
+```
+
+In a second Mac terminal, set `socket` to the printed absolute path and connect within 120 seconds. Synthetic mode sends a sample descriptor and serves reads without opening a physical USB device.
+
+```sh
+probe=crates/usb-tunnel/target/debug/examples/vhci_probe
+"$probe" --synthetic "$socket" "$(id -u)"
+```
+
+Check `echo $?` immediately in **both terminals**. Both commands must exit 0 before proceeding. The relay requires traffic both ways and a successful guest exit. The guest checks that both replies match, each took at least 150 ms and the port was released. The Mac requires at least two completions and relay EOF.
+
+For a physical run use only an approved, idle `1a86:55d3` CDC-ACM adapter. Close all consoles first. Capture and release can reset it. Set `PORT` to the eight lowercase hexadecimal digits of its macOS location ID, and `VID_HEX` and `PID_HEX` to the expected hexadecimal IDs without `0x`. Inspection checks for a unique match and policy approval without capture.
+
+```sh
+"$probe" --inspect "$PORT" "$VID_HEX" "$PID_HEX"
+```
+
+After successful inspection, rerun the first terminal's relay with `mode=--export`. Set `socket` to the new path. Only the physical Mac probe needs elevation on the host.
+
+```sh
+sudo "$probe" --export "$socket" "$(id -u)" "$PORT" "$VID_HEX" "$PID_HEX"
+```
+
+Again require both exits to be 0. Mac lease release must complete within two seconds. Check the native driver and idle serial nodes separately, then remove the staged guest binary and its temporary directory.
+
+The gate accepts one configuration, one ACM control interface, one data interface and a unique Bulk IN endpoint. Local setup may select the sole configuration if needed. Only reconstructed GET_CONFIGURATION requests from the guest reach hardware. USB strings are stripped, but the guest sees the device model and temporary numeric bus route.
+
+On macOS 26.7.2 ARM64 and Ubuntu 22.04.4 ARM64 (kernel `5.15.0-208`) in Parallels, the Mac probe and relay both exited 0 in each run. Synthetic reads took 199 and 219 ms. Physical reads took 207 and 209 ms with two corresponding completions on the Mac. The gate counted one denied control and one denied outbound request, which may describe the same transfer. It forwarded no serial data or line requests.
+
+Guest VHCI release took 17 ms with all 16 ports free. Mac lease release took 49.886 ms. The native ACM driver and idle nodes returned. The lease timing excludes full OS recovery.
+
+### Reproduce the CDC receive probe
+
+Use a dedicated CDC-ACM device that can emit bytes during the test. Close all serial consoles. The [probe](../crates/usb-tunnel/usb-tunnel-proxy/examples/serial_probe.rs) requires policy `Allow`, only CDC control and data interfaces, one configuration, one ACM control interface and a unique Bulk IN endpoint. Capture temporarily displaces the native driver. Run only a trusted local build with the privileges needed for capture.
+
+From the repository root, set `PORT` to the physical topology key, such as the eight lowercase hexadecimal digits of macOS `locationID` or the Linux bus and hub chain. Use hexadecimal `VID_HEX` and `PID_HEX` without a `0x` prefix. Check the match with `--inspect` before running the capture command.
+
+```sh
+cargo build --locked --manifest-path crates/usb-tunnel/Cargo.toml \
+  --target-dir crates/usb-tunnel/target -p usb-tunnel-proxy --example serial_probe
+probe=crates/usb-tunnel/target/debug/examples/serial_probe
+"$probe" --inspect "$PORT" "$VID_HEX" "$PID_HEX"
+sudo "$probe" --capture "$PORT" "$VID_HEX" "$PID_HEX" --listen-seconds 10
+```
+
+Capture preserves line coding by default. Append `--baud 1500000` only for a target using that speed and 8N1. The probe can select the device's sole configuration if needed. It sends no serial payload or DTR/RTS requests. It compares physical and cached descriptors, then waits for the first nonempty Bulk IN completion with read-ahead disabled. An idle timeout reports an error. Check driver reappearance separately after release. This path uses neither a network connection nor VHCI.
+
+### Release qualification
+
+Run ARM64 Parallels guests locally before pushing CI builds. Record OS, architecture, driver versions and whether a physical device was assigned. Test both directions, concurrent devices, one-click sharing, warning confirmation and blocked-device rejection, expired grants, session teardown, bootloader transitions, older peers, sustained video traffic and loss during outstanding I/O. Measure byte integrity, driver restoration and virtual-port removal on each supported OS and CPU. Keep simulation, compile, VM and physical-device evidence separate.

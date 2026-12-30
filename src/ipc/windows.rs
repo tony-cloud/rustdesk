@@ -158,7 +158,7 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
     Ok(())
 }
 
-#[cfg(feature = "transport-v1")]
+#[cfg(any(feature = "transport-v1", feature = "usb-tunnel"))]
 fn file_peer_user(pid: u32) -> ResultType<String> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows::Win32::{
@@ -179,7 +179,7 @@ fn file_peer_user(pid: u32) -> ResultType<String> {
     file_token_user(HANDLE(token.as_raw_handle()))
 }
 
-#[cfg(feature = "transport-v1")]
+#[cfg(any(feature = "transport-v1", feature = "usb-tunnel"))]
 fn file_token_user(token: HANDLE) -> ResultType<String> {
     use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
     // TOKEN_USER and one SID (at most SECURITY_MAX_SID_SIZE bytes).
@@ -200,7 +200,7 @@ fn file_token_user(token: HANDLE) -> ResultType<String> {
     }
 }
 
-#[cfg(feature = "transport-v1")]
+#[cfg(any(feature = "transport-v1", feature = "usb-tunnel"))]
 pub(super) fn verify_file_cm(pipe: &ConnectionClient, selected_session: u32) -> ResultType<()> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     let handle = HANDLE(pipe.as_raw_handle());
@@ -237,7 +237,7 @@ pub(super) fn verify_file_cm(pipe: &ConnectionClient, selected_session: u32) -> 
     Ok(())
 }
 
-#[cfg(feature = "transport-v1")]
+#[cfg(any(feature = "transport-v1", feature = "usb-tunnel"))]
 pub(super) fn verify_file_host(pipe: &parity_tokio_ipc::Connection) -> ResultType<()> {
     use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId};
     let handle = HANDLE(pipe.as_raw_handle());
