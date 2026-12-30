@@ -346,6 +346,14 @@ The second run returned the version and then failed a heartbeat after about six 
 
 With 80 ms added each way on the same relay route, the version matched again. Bulk OUT took 192.5 ms and Bulk IN took 191.3 ms. Cutting only the device stream caused the expected session failures. The Linux guest observed a free VHCI port after about 7 ms. Windows reported zero leases after 249 ms and a healthy WinUSB binding after 580 ms.
 
+### Native desktop sessions through an isolated relay
+
+Three isolated QEMU/HVF guests ran Ubuntu 24.04 ARM64 (kernel `6.8.0-155`). The two clients had no direct route to each other. They used normal `hbbs` discovery and forced relay through `hbbr` on the third guest. Each client ran a non-root X11 session on `seat0` with a systemd USB broker. A temporary Rust harness in the installed test binary (`71f5ee8a7` plus the detach fix) called the production native Flutter session and connection manager FFI. Desktop decoding produced a 4,096,000-byte RGBA buffer. This test covered neither Flutter rendering nor an external relay.
+
+The Linux kernel drivers handled a QEMU-emulated FTDI adapter (`0403:6001`). In four baseline and two delayed sessions, relay TCP pairs went from three while sharing to two after detach, back to three after sharing again and zero at shutdown. Before and after re-sharing, all 256 bytes matched in each direction. Remote exchanges took 1.4 to 2.0 ms at baseline and 185 to 202 ms with `tc` adding 90 ms on each egress path. If data EOF precedes a detach during driver release, the importer now reports a clean detach. The importer still reports driver release errors, including EOF from the release operation itself.
+
+In a seventh session, `tc` dropped all traffic after a successful remote serial exchange. VHCI freed the port 2.78 seconds after the traffic shaping change completed, and `ftdi_sio` reclaimed the adapter 2.84 seconds after the change. A local 256-byte exchange matched in both directions.
+
 ### Headless Windows export to Linux VHCI
 
 **The RK3506 boot log reached Ubuntu only with a diagnostic Windows setup.** The physical WCH adapter (`1a86:55d3`) uses 115,200 baud, 8N1. Three earlier sessions at 1,500,000 baud received no bytes. A native macOS read at the corrected speed recorded 41,772 bytes and 660 newlines.

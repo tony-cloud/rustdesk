@@ -261,9 +261,6 @@ impl Worker {
         loop {
             let wan = self.bounded(CONNECT, self.stream()).await?;
             let result = self.import_generation(&device, wan).await;
-            if *self.cancel.borrow() {
-                return result;
-            }
             match result {
                 Err(error)
                     if matches!(
@@ -276,8 +273,8 @@ impl Worker {
                     ) => {}
                 _ => return result,
             }
-            // Data EOF can beat the replacement offer on the independent control
-            // stream. The old VHCI port is already detached during this wait.
+            // Data EOF can precede a replacement offer or detach. Check cancellation
+            // first in bounded even when the detach arrived during driver release.
             device = self
                 .bounded(STICKY + DEADLINE, async {
                     let (request, candidate) = next.recv().await.ok_or_else(closed)?;

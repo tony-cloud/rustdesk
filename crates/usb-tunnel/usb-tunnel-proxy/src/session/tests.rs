@@ -16,6 +16,7 @@ struct Lab {
     capture_delay: Duration,
     attach_delay: Duration,
     unbind_delay: Duration,
+    import_lease: Mutex<Option<Lease>>,
     links: Mutex<HashMap<StreamRole, DuplexStream>>,
     waiting: tokio::sync::Notify,
     watching: tokio::sync::Notify,
@@ -136,7 +137,12 @@ impl Backend for Lab {
         *self.virtual_port.lock().unwrap() = Some(driver);
         Ok(Attached {
             stream: Box::new(stream),
-            lease: self.lease(Duration::ZERO),
+            lease: self
+                .import_lease
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| self.lease(Duration::ZERO)),
         })
     }
 
@@ -724,6 +730,44 @@ async fn deny_snapshot(spoof: DescriptorSnapshot) {
     session.close();
     task.await.unwrap().unwrap();
     assert!(lab.attached.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn detach_during_import_release_does_not_report_data_eof() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab::default());
+    let (started, releasing) = oneshot::channel();
+    let (finish, resume) = std::sync::mpsc::channel();
+    *lab.import_lease.lock().unwrap() = Some(Lease::new(move || {
+        started.send(()).unwrap();
+        resume.recv_timeout(DEADLINE).map_err(io::Error::other)
+    }));
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    share(&client, &server, &mut remote, 1).await;
+    assert!(matches!(event(&mut local).await, Event::Active { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Active { .. }));
+    lab.physical.lock().unwrap().take();
+    time::timeout(DEADLINE, lab.watching.notified())
+        .await
+        .unwrap();
+    time::timeout(DEADLINE, releasing).await.unwrap().unwrap();
+    client
+        .send(Command::Detach {
+            device_id: 1,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    // List follows Detach on the control stream, so cancellation has reached the importer.
+    client.send(Command::List).await.unwrap();
+    assert!(matches!(event(&mut remote).await, Event::List { .. }));
+    finish.send(()).unwrap();
+    assert!(matches!(event(&mut remote).await, Event::Detached { .. }));
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
 }
 
 #[tokio::test]
