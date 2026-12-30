@@ -3978,6 +3978,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn allowed_initial_clipboard_starts_on_peer_info() {
+        crate::trusted_devices::tests::initialize_config();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -4076,6 +4077,8 @@ mod tests {
         snapshot.enforced.remove("privacy-mode");
         let partial_release = super::super::DisplayRules::from_snapshot(Some(snapshot));
         let released = super::super::DisplayRules::default();
+        // Keep the peer config path stable when trusted-device tests run in parallel.
+        crate::trusted_devices::tests::initialize_config();
         let id = TestPeer(format!(
             "policy-round-test-{}",
             hbb_common::uuid::Uuid::new_v4()

@@ -84,6 +84,7 @@ Peer _peer(String id, [String hash = '']) =>
     Peer.fromJson({'id': id, 'hash': hash});
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   final binding = _Binding();
   setUpAll(() async {
     isTest = true;
