@@ -2901,7 +2901,7 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
-    if key == "connection-geo-account" {
+    if key == "connection-geo-bound-account" {
         return crate::common::connection_geo_account()
             .map(|(api, token)| serde_json::json!({ "api": api, "token": token }).to_string())
             .unwrap_or_default();
@@ -3066,6 +3066,12 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "bind-connection-geo-account" {
+        if let Ok((api, token)) = serde_json::from_str::<(String, String)>(&_value) {
+            crate::common::bind_connection_geo_account(&api, &token);
+        }
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

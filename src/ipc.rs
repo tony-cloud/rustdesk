@@ -2076,7 +2076,10 @@ where
             .await
     }
 
-    async fn request_options(&mut self, ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+    pub(crate) async fn request_options(
+        &mut self,
+        ms_timeout: u64,
+    ) -> ResultType<HashMap<String, String>> {
         self.send(&Data::Options(None)).await?;
         let Some(Data::Options(Some(options))) = self.next_timeout(ms_timeout).await? else {
             bail!("The host did not return its current settings");

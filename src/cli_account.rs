@@ -244,6 +244,9 @@ async fn login() -> ResultType<u8> {
     if cli_admin::isolated() {
         // Write the issuer before publishing the token so an interrupted login fails closed.
         save(ISSUER, &Config::get_option(keys::OPTION_API_SERVER))?;
+    } else {
+        let api = url.as_str().strip_suffix("/api/login").unwrap_or_default();
+        common::bind_connection_geo_account(api, token);
     }
     save("access_token", token)?;
     println!("Signed in");
@@ -273,6 +276,8 @@ async fn logout() -> ResultType<u8> {
     save("access_token", "")?;
     if cli_admin::isolated() {
         save(ISSUER, "")?;
+    } else {
+        common::bind_connection_geo_account("", "");
     }
     save("user_info", "")?;
     config::Ab::remove();

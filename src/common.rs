@@ -1974,11 +1974,10 @@ pub(crate) fn connection_geo_endpoint(url: &str) -> Option<url::Url> {
         .filter(|u| u.path().ends_with("/api/ip-geo/connection"))
 }
 
-pub(crate) fn connection_geo_account() -> Option<(String, String)> {
-    if config::is_disable_account() || Config::no_register_device() {
-        return None;
-    }
-    let api = url::Url::parse(&ui_get_api_server()).ok()?;
+const CONNECTION_GEO_BINDING: &str = "connection-geo-account-binding";
+
+fn connection_geo_api(api: &str) -> Option<String> {
+    let api = url::Url::parse(api).ok()?;
     let host = api.host_str()?.trim_end_matches('.');
     if api.scheme() != "https"
         || !api.username().is_empty()
@@ -1991,15 +1990,77 @@ pub(crate) fn connection_geo_account() -> Option<(String, String)> {
     {
         return None;
     }
+    Some(api.as_str().trim_end_matches('/').to_owned())
+}
+
+fn connection_geo_digest(api: &str, token: &str) -> String {
+    use hbb_common::sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"rustdesk/connection-geo-account/v1\0");
+    hash.update(api.as_bytes());
+    hash.update([0]);
+    hash.update(token.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn bind_connection_geo_account(api: &str, token: &str) {
+    let binding = connection_geo_api(api)
+        .filter(|_| !token.is_empty())
+        .map(|api| connection_geo_digest(&api, token))
+        .unwrap_or_default();
+    if LocalConfig::set_explicit_option(CONNECTION_GEO_BINDING.into(), binding).is_err() {
+        log::trace!("Could not save the account for connection locations");
+    }
+}
+
+fn bound_connection_geo_account(
+    api: &str,
+    token: String,
+    binding: Option<String>,
+) -> Option<(String, String)> {
+    let api = connection_geo_api(api)?;
+    if token.is_empty() || binding? != connection_geo_digest(&api, &token) {
+        return None;
+    }
+    Some((api, token))
+}
+
+pub(crate) fn connection_geo_account() -> Option<(String, String)> {
+    if config::is_disable_account() || Config::no_register_device() {
+        return None;
+    }
     // The connection manager can outlive the main window's sign-in session.
-    let token = LocalConfig::get_option_from_file("access_token");
-    (!token.is_empty()).then(|| (api.as_str().trim_end_matches('/').to_owned(), token))
+    bound_connection_geo_account(
+        &ui_get_api_server(),
+        LocalConfig::get_explicit_option("access_token")?,
+        LocalConfig::get_explicit_option(CONNECTION_GEO_BINDING),
+    )
 }
 
 async fn check_connection_geo_account(url: &url::Url, authorization: &str) -> ResultType<()> {
+    // A server switch can reach the desktop host before the connection manager.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let host_api = {
+        let mut options = timeout(1000, async {
+            let mut host = crate::ipc::connect(1000, "").await?;
+            host.request_options(1000).await
+        })
+        .await??;
+        get_api_server(
+            options.remove(keys::OPTION_API_SERVER).unwrap_or_default(),
+            options
+                .remove(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER)
+                .unwrap_or_default(),
+        )
+    };
     let (api, token) = tokio::task::spawn_blocking(connection_geo_account)
         .await?
         .context("Missing connection location account")?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if connection_geo_api(&host_api).as_deref() != Some(api.as_str()) {
+        bail!("Connection location server changed");
+    }
     let nonce = url
         .query()
         .and_then(|q| q.strip_prefix("request="))
@@ -3181,6 +3242,25 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn connection_geo_requires_the_signed_in_api_and_token() {
+        let api = "https://api.example.org/desk";
+        let binding = || Some(connection_geo_digest(api, "session"));
+        assert_eq!(
+            bound_connection_geo_account(
+                "https://API.example.org:443/desk/",
+                "session".into(),
+                binding()
+            ),
+            Some((api.into(), "session".into()))
+        );
+        for other in ["https://other.test/desk", "https://api.example.org/other"] {
+            assert!(bound_connection_geo_account(other, "session".into(), binding()).is_none());
+        }
+        assert!(bound_connection_geo_account(api, "new".into(), binding()).is_none());
+        assert!(bound_connection_geo_account(api, "session".into(), None).is_none());
+    }
 
     #[test]
     fn connection_geo_rejects_plain_http_with_prefix_and_nonce() {

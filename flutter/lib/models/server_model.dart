@@ -889,7 +889,7 @@ class Client {
     if (isWeb || bind.isDisableAccount()) return null;
     // The desktop connection manager can outlive the main window's login.
     Future<String> account() =>
-        bind.mainGetCommon(key: 'connection-geo-account');
+        bind.mainGetCommon(key: 'connection-geo-bound-account');
     bool current() =>
         !disconnected &&
         ip == address &&

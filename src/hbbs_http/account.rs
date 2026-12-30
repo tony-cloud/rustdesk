@@ -303,6 +303,10 @@ impl OidcSession {
                     }
                     if auth_body.r#type == "access_token" {
                         if remember_me {
+                            crate::common::bind_connection_geo_account(
+                                &api_server,
+                                &auth_body.access_token,
+                            );
                             LocalConfig::set_option(
                                 "access_token".to_owned(),
                                 auth_body.access_token.clone(),

@@ -166,6 +166,7 @@ class UserModel {
       return;
     }
     await bind.mainSetLocalOption(key: 'access_token', value: '');
+    await _bindConnectionGeoAccount('', '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
       await gFFI.abModel.reset();
@@ -278,7 +279,24 @@ class UserModel {
       throw RequestException(0, body['error']);
     }
 
-    return getLoginResponseFromAuthBody(body);
+    final response = getLoginResponseFromAuthBody(body);
+    final token = response.access_token;
+    if (!isWeb &&
+        response.type == HttpType.kAuthResTypeToken &&
+        token != null &&
+        token.isNotEmpty) {
+      await _bindConnectionGeoAccount(url, token);
+    }
+    return response;
+  }
+
+  Future<void> _bindConnectionGeoAccount(String url, String token) async {
+    try {
+      await bind.mainSetCommon(
+          key: 'bind-connection-geo-account', value: jsonEncode([url, token]));
+    } catch (_) {
+      debugPrint('Could not update the account for connection locations.');
+    }
   }
 
   LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body) {

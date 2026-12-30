@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -15,6 +16,8 @@ class _Binding extends Fake implements RustdeskImpl {
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
   String authResult = '';
+  String apiServer = 'https://example.com';
+  String? geoAccount;
 
   @override
   String mainGetCommonSync({required String key, dynamic hint}) =>
@@ -48,8 +51,16 @@ class _Binding extends Fake implements RustdeskImpl {
   bool isDisableGroupPanel({dynamic hint}) => false;
 
   @override
-  Future<String> mainGetApiServer({dynamic hint}) async =>
-      'https://example.com';
+  Future<String> mainGetApiServer({dynamic hint}) async => apiServer;
+
+  @override
+  String mainGetLoginDeviceInfo({dynamic hint}) => '{}';
+
+  @override
+  Future<void> mainSetCommon(
+      {required String key, required String value, dynamic hint}) async {
+    if (key == 'bind-connection-geo-account') geoAccount = value;
+  }
 
   @override
   Future<void> mainHttpRequest(
@@ -58,14 +69,26 @@ class _Binding extends Fake implements RustdeskImpl {
       String? body,
       required String header,
       dynamic hint}) async {
+    if (Uri.parse(url).path == '/api/login') {
+      apiServer = 'https://other.test';
+      return;
+    }
     expectSync(Uri.parse(url).path, '/api/login-options');
   }
 
   @override
-  Future<String?> mainGetHttpStatus(
-          {required String url, dynamic hint}) async =>
-      await loginOptionsResponse ??
-      jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
+  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) async {
+    if (Uri.parse(url).path == '/api/login') {
+      return jsonEncode({
+        'body': '{"type":"access_token","access_token":"session"}',
+        'headers': {},
+        'status_code': 200,
+      });
+    }
+    return await loginOptionsResponse ??
+        jsonEncode(
+            {'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
+  }
 
   @override
   Future<void> mainAccountAuth(
@@ -87,6 +110,22 @@ void main() {
     isTest = true;
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
+  });
+
+  test('connection locations use the API that issued the login token',
+      () async {
+    final issuer = binding.apiServer;
+    addTearDown(() => binding.apiServer = issuer);
+    for (final type in [
+      HttpType.kAuthReqTypeAccount,
+      HttpType.kAuthReqTypeEmailCode,
+    ]) {
+      binding.apiServer = issuer;
+      binding.geoAccount = null;
+      final response = await gFFI.userModel.login(LoginRequest(type: type));
+      expect(response.access_token, 'session');
+      expect(binding.geoAccount, jsonEncode([issuer, 'session']));
+    }
   });
 
   Future<void> openLogin(WidgetTester tester) async {
