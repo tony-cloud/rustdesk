@@ -74,9 +74,11 @@ class HttpService {
       return _parseHttpResponse(result);
     }
 
-    // Use Rust HTTP implementation for non-web platforms for consistency.
+    // Rust verifies the saved account and forbids redirects for this request.
+    final connectionGeo = method == HttpMethod.post &&
+        url.path.endsWith('/api/ip-geo/connection');
     var useFlutterHttp = (isWeb || kIsWeb);
-    if (!useFlutterHttp) {
+    if (!useFlutterHttp && !connectionGeo) {
       final enableFlutterHttpOnRust =
           mainGetLocalBoolOptionSync(kOptionEnableFlutterHttpOnRust);
       // Use flutter http if:
@@ -99,7 +101,7 @@ class HttpService {
         header: headersJson);
 
     var resJson = await _pollForResponse(url.toString());
-    return _parseHttpResponse(resJson);
+    return _parseHttpResponse(resJson, sensitive: connectionGeo);
   }
 
   // Bounds only the pure-Dart branch below, which the OS would otherwise
@@ -163,7 +165,8 @@ class HttpService {
     return responseJson!;
   }
 
-  http.Response _parseHttpResponse(String responseJson) {
+  http.Response _parseHttpResponse(String responseJson,
+      {bool sensitive = false}) {
     try {
       var parsedJson = jsonDecode(responseJson);
       String body = parsedJson['body'];
@@ -174,7 +177,7 @@ class HttpService {
       int statusCode = parsedJson['status_code'];
       return http.Response(body, statusCode, headers: headers);
     } catch (e) {
-      if (isWeb || kIsWeb) {
+      if (sensitive || isWeb || kIsWeb) {
         throw const FormatException('The account server returned an invalid response');
       }
       print('Failed to parse response\n$responseJson\nError:\n$e');

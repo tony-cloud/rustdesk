@@ -2901,6 +2901,11 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    if key == "connection-geo-account" {
+        return crate::common::connection_geo_account()
+            .map(|(api, token)| serde_json::json!({ "api": api, "token": token }).to_string())
+            .unwrap_or_default();
+    }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if let Some(url) = key.strip_prefix("install-fork-update:") {
         return match ui_interface::run_update_ui_worker(url) {

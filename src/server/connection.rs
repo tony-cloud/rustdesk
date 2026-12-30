@@ -3192,6 +3192,10 @@ impl Connection<'_> {
             is_terminal: self.terminal,
             port_forward: self.port_forward_address.clone(),
             peer_id,
+            ip: match self.ip.as_str() {
+                "0.0.0.0" | "::" => String::new(),
+                _ => self.ip.clone(),
+            },
             name,
             avatar: self.lr.avatar.clone(),
             authorized,

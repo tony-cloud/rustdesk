@@ -424,6 +424,8 @@ pub enum Data {
         hardware_kvm: Option<HardwareKvmConsent>,
         is_terminal: bool,
         peer_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ip: String,
         name: String,
         avatar: String,
         authorized: bool,

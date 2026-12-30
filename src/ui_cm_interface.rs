@@ -150,6 +150,7 @@ pub struct Client {
     pub name: String,
     pub avatar: String,
     pub peer_id: String,
+    pub ip: String,
     pub keyboard: bool,
     pub clipboard: bool,
     pub audio: bool,
@@ -374,6 +375,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         is_terminal: bool,
         port_forward: String,
         peer_id: String,
+        ip: String,
         name: String,
         avatar: String,
         authorized: bool,
@@ -402,6 +404,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             name: name.clone(),
             avatar,
             peer_id: peer_id.clone(),
+            ip,
             keyboard,
             clipboard,
             audio,
@@ -440,6 +443,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             is_terminal,
             port_forward,
             peer_id,
+            ip,
             name,
             avatar,
             authorized,
@@ -467,6 +471,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             is_terminal,
             port_forward,
             peer_id,
+            ip,
             name,
             avatar,
             authorized,
@@ -520,6 +525,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         let Data::Login {
             id,
             peer_id,
+            ip,
             name,
             avatar,
             authorized,
@@ -560,6 +566,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             name,
             avatar,
             peer_id,
+            ip,
             keyboard,
             clipboard: false,
             audio: false,
@@ -988,9 +995,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.desktop_probe = Some(probe);
                                     break;
                                 }
-                                Data::Login{id, is_file_transfer, #[cfg(windows)] probe_windowed_read, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
+                                Data::Login{id, is_file_transfer, #[cfg(windows)] probe_windowed_read, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, ip, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch, managed_denials} => {
                                     log::debug!("conn_id: {}", id);
-                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
+                                    self.cm.add_connection(id, is_file_transfer, is_view_camera, #[cfg(target_os = "linux")] hardware_kvm, is_terminal, port_forward, peer_id, ip, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, managed_denials, self.tx.clone());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -1403,6 +1410,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                 is_terminal,
                 port_forward,
                 peer_id,
+                ip,
                 name,
                 avatar,
                 authorized,
@@ -1425,6 +1433,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                     is_terminal,
                     port_forward,
                     peer_id,
+                    ip,
                     name,
                     avatar,
                     authorized,

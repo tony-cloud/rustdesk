@@ -1296,10 +1296,12 @@ pub fn http_request(url: String, method: String, body: Option<String>, header: S
 
 #[inline]
 pub fn get_async_http_status(url: String) -> Option<String> {
-    match ASYNC_HTTP_STATUS.lock().unwrap().get(&url) {
-        None => None,
-        Some(_str) => Some(_str.to_string()),
+    let mut requests = ASYNC_HTTP_STATUS.lock().unwrap();
+    let status = requests.get(&url)?;
+    if status != " " && crate::common::connection_geo_endpoint(&url).is_some() {
+        return requests.remove(&url);
     }
+    Some(status.clone())
 }
 
 #[inline]
@@ -2158,6 +2160,24 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{network_dialog_options, validate_windows_service_video_save_directory, HashMap};
+
+    #[test]
+    fn connection_geo_status_is_consumed_only_when_complete() {
+        let url = "https://example.test/prefix/api/ip-geo/connection?request=test";
+        let poll = || super::get_async_http_status(url.into());
+        let set = |value: &str| {
+            super::ASYNC_HTTP_STATUS
+                .lock()
+                .unwrap()
+                .insert(url.into(), value.into());
+        };
+        set(" ");
+        assert_eq!(poll().as_deref(), Some(" "));
+        assert_eq!(poll().as_deref(), Some(" "));
+        set("done");
+        assert_eq!(poll().as_deref(), Some("done"));
+        assert_eq!(poll(), None);
+    }
 
     #[test]
     fn account_error_keeps_the_reason_and_manual_address() {

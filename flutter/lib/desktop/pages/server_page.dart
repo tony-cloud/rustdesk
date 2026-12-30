@@ -19,6 +19,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
+import '../../common/widgets/connection_location.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
@@ -369,6 +370,9 @@ Widget buildConnectionCard(Client client) {
       key: ValueKey(client.id),
       children: [
         _CmHeader(client: client),
+        if (!client.disconnected && client.ip.isNotEmpty)
+          ConnectionLocation(client.origin, translate: translate)
+              .paddingSymmetric(horizontal: 6),
         if (client.hardwareKvm != null)
           _HardwareKvmPanel(client: client)
         else
@@ -535,7 +539,8 @@ class _CmHeaderState extends State<_CmHeader>
           ],
         ),
       ),
-      margin: EdgeInsets.symmetric(horizontal: 5.0, vertical: 10.0),
+      margin: EdgeInsets.fromLTRB(
+          5, 10, 5, !client.disconnected && client.ip.isNotEmpty ? 2 : 10),
       padding: EdgeInsets.only(
         top: 10.0,
         bottom: 10.0,

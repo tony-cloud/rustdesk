@@ -958,5 +958,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Storage may be slow. Disconnecting during a write can corrupt the file system.", "儲存裝置的讀寫速度可能較慢。寫入時中斷連接可能會損毀檔案系統。"),
         ("Paired Bluetooth keyboards and mice will disconnect from the sharing computer.", "分享此裝置的電腦將中斷與已配對的藍牙鍵盤和滑鼠的連線。"),
         ("Audio or video from this USB device may stutter or stop.", "此 USB 裝置的音訊或視訊可能會卡頓或中斷。"),
+        ("Private network", "私人網路"),
+        ("Location unavailable", "無法取得位置"),
+        ("Approximate location", "大概位置"),
     ].iter().cloned().collect();
 }

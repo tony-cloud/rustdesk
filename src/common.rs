@@ -1968,6 +1968,84 @@ async fn http_request_http(
     Ok((status_code, json_str))
 }
 
+pub(crate) fn connection_geo_endpoint(url: &str) -> Option<url::Url> {
+    url::Url::parse(url)
+        .ok()
+        .filter(|u| u.path().ends_with("/api/ip-geo/connection"))
+}
+
+pub(crate) fn connection_geo_account() -> Option<(String, String)> {
+    if config::is_disable_account() || Config::no_register_device() {
+        return None;
+    }
+    let api = url::Url::parse(&ui_get_api_server()).ok()?;
+    let host = api.host_str()?.trim_end_matches('.');
+    if api.scheme() != "https"
+        || !api.username().is_empty()
+        || api.password().is_some()
+        || api.query().is_some()
+        || api.fragment().is_some()
+        || host.is_empty()
+        || host == "rustdesk.com"
+        || host.ends_with(".rustdesk.com")
+    {
+        return None;
+    }
+    // The connection manager can outlive the main window's sign-in session.
+    let token = LocalConfig::get_option_from_file("access_token");
+    (!token.is_empty()).then(|| (api.as_str().trim_end_matches('/').to_owned(), token))
+}
+
+async fn check_connection_geo_account(url: &url::Url, authorization: &str) -> ResultType<()> {
+    let (api, token) = tokio::task::spawn_blocking(connection_geo_account)
+        .await?
+        .context("Missing connection location account")?;
+    let nonce = url
+        .query()
+        .and_then(|q| q.strip_prefix("request="))
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .context("Missing connection location request ID")?;
+    if url.as_str() != format!("{api}/api/ip-geo/connection?request={nonce}")
+        || authorization.strip_prefix("Bearer ") != Some(token.as_str())
+    {
+        bail!("Connection location account changed");
+    }
+    Ok(())
+}
+
+async fn connection_geo_request(
+    url: url::Url,
+    method: &str,
+    body: Option<String>,
+    header: &str,
+) -> ResultType<String> {
+    if url.scheme() != "https" || !method.eq_ignore_ascii_case("post") {
+        bail!("Connection location requires an HTTPS POST");
+    }
+    let headers: Value = serde_json::from_str(header)?;
+    let authorization = headers["Authorization"]
+        .as_str()
+        .context("Missing connection location authorization")?;
+    let request = crate::hbbs_http::create_release_check_client()?
+        .post(url.clone())
+        .header("Content-Type", "application/json")
+        .header("Authorization", authorization)
+        .body(body.unwrap_or_default());
+    check_connection_geo_account(&url, authorization).await?;
+    let response = request.send().await?;
+    if response.status() != reqwest::StatusCode::OK {
+        bail!("Connection location unavailable");
+    }
+    let body = response.text().await?;
+    check_connection_geo_account(&url, authorization).await?;
+    Ok(json!({
+        "status_code": 200,
+        "headers": {"content-type": "application/json; charset=utf-8"},
+        "body": body,
+    })
+    .to_string())
+}
+
 /// HTTP request with raw TCP proxy support.
 #[tokio::main(flavor = "current_thread")]
 pub async fn http_request_sync(
@@ -1976,6 +2054,12 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    // The location request carries credentials. Bypass both TLS retries and raw TCP fallback.
+    if let Some(endpoint) = connection_geo_endpoint(&url) {
+        return connection_geo_request(endpoint, &method, body, &header)
+            .await
+            .map_err(|_| anyhow!("Connection location unavailable"));
+    }
     with_tcp_proxy_fallback(
         &url,
         &method,
@@ -3097,6 +3181,18 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn connection_geo_rejects_plain_http_with_prefix_and_nonce() {
+        let err = http_request_sync(
+            "http://127.0.0.1:0/prefix/api/ip-geo/connection?nonce=private".into(),
+            "POST".into(),
+            Some("{}".into()),
+            "{}".into(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Connection location unavailable");
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {

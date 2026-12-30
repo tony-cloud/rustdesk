@@ -9,6 +9,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/widgets/connection_location.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
@@ -926,6 +927,8 @@ class ClientInfo extends StatelessWidget {
                   ]))
             ],
           ),
+          if (!client.disconnected && client.ip.isNotEmpty)
+            ConnectionLocation(client.origin, translate: translate),
         ]));
   }
 

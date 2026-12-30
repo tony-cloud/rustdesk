@@ -17,6 +17,8 @@ import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
 import '../mobile/widgets/android_file_transfer_setup.dart';
 import '../utils/android_documents.dart';
+import '../utils/connection_origin.dart';
+import '../utils/http_service.dart' as http;
 import 'model.dart';
 
 const kLoginDialogTag = "LOGIN";
@@ -502,7 +504,7 @@ class ServerModel with ChangeNotifier {
     try {
       clientsJson = jsonDecode(res);
     } catch (e) {
-      debugPrint("Failed to decode clientsJson: '$res', error $e");
+      debugPrint("Failed to decode clientsJson: ${e.runtimeType}");
       return;
     }
 
@@ -516,7 +518,7 @@ class ServerModel with ChangeNotifier {
         _clients.add(client);
         _addTab(client);
       } catch (e) {
-        debugPrint("Failed to decode clientJson '$clientJson', error $e");
+        debugPrint("Failed to decode clientJson: ${e.runtimeType}");
       }
     }
     if (desktopType == DesktopType.cm) {
@@ -541,6 +543,7 @@ class ServerModel with ChangeNotifier {
         if (index < 0) {
           _clients.add(client);
         } else {
+          _clients[index]._updateIp(client.ip);
           if (_clients[index].authorized) {
             _clients[index].privacyMode = client.privacyMode;
             if (client.hardwareKvm != null) {
@@ -558,6 +561,7 @@ class ServerModel with ChangeNotifier {
       } else {
         final index = _clients.indexWhere((c) => c.id == client.id);
         if (index >= 0) {
+          _clients[index]._updateIp(client.ip);
           _clients[index].privacyMode = client.privacyMode;
           notifyListeners();
           return;
@@ -580,7 +584,7 @@ class ServerModel with ChangeNotifier {
       if (isAndroid && !client.authorized) showLoginDialog(client);
       if (isAndroid) androidUpdatekeepScreenOn();
     } catch (e) {
-      debugPrint("Failed to call loginRequest,error:$e");
+      debugPrint("Failed to call loginRequest: ${e.runtimeType}");
     }
   }
 
@@ -769,7 +773,7 @@ class ServerModel with ChangeNotifier {
         _clients[index].incomingVoiceCall = client.incomingVoiceCall;
         if (client.incomingVoiceCall) {
           if (isAndroid) {
-            showVoiceCallDialog(client);
+            showVoiceCallDialog(_clients[index]);
           } else {
             // Has incoming phone call, let's set the window on top.
             Future.delayed(Duration.zero, () {
@@ -780,7 +784,7 @@ class ServerModel with ChangeNotifier {
         notifyListeners();
       }
     } catch (e) {
-      debugPrint("updateVoiceCallState failed: $e");
+      debugPrint("updateVoiceCallState failed: ${e.runtimeType}");
     }
   }
 
@@ -823,6 +827,8 @@ class Client {
   String portForward = "";
   String name = "";
   String avatar = "";
+  String ip = '';
+  ConnectionOrigin? _origin;
   String peerId = ""; // peer user's id,show at app
   bool keyboard = false;
   bool clipboard = false;
@@ -854,6 +860,7 @@ class Client {
     portForward = json['port_forward'];
     name = json['name'];
     avatar = json['avatar'] ?? '';
+    if (json['ip'] is String) ip = json['ip'];
     peerId = json['peer_id'];
     keyboard = json['keyboard'];
     clipboard = json['clipboard'];
@@ -870,6 +877,46 @@ class Client {
     incomingVoiceCall = json['incoming_voice_call'];
   }
 
+  ConnectionOrigin get origin => _origin ??= ConnectionOrigin(ip, _lookupIp);
+
+  void _updateIp(String value) {
+    if (value.isEmpty || value == ip) return;
+    ip = value;
+    _origin = null;
+  }
+
+  Future<Map<String, dynamic>?> _lookupIp(String address) async {
+    if (isWeb || bind.isDisableAccount()) return null;
+    // The desktop connection manager can outlive the main window's login.
+    Future<String> account() =>
+        bind.mainGetCommon(key: 'connection-geo-account');
+    bool current() =>
+        !disconnected &&
+        ip == address &&
+        gFFI.serverModel.clients.contains(this) &&
+        !bind.isDisableAccount();
+
+    final snapshot = await account();
+    if (snapshot.isEmpty || !current()) return null;
+    final credentials = jsonDecode(snapshot) as Map<String, dynamic>;
+    final token = credentials['token'] as String;
+    final endpoint = connectionLocationEndpoint(credentials['api'] as String);
+    if (token.isEmpty || endpoint == null) return null;
+    final response = await http.post(endpoint,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
+        buildBodyBeforeDispatch: () =>
+            current() ? jsonEncode({'ip': address}) : null);
+    if (response.statusCode != 200 ||
+        await account() != snapshot ||
+        !current()) {
+      return null;
+    }
+    return jsonDecode(decode_http_response(response)) as Map<String, dynamic>;
+  }
+
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> data = <String, dynamic>{};
     data['id'] = id;
@@ -881,6 +928,7 @@ class Client {
     data['port_forward'] = portForward;
     data['name'] = name;
     data['avatar'] = avatar;
+    if (ip.isNotEmpty) data['ip'] = ip;
     data['peer_id'] = peerId;
     data['keyboard'] = keyboard;
     data['clipboard'] = clipboard;

@@ -958,5 +958,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Storage may be slow. Disconnecting during a write can corrupt the file system.", ""),
         ("Paired Bluetooth keyboards and mice will disconnect from the sharing computer.", ""),
         ("Audio or video from this USB device may stutter or stop.", ""),
+        ("Private network", "தனிப்பட்ட நெட்வொர்க்"),
+        ("Location unavailable", "இருப்பிடம் கிடைக்கவில்லை"),
+        ("Approximate location", "தோராயமான இருப்பிடம்"),
     ].iter().cloned().collect();
 }
