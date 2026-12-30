@@ -57,14 +57,17 @@ impl Backend for MacBackend {
         self.monitor().await?;
         let expected = device.clone();
         let approval = approval.clone();
-        blocking(move || {
+        let (liveness, active) = tokio::sync::oneshot::channel();
+        let result = blocking(move || {
             let record = inventory::records(id, port)?.pop().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "USB device disconnected")
             })?;
             approval.check_fresh(&expected, &record.info)?;
-            host::capture(id, record, &expected, &approval)
+            host::capture(id, record, &expected, &approval, liveness)
         })
-        .await
+        .await;
+        drop(active);
+        result
     }
 
     async fn attach(&self, snapshot: &DescriptorSnapshot) -> io::Result<Attached> {

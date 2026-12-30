@@ -194,7 +194,20 @@ unsafe extern "C" fn ut_mac_arrived(tx: *const watch::Sender<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::host;
     use usb_tunnel_policy::{classify, InputKind, PolicyDecision};
+
+    #[test]
+    fn cancellation_during_inventory_interrupts_capture() {
+        let (liveness, active) = tokio::sync::oneshot::channel();
+        let mut records = Vec::new();
+        unsafe { ut_mac_device(&mut records, 0, 2, 1, 3, [0; 18].as_ptr(), std::ptr::null()) };
+        drop(active);
+        let record = records.pop().unwrap();
+        let expected = record.info.clone();
+        let result = host::capture(0, record, &expected, &Default::default(), liveness);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn hid_usage_pairs_include_every_application_on_the_interface() {

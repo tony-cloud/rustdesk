@@ -206,10 +206,12 @@ impl Worker {
     }
 
     async fn import_generation(&self, device: &Device, mut wan: BoxStream) -> io::Result<()> {
+        // Initial capture starts only after the data stream opens. Give local
+        // attachment its own deadline once the exporter sends the snapshot.
+        let Body::Snapshot(snapshot) = self.bounded(DEADLINE, self.read(&mut wan)).await? else {
+            return Err(invalid("expected USB descriptor snapshot"));
+        };
         let setup = async {
-            let Body::Snapshot(snapshot) = self.read(&mut wan).await? else {
-                return Err(invalid("expected USB descriptor snapshot"));
-            };
             validate_snapshot(&snapshot, device)?;
             let context = PolicyContext {
                 rtt: *self.rtt.borrow(),
@@ -231,10 +233,9 @@ impl Worker {
                     ))
                 }
             }
-            let attached = self.backend.attach_approved(&snapshot, device).await?;
-            Ok((wan, snapshot, attached))
+            self.backend.attach_approved(&snapshot, device).await
         };
-        let (mut wan, snapshot, Attached { stream, lease }) = self.bounded(DEADLINE, setup).await?;
+        let Attached { stream, lease } = self.bounded(DEADLINE, setup).await?;
         let result = async {
             self.bounded(DEADLINE, self.send(&mut wan, Body::Pong(0)))
                 .await?;

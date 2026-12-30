@@ -13,6 +13,8 @@ use usb_tunnel_proto::{
 #[derive(Default)]
 struct Lab {
     connect_delay: Duration,
+    capture_delay: Duration,
+    attach_delay: Duration,
     unbind_delay: Duration,
     links: Mutex<HashMap<StreamRole, DuplexStream>>,
     waiting: tokio::sync::Notify,
@@ -112,6 +114,9 @@ impl Backend for Lab {
 
     async fn capture(&self, device: &DeviceInfo, approval: &Approval) -> io::Result<Captured> {
         approval.check(device)?;
+        if !self.capture_delay.is_zero() {
+            time::sleep(self.capture_delay).await;
+        }
         self.captured.lock().unwrap().push(device.id.clone());
         let (stream, driver) = duplex(1024);
         *self.physical.lock().unwrap() = Some(driver);
@@ -123,6 +128,9 @@ impl Backend for Lab {
     }
 
     async fn attach(&self, snapshot: &DescriptorSnapshot) -> io::Result<Attached> {
+        if !self.attach_delay.is_zero() {
+            time::sleep(self.attach_delay).await;
+        }
         self.attached.lock().unwrap().push(snapshot.vid_pid()?.1);
         let (stream, driver) = duplex(1024);
         *self.virtual_port.lock().unwrap() = Some(driver);
@@ -865,6 +873,32 @@ async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
     assert_eq!(session.rtt(), Duration::from_millis(20));
     session.close();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_snapshot_does_not_consume_local_attach_deadline() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab {
+        // Model 2.5 s of capture plus 100 ms in transit before snapshot delivery.
+        capture_delay: Duration::from_millis(2600),
+        attach_delay: Duration::from_millis(500),
+        ..Lab::default()
+    });
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab, config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    share(&client, &server, &mut remote, 1).await;
+    for rx in [&mut local, &mut remote] {
+        let next = event(rx).await;
+        assert!(
+            matches!(next, Event::Active { generation: 1, .. }),
+            "{next:?}"
+        );
+    }
+    time::resume();
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
 }
 
 #[tokio::test(start_paused = true)]

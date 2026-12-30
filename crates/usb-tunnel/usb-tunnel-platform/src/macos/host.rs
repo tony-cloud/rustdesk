@@ -248,6 +248,7 @@ pub(super) fn capture(
     mut record: Record,
     expected: &DeviceInfo,
     approval: &Approval,
+    liveness: oneshot::Sender<()>,
 ) -> io::Result<Captured> {
     // There is at most one completion per pending submit. Both count and
     // aggregate bytes are reserved in serve() before calling IOUSBHost.
@@ -263,7 +264,15 @@ pub(super) fn capture(
         Ok(())
     });
     let devid = record.snapshot.devid;
-    let error = unsafe { ut_mac_capture(host.0, id, super::location(&record.info.port)?) };
+    let port = super::location(&record.info.port)?;
+    // Inventory can outlive the caller's approval on the blocking worker.
+    if liveness.is_closed() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "USB capture cancelled",
+        ));
+    }
+    let error = unsafe { ut_mac_capture(host.0, id, port) };
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error));
     }
