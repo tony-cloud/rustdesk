@@ -5,8 +5,9 @@ use tokio::{
     time::{sleep, timeout, Instant},
 };
 use usb_tunnel_proto::{
-    read_command, read_frame, read_reply, write_urb, Body, Descriptor, DescriptorSnapshot, Pending,
-    Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT, RET_SUBMIT, RET_UNLINK,
+    read_command, read_frame, read_reply, write_frame, write_urb, Body, Descriptor,
+    DescriptorSnapshot, Pending, Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT, RET_SUBMIT,
+    RET_UNLINK,
 };
 use usb_tunnel_proxy::{run_exporter, run_importer, PumpOptions};
 
@@ -474,6 +475,50 @@ async fn idle_link_with_jitter_survives_the_heartbeat_deadline() {
     let result = reply(&mut link.host, &write).await;
     assert_eq!(result.status, 0);
     assert_eq!(result.length, write.length);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_bulk_in_before_eof_completes_once() {
+    for read_ahead_depth in [0, 2] {
+        let (mut host, vhci) = duplex(8192);
+        let (wan, mut peer) = duplex(8192);
+        let (_stop, rx) = watch::channel(false);
+        let opts = PumpOptions {
+            read_ahead_depth,
+            ..options()
+        };
+        let pump = tokio::spawn(run_importer(vhci, wan, snapshot(0x303a), opts, rx));
+        let request = input(1, 1, 64);
+        write_urb(&mut host, &request).await.unwrap();
+        let (mut frame, _) = timeout(IO_TIMEOUT, read_frame(&mut peer, true))
+            .await
+            .unwrap()
+            .unwrap();
+        let data = b"final bytes";
+        frame.body = match frame.body {
+            Body::Urb(submit) if read_ahead_depth == 0 => {
+                Body::Urb(submit.completion(0, data.to_vec()))
+            }
+            Body::ReadAhead { endpoint, .. } if read_ahead_depth == 2 => Body::ReadAhead {
+                endpoint,
+                status: 0,
+                data: data.to_vec(),
+            },
+            _ => panic!("expected a bulk IN request or subscription"),
+        };
+        write_frame(&mut peer, &frame, true, true).await.unwrap();
+        drop(peer);
+
+        let result = reply(&mut host, &request).await;
+        assert_eq!(result.status, 0);
+        assert_eq!(result.data, data);
+        timeout(IO_TIMEOUT, pump)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(host.read(&mut [0]).await.unwrap(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

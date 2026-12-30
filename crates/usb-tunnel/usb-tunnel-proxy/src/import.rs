@@ -401,7 +401,7 @@ pub async fn run_importer<L: TunnelStream, W: TunnelStream>(
 ) -> io::Result<()> {
     let device = Device::new(&snapshot, &options)?;
     let windows_exporter = options.exporter_platform == Some(Platform::Windows);
-    let (link::Link { tx, mut rx }, drive) = link::open(wan, options);
+    let (link::Link { tx, mut rx }, drive) = link::open_importer(wan, options);
     let mut state = Importer {
         device,
         windows_exporter,

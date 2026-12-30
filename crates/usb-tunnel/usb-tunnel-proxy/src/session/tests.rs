@@ -546,6 +546,53 @@ async fn detach_crossing_replacement_accept_keeps_the_session_open() {
 }
 
 #[tokio::test]
+async fn late_replacement_after_local_detach_is_rejected() {
+    let (local, mut remote) = duplex(512);
+    let lab = Arc::new(Lab::default());
+    let (session, mut events, task) = start(local, lab.clone(), lab, config(true));
+    handshake(&mut remote, &mut events).await;
+    let mut board = describe(2, 1, &device("1-2", 1), &Approval::default()).unwrap();
+    peer(&mut remote, 2, Op::Offer(board.clone())).await;
+    assert!(matches!(event(&mut events).await, Event::Offer { .. }));
+    session
+        .send(Command::Accept {
+            request_id: 2,
+            options: PumpOptions::default(),
+        })
+        .await
+        .unwrap();
+    read_frame(&mut remote, false).await.unwrap();
+    session
+        .send(Command::Detach {
+            device_id: 2,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        event(&mut events).await,
+        Event::Detached { generation: 1, .. }
+    ));
+    read_frame(&mut remote, false).await.unwrap();
+    board.generation = 2;
+    peer(&mut remote, 3, Op::Offer(board)).await;
+    assert!(matches!(
+        read_frame(&mut remote, false).await.unwrap().0.body,
+        Body::Control(Control {
+            request_id: 3,
+            op: Op::Reject {
+                device_id: 2,
+                generation: 2
+            },
+        })
+    ));
+    peer(&mut remote, 4, Op::List).await;
+    assert!(matches!(event(&mut events).await, Event::List { .. }));
+    session.close();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn revoked_offer_cannot_capture_on_late_accept() {
     let (local, mut remote) = duplex(512);
     let lab = Arc::new(Lab::default());

@@ -80,6 +80,21 @@ pub(super) fn open<W: TunnelStream>(
     wan: W,
     options: PumpOptions,
 ) -> (Link, impl Future<Output = io::Result<()>>) {
+    open_link(wan, options, false)
+}
+
+pub(super) fn open_importer<W: TunnelStream>(
+    wan: W,
+    options: PumpOptions,
+) -> (Link, impl Future<Output = io::Result<()>>) {
+    open_link(wan, options, true)
+}
+
+fn open_link<W: TunnelStream>(
+    wan: W,
+    options: PumpOptions,
+    drain_replies: bool,
+) -> (Link, impl Future<Output = io::Result<()>>) {
     let (mut reader, mut writer) = split(wan);
     let (tx, mut writes) = mpsc::channel(15 * WINDOW + 2 * MAX_PENDING + 16);
     let out = Sender {
@@ -90,6 +105,14 @@ pub(super) fn open<W: TunnelStream>(
     let (pong_tx, pong_rx) = mpsc::channel(4);
     let tx = out.clone();
     let drive = async move {
+        // The importer must consume the one queued reply before EOF or a
+        // concurrent writer failure can trigger cancellation of its waiter.
+        let wait_for_delivery = || async {
+            if drain_replies && incoming.reserve().await.is_err() {
+                return Err(invalid("USB receiver stopped"));
+            }
+            Ok(())
+        };
         let read = async {
             loop {
                 let (frame, compressed) = read_frame(&mut reader, options.compression).await?;
@@ -102,10 +125,13 @@ pub(super) fn open<W: TunnelStream>(
                         .send(n)
                         .await
                         .map_err(|_| invalid("USB heartbeat stopped"))?,
-                    body => incoming
-                        .send((body, compressed))
-                        .await
-                        .map_err(|_| invalid("USB receiver stopped"))?,
+                    body => {
+                        incoming
+                            .send((body, compressed))
+                            .await
+                            .map_err(|_| invalid("USB receiver stopped"))?;
+                        wait_for_delivery().await?;
+                    }
                 }
             }
         };
@@ -120,11 +146,13 @@ pub(super) fn open<W: TunnelStream>(
             }
             Err(invalid("USB sender stopped"))
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = read => result,
             result = write => result,
             result = heartbeat(out.clone(), pong_rx) => result,
-        }
+        };
+        wait_for_delivery().await?;
+        result
     };
     (Link { tx, rx }, drive)
 }

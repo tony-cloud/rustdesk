@@ -715,19 +715,40 @@ impl Actor {
                 }
             }
             Op::Offer(device) if self.config.import => {
-                if let Some(live) = self.live.get_mut(&device.device_id) {
+                let reject = Op::Reject {
+                    device_id: device.device_id,
+                    generation: device.generation,
+                };
+                if let Some(live) = self.live.get(&device.device_id) {
                     let sender = live
                         .replacements
                         .as_ref()
                         .ok_or_else(|| invalid("wrong exporter"))?;
                     if live.device.generation.checked_add(1) != Some(device.generation)
-                        || *live.stop.borrow()
                         || device.warnings & !live.device.warnings != 0
                     {
                         return Err(invalid("unapproved replacement device"));
                     }
-                    sender.try_send((id, device.clone())).map_err(|_| full())?;
-                    return Ok(());
+                    if *live.stop.borrow() {
+                        return self.reply(id, reject);
+                    }
+                    return match sender.try_send((id, device.clone())) {
+                        Ok(()) => Ok(()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => self.reply(id, reject),
+                        Err(mpsc::error::TrySendError::Full(_)) => Err(full()),
+                    };
+                }
+                // A replacement can cross our detach even after the worker exits.
+                if device.generation > 1
+                    && device.warnings & !7 == 0
+                    && !self.local(device.device_id)
+                    && self.used.contains(&device.device_id)
+                    && !self
+                        .incoming
+                        .values()
+                        .any(|op| matches!(op, Op::Offer(d) if d.device_id == device.device_id))
+                {
+                    return self.reply(id, reject);
                 }
                 self.reserve(device, false)?;
                 Event::Offer {
