@@ -62,7 +62,7 @@ class _UsbSharingButtonState extends State<UsbSharingButton> {
   Future<void> _poll() async {
     final status = await widget._send({'op': 'status'});
     if (!mounted || _open) return;
-    final available = status['available'] == true;
+    final available = status['available'] == true || status['failed'] == true;
     final incoming = (status['devices'] as List? ?? [])
         .any((d) => d['state'] == 'offered' && d['warnings'] != 0);
     if (_available != available || _incoming != incoming) {
@@ -178,9 +178,12 @@ class _UsbSharingDialogState extends State<_UsbSharingDialog> {
           ]),
           if (status == null)
             const LinearProgressIndicator()
-          else if (!available)
-            Text(error.isEmpty ? _translate('Disconnected') : error)
-          else
+          else if (!available) ...[
+            Text(error.isEmpty ? _translate('Disconnected') : error),
+            if (status['failed'] == true)
+              Text(_translate(
+                  'Reconnect the remote desktop to try USB sharing again.')),
+          ] else
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.symmetric(horizontal: 12),

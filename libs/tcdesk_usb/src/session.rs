@@ -117,13 +117,17 @@ fn launch(
     tokio::spawn(async move {
         let result = run(peer, provider, dialer, stop, queue, status.clone()).await;
         revoke.send_replace(true);
-        let mut state = status.lock().unwrap();
-        *state = Status::default();
-        if let Err(error) = result {
-            state.error = error.to_string();
-        }
+        finish(&mut status.lock().unwrap(), result);
     });
     Ok(parent)
+}
+
+fn finish(state: &mut Status, result: io::Result<()>) {
+    let was_available = state.available;
+    *state = Status::default();
+    if let (true, Err(error)) = (was_available, result) {
+        state.error = error.to_string();
+    }
 }
 
 async fn run(
@@ -191,6 +195,16 @@ pub fn dispatch(key: &str, request: &str) -> String {
         return r#"{"available":false,"eligible":false}"#.to_owned();
     };
     let mut state = entry.status.lock().unwrap();
+    // Opening the dialog sends List. Keep the session failure until desktop logout.
+    if state.session.is_empty() {
+        return serde_json::json!({
+            "available": false,
+            "eligible": false,
+            "failed": !state.error.is_empty(),
+            "error": state.error,
+        })
+        .to_string();
+    }
     if request.len() > 1024 {
         state.error = "USB request too large".into();
     } else {
@@ -239,8 +253,29 @@ mod tests {
         assert!(register().is_err());
         assert_eq!(status()["eligible"], true);
         assert_eq!(status()["available"], false);
+
+        let state = registry().lock().unwrap()[key].status.clone();
+        finish(&mut state.lock().unwrap(), Err(unavailable()));
+        assert_eq!(status()["failed"], false);
+        drop(parent);
+
+        let parent = register().unwrap();
+        let state = registry().lock().unwrap()[key].status.clone();
+        state.lock().unwrap().available = true;
+        finish(
+            &mut state.lock().unwrap(),
+            Err(io::Error::other("USB heartbeat timed out")),
+        );
+        let list = || serde_json::from_str::<Value>(&dispatch(key, r#"{"op":"list"}"#)).unwrap();
+        for reply in [status(), list(), status()] {
+            assert_eq!(reply["available"], false);
+            assert_eq!(reply["failed"], true);
+            assert_eq!(reply["error"], "USB heartbeat timed out");
+        }
         drop(parent);
         assert_eq!(status()["eligible"], false);
+        assert_eq!(status()["available"], false);
+        assert_ne!(status()["failed"], true);
     }
 
     #[tokio::test]

@@ -34,6 +34,8 @@ Install the appropriate [native drivers and helpers](#native-deployment) and ver
 3. If the device has warnings, review them and confirm **Share**. On the receiving computer, review the offer and select **Decline** or confirm **Attach** in the warning dialog.
 4. Wait for **Connected** before using the device. To stop sharing, finish any writes, safely eject mounted storage and select **Detach**. Select **Cancel** to stop a pending connection.
 
+If USB setup fails after the peers negotiate USB support, open **USB devices** to see the reason. Reconnect the remote desktop to try USB sharing again.
+
 If an action is unavailable, check the feature on both builds, the negotiated route, broker identity and driver support for the requested direction. Neither peer can override a blocked device.
 
 ### Headless Windows export to Linux
@@ -238,7 +240,7 @@ After attachment, the importer requires one configuration, a stable class 02, 03
 | Initial connection | Both peers allow ten seconds to establish the first data stream. Capture has a separate three-second limit. |
 | Physical disconnect | Only a physical `NotConnected` starts a ten-second watch on the same topology port, including release time. The importer releases the old port before waiting up to 13 seconds for a replacement offer. |
 | Replacement | The exporter increments the generation, clears any explicit streaming endpoint list and rechecks policy. It captures within three seconds before reoffering. It then allows three seconds for acceptance. Both peers have a separate ten seconds to establish the new stream. The importer also clears explicit endpoint selection. A bootloader can change the label and VID/PID. |
-| Every snapshot | Once the data stream and capture are ready, the exporter allows three seconds to send the snapshot and receive `Pong(0)`. The importer allows three seconds to receive, validate and attach, then up to three seconds to send the acknowledgment. The earlier deadline wins. |
+| Every snapshot | The importer allows three seconds to receive the snapshot, another three seconds to validate it and attach the device, then up to three seconds to send `Pong(0)`. The exporter must send the snapshot and receive that acknowledgment within three seconds of the data stream and capture becoming ready. |
 | Lost control or data stream | Each sends pings every second with a three-second valid-pong deadline. EOF and explicit cancellation start cleanup immediately. Losing control stops all device workers. Losing a data stream ends that generation. |
 | Pending local transfers | The importer attempts local completions with -ECONNRESET for submits and -ENOENT for unlinks before releasing the virtual port. Its final write drain is limited to 250 ms. |
 | Shutdown | The session allows two seconds for restoration. The exporter allows two seconds for lease release. The importer reserves 600 ms for pump drain and 1.4 seconds for release. Overdue or failed restoration reports an error. Cleanup already running may outlive the waiter. |
@@ -285,6 +287,8 @@ For a fresh installation, verify the publisher and signatures of the installer p
 The [broker](../libs/tcdesk_usb/src/broker/auth/macos.rs) verifies that the non-root local console user runs `Contents/MacOS/TcDesk` and that the root service runs `Contents/MacOS/service` or `Contents/MacOS/TcDesk` in that bundle. Verify that the executables and enclosing directories through the app bundle are root-owned, contain no symlinks along those paths and deny group and other writes. The socket's parent directories require the same protection. Recheck permissions after [updates](../src/platform/macos.rs).
 
 The root LaunchDaemon registers IONotificationPort arrival monitoring before [IOUSBHost device capture](https://developer.apple.com/documentation/iousbhost/iousbhostobjectinitoptions/devicecapture). It uses locationID for topology, IORegistry DeviceUsagePairs for HID classification and IONetworkInterface, BSD interfaces, addresses and routes for network evidence. Normal `-destroy` resets the device and re-registers native drivers. DeviceSurrender skips both steps. Export is independent of controller signing and requires no kext or dext.
+
+The exporter checks for cancellation after device inventory, just before starting capture. Cancellation cannot interrupt a capture already in progress.
 
 Before forwarding a [control that clears reads](#control-requests-and-resets), the [macOS exporter](../crates/usb-tunnel/usb-tunnel-platform/src/macos/host.rs) asks IOUSBHost to abort pending IN transfers synchronously on the affected pipes. An FTDI RX purge targets only Bulk IN pipes on the selected interface. If the abort fails, the stream ends so an old read cannot consume new data. This path still needs verification on physical FTDI hardware.
 

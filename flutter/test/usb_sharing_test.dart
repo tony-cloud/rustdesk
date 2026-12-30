@@ -49,6 +49,24 @@ void main() {
     expect(find.byType(TextButton), findsNothing);
   });
 
+  testWidgets('a failed USB session shows the reason and reconnect advice',
+      (tester) async {
+    await mount(tester, {
+      'available': false,
+      'session': '',
+      'failed': true,
+      'error': 'USB heartbeat timed out',
+    });
+    await tester.tap(find.text('USB'));
+    await tester.pumpAndSettle();
+    expect(find.text('USB heartbeat timed out'), findsOneWidget);
+    expect(find.text('Reconnect the remote desktop to try USB sharing again.'),
+        findsOneWidget);
+    final refresh = find.widgetWithIcon(IconButton, Icons.refresh);
+    expect(tester.widget<IconButton>(refresh).onPressed, isNull);
+    expect(find.text('Share'), findsNothing);
+  });
+
   testWidgets('one Share click waits for the device to connect and detach',
       (tester) async {
     final commands = <Map<String, dynamic>>[];

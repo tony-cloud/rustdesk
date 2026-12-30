@@ -961,5 +961,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Private network", "Sieć prywatna"),
         ("Location unavailable", "Lokalizacja niedostępna"),
         ("Approximate location", "Przybliżona lokalizacja"),
+        ("Reconnect the remote desktop to try USB sharing again.", "Połącz się ponownie z pulpitem zdalnym i spróbuj jeszcze raz udostępnić urządzenia USB."),
     ].iter().cloned().collect();
 }

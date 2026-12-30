@@ -961,5 +961,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Private network", "Ιδιωτικό δίκτυο"),
         ("Location unavailable", "Η τοποθεσία δεν είναι διαθέσιμη"),
         ("Approximate location", "Τοποθεσία κατά προσέγγιση"),
+        ("Reconnect the remote desktop to try USB sharing again.", ""),
     ].iter().cloned().collect();
 }
