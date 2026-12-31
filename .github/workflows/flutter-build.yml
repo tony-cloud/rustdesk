@@ -2161,11 +2161,17 @@ jobs:
             # disable git safe.directory
             git config --global --add safe.directory "*"
             pushd /workspace
+            build_env=()
             case ${{ matrix.job.arch }} in
               aarch64)
                 export PATH=/opt/flutter-elinux/bin:$PATH
-                sed -i "s/flutter build linux --release/flutter-elinux build linux --verbose/g" ./build.py
-                sed -i "s/x64\/release/arm64\/release/g" ./build.py
+                if [[ -n "${{ env.USB_TUNNEL_ARG }}" ]]; then
+                  # Exercise native ARM64 detection without CI overrides.
+                  build_env=(env -u DEB_ARCH)
+                else
+                  sed -i "s/flutter build linux --release/flutter-elinux build linux --verbose/g" ./build.py
+                  sed -i "s/x64\/release/arm64\/release/g" ./build.py
+                fi
               ;;
               x86_64)
                 export PATH=/opt/flutter/bin:$PATH
@@ -2228,7 +2234,7 @@ jobs:
               ;;
             esac
             popd
-            python3 ./build.py --flutter --skip-cargo ${{ env.USB_TUNNEL_ARG }}
+            "${build_env[@]}" python3 ./build.py --flutter --skip-cargo ${{ env.USB_TUNNEL_ARG }}
             if [[ "${{ matrix.job.arch }}" == "x86_64" && "${{ inputs.upload-artifact }}" == "false" ]]; then
               pushd /workspace/flutter
               flutter test --no-pub --timeout 60s || exit 1
@@ -2318,6 +2324,11 @@ jobs:
             exit 1
           fi
           if [[ -n "$USB_TUNNEL_ARG" ]]; then
+            arch="$(dpkg-deb -f "$deb" Architecture)"
+            if [[ "$arch" != "${{ matrix.job.deb_arch }}" ]]; then
+              echo "::error::$deb has architecture $arch, expected ${{ matrix.job.deb_arch }}"
+              exit 1
+            fi
             dpkg-deb --fsys-tarfile "$deb" | python3 -c '
           import sys, tarfile
           from pathlib import PurePosixPath

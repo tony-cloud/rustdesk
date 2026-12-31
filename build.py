@@ -691,7 +691,9 @@ def build_flutter_deb(version, features):
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
     os.chdir('flutter')
-    if rkmpp:
+    if rkmpp or ('usb-tunnel' in features.split(',')
+                 and platform.machine().lower() in ('aarch64', 'arm64')
+                 and shutil.which('flutter-elinux')):
         system2('flutter-elinux build linux --release')
     else:
         system2('flutter build linux --release')
@@ -1051,10 +1053,16 @@ def main():
         build_rkmpp_from_snapshot()
         return
 
-    if args.rkmpp:
+    arm64_usb_deb = (args.usb_tunnel and platform.system() == 'Linux'
+                     and platform.machine().lower() in ('aarch64', 'arm64')
+                     and linux_packaging_branch() == 'deb')
+    if args.rkmpp or arm64_usb_deb:
+        if not args.rkmpp and not args.package and os.environ.get('DEB_ARCH', 'arm64') != 'arm64':
+            parser.error('Native ARM64 USB builds require DEB_ARCH=arm64')
         flutter_build_dir = 'build/linux/arm64/release/bundle/'
         flutter_build_dir_2 = f'flutter/{flutter_build_dir}'
-        os.environ['DEB_ARCH'] = 'arm64'
+        if args.rkmpp or 'DEB_ARCH' not in os.environ:
+            os.environ['DEB_ARCH'] = 'arm64'
 
     if not args.rkmpp and os.path.exists(exe_path):
         os.unlink(exe_path)
