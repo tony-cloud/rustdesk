@@ -29,9 +29,14 @@ pub struct PumpOptions {
     pub import_policy: PolicyConfig,
     pub compression: bool,
     pub squelch_composite_msc: Option<bool>,
-    /// Bulk IN endpoint addresses for serial/log streams. None selects known serial pipes.
+    /// Bulk IN endpoint addresses for serial/log streams. `None` selects known serial pipes.
+    /// In v1 the importer may subscribe only to pipes enabled by the exporter.
+    /// Match any explicit FTDI selections on both sides. The exporter rejects
+    /// unauthorized subscriptions by closing that device stream without reading the pipe.
     pub streaming_endpoints: Option<Vec<u8>>,
-    /// Set to zero to preserve ordered late data without speculative reads.
+    /// The exporter uses the smaller positive depth (2 through 4, default 2).
+    /// Zero disables speculative reads while preserving ordered late data.
+    /// If the exporter sets zero, the importer must also set zero.
     pub read_ahead_depth: u8,
 }
 
