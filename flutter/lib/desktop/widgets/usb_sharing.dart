@@ -167,8 +167,9 @@ class _UsbSharingDialogState extends State<_UsbSharingDialog> {
             IconButton(
               tooltip: _translate('Refresh'),
               icon: const Icon(Icons.refresh),
-              onPressed:
-                  available && !_starting ? () => _send({'op': 'list'}) : null,
+              onPressed: available && !_starting
+                  ? () => _send({'op': 'list', 'session': session})
+                  : null,
             ),
             IconButton(
               tooltip: _translate('Close'),

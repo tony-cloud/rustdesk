@@ -27,7 +27,8 @@ void main() {
               onPressed: open, child: Text(incoming ? 'Offer' : 'USB')),
           request: (request) async {
             final command = jsonDecode(request) as Map<String, dynamic>;
-            if (!['status', 'list'].contains(command['op'])) {
+            if (!['status', 'list'].contains(command['op']) ||
+                command.containsKey('session')) {
               action?.call(command);
             }
             return jsonEncode({
@@ -244,13 +245,19 @@ void main() {
   testWidgets('USB failures and session loss do not show a connection',
       (tester) async {
     final status = <String, dynamic>{
+      'error': 'USB share declined',
       'devices': [device],
     };
     await mount(tester, status, action: (command) {
-      status['error'] = 'Device unavailable';
+      expect(command['session'], 'login-1');
+      status['error'] = command['op'] == 'list' ? '' : 'Device unavailable';
     });
     await tester.tap(find.text('USB'));
     await tester.pumpAndSettle();
+    expect(find.text('USB share declined'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pumpAndSettle();
+    expect(find.text('USB share declined'), findsNothing);
     await tester.tap(find.text('Share'));
     await tester.pumpAndSettle();
     expect(find.text('Device unavailable'), findsOneWidget);

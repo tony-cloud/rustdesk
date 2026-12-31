@@ -219,7 +219,10 @@ pub fn dispatch(key: &str, request: &str) -> String {
                     && (matches!(request, Request::List) || session == state.session) =>
             {
                 if let Ok(slot) = entry.requests.try_reserve() {
-                    state.error.clear();
+                    // The dialog's initial List has no session and must show prior failures.
+                    if session == state.session {
+                        state.error.clear();
+                    }
                     slot.send(request);
                 } else {
                     state.error = "USB request queue is full or closed".into();
@@ -262,11 +265,19 @@ mod tests {
         let parent = register().unwrap();
         let state = registry().lock().unwrap()[key].status.clone();
         state.lock().unwrap().available = true;
+        state.lock().unwrap().error = "USB share declined".into();
+        let list = || serde_json::from_str::<Value>(&dispatch(key, r#"{"op":"list"}"#)).unwrap();
+        let opened = list();
+        assert_eq!(opened["error"], "USB share declined");
+        assert_eq!(status()["error"], "USB share declined");
+        let refresh = serde_json::json!({"op":"list", "session":opened["session"]});
+        dispatch(key, &refresh.to_string());
+        assert_eq!(status()["error"], "");
+
         finish(
             &mut state.lock().unwrap(),
             Err(io::Error::other("USB heartbeat timed out")),
         );
-        let list = || serde_json::from_str::<Value>(&dispatch(key, r#"{"op":"list"}"#)).unwrap();
         for reply in [status(), list(), status()] {
             assert_eq!(reply["available"], false);
             assert_eq!(reply["failed"], true);
