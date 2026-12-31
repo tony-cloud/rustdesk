@@ -6,6 +6,7 @@ module.exports = {
       loader: 'ts',
       format: 'cjs',
       target: 'node22',
+      supported: { 'dynamic-import': false },
       sourcefile: filename,
       sourcemap: 'inline',
     });

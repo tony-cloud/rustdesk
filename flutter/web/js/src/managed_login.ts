@@ -1,7 +1,7 @@
 import sha256 from 'fast-sha256';
-import sodium from 'libsodium-wrappers';
 import type { AccountHttp } from './account_http';
 import type { AccountScope } from './account_scope';
+import { sodium } from './crypto';
 import type { LoginRequest } from './generated/message';
 import type { IdPk } from './generated/rendezvous';
 import { object, parseObject, text } from './settings';

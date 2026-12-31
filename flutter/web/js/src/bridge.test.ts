@@ -2,6 +2,7 @@ import { webcrypto } from 'node:crypto';
 import { AccountScope } from './account_scope';
 import { installBridge, RuntimeWindow } from './bridge';
 import { BrowserSession } from './connection';
+import { cryptoReady } from './crypto';
 import { DisplayInfo, OptionMessage_BoolOption, VideoFrame as WireVideoFrame } from './generated/message';
 import { BrowserSettings } from './settings';
 import { BrowserTerminal } from './terminal';
@@ -40,6 +41,37 @@ test('the Flutter bootstrap can read platform data before init and then settles 
   expect(browser.getByName?.('uuid')).toMatch(/^[a-zA-Z0-9+/]{43}=$/);
 });
 
+test('Flutter starts without encryption and a failed load stops the session before connecting', async () => {
+  const browser = makeBrowser();
+  const events: Record<string, string>[] = [];
+  browser.onGlobalEvent = (value) => events.push(JSON.parse(value));
+  const socket = globalThis.WebSocket;
+  const connect = jest.fn();
+  const load = jest.fn(() => { throw new Error('Unavailable'); });
+  try {
+    globalThis.WebSocket = connect as unknown as typeof WebSocket;
+    jest.doMock('libsodium-wrappers', load);
+    await jest.isolateModulesAsync(async () => {
+      const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
+      await installBridge(browser);
+      await browser.init?.();
+      expect(browser.onInitFinished).toHaveBeenCalledTimes(1);
+      expect(load).not.toHaveBeenCalled();
+      expect(browser.setByName?.('session_add_sync', '{"id":"123","sessionId":"files","isFileTransfer":true}')).toBe('');
+      browser.setByName?.('session_start', '{"sessionId":"files"}');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(events).toContainEqual(expect.objectContaining({
+        name: 'msgbox', title: 'Connection Error', text: expect.stringContaining('session encryption'),
+      }));
+      expect(connect).not.toHaveBeenCalled();
+    });
+  } finally {
+    browser.setByName?.('session_close', 'files');
+    jest.dontMock('libsodium-wrappers');
+    globalThis.WebSocket = socket;
+  }
+});
+
 test('preferences round-trip and Flutter gets the peer event with a nested JSON string', async () => {
   const browser = makeBrowser();
   await installBridge(browser);
@@ -55,6 +87,7 @@ test('preferences round-trip and Flutter gets the peer event with a nested JSON 
 });
 
 test('a video session reports unavailable decoders when it starts', async () => {
+  await cryptoReady();
   const browser = makeBrowser();
   const events: Record<string, string>[] = [];
   browser.onGlobalEvent = (value) => events.push(JSON.parse(value));
@@ -69,6 +102,7 @@ test('a video session reports unavailable decoders when it starts', async () => 
 });
 
 test.each(['idle', 'video'])('only the current video attempt connects after a shared probe started by %s', async (first) => {
+  await cryptoReady();
   const browser = makeBrowser();
   const events = new EventTarget();
   const idle = jest.fn((_callback: () => void) => 1);

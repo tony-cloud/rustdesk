@@ -1,5 +1,5 @@
-import sodium from 'libsodium-wrappers';
 import { decompress } from './compression';
+import { sodium } from './crypto';
 import type { Message, TerminalAction, TerminalResponse } from './generated/message';
 import { text } from './settings';
 

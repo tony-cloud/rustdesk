@@ -1,7 +1,6 @@
 import sha256 from 'fast-sha256';
-import sodium from 'libsodium-wrappers';
 import { relayEndpoint } from './endpoints';
-import { cryptoReady, SessionCipher, splitSessionKeys } from './crypto';
+import { cryptoReady, SessionCipher, sodium, splitSessionKeys } from './crypto';
 import { Chroma, DisplayInfo, type FileAction, type FileResponse, FileType, HardwareKvmInput, ImageQuality, KeyEvent, KvmStatus, KvmStatus_Capture, KvmStatus_Input, LoginRequest, LoginResponse, Message, OptionMessage_BoolOption, type PeerInfo, PermissionInfo_Permission, SupportedDecoding, SupportedEncoding, VideoFrame as WireVideoFrame } from './generated/message';
 import { ConnType, IdPk, RelayResponse, RendezvousMessage } from './generated/rendezvous';
 import { challengePassword, saltedPassword } from './peer_auth';
@@ -196,7 +195,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
 test.each(['confirmed', 'wrong confirmation', 'different host key', 'different issuer', 'other attempt', 'account changed', 'no grant', 'host denied',
   'authority ahead', 'authority behind', 'too old', 'too far ahead'])(
   'the browser uses one managed grant for the verified file session (%s)', async (scenario) => {
-    await cryptoReady;
+    await cryptoReady();
     const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
     const issuer = 'https://account.test';
     const clockOffset = new Map([
@@ -310,7 +309,7 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
   });
 
 test('a signed Windows peer can stream on classic WebSocket and waits for all 32 writes before the EOF grant', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
   const capability = { $case: 'file_response', value: { union: { $case: 'windowed_read_supported', value: true } } } as const;
   const peer = pair(peerId, 1, () => { peer.sendFromPeer(capability); }, false, undefined, { hostname: peerId, platform: 'Windows' });
@@ -420,7 +419,7 @@ function session(key: string, event: (name: string, content?: Record<string, unk
 }
 
 test('the signed Web session offers saved chroma and samples peer payloads and delivered frames while the overlay is hidden', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
   const login = jest.fn<void, [LoginRequest]>();
   const display = DisplayInfo.fromPartial({ width: 64, height: 48 });
@@ -527,7 +526,7 @@ test('the signed Web session offers saved chroma and samples peer payloads and d
 });
 
 test.each([[0, false], [1, true]] as const)('key exchange v%i with View Mode=%s completes password and 2FA retry', async (version, viewOnly) => {
-  await cryptoReady;
+  await cryptoReady();
   const loginAttempts = jest.fn<void, [LoginRequest]>();
   const { key, stats } = pair(peerId, version, loginAttempts);
   const events: string[] = [];
@@ -572,7 +571,7 @@ test.each([
   { supported: true, check: true, size: 32, mode: ConnType.TERMINAL },
   { supported: true, check: true, size: 32, forget: true },
 ])('signed trusted-device challenge %j', async ({ supported, check, size, mode, forget }) => {
-  await cryptoReady;
+  await cryptoReady();
   const issued = new Uint8Array(size).fill(47);
   const saved: Uint8Array[] = [];
   let forgotten = false;
@@ -616,7 +615,7 @@ test.each([
 });
 
 test('a changed account and a fresh code-only connection do not present a saved credential', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const token = new Uint8Array(32).fill(73);
   let currentAccount = true;
   const grant: BrowserGrant = {
@@ -659,7 +658,7 @@ test('a changed account and a fresh code-only connection do not present a saved 
 });
 
 test('a signed identity for a different peer never opens the relay or sends credentials', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const login = jest.fn();
   const { key, stats } = pair('another-host', 1, login);
   let controller: BrowserSession | undefined;
@@ -680,7 +679,7 @@ test('a signed identity for a different peer never opens the relay or sends cred
 });
 
 test('approval preserves local peer settings without exporting the prior account alias and hash', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const login = jest.fn();
   const { key, stats } = pair(peerId, 1, login, true);
   const saved = {
@@ -713,7 +712,7 @@ test('approval preserves local peer settings without exporting the prior account
 
 test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-approval', 'terminal-admin-login-request-approval']])(
   '%s waits for OS credentials, sends the separate terminal service ID and preserves the remembered peer hash', async (method, prompt) => {
-    await cryptoReady;
+    await cryptoReady();
     const login = jest.fn<void, [LoginRequest]>();
     const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false, port_forward_multi_target: false, port_forward_udp: false, usb_tunnel: 0 } });
     const password = saltedPassword('correct', salt);
@@ -749,7 +748,7 @@ test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-
   });
 
 test('an administrator login refused by the peer is shown as plain text and never opens the terminal', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const reason = 'Please visit https://peer.invalid/refusal';
   const { key } = pair(peerId, 1, jest.fn(), false, undefined, reason);
   let controller: BrowserSession | undefined;
@@ -780,7 +779,7 @@ test('using an advertised cross-host relay requires an explicit setting', () => 
 });
 
 test('saved custom image quality and FPS are sent on login and reconnect', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const login = jest.fn<void, [LoginRequest]>();
   const { key, stats } = pair(peerId, 1, login);
   const storage = new Map([['peers', JSON.stringify({ [peerId]: {
@@ -816,7 +815,7 @@ test('saved custom image quality and FPS are sent on login and reconnect', async
 });
 
 test('hardware KVM login requires a versioned peer acknowledgment and rejects legacy camera-only acknowledgment', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const active = KvmStatus.fromPartial({
     version: 1, target: 'console', capture: KvmStatus_Capture.Streaming, input: KvmStatus_Input.Controlling,
   });

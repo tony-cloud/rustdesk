@@ -1,5 +1,4 @@
-import sodium from 'libsodium-wrappers';
-import { cryptoReady } from './crypto';
+import { cryptoReady, sodium } from './crypto';
 import { type ConnectionOptions, relayEndpoint, rendezvousEndpoint } from './endpoints';
 import { FileRelaySocket, type FileRelayStream } from './file_relay_socket';
 import { publicServerKey, version } from './generated/metadata';
@@ -239,7 +238,7 @@ export class BrowserSession {
   }
 
   private async run(attempt: AbortController): Promise<void> {
-    await cryptoReady;
+    await cryptoReady();
     attempt.signal.throwIfAborted();
     if (this.callbacks.prepareMedia) {
       await this.callbacks.prepareMedia(attempt.signal);

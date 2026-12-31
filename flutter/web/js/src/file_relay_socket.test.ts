@@ -41,7 +41,7 @@ function fixture() {
 function key() { return new Uint8Array(32).fill(3); }
 
 test('the relay pulls only on read and skips encrypted keepalives without consuming a nonce', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const { socket, connect, pull } = fixture();
   connect();
   await socket.ready;
@@ -63,7 +63,7 @@ test('the relay pulls only on read and skips encrypted keepalives without consum
 });
 
 test('the 18-second open and 35-second read deadlines settle native waits', async () => {
-  await cryptoReady;
+  await cryptoReady();
   jest.useFakeTimers();
   try {
     const opening = fixture();
@@ -118,7 +118,7 @@ test.each(['text frame', new ArrayBuffer(64 * 1024 * 1024 + 1)])('the relay reje
 });
 
 test('writes stay ordered across cipher installation and count in-flight sealed bytes', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const { socket, connect, write } = fixture();
   connect();
   await socket.ready;

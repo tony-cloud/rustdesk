@@ -1,6 +1,5 @@
 import sha256 from 'fast-sha256';
-import sodium from 'libsodium-wrappers';
-import { latestExchangeVersion, SessionCipher, splitSessionKeys } from './crypto';
+import { latestExchangeVersion, SessionCipher, sodium, splitSessionKeys } from './crypto';
 import { PublicKey } from './generated/message';
 import { IdPk } from './generated/rendezvous';
 

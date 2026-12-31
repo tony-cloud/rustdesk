@@ -107,10 +107,14 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     }
   }
   browser.addEventListener('flutter-first-frame', () => {
-    if (browser.requestIdleCallback) browser.requestIdleCallback(warmMedia, { timeout: 1000 });
-    else browser.setTimeout(warmMedia, 100);
+    const warmSession = () => {
+      void cryptoReady().catch((error) => console.debug('Could not preload session encryption', error));
+      void warmMedia();
+    };
+    if (browser.requestIdleCallback) browser.requestIdleCallback(warmSession, { timeout: 1000 });
+    else browser.setTimeout(warmSession, 100);
   }, { once: true });
-  const runtimeReady = Promise.all([cryptoReady, translator.prepare(settings.get('option:local:lang')), redeemConsoleHandoff()]).then(() => {
+  const runtimeReady = Promise.all([translator.prepare(settings.get('option:local:lang')), redeemConsoleHandoff()]).then(() => {
     settings.identity();
   });
   let initialized = false;

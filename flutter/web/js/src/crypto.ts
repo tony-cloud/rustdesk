@@ -1,6 +1,16 @@
-import sodium from 'libsodium-wrappers';
+export let sodium: typeof import('libsodium-wrappers');
+let ready: Promise<void> | undefined;
 
-export const cryptoReady = sodium.ready;
+export function cryptoReady(): Promise<void> {
+  return ready ??= import('libsodium-wrappers').then(async ({ default: library }) => {
+    await library.ready;
+    sodium = library;
+  }).catch((cause) => {
+    ready = undefined;
+    throw new Error('Could not load session encryption. Reload the page and try again.', { cause });
+  });
+}
+
 export const latestExchangeVersion = 1;
 
 export interface KeyTranscript {

@@ -18,10 +18,12 @@ const mediaSources = [
 await mkdir(output, { recursive: true });
 const result = await build({
   absWorkingDir: root,
-  entryPoints: ['src/main.ts'],
-  outfile: join(output, 'tcdesk.js'),
+  entryPoints: { tcdesk: 'src/main.ts' },
+  outdir: output,
   bundle: true,
   format: 'esm',
+  splitting: true,
+  chunkNames: '[name]-[hash]',
   platform: 'browser',
   target: 'es2022',
   minify: true,

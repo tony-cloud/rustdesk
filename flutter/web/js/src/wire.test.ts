@@ -22,7 +22,7 @@ test('current rendezvous key exchange type carries version and signature', () =>
 });
 
 test('legacy frames and versioned subkeys match hbb_common tcp.rs wire vectors', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const key = new Uint8Array(32).fill(0x11);
   const message = new TextEncoder().encode('hello');
   const legacy = new SessionCipher(key.slice());

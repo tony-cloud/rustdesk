@@ -18,7 +18,7 @@ test('a compressed cursor is delivered and replayed with its entire decimal ID',
 });
 
 test('the terminal sends input after open and delivers typed output events', async () => {
-  await cryptoReady;
+  await cryptoReady();
   const send = jest.fn();
   const emit = jest.fn();
   const session = new BrowserTerminal(send, emit, jest.fn());
