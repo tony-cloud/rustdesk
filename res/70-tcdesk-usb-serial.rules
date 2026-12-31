@@ -1,0 +1,2 @@
+# Wait for the broker only when it has a lease directory for this USB device.
+ACTION=="add", SUBSYSTEM=="tty", KERNEL=="ttyUSB[0-9]*|ttyACM[0-9]*", SUBSYSTEMS=="usb", ATTRS{idVendor}=="?*", TEST=="/run/tcdesk-usb-serial/%b/.", PROGRAM=="/usr/bin/flock -s -F -w 0.25 -E 0 /run/tcdesk-usb-serial/%b/. /usr/bin/true", ENV{.TCDESK_USB_SERIAL_WAIT}="1"

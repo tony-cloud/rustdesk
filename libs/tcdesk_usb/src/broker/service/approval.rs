@@ -3,6 +3,10 @@ use sha2::{Digest, Sha256};
 use usb_tunnel_platform::{descriptor_facts, Approval, Attached, Captured};
 use usb_tunnel_policy::{classify, classify_incoming, PolicyDecision};
 
+#[cfg(target_os = "linux")]
+#[path = "serial.rs"]
+mod serial;
+
 fn measured(rtt: Duration) -> Duration {
     if rtt.is_zero() {
         DEADLINE
@@ -107,6 +111,8 @@ impl State {
             key: port.clone(),
             state: self,
         };
+        #[cfg(target_os = "linux")]
+        let mut serial_lease = None;
         context.rtt = measured(context.rtt);
         allowed = mask(&approval(&device, allowed, context)?.warnings);
         self.bounded(DEADLINE, send(control, &Reply::Ok)).await?;
@@ -130,6 +136,10 @@ impl State {
             let grant = approval(&device, allowed, context)?;
             allowed = mask(&grant.warnings);
             let data = self.data(control, caller).await?;
+            #[cfg(target_os = "linux")]
+            if first {
+                serial_lease = serial::arm(&port);
+            }
             let Captured {
                 stream,
                 snapshot,
@@ -143,6 +153,15 @@ impl State {
                 .bounded(STICKY, async {
                     if !matches!(receive(control).await?, Request::Arrival) {
                         return Err(denied());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if serial_lease.is_some() {
+                        // The client must wait for the replacement offer before writing again.
+                        return tokio::select! {
+                            biased;
+                            _ = control.read_u8() => Err(denied()),
+                            arrival = self.backend.wait_for_arrival(&port) => arrival,
+                        };
                     }
                     self.backend.wait_for_arrival(&port).await
                 })

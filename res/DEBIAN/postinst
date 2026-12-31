@@ -9,6 +9,10 @@ if [ "$1" = configure ]; then
 
 	if [ "systemd" == "$INITSYS" ]; then
 
+		if [ -f /usr/lib/udev/rules.d/70-tcdesk-usb-serial.rules ] && [ -S /run/udev/control ] && command -v udevadm >/dev/null; then
+			udevadm control --reload-rules || echo "Warning: TcDesk could not reload udev rules." >&2
+		fi
+
 		if [ -e /etc/systemd/system/tcdesk.service ]; then
 			rm -f /etc/systemd/system/tcdesk.service /usr/lib/systemd/system/tcdesk.service /usr/lib/systemd/user/tcdesk.service >/dev/null  2>&1
 		fi

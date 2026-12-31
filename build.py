@@ -695,6 +695,7 @@ def build_flutter_deb(version, features):
         system2('flutter-elinux build linux --release')
     else:
         system2('flutter build linux --release')
+    _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/lib/librustdesk.so'))
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
     system2('mkdir -p tmpdeb/usr/share/tcdesk/files/systemd/')
@@ -734,7 +735,6 @@ def build_flutter_deb(version, features):
     system2('mkdir -p tmpdeb/DEBIAN')
     generate_control_file(version)
     system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
-    md5_file_folder("tmpdeb/")
     _pack_staged_deb('usb-tunnel' in features.split(','))
 
     system2('/bin/rm -rf tmpdeb/')
@@ -791,6 +791,24 @@ def assert_staged_binary_is_drm():
             'the cargo line that produced it is missing the feature: --features ...,drm,drm-wake')
 
 
+def _remove_staged_deb_file(target):
+    # Interrupted builds can leave a USB marker or serial files in a non-USB package.
+    if any(parent.is_symlink() for parent in reversed(list(target.parents))):
+        raise RuntimeError(f'Cannot stage {target} through a symlink')
+    with contextlib.suppress(FileNotFoundError):
+        target.unlink()
+
+
+def _stage_deb_usb_serial(enabled):
+    for relative in ('udev/rules.d/70-tcdesk-usb-serial.rules',
+                     'systemd/system/tcdesk.service.d/usb-serial.conf'):
+        target = Path('tmpdeb/usr/lib') / relative
+        _remove_staged_deb_file(target)
+        if enabled:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(Path(REPO_ROOT) / 'res' / target.name, target)
+
+
 def _pack_staged_deb(require_usb):
     # --package and --skip-cargo can supply a USB build without passing --usb-tunnel.
     app = Path('tmpdeb/usr/share/tcdesk/tcdesk')
@@ -798,13 +816,17 @@ def _pack_staged_deb(require_usb):
     linked = any(p.is_symlink() for p in reversed(list(library.parents))) or library.is_symlink()
     if require_usb and linked:
         raise RuntimeError(f'--usb-tunnel does not allow symlinks in {library}')
-    if not library.is_file() or not _carries_drmtap_marker(library, b'/run/tcdesk-usb-v1.sock'):
-        if require_usb:
-            raise RuntimeError(f'--usb-tunnel requires {library} built with the usb-tunnel feature')
+    usb = library.is_file() and _carries_drmtap_marker(library, b'/run/tcdesk-usb-v1.sock')
+    if require_usb and not usb:
+        raise RuntimeError(f'--usb-tunnel requires {library} built with the usb-tunnel feature')
+    if usb and (linked or app.is_symlink() or not app.is_file()):
+        raise RuntimeError(f'USB packages require regular files at {app} and {library} without symlinks')
+    _stage_deb_usb_serial(usb)
+    _remove_staged_deb_file(Path('tmpdeb/DEBIAN/md5sums'))
+    md5_file_folder("tmpdeb/")
+    if not usb:
         system2('dpkg-deb -b tmpdeb tcdesk.deb;')
         return
-    if linked or app.is_symlink() or not app.is_file():
-        raise RuntimeError(f'USB packages require regular files at {app} and {library} without symlinks')
     # The broker checks the executable and its parents. The seat user needs access
     # even when the builder used a restrictive umask.
     system2(r'find tmpdeb/usr \( -type d -o -type f \) -exec chmod a+rX,go-w {} +')
@@ -815,6 +837,7 @@ def _pack_staged_deb(require_usb):
 
 def build_deb_from_folder(version, binary_folder, require_usb=False):
     os.chdir('flutter')
+    _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/lib/librustdesk.so'))
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
     system2('mkdir -p tmpdeb/usr/share/tcdesk/files/systemd/')
@@ -876,7 +899,6 @@ def build_deb_from_folder(version, binary_folder, require_usb=False):
     system2('mkdir -p tmpdeb/DEBIAN')
     generate_control_file(version)
     system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
-    md5_file_folder("tmpdeb/")
     _pack_staged_deb(require_usb)
 
     system2('/bin/rm -rf tmpdeb/')
