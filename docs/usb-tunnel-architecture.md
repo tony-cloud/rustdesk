@@ -558,6 +558,10 @@ Binary payloads of 1, 31, 128, 257, 512 and 1024 bytes echoed byte for byte dire
 
 In a separate run with the TTY open, ten syscall samples confirmed a pending read. Cutting the simulated WAN produced EOF and `POLLHUP | POLLERR`. The reader exited within 4.89 ms. Within 2.75 ms of the cut, `ftdi_sio` was back, `match_busid` was empty and all 16 VHCI ports were free. The kernel logged `speed not set` and endpoint 0 stalls during enumeration, then `recv a header` (0) and a flow-control URB error at disconnect. Kernel taint remained zero.
 
+### Emulated FTDI serial port on Ubuntu x64
+
+The [Ubuntu x64 USB guest](https://github.com/tony-cloud/rustdesk/actions/runs/52901556652/job/163777322100) job used GitHub's `ubuntu-24.04` image `20261129.29.1` and Rust 1.100.1. Temporary test commit `4e84dbea4` left production code unchanged from `bd0beb7de`. In QEMU (Ubuntu x86_64 kernel `6.8.0-163-generic`), Rust's `LinuxBackend` and proxy pumps connected an emulated FTDI adapter through kernel `usbip-host`, VHCI and `ftdi_sio`. Payloads of 1, 31, 128, 257, 512 and 1024 bytes echoed exactly before capture, through the tunnel and after restoration. With 80 ms added each way, tunneled echoes took 169.17 to 356.53 ms. Cutting the relays during a blocked read produced EOF and `POLLHUP | POLLERR` within 51.39 ms. Within 268.75 ms, `ftdi_sio` was back, `match_busid` was empty and all 16 VHCI ports were free. The kernel logged speed and endpoint 0 warnings during enumeration and errors at disconnect. Kernel taint stayed zero. The test used no physical USB device or desktop login.
+
 ### Encrypted TCP with Linux capture and VHCI
 
 A separate temporary macOS harness ran three independent loopback TCP relays with 80 ms of delay each way. Each pair used the signed `secure_lan` handshake with fresh session keys, verified the host identity and public key, checked `TCP_NODELAY` and used the [encrypted transport adapter](../libs/tcdesk_usb/src/transport.rs). In a paced transport-only run, all six directions delivered 174,326,140 bytes each without a mismatch in 62.68 seconds.
