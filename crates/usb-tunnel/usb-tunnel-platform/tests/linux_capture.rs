@@ -69,6 +69,17 @@ async fn capture(backend: &LinuxBackend, device: &DeviceInfo) -> io::Result<Capt
     approval.check(device)?;
     let mut captured = backend.capture(device, &approval).await?;
     assert_eq!(fs::canonicalize(path.join("driver"))?, Path::new(HOST));
+    let desc = captured.snapshot.get(1, 0, 0).unwrap();
+    let langs = captured.snapshot.get(3, 0, 0).unwrap();
+    let lang = u16::from_le_bytes([langs[2], langs[3]]);
+    for (index, text) in desc[14..17]
+        .iter()
+        .zip(["USB Tunnel", "Loopback", "RDTEST001"])
+    {
+        let string = captured.snapshot.get(3, *index, lang).unwrap();
+        let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(&string[2..], expected);
+    }
 
     let request = Urb {
         command: CMD_SUBMIT,
@@ -116,6 +127,12 @@ async fn capture_release_and_unplug() -> io::Result<()> {
     let [device] = devices.as_slice() else {
         panic!("expected only the dummy_hcd Loopback gadget");
     };
+    let mut stale = device.clone();
+    stale.label.clear();
+    assert!(matches!(
+        backend.capture(&stale, &Approval::default()).await,
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ));
     for drop_stream in [false, true] {
         let Captured { stream, lease, .. } = capture(&backend, device).await?;
         if drop_stream {

@@ -48,6 +48,17 @@ impl Binding {
         Ok(())
     }
 
+    fn verify_bound(&self) -> io::Result<()> {
+        self.verify()?;
+        if self.device.join("driver").canonicalize()? != self.host {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "USB device is no longer bound to usbip-host",
+            ));
+        }
+        Ok(())
+    }
+
     fn bind(&mut self, fd: i32) -> io::Result<()> {
         self.verify()?;
         fs::write(self.original.join("unbind"), &self.port)?;
@@ -150,6 +161,13 @@ pub(super) fn capture(
     let host = drivers.join("usbip-host");
     let (observed, mut snapshot) = descriptors::inspect(&device.port, session)?;
     approval.check_fresh(&device, &observed)?;
+    // The broker's selection also covers the label and network evidence.
+    if observed != device {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "USB device changed, select it again",
+        ));
+    }
     let original = path.join("driver").canonicalize()?;
     if original != drivers.join("usb") || matched(&host, &device.port)? {
         return Err(io::Error::new(
@@ -181,13 +199,11 @@ pub(super) fn capture(
         .parent()
         .ok_or_else(|| invalid("missing USB parent hub"))?;
     let hub = File::open(usbfs(descriptors::identity(parent)?.1))?;
-    descriptors::prefetch(&usb, &mut snapshot);
     snapshot.validate()?;
     let (stream, kernel) = pair()?;
     let (fresh, current) = descriptors::inspect(&device.port, session)?;
     approval.check_fresh(&device, &fresh)?;
-    if !snapshot.descriptors.starts_with(&current.descriptors)
-        || current.speed != snapshot.speed
+    if current != snapshot
         || path.join("driver").canonicalize()? != original
         || matched(&host, &device.port)?
     {
@@ -208,14 +224,31 @@ pub(super) fn capture(
         added: false,
         bound: false,
     };
-    // Optional descriptor requests can stall while the caller revokes consent.
-    if liveness.is_closed() {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "USB capture cancelled",
-        ));
-    }
-    if let Err(cause) = binding.bind(kernel.as_raw_fd()) {
+    let check_active = || {
+        if liveness.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "USB capture cancelled",
+            ));
+        }
+        Ok(())
+    };
+    check_active()?;
+    let result = binding.bind(kernel.as_raw_fd()).and_then(|()| {
+        // Binding invalidates the original usbfs handle for control requests.
+        // Keep its lock and fetch optional descriptors while the socket is private.
+        let usb = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(usbfs(snapshot.devid))?;
+        binding.verify_bound()?;
+        check_active()?;
+        descriptors::prefetch(&usb, &mut snapshot);
+        binding.verify_bound()?;
+        snapshot.validate()?;
+        check_active()
+    });
+    if let Err(cause) = result {
         if let Err(e) = binding.restore() {
             return Err(io::Error::other(format!(
                 "USB capture failed ({cause}), restoration failed ({e})"

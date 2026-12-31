@@ -110,15 +110,23 @@ impl State {
         context.rtt = measured(context.rtt);
         allowed = mask(&approval(&device, allowed, context)?.warnings);
         self.bounded(DEADLINE, send(control, &Reply::Ok)).await?;
-        let mut limit = Duration::from_secs(75);
+        let mut first = true;
         loop {
+            let limit = if first {
+                Duration::from_secs(75)
+            } else {
+                DEADLINE
+            };
             match self.bounded(limit, receive(control)).await? {
                 Request::Capture(key, rtt) if key == id => {
                     context.rtt = measured(rtt);
                 }
                 _ => return Err(denied()),
             }
-            device = self.selected(&id).await?;
+            // Linux capture rechecks the full arrival record on this port.
+            if first || !cfg!(target_os = "linux") {
+                device = self.selected(&id).await?;
+            }
             let grant = approval(&device, allowed, context)?;
             allowed = mask(&grant.warnings);
             let data = self.data(control, caller).await?;
@@ -147,7 +155,7 @@ impl State {
             id = info.id.clone();
             self.bounded(DEADLINE, send(control, &Reply::Devices(vec![info])))
                 .await?;
-            limit = DEADLINE;
+            first = false;
         }
     }
 
