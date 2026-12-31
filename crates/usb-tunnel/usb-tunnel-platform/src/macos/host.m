@@ -20,15 +20,28 @@ extern void ut_mac_free_sink(void *);
 - (void)dealloc { ut_mac_free_sink(_context); }
 @end
 
+@class UTPhysicalDevice;
+typedef void (^UTDeferredWrite)(UTPhysicalDevice *);
+
 @interface UTPhysicalDevice : NSObject
 @property (nonatomic, strong) IOUSBHostDevice *device;
 @property (nonatomic, strong) UTEventSink *sink;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, IOUSBHostInterface *> *interfaces;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, IOUSBHostPipe *> *pipes;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableArray<UTDeferredWrite> *> *writes;
 @end
 
 @implementation UTPhysicalDevice
+- (void)cancelWrites:(NSNumber *)key {
+    NSMutableArray<UTDeferredWrite> *waiting = _writes[key];
+    [_writes removeObjectForKey:key];
+    for (UTDeferredWrite write in waiting) write(nil);
+    // The payload callback can retain the array past cancellation.
+    [waiting removeAllObjects];
+}
+
 - (void)closeInterfaces {
+    for (NSNumber *key in _writes.allKeys) [self cancelWrites:key];
     [_pipes removeAllObjects];
     for (IOUSBHostInterface *interface in _interfaces.allValues) [interface destroy];
     [_interfaces removeAllObjects];
@@ -99,6 +112,7 @@ void *ut_mac_new(void *context) {
         UTPhysicalDevice *host = [UTPhysicalDevice new];
         host.interfaces = [NSMutableDictionary dictionary];
         host.pipes = [NSMutableDictionary dictionary];
+        host.writes = [NSMutableDictionary dictionary];
         host.sink = [UTEventSink new];
         host.sink.context = context;
         return (__bridge_retained void *)host;
@@ -200,8 +214,73 @@ static BOOL enqueueIso(IOUSBHostPipe *pipe, NSMutableData *data, const UTPacket 
         }];
 }
 
+static const uint32_t USBIP_URB_ZERO_PACKET = 0x0040;
+
+bool ut_mac_needs_zlp(uint32_t flags, uint8_t endpoint, uint32_t length, uint8_t attributes,
+                      uint16_t packetSize) {
+    packetSize &= 0x7ff;
+    return (flags & USBIP_URB_ZERO_PACKET) && endpoint > 0 && endpoint <= 15 &&
+        (attributes & kIOUSBEndpointDescriptorTransferType) == kIOUSBEndpointDescriptorTransferTypeBulk &&
+        length && packetSize && length % packetSize == 0;
+}
+
+static IOReturn enqueueError(NSError *error) {
+    return error.code ? (IOReturn)error.code : kIOReturnError;
+}
+
+// Only a write awaiting its terminating packet holds up later submissions on
+// this pipe. The same pending URB and byte limits in serve() cover the waiters.
+static BOOL enqueueWrite(UTPhysicalDevice *host, NSNumber *key, NSMutableData *data, bool terminate,
+                         IOUSBHostCompletionHandler done, NSError **error) {
+    NSMutableArray<UTDeferredWrite> *waiting = host.writes[key];
+    if (waiting) {
+        [waiting addObject:^(UTPhysicalDevice *device) {
+            NSError *failure = nil;
+            if (!device) done(kIOReturnAborted, 0);
+            else if (!enqueueWrite(device, key, data, terminate, done, &failure))
+                done(enqueueError(failure), 0);
+        }];
+        return YES;
+    }
+    IOUSBHostPipe *pipe = host.pipes[key];
+    if (!terminate)
+        return [pipe enqueueIORequestWithData:data.length ? data : nil completionTimeout:0
+            error:error completionHandler:done];
+
+    waiting = [NSMutableArray array];
+    __weak UTPhysicalDevice *owner = host;
+    BOOL queued = [pipe enqueueIORequestWithData:data completionTimeout:0 error:error
+        completionHandler:^(IOReturn status, NSUInteger actual) {
+            // Close and synchronous abort can wait for the interface queue.
+            // Leave that queue before taking the device monitor.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                UTPhysicalDevice *device = owner;
+                @synchronized (device) {
+                    if (device.writes[key] != waiting) {
+                        done(status == kIOReturnSuccess ? kIOReturnAborted : status, actual);
+                        return;
+                    }
+                    [device.writes removeObjectForKey:key];
+                    if (status == kIOReturnSuccess && actual == data.length) {
+                        NSError *failure = nil;
+                        if (![device.pipes[key] enqueueIORequestWithData:nil completionTimeout:0
+                                error:&failure completionHandler:^(IOReturn result, NSUInteger bytes) {
+                                    done(bytes ? kIOReturnOverrun : result, actual);
+                                }]) done(enqueueError(failure), actual);
+                    } else {
+                        done(status, actual);
+                    }
+                    for (UTDeferredWrite write in waiting) write(device);
+                }
+            });
+        }];
+    if (queued) host.writes[key] = waiting;
+    return queued;
+}
+
 int32_t ut_mac_submit(void *handle, uint32_t seq, uint8_t endpoint, const uint8_t *setup,
-                     uint32_t length, const uint8_t *payload, const UTPacket *packets, size_t count) {
+                     uint32_t length, const uint8_t *payload, const UTPacket *packets, size_t count,
+                     uint32_t flags) {
     @autoreleasepool {
         UTPhysicalDevice *host = (__bridge UTPhysicalDevice *)handle;
         @synchronized (host) {
@@ -232,7 +311,10 @@ int32_t ut_mac_submit(void *handle, uint32_t seq, uint8_t endpoint, const uint8_
                     [host openInterfaces];
                     IOUSBHostInterface *interface = host.interfaces[@(req.wIndex)];
                     for (NSNumber *key in host.pipes.allKeys)
-                        if (host.pipes[key].hostInterface == interface) [host.pipes removeObjectForKey:key];
+                        if (host.pipes[key].hostInterface == interface) {
+                            [host cancelWrites:key];
+                            [host.pipes removeObjectForKey:key];
+                        }
                     queued = [interface selectAlternateSetting:req.wValue error:&error];
                     if (queued) done(kIOReturnSuccess, 0);
                 } else if (req.bmRequestType == 2 && req.bRequest == 1 && !req.wValue) {
@@ -253,6 +335,11 @@ int32_t ut_mac_submit(void *handle, uint32_t seq, uint8_t endpoint, const uint8_
                 if (!pipe) return -32;
                 if (count) {
                     queued = enqueueIso(pipe, data, packets, count, sink, seq, input, &error);
+                } else if (!input && ((flags & USBIP_URB_ZERO_PACKET) || host.writes[@(endpoint)])) {
+                    const IOUSBEndpointDescriptor *desc = &pipe.descriptors->descriptor;
+                    bool terminate = ut_mac_needs_zlp(flags, endpoint, length, desc->bmAttributes,
+                                                       CFSwapInt16LittleToHost(desc->wMaxPacketSize));
+                    queued = enqueueWrite(host, @(endpoint), data, terminate, done, &error);
                 } else {
                     queued = [pipe enqueueIORequestWithData:length ? data : nil completionTimeout:0
                         error:&error completionHandler:done];
@@ -270,7 +357,9 @@ bool ut_mac_abort(void *handle, uint8_t endpoint) {
         @synchronized (host) {
             if (!(endpoint & 15))
                 return [host.device abortDeviceRequestsWithOption:IOUSBHostAbortOptionAsynchronous error:NULL];
-            return [host.pipes[@(endpoint)] abortWithOption:IOUSBHostAbortOptionAsynchronous error:NULL];
+            BOOL aborted = [host.pipes[@(endpoint)] abortWithOption:IOUSBHostAbortOptionAsynchronous error:NULL];
+            if (aborted) [host cancelWrites:@(endpoint)];
+            return aborted;
         }
     }
 }

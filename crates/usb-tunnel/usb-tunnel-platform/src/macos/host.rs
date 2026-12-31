@@ -47,6 +47,7 @@ extern "C" {
         data: *const u8,
         packets: *const Packet,
         count: usize,
+        flags: u32,
     ) -> i32;
     fn ut_mac_abort(handle: *mut c_void, endpoint: u8) -> bool;
     fn ut_mac_abort_inputs(
@@ -183,6 +184,7 @@ impl Host {
                 command.data.as_ptr(),
                 packets.as_ptr(),
                 packets.len(),
+                command.transfer_flags,
             )
         }
     }
@@ -483,6 +485,29 @@ impl Transfer {
 mod tests {
     use super::*;
     use usb_tunnel_proto::{DIR_IN, RET_SUBMIT, RET_UNLINK};
+
+    #[test]
+    fn only_flagged_full_bulk_writes_need_a_terminator() {
+        extern "C" {
+            fn ut_mac_needs_zlp(
+                flags: u32,
+                endpoint: u8,
+                length: u32,
+                attributes: u8,
+                packet_size: u16,
+            ) -> bool;
+        }
+        let needs_zlp =
+            |flags, ep, len, kind, size| unsafe { ut_mac_needs_zlp(flags, ep, len, kind, size) };
+        assert!(needs_zlp(0x40, 1, 64, 2, 64));
+        assert!(needs_zlp(0x41, 1, 1024, 2, 512));
+        assert!(!needs_zlp(0x01, 1, 64, 2, 64));
+        assert!(!needs_zlp(0x40, 0x81, 64, 2, 64));
+        assert!(!needs_zlp(0x40, 1, 64, 3, 64));
+        assert!(!needs_zlp(0x40, 1, 0, 2, 64));
+        assert!(!needs_zlp(0x40, 1, 65, 2, 64));
+        assert!(!needs_zlp(0x40, 1, 64, 2, 0));
+    }
 
     #[test]
     fn controls_cancel_only_their_pending_input_pipes() {
