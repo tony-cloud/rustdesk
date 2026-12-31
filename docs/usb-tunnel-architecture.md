@@ -371,6 +371,36 @@ On both architectures, SignTool `/pa /all` verified the embedded Oracle and Micr
 
 Release MSI signing and qualification remain open. The RK3506 control-read probe used an in-process importer. It did not test serial payloads on the physical adapter, a real remote consumer or a full desktop session over a WAN.
 
+### Frame sizes and FTDI reads over a simulated WAN
+
+Temporary in-memory probes ran the proxy pumps on macOS ARM64 with Rust 1.90.0 at `bb635002f`. The probes used paused Tokio time and 17-byte fragments, without USB hardware or network transport.
+
+The frame probe disabled read-ahead and added 80 ms each way. All 40 round trips preserved the payload. Each size below counts the data-bearing frame in bytes, including the 28-byte tunnel header. The opposite frame always took 76 bytes. Repeated data used `0x5a`. Pseudorandom data used the low byte of each xorshift32 step (13, 17, 5), starting from `0x12345678`.
+
+| Transfer and payload | LZ4 off, either direction | LZ4 on, IN | LZ4 on, OUT |
+| --- | ---: | ---: | ---: |
+| Bulk, 128 bytes, either pattern | 204 | 204 | 204 |
+| Bulk, 129 bytes, repeated | 205 | 69 | 64 |
+| Bulk, 129 bytes, pseudorandom | 205 | 188 | 183 |
+| Bulk, 64 KiB, repeated | 65,612 | 323 | 320 |
+| Bulk, 64 KiB, pseudorandom | 65,612 | 65,612 | 65,612 |
+| Control or interrupt, 512 bytes, either pattern | 588 | 588 | 588 |
+
+LZ4 also covers the 48-byte USB/IP header. Its repeated fields can shrink a frame even with a short pseudorandom payload.
+
+The FTDI probe used the [WAN harness](../crates/usb-tunnel/usb-tunnel-proxy/tests/wan.rs) with delays cycling through 80, 93, 84 and 89 ms each way. For synthetic `0403:6001` and `0403:6015`, it cancelled a 64-byte Bulk IN read 10 ms after the device completed it, while the reply was in flight. With default settings, the retry 250 ms later immediately returned all six bytes (`01 60 42 00 ff a5`). In a separate check, no duplicate idle status `01 60` reached the host during a 250 ms wait. The next packet `01 60 42` passed through.
+
+For `0403:fe72`, both checks passed only with endpoint `0x81` explicitly selected on both pumps. With defaults, the retry timed out after 500 ms without new data and the duplicate status reached the host.
+
+### Debugger storage through Linux VHCI
+
+At `bb635002f`, a diskless Debian ARM64 guest under QEMU/HVF (kernel `6.12.117+deb13-arm64`) used `dummy_hcd` to emulate DAPLink `0d28:0204` with a vendor loopback interface and a read-only 4 MiB disk. `LinuxBackend` connected `usbip-host` to VHCI through the proxy pumps with 80 ms of simulated delay each way.
+
+* With automatic [debugger storage](#debugger-storage) selection (`None`), Linux enumerated a zero-sector disk. Opening it returned `ENOMEDIUM`. TEST UNIT READY, READ CAPACITY(10) and READ CAPACITY(16) returned CHECK CONDITION with sense `02/3a/00`. Of the SCSI commands captured by `usbmon`, only the two INQUIRY commands reached the gadget.
+* With hiding disabled (`Some(false)`), all three probes succeeded. Both capacity replies reported 8,192 sectors of 512 bytes. Linux read the expected disk marker, and `usbmon` showed all three READ(10) commands reaching the gadget.
+
+In both modes INQUIRY succeeded and vendor echoes matched at 31, 257 and 1,023 bytes. Native storage returned within 1.31 seconds of each detach and all 240 VHCI ports were free. The kernel logged offline reads during recapture and a `sendmsg` error (-32) at disconnect. The test used no physical debugger, desktop UI or relay. It did not exercise writes or explicit `Some(true)`. Hiding the volume is not access control.
+
 ### Physical ST-LINK through a deployed relay
 
 The TcDesk CLI shared a physical ST-LINK/V2 (`0483:3748`) from Windows 11 ARM64 in Parallels to Ubuntu 24.04.5 ARM64 in a restricted QEMU guest. Temporary private socket bridges opened three independent TCP `RequestRelay` pairs on a deployed `hbbr` server. One carried the encrypted desktop session. The other two carried the ticket-authorized USB control and device streams. There was no direct fallback. The relay needed no server changes. This test bypassed `hbbs` discovery and the GUI. It queried the probe firmware version without debugging or flashing a target.
@@ -408,6 +438,8 @@ With both adapters shared and both TTY handles closed, the test dropped all rela
 The kernels logged `speed not set` during enumeration, endpoint 0 stalls, unlink status `-104` and zero-byte headers at disconnect. Kernel taint stayed zero on both guests. This run used emulated USB devices and simulated WAN delay. It covered Linux peers only.
 
 #### Same-port replacement and relay loss during a read
+
+QEMU uses `0403:fe72` for its [braille device](https://github.com/qemu/qemu/blob/master/hw/usb/dev-serial.c#L136-L174). The proxy does not start read-ahead automatically for this ID.
 
 In a separate run with the same installed Ubuntu ARM64 clients and relay delay, both guests registered `0403:fe72` through `ftdi_sio/new_id`. QEMU replaced the viewer's emulated `0403:6001` with `0403:fe72` on the same port during a blocking 4,096-byte read. Both open Flutter dialogs showed the new product and **Connected** without user action. Both adapters echoed six payload lengths exactly, with no extra bytes in 400 ms.
 
