@@ -58,13 +58,44 @@ static IOUSBHostCIMessageStatus transferStatus(int32_t status) {
     }
 }
 
+static const IOUSBEndpointDescriptor *endpointDescriptor(const IOUSBDescriptorHeader *header) {
+    if (!header || header->bLength < sizeof(*header)) return NULL;
+    if (header->bDescriptorType == kIOUSBDescriptorTypeConfiguration) {
+        const IOUSBConfigurationDescriptor *config = (const IOUSBConfigurationDescriptor *)header;
+        if (header->bLength < sizeof(*config)) return NULL;
+        size_t total = OSSwapLittleToHostInt16(config->wTotalLength);
+        size_t offset = header->bLength;
+        header = NULL;
+        while (offset < total) {
+            const IOUSBDescriptorHeader *item =
+                (const IOUSBDescriptorHeader *)((const uint8_t *)config + offset);
+            if (total - offset < sizeof(*item) || item->bLength < sizeof(*item) ||
+                item->bLength > total - offset) return NULL;
+            if (item->bDescriptorType == kIOUSBDescriptorTypeEndpoint) {
+                if (header) return NULL;
+                header = item;
+            }
+            offset += item->bLength;
+        }
+    }
+    if (!header || header->bDescriptorType != kIOUSBDescriptorTypeEndpoint ||
+        header->bLength < sizeof(IOUSBEndpointDescriptor)) return NULL;
+    return (const IOUSBEndpointDescriptor *)header;
+}
+
+typedef NS_ENUM(uint8_t, ControlPhase) {
+    ControlIdle,
+    ControlDataPending,
+    ControlStatusPending,
+};
+
 @interface TunnelEndpoint : NSObject
 @property IOUSBHostCIEndpointStateMachine *machine;
 @property uint32_t sequence;
 @property const IOUSBHostCIMessage *slot;
 @property IOUSBHostCIMessage transfer;
 @property uint64_t setup;
-@property BOOL hasSetup;
+@property ControlPhase phase;
 @property uint8_t interval;
 @end
 
@@ -95,18 +126,18 @@ static IOUSBHostCIMessageStatus transferStatus(int32_t status) {
         if (type == IOUSBHostCIMessageTypeSetupTransfer) {
             if (endpoint != 0) return NO;
             ep.setup = message->data1;
-            ep.hasSetup = YES;
+            ep.phase = (ep.setup >> 48) ? ControlDataPending : ControlStatusPending;
             if (![machine enqueueTransferCompletionForMessage:message
                           status:IOUSBHostCIMessageStatusSuccess transferLength:0 error:NULL])
                 return NO;
             continue;
         }
         if (type == IOUSBHostCIMessageTypeStatusTransfer) {
-            if (endpoint != 0 || !ep.hasSetup) return NO;
+            if (endpoint != 0 || ep.phase != ControlStatusPending) return NO;
             // USB/IP performs all three control phases in one request. A
             // data-bearing request has already completed at its normal stage.
             if ((ep.setup >> 48) != 0 || (ep.setup & 0xffff) == 0x0500) {
-                ep.hasSetup = NO;
+                ep.phase = ControlIdle;
                 if (![machine enqueueTransferCompletionForMessage:message
                               status:IOUSBHostCIMessageStatusSuccess transferLength:0 error:NULL])
                     return NO;
@@ -116,7 +147,8 @@ static IOUSBHostCIMessageStatus transferStatus(int32_t status) {
                    type == IOUSBHostCIMessageTypeIsochronousTransfer) {
             length = message->data0 & IOUSBHostCINormalTransferData0Length;
             if ((length && !message->data1) ||
-                (!endpoint && (!ep.hasSetup || length != ep.setup >> 48))) return NO;
+                (!endpoint && (type != IOUSBHostCIMessageTypeNormalTransfer ||
+                               ep.phase != ControlDataPending || length != ep.setup >> 48))) return NO;
         } else {
             return NO;
         }
@@ -146,13 +178,15 @@ static IOUSBHostCIMessageStatus transferStatus(int32_t status) {
         ep.sequence = 0;
         if (IOUSBHostCIMessageTypeFromMessage(message) == IOUSBHostCIMessageTypeStatusTransfer) {
             if (length) return NO;
-            ep.hasSetup = NO;
+            ep.phase = ControlIdle;
         } else {
             if (length > (message->data0 & IOUSBHostCINormalTransferData0Length)) return NO;
             if (length && ((machine.endpointAddress | ep.setup) & 0x80)) {
                 if (!bytes || !message->data1) return NO;
                 memcpy((void *)message->data1, bytes, length);
             }
+            if (ep.phase == ControlDataPending)
+                ep.phase = status == 0 ? ControlStatusPending : ControlIdle;
         }
         if (![machine enqueueTransferCompletionForMessage:message status:transferStatus(status)
                                          transferLength:length error:NULL]) return NO;
@@ -283,21 +317,15 @@ static IOUSBHostCIMessageStatus transferStatus(int32_t status) {
         return NO;
     }
     if (type == IOUSBHostCIMessageTypeEndpointCreate || type == IOUSBHostCIMessageTypeEndpointUpdate) {
-        const IOUSBDescriptorHeader *header = (const IOUSBDescriptorHeader *)command->data1;
-        if (header && header->bDescriptorType == kIOUSBDescriptorTypeConfiguration) {
-            header = IOUSBGetNextDescriptorWithType((const IOUSBConfigurationDescriptor *)header,
-                                                    NULL, kIOUSBDescriptorTypeEndpoint);
-        }
-        if (header && header->bDescriptorType == kIOUSBDescriptorTypeEndpoint &&
-            header->bLength >= sizeof(IOUSBEndpointDescriptor)) {
-            const IOUSBEndpointDescriptor *descriptor = (const IOUSBEndpointDescriptor *)header;
-            ep.interval = descriptor->bInterval;
-        }
+        const IOUSBEndpointDescriptor *descriptor =
+            endpointDescriptor((const IOUSBDescriptorHeader *)command->data1);
+        if (!descriptor || descriptor->bEndpointAddress != ep.machine.endpointAddress) return NO;
+        ep.interval = descriptor->bInterval;
     }
     if ((type == IOUSBHostCIMessageTypeEndpointPause ||
          type == IOUSBHostCIMessageTypeEndpointDestroy) && ![self stopEndpoint:ep]) return NO;
     if (type == IOUSBHostCIMessageTypeEndpointReset ||
-        type == IOUSBHostCIMessageTypeEndpointSetNextTransfer) ep.hasSetup = NO;
+        type == IOUSBHostCIMessageTypeEndpointSetNextTransfer) ep.phase = ControlIdle;
     if (![ep.machine respondToCommand:command status:success error:NULL]) return NO;
     if (type == IOUSBHostCIMessageTypeEndpointDestroy) [_endpoints removeObjectForKey:key];
     return YES;
