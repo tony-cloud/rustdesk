@@ -57,6 +57,8 @@ Deploy the build as a unit, including the original files and their generated `.g
 
 The JavaScript client and Flutter engine load in parallel. The client includes English and fetches only the selected non-English translation by its content-hashed filename. The loading screen shows the TcDesk logo until Flutter reports its first frame. **Reload** appears on startup failure or after 30 seconds.
 
+Keep `tcdesk.js` and all its content-hashed JavaScript files together in `js/dist/`. The browser loads libsodium for session encryption when idle after the first frame or as soon as a session needs it. If encryption fails to load, the session reports an error without opening a WebSocket. Reload the page and try again.
+
 After the first frame, the browser checks media support in the background when idle or when a timer fires. A desktop or camera connection can start these checks earlier or wait for checks already in progress. File transfer and terminal sessions skip this wait. If a software decoder fails to load, you may need to reload the page to retry.
 
 ### Startup measurements
@@ -75,6 +77,14 @@ The table shows medians. Count completed response bodies as transmitted at the f
 On cold visits to the optimized build, codec requests began 81 to 89 ms after the first frame, after both animation callbacks. Two workers started downloading the two Wasm modules 544 to 607 ms after the frame. Both downloads finished within 2.81 s of that frame. Codec assets accounted for 2,269,216 bytes on cold visits and zero bytes on reload.
 
 Four cold Chrome visits to the production v1.5.5 deployment had a median of 21.19 s. The release and network differed, so use the matched local runs to compare startup performance. These timings exclude remote session setup.
+
+### Startup with deferred libsodium loading
+
+To isolate the JavaScript change in `dc18dc247`, we kept the Flutter build fixed and swapped only the JavaScript bundles. This separate loopback test used Chrome 159 (`en-US`) with the cache disabled, 10 Mbps down, 2 Mbps up and 80 ms latency. We measured time from navigation to `flutter-first-frame` itself and summed encoded resource body sizes at that event, excluding the navigation document and headers.
+
+Across five cold runs per build, median time fell from 3,850.8 ms to 3,655.7 ms and median payload size fell from 4,240,752 to 3,993,756 bytes. Under the same conditions, the [full CI build](https://github.com/tony-cloud/rustdesk/actions/runs/53043032070) had medians of 3,686 ms and 3,993,982 bytes. Chrome did not instantiate the libsodium Wasm module before the first frame in that build.
+
+In browser tests with mocked WebSockets, blocking the encryption script produced a reload prompt. Cancelling a session while the script loaded left it closed after initialization finished. Neither case attempted a WebSocket connection.
 
 ## Browser capabilities
 
