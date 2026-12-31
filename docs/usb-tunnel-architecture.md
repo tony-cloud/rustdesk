@@ -373,6 +373,24 @@ In separate runs, we selected **Share** for an emulated FTDI adapter (`0403:6001
 
 Enabling **View mode** on the viewer stopped active sharing while desktop video continued. USB controls stayed hidden until reconnect. The host's **Screen share** setting (`access-mode=view`) also hid USB controls. Selecting **Cancel** at the warning for a blank, read-only 8 MiB disk left `usb-storage` bound locally and no disk appeared remotely. The emulated hub showed **Blocked (Hub)** with no **Share** action.
 
+A separate storage test used installed TcDesk 1.5.15 clients (`d1b7cbdcd`) on Ubuntu 24.04.5 ARM64 and an isolated relay (`hbbs` and `hbbr` at `4a3679da981c`). A 90 ms delay on each client’s outbound traffic to the relay added 180 ms per peer round trip. The viewer listed the emulated keyboard as **Protected input (Keyboard)** with no **Share** action.
+
+Sharing a read-only QEMU disk required approval at both desktops. After the viewer accepted the export warning, `usb-storage` stayed bound locally, `match_busid` stayed empty and no remote disk appeared while the receiver considered the import warning. **Cancel** kept the offer. **Decline** removed it. The viewer refreshed and offered the disk again.
+
+After the receiver confirmed, the remote block device appeared in 6.43 seconds, before SCSI scanning finished. A direct read of the full 1 MiB took 14.56 seconds and matched the local SHA-256 digest. When the receiver detached, VHCI freed the port and the remote disk disappeared in 133 ms. The native driver returned in 328 ms. After sharing again, the viewer detached. The driver returned in 35 ms and remote cleanup took 868 ms. The restored local disk still matched the original digest. Timings include polling overhead. The disk had no filesystem. This test covered neither writes nor physical storage.
+
+### Concurrent USB sharing in both directions from Flutter
+
+Two Ubuntu 24.04.5 ARM64 desktops (kernel `6.8.0-155-generic`, QEMU 11.1.3 with HVF) ran installed TcDesk 1.5.15 clients at `d1b7cbdcd`. A third guest ran release `hbbs` and `hbbr` at `d8cb6d3`. The viewer reported a secured connection through the forced relay. Each client delayed outbound traffic to the relay by 90 ms, adding 180 ms per peer round trip. Mean ping RTTs to the relay were 95.638 and 99.507 ms.
+
+The viewer shared an emulated FTDI `0403:6001` from the toolbar. The controlled desktop refreshed the connection manager and shared an identical adapter on the same bus ID. Each desktop simultaneously exported `1-1` through `usbip-host` and imported a serial port through VHCI at `3-1`. The connection manager blocked re-export of the virtual port. Relay connections rose from two to four per client. The viewer continued to show a ticking terminal clock during transfers.
+
+In each of three simultaneous full-duplex runs, all four distinct 1,024-byte payloads, including NUL, XON and XOFF, arrived byte for byte with no extra data in the next 350 ms. Socket receives took 272.51 to 275.84 ms from the host trigger, including SSH dispatch. Detaching the viewer's export restored its native driver and left three relay connections per client. The reverse share still transferred data. **Refresh** and **Share** restored concurrent sharing.
+
+With both adapters shared and both TTY handles closed, the test dropped all relay output to both peers. USB cleanup took 2,603.0 ms on the viewer and 2,652.4 ms on the controlled desktop, including SSH dispatch and 249.9 ms to install the rules. Probes checked every 10 ms for `ftdi_sio` restored, `match_busid` empty, all VHCI ports free and no imported TTY. Both native adapters then passed another simultaneous full-duplex exchange byte for byte. Two TCP connections per client remained visible immediately after cleanup. The test did not measure broker lease counts.
+
+The kernels logged `speed not set` during enumeration, endpoint 0 stalls, unlink status `-104` and zero-byte headers at disconnect. Kernel taint stayed zero on both guests. This run used emulated USB devices and simulated WAN delay. It covered Linux peers only.
+
 ### Native desktop sessions through an isolated relay
 
 Three isolated QEMU/HVF guests ran Ubuntu 24.04 ARM64 (kernel `6.8.0-155`). The two clients had no direct route to each other. They used normal `hbbs` discovery and forced relay through `hbbr` on the third guest. Each client ran a non-root X11 session on `seat0` with a systemd USB broker. A temporary Rust harness in the installed test binary (`71f5ee8a7` plus the detach fix) called the production native Flutter session and connection manager FFI. Desktop decoding produced a 4,096,000-byte RGBA buffer. This test covered neither Flutter rendering nor an external relay.
