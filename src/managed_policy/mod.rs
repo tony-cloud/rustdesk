@@ -217,6 +217,10 @@ impl Denials {
 
     pub(crate) fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
         let mut mask = 0;
+        #[cfg(feature = "usb-tunnel")]
+        if snapshot.is_none() {
+            mask |= 1u64 << (2 * Permission::usb as u32);
+        }
         for &(key, _, permission) in HOST {
             if snapshot.map_or(true, |s| s.enforced.contains_key(key)) {
                 mask |= 1u64 << (2 * permission as u32);

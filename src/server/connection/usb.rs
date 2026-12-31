@@ -1,7 +1,8 @@
-use super::Connection;
+use super::{keys, Config, Connection};
 use base::message_proto::{usb_bootstrap::Kind, LoginResponse, Message, UsbBootstrap};
 use hbb_common::{
     log,
+    rendezvous_proto::{control_permissions::Permission, ControlPermissions},
     tokio::{self, time::Instant},
     ResultType,
 };
@@ -115,7 +116,20 @@ fn redemption(record: &UsbBootstrap) -> Option<Grant> {
         .then_some(grant)
 }
 
+fn desktop_usb_allowed(access_mode: &str, permissions: Option<&ControlPermissions>) -> bool {
+    access_mode != "view"
+        && permissions.and_then(|p| crate::get_control_permission(p.permissions, Permission::usb))
+            != Some(false)
+}
+
 impl Connection<'_> {
+    fn allows_usb(&self) -> bool {
+        desktop_usb_allowed(
+            &Config::get_option(keys::OPTION_ACCESS_MODE),
+            self.control_permissions.as_ref(),
+        )
+    }
+
     fn usb_transport(&self) -> bool {
         #[cfg(feature = "transport-v1")]
         if self.transport_v1.is_some() {
@@ -143,7 +157,7 @@ impl Connection<'_> {
                 eprintln!("authenticated_desktop");
                 return;
             }
-            if tcdesk_usb::available().await && !self.tx_to_cm.is_closed() {
+            if self.allows_usb() && tcdesk_usb::available().await && !self.tx_to_cm.is_closed() {
                 features.usb_tunnel = VERSION;
                 self.usb = Host::Advertised;
             }
@@ -180,6 +194,10 @@ impl Connection<'_> {
                 Ok(guard) => self.usb = Host::Headless { guard },
                 Err(_) => self.reject_usb().await,
             }
+            return true;
+        }
+        if !self.allows_usb() {
+            self.reject_usb().await;
             return true;
         }
         let key = format!("host:{}", uuid::Uuid::new_v4());
@@ -253,6 +271,24 @@ impl Connection<'_> {
 mod tests {
     use super::*;
     use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn desktop_usb_respects_view_mode_and_usb_denials() {
+        assert!(desktop_usb_allowed("", None));
+        let mut permissions = ControlPermissions {
+            permissions: (1 << (2 * Permission::keyboard as u32))
+                | (1 << (2 * Permission::tunnel as u32)),
+            ..Default::default()
+        };
+        assert!(desktop_usb_allowed("", Some(&permissions)));
+        permissions.permissions = 1 << (2 * Permission::usb as u32);
+        assert!(!desktop_usb_allowed("full", Some(&permissions)));
+        permissions.permissions = 2 << (2 * Permission::usb as u32);
+        assert!(!desktop_usb_allowed("view", Some(&permissions)));
+        let mut capped = Some(permissions);
+        crate::managed_policy::Denials::from_snapshot(None).cap(&mut capped);
+        assert!(!desktop_usb_allowed("", capped.as_ref()));
+    }
 
     #[test]
     fn grant_and_redemption_never_encode_as_desktop_login() {

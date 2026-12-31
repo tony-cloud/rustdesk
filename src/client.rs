@@ -3899,6 +3899,13 @@ impl LoginConfigHandler {
             }
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             self.update_peer_display_toggle(changed, &name, rules, &mut option);
+            #[cfg(all(
+                feature = "usb-tunnel",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            if name == "view-only" && self.is_view_only() {
+                self.revoke_usb();
+            }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             self.save_config(config);
         }

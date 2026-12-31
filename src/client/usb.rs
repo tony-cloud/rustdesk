@@ -85,7 +85,10 @@ impl Round {
             return None;
         }
         let mut login = handler.lc.write().unwrap();
-        if login.conn_type != ConnType::DEFAULT_CONN || login.switch_uuid.is_some() {
+        if login.conn_type != ConnType::DEFAULT_CONN
+            || login.switch_uuid.is_some()
+            || login.is_view_only()
+        {
             return None;
         }
         let dial = TcpDial::<T> {
@@ -135,6 +138,9 @@ impl Round {
             }
             let Some(login) = login.upgrade() else { return };
             let mut login = login.write().unwrap();
+            if login.is_view_only() {
+                return;
+            }
             let peer = login.lan_host_id.as_ref().unwrap_or(&login.id).clone();
             let Slot::Desktop {
                 key: current,
@@ -356,6 +362,36 @@ mod tests {
         assert!(!supports_usb(&info));
         info.features.as_mut().unwrap().usb_tunnel = 1;
         assert!(supports_usb(&info));
+    }
+
+    #[cfg(feature = "flutter")]
+    #[tokio::test]
+    async fn managed_view_only_prevents_usb_even_when_local_view_only_is_off() {
+        use crate::{flutter::FlutterHandler, managed_policy::display::Rules};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = Stream::from(TcpStream::connect(addr).await.unwrap(), addr);
+        peer.set_key(Key([7; 32]));
+        let session = Session::<FlutterHandler>::default();
+        let begin = || Round::begin(&session, &peer, true, Some(&[7; 32]), "", "");
+        session.lc.write().unwrap().config.view_only.v = false;
+        assert!(begin().is_some());
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "authority": "https://policy.example",
+            "device_guid": "test-device", "enrollment_id": "test-enrollment",
+            "revision": "1", "disposition": "active", "catalog_sha256": "test-catalog",
+            "defaults": {}, "enforced": {
+                "view-only": {"value": true, "scope": {"kind": "global", "id": "all"}}
+            }
+        }))
+        .unwrap();
+        session
+            .lc
+            .write()
+            .unwrap()
+            .capture_peer_display_with_rules(&Rules::from_snapshot(Some(snapshot)));
+        assert!(begin().is_none());
     }
 
     fn grant() -> UsbBootstrap {
