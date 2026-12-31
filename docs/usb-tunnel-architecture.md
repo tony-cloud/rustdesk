@@ -294,7 +294,9 @@ The backend follows the hub port chain and CfgMgr32 device tree, checks HID coll
 
 Import uses the architecture-matched signed [usbip-win2](https://github.com/vadimgrn/usbip-win2) UDE driver and protected `%ProgramFiles%\USBip\usbip.exe` in low-latency mode against an ephemeral loopback listener. Detach targets the returned port. Windows 10 x64 requires version 1903 or later. ARM64 import requires Windows 11. **Windows 10 ARM64 import is unsupported.** The Rust build does not install either driver package.
 
-The [Windows import relay](../crates/usb-tunnel/usb-tunnel-platform/src/windows/import/relay.rs) permits 512 outstanding requests. At shutdown it accepts no new requests and delivers complete queued replies before cancelling outstanding work. It completes unlinks first, returning `-104` for a pending submit and `-2` for a missing target. Remaining submits get `-104`.
+The [Windows import relay](../crates/usb-tunnel/usb-tunnel-platform/src/windows/import/relay.rs) permits 512 outstanding requests. The UDE driver can reuse a request buffer and leave stale bytes in `CMD_UNLINK` padding. Only the local Windows driver input ignores those bytes. The shared decoder and wire protocol still require zero padding.
+
+At shutdown the relay accepts no new requests and delivers complete queued replies before cancelling outstanding work. It completes unlinks first, returning `-104` for a pending submit and `-2` for a missing target. Remaining submits get `-104`.
 
 A driver write already in progress has a 100 ms timeout. Once the relay observes stop, queued replies and cancellation responses share another 100 ms. A failed or timed-out write ends the relay immediately because another reply after a partial write would corrupt the stream. [Cleanup](../crates/usb-tunnel/usb-tunnel-platform/src/windows/import.rs) waits up to 275 ms for the relay, then attempts detach on the identified port even if draining failed. It keeps the socket open until detach finishes. It gives the detach process 900 ms before requesting termination.
 
@@ -591,6 +593,8 @@ Expect two matching one-byte replies, each taking at least 150 ms, then EOF on b
 ### Reproduce Windows UDE import over a simulated WAN
 
 The [Windows Server 2025 x64 run](https://github.com/tony-cloud/rustdesk/actions/runs/52902690995/job/163781007982) used image `20261213.340.1`, Rust 1.100.1 and temporary commit `bf4ee6937` with USB code unchanged from `bd0beb7de`. The usbip-win2 0.9.8.1 installer passed pinned SHA-256 and Authenticode checks. Both drivers passed Microsoft Windows Hardware Compatibility Publisher signature checks on their SYS and CAT files and kernel-policy catalog verification. Setup requested a restart, but the test ran before reboot. With 80 ms of delay each way, the synthetic CDC device echoed 256 bytes through the real UDE driver in 173 ms. Cutting the link aborted the pending read with an I/O error. Both pumps reported `UnexpectedEof`, and the PnP device and UDE port were gone within 401 ms. The image had test signing enabled by default. The run changed no security settings and verified functionality only. It did not qualify strict signature enforcement or Windows 10 or 11 clients.
+
+A temporary fixture paired a synthetic WinUSB interface with the signed usbip-win2 0.9.8.1 UDE driver on a hosted Windows Server 2025 x64 runner with test signing enabled. [Returning `-104` for an independent read](https://github.com/tony-cloud/rustdesk/actions/runs/53025141909/job/164187660094) made WinUSB report a successful 512-byte read even though the fixture sent no payload. Detach timed out.
 
 On Windows 11 ARM64 build 22621 in Parallels with Rust 1.90.0, Authenticode verification passed for the usbip-win2 v.0.9.8.1 installer. Both drivers’ SYS and CAT files verified against Microsoft Windows Hardware Compatibility Publisher. Compact setup requested a restart. The UDE controller and filter were running, and all tests ran before any restart.
 
