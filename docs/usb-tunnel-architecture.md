@@ -354,6 +354,10 @@ The Linux kernel drivers handled a QEMU-emulated FTDI adapter (`0403:6001`). In 
 
 In a seventh session, `tc` dropped all traffic after a successful remote serial exchange. VHCI freed the port 2.78 seconds after the traffic shaping change completed, and `ftdi_sio` reclaimed the adapter 2.84 seconds after the change. A local 256-byte exchange matched in both directions.
 
+In a separate deployment test, two disposable Ubuntu ARM64 QEMU guests used production `hbbs` and `hbbr` with no direct route or socket bridges. A temporary viewer and account wrapper around `d01a4216c` used the native desktop FFI and USB broker without rendering the Dart UI. It required secure signaling, logged in over TLS and verified the server key. Logout succeeded after both the completed run and an earlier authenticated attempt that the monitor stopped.
+
+The viewer observed the first decoded frame at 837 ms. USB sharing was active by 1,343 ms. Each guest had three relay TCP connections while sharing, two after detach, three after re-sharing and zero after desktop shutdown. The emulated FTDI adapter (`0403:6001`) transferred 256 bytes exactly in each direction through Linux VHCI in 19.55 ms. After re-sharing with 90 ms added to each guest's egress, the same exchange took 211.26 ms. Both detach and desktop shutdown freed the VHCI port and restored the native driver.
+
 ### Headless Windows export to Linux VHCI
 
 **The RK3506 boot log reached Ubuntu only with a diagnostic Windows setup.** The physical WCH adapter (`1a86:55d3`) uses 115,200 baud, 8N1. Three earlier sessions at 1,500,000 baud received no bytes. A native macOS read at the corrected speed recorded 41,772 bytes and 660 newlines.
