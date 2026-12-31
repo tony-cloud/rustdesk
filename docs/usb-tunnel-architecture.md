@@ -32,11 +32,11 @@ For Debian USB packages, stage `/usr/share/tcdesk/tcdesk` and `/usr/share/tcdesk
 Install the appropriate [native drivers and helpers](#native-deployment) and verify that the installed service recognizes the local console process. A portable binary alone cannot acquire a privileged lease.
 
 1. Connect using an encrypted TCP desktop session with a verified host identity. Use Auto or TCP in the connection settings. Open **USB devices** in the viewer toolbar or the host connection manager.
-2. On the computer with the physical device, refresh the local list and check the peer and device. For an eligible composite device, you can change [debugger storage visibility](#debugger-storage) before sharing. For a Tier 4 device with no warnings, select **Share** once. The importer accepts automatically, even when its USB dialog is closed.
+2. On the computer with the physical device, check the peer and device in the local list. For an eligible composite device, you can change [debugger storage visibility](#debugger-storage) before sharing. For a Tier 4 device with no warnings, select **Share** once. The importer accepts automatically, even when its USB dialog is closed.
 3. If the device has warnings, review them and confirm **Share**. On the receiving computer, review the offer and select **Decline** or confirm **Attach** in the warning dialog.
 4. Wait for **Connected** before using the device. To stop sharing, finish any writes, safely eject mounted storage and select **Detach**. Select **Cancel** to stop a pending connection.
 
-If USB setup fails after the peers negotiate USB support, open **USB devices** to see the reason. Reconnect the remote desktop to try USB sharing again.
+Opening **USB devices** preserves the last sharing or attachment error. While USB is available, select **Refresh** to clear the message and rescan local devices. If USB setup fails after negotiation, the dialog shows the reason. Reconnect the remote desktop to try setup again.
 
 If an action is unavailable, check the feature on both builds, the negotiated route, broker identity and driver support for the requested direction. Neither peer can override a blocked device.
 
@@ -103,6 +103,10 @@ The standalone API accepts the caller's Tokio runtime. `TunnelStream` covers `As
 ## Desktop authentication and transport
 
 [The bootstrap protocol](../libs/base/protos/message.proto) adds `Features.usb_tunnel` at field 6 and `Message.usb_bootstrap` at field 37. Version 1 uses a separate message because earlier receivers can interpret an unknown login variant as a desktop login. A peer with no matching advertisement receives no USB request. The rendezvous protocol and normal login defaults are unchanged.
+
+The desktop host checks access before advertising USB and again when the viewer requests setup. **Screen share** (`access-mode=view`) or an explicit USB denial blocks sharing in both directions. If an installed host cannot read its managed policy, it denies USB access. These checks do not continuously monitor host settings after setup. The [headless Linux host](#headless-windows-export-to-linux) uses its own single-device authorization instead.
+
+The viewer skips USB setup when **View mode** (`view-only`) is enabled locally or enforced by policy. Turning it on during a session cancels pending and active USB sharing. To restore USB, reconnect the remote desktop with **View mode** off.
 
 1. [The host](../src/server/connection/usb.rs) advertises version 1 after remote desktop authorization, with a nonempty viewer ID, an eligible connection and a responsive local broker. The viewer checks the version, display list and its own broker. At login each side allows 300 ms for an authenticated local broker Ping. This checks only broker presence. During [USB session setup](../libs/tcdesk_usb/src/session.rs), each side checks both driver capabilities and stops if neither export nor import is available. The capability checks and control stream setup share a 10-second deadline.
 2. [The viewer](../src/client/usb.rs) sends one Request on the parent desktop. The host issues a Grant for the control stream, then one grant per approved device generation. [Each ticket](../libs/tcdesk_usb/src/tickets.rs) is 32 random bytes scoped to a waiting parent, peer ID and stream role. Device ID and generation are both zero for control. Odd IDs belong to viewer exports and even nonzero IDs to host exports. Claims expire after 10 seconds and are removed atomically on redemption. A grant alone cannot start a dial.
@@ -361,6 +365,14 @@ The second run returned the version and then failed a heartbeat after about six 
 
 With 80 ms added each way on the same relay route, the version matched again. Bulk OUT took 192.5 ms and Bulk IN took 191.3 ms. Cutting only the device stream caused the expected session failures. The Linux guest observed a free VHCI port after about 7 ms. Windows reported zero leases after 249 ms and a healthy WinUSB binding after 580 ms.
 
+### Installed Flutter desktops through an isolated relay
+
+Two Ubuntu 24.04.5 ARM64 guests under QEMU/HVF ran TcDesk 1.5.15 installed with `dpkg -i` from the [lab CI build](https://github.com/tony-cloud/rustdesk/actions/runs/52913492366) (source `b080b0a7d`, temporary workflows `2d2c7a40a`). A third isolated guest ran `hbbs` and `hbbr` from the server fork at `44e6351`. Both desktops used forced relay. The test drove the rendered Flutter UI on X11 with `xdotool`. It used no public cloud or physical USB devices.
+
+In separate runs, we selected **Share** for an emulated FTDI adapter (`0403:6001`) from the viewer toolbar and from the controlled computer's connection manager. In both runs the receiver attached automatically without user input. At 115200 baud, 8N1, 384 random bytes matched in each direction per run. **Detach** restored the native driver and local data transfer, left `match_busid` empty and freed all VHCI ports.
+
+Enabling **View mode** on the viewer stopped active sharing while desktop video continued. USB controls stayed hidden until reconnect. The host's **Screen share** setting (`access-mode=view`) also hid USB controls. Selecting **Cancel** at the warning for a blank, read-only 8 MiB disk left `usb-storage` bound locally and no disk appeared remotely. The emulated hub showed **Blocked (Hub)** with no **Share** action.
+
 ### Native desktop sessions through an isolated relay
 
 Three isolated QEMU/HVF guests ran Ubuntu 24.04 ARM64 (kernel `6.8.0-155`). The two clients had no direct route to each other. They used normal `hbbs` discovery and forced relay through `hbbr` on the third guest. Each client ran a non-root X11 session on `seat0` with a systemd USB broker. A temporary Rust harness in the installed test binary (`71f5ee8a7` plus the detach fix) called the production native Flutter session and connection manager FFI. Desktop decoding produced a 4,096,000-byte RGBA buffer. This test covered neither Flutter rendering nor an external relay.
@@ -422,7 +434,8 @@ On macOS ARM64, a release build ran the production proxy pumps with in-memory en
 | `Cargo.toml`, `Cargo.lock`, `tools/native-quic-profile/Cargo.lock` | Declare the optional adapter and gate the Linux host binary on `usb-tunnel`. The new adapter manifest gates the Windows viewer on `share-cli`. The native QUIC profile uses its own lockfile, so both locks must resolve the optional dependencies for locked builds. QUIC transport code is unchanged. |
 | `.github/workflows/ci.yml`, `.github/workflows/flutter-build.yml` | Add USB tests and an opt-in manual Flutter desktop build on Linux, Windows and macOS. Release build options and packaging remain unchanged. |
 | `build.py` | Validate the Flutter desktop option, pass the opt-in Cargo feature and raise the macOS deployment target only for USB builds. |
-| `libs/base/protos/message.proto`, `src/client.rs`, `src/client/io_loop.rs`, `src/ui_session_interface.rs` | Negotiate USB capability, authenticate dedicated TCP streams and revoke them with the desktop session. |
+| `libs/base/protos/message.proto`, `src/client.rs`, `src/client/io_loop.rs`, `src/ui_session_interface.rs` | Negotiate USB capability, authenticate dedicated TCP streams and revoke them when the viewer enables view-only mode or the desktop session ends. |
+| `src/managed_policy/mod.rs` | Deny USB when the installed host cannot read its managed policy. |
 | `src/server/connection.rs` | Authenticate USB sockets before login. With USB enabled, the host waits for the first login request or Flutter switch-sides login before starting the desktop input worker. Dedicated USB sockets skip that worker so they cannot reset another session's keyboard state. Only the Linux CLI listener restricts incoming desktop messages to its login, USB and video session and skips connection-manager startup and the input worker. Default builds keep the original startup path. |
 | `src/ipc.rs`, `src/ipc/windows.rs`, `src/ui_cm_interface.rs` | Route connection-manager requests and replies through verified peers and reuse Windows peer checks. |
 | `src/lib.rs`, `src/platform/linux.rs`, `src/platform/windows.rs` | Tie broker startup and cleanup to the macOS, Linux and Windows services respectively. `src/lib.rs` also exposes the Linux CLI host module only with USB enabled. |
