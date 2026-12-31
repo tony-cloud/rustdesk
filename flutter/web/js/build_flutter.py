@@ -120,7 +120,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
         # Stamp a content-based build version onto startup assets in index.html so
         # browsers bypass stale heuristic HTTP disk caches from prior deployments.
         digest = hashlib.sha256()
-        for rel in ("main.dart.js", "js/dist/tcdesk.js", "startup.css", "sw_cleanup.js", "flutter_bootstrap.js"):
+        for rel in ("main.dart.js", "js/dist/tcdesk.js", "startup.css", "sw_cleanup.js", "flutter_bootstrap.js", "favicon.svg"):
             p = project / "build/web" / rel
             if p.exists():
                 digest.update(p.read_bytes())
@@ -132,7 +132,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
         version_file.write_text(json.dumps(metadata), encoding="utf-8")
         index_html = project / "build/web/index.html"
         html = index_html.read_text(encoding="utf-8")
-        for name in ("startup.css", "sw_cleanup.js", "flutter_bootstrap.js"):
+        for name in ("startup.css", "sw_cleanup.js", "flutter_bootstrap.js", "favicon.svg"):
             html = html.replace(f'"{name}"', f'"{name}?v={build_id}"')
         index_html.write_text(html, encoding="utf-8")
         precompress_assets(project / "build/web")

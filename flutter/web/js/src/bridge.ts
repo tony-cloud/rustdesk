@@ -94,6 +94,22 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const streamingDownloads: StreamingDownloadSlot = {};
   let capabilities: VideoCapabilities = { native: emptyDecoders(), software: emptyDecoders() };
   let mediaReady: ReturnType<typeof probePageMedia> | undefined;
+  async function warmMedia() {
+    if (mediaReady) return;
+    try {
+      mediaReady = probePageMedia();
+      const [native, software] = await mediaReady;
+      // A failed background load should leave the next video session free to retry.
+      if (!native.ordinary.size && !software.video.ordinary.size) mediaReady = undefined;
+    } catch (error) {
+      mediaReady = undefined;
+      console.debug('Could not preload media decoders', error);
+    }
+  }
+  browser.addEventListener('flutter-first-frame', () => {
+    if (browser.requestIdleCallback) browser.requestIdleCallback(warmMedia, { timeout: 1000 });
+    else browser.setTimeout(warmMedia, 100);
+  }, { once: true });
   const runtimeReady = Promise.all([cryptoReady, translator.prepare(settings.get('option:local:lang')), redeemConsoleHandoff()]).then(() => {
     settings.identity();
   });

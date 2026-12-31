@@ -55,18 +55,24 @@ When mounting the API under a URL prefix, also route the server’s OAuth callba
 
 Deploy the build as a unit, including the original files and their generated `.gz` copies. The API server supports gzip negotiation from `rustdesk-server` commit `08a4f58`. Older hosts can serve the originals uncompressed. Replace both files together and remove stale or manually created `.gz` copies. A stale copy can serve different code to browsers that accept gzip.
 
-The JavaScript client and Flutter engine load in parallel. The client includes English and fetches only the selected non-English translation by its content-hashed filename. The loading screen stays visible until Flutter reports its first frame. **Reload** appears on startup failure or after 30 seconds. The first video connection on each page may take longer while the browser loads and tests software decoders.
+The JavaScript client and Flutter engine load in parallel. The client includes English and fetches only the selected non-English translation by its content-hashed filename. The loading screen shows the TcDesk logo until Flutter reports its first frame. **Reload** appears on startup failure or after 30 seconds.
+
+After the first frame, the browser checks media support in the background when idle or when a timer fires. A desktop or camera connection can start these checks earlier or wait for checks already in progress. File transfer and terminal sessions skip this wait. If a software decoder fails to load, you may need to reload the page to retry.
 
 ### Startup measurements
 
 Both builds used v1.5.15 on the same loopback API server. To repeat the comparison, serve each build at `/webui/` through a proxy that adds 80 ms per request and shares 8 Mbps across responses. Use headless Chrome 159 with `zh-CN` and a 1280 × 800 viewport. Start three fresh browser sessions per build and reload the first two with their caches intact.
 
-Measure from navigation to the second `requestAnimationFrame` callback after `flutter-first-frame` to estimate when the interface appears. Count completed response bodies as transmitted through two seconds later, excluding headers and interrupted downloads. The table shows medians for each measurement.
+Measure from navigation to the second `requestAnimationFrame` callback after `flutter-first-frame` to estimate when the interface appears. Continue recording for two seconds on the baseline. On the optimized build, wait for both codec Wasm downloads to finish and both workers to exit, then record for one more second. No run reached the 10-second wait limit.
 
-| Build | Cold time | Cold bytes | Reload time | Reload bytes |
-| --- | ---: | ---: | ---: | ---: |
-| Baseline commit `ff7555fd8` | 24.60 s | 21,357,465 | 3.73 s | 2,978,679 |
-| Optimized build ID `825908d28361` | 5.04 s | 4,493,354 | 0.48 s | 34,670 |
+The table shows medians. Count completed response bodies as transmitted at the first-frame event and again at the end of each recording. Exclude headers, cache hits and interrupted responses, including a partial codec download in the baseline.
+
+| Build | Cold time | Cold bytes at first frame | Cold bytes total | Reload time | Reload bytes total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline commit `ff7555fd8` | 24.600 s | 21,132,029 | 21,357,465 | 3.733 s | 2,978,679 |
+| Optimized build ID `e8b9214c0e37` | 4.780 s | 4,267,022 | 6,761,674 | 0.502 s | 34,700 |
+
+On cold visits to the optimized build, codec requests began 81 to 89 ms after the first frame, after both animation callbacks. Two workers started downloading the two Wasm modules 544 to 607 ms after the frame. Both downloads finished within 2.81 s of that frame. Codec assets accounted for 2,269,216 bytes on cold visits and zero bytes on reload.
 
 Four cold Chrome visits to the production v1.5.5 deployment had a median of 21.19 s. The release and network differed, so use the matched local runs to compare startup performance. These timings exclude remote session setup.
 

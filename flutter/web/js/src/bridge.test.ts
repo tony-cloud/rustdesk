@@ -68,8 +68,11 @@ test('a video session reports unavailable decoders when it starts', async () => 
   browser.setByName?.('session_close', 'no-decoder');
 });
 
-test('only video sessions wait for decoders and only the current attempt connects after a shared probe', async () => {
+test.each(['idle', 'video'])('only the current video attempt connects after a shared probe started by %s', async (first) => {
   const browser = makeBrowser();
+  const events = new EventTarget();
+  const idle = jest.fn((_callback: () => void) => 1);
+  Object.assign(browser, { addEventListener: events.addEventListener.bind(events), requestIdleCallback: idle });
   const decoder = globalThis.VideoDecoder;
   const socket = globalThis.WebSocket;
   let finish!: (result: { supported: boolean }) => void;
@@ -90,9 +93,19 @@ test('only video sessions wait for decoders and only the current attempt connect
     expect(probe).not.toHaveBeenCalled();
     expect(connect).toHaveBeenCalledTimes(2);
     connect.mockClear();
-    await start('desktop');
+    expect(idle).not.toHaveBeenCalled();
+    events.dispatchEvent(new Event('flutter-first-frame'));
+    events.dispatchEvent(new Event('flutter-first-frame'));
+    expect(idle).toHaveBeenCalledTimes(1);
+    expect(probe).not.toHaveBeenCalled();
+    const warm = idle.mock.calls[0][0];
+    if (first === 'idle') warm();
+    else await start('desktop');
+    await new Promise<void>((resolve) => setImmediate(resolve));
     const firstProbeCount = probe.mock.calls.length;
     expect(firstProbeCount).toBeGreaterThan(0);
+    if (first === 'idle') await start('desktop');
+    else warm();
     await start('camera', { isViewCamera: true, login_method: 'hardware-kvm-view' });
     expect(connect).not.toHaveBeenCalled();
     finish({ supported: true });
