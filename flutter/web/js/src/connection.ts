@@ -45,6 +45,7 @@ interface SessionCallbacks {
   clear: () => void;
   inputAllowed: (allowed: boolean) => void;
   displayLayout: (displays: DisplayInfo[], initial?: number) => void;
+  prepareMedia?: (signal: AbortSignal) => Promise<void>;
   videoSample?: (elapsedSeconds: number) => VideoQualitySample;
   fileRelayStream?: () => FileRelayStream | undefined;
   waitForDownloadCapacity?: () => Promise<void> | undefined;
@@ -240,6 +241,10 @@ export class BrowserSession {
   private async run(attempt: AbortController): Promise<void> {
     await cryptoReady;
     attempt.signal.throwIfAborted();
+    if (this.callbacks.prepareMedia) {
+      await this.callbacks.prepareMedia(attempt.signal);
+      attempt.signal.throwIfAborted();
+    }
     const { id, mode } = this.request;
     const rootKey = rendezvousPublicKey(this.options.key || (this.options.rendezvous ? '' : publicServerKey));
     const address = rendezvousEndpoint(this.options);
@@ -613,8 +618,9 @@ export class BrowserSession {
       username: this.request.id, my_id: 'web', my_name: webDeviceName(), my_platform: this.localPlatform,
       password, version, session_id: this.wireSessionId,
       option: OptionMessage.fromPartial({
-        ...(this.request.mode === ConnType.DEFAULT_CONN || this.request.mode === ConnType.VIEW_CAMERA ? this.imageQuality() : {}),
-        supported_decoding: this.decodingOffer(),
+        ...(this.request.mode === ConnType.DEFAULT_CONN || this.request.mode === ConnType.VIEW_CAMERA ? {
+          ...this.imageQuality(), supported_decoding: this.decodingOffer(),
+        } : {}),
         ...(this.kvm ? {} : {
           disable_audio: this.browserMedia.audio && this.getOption('disable-audio') !== 'Y' ? OptionMessage_BoolOption.No : OptionMessage_BoolOption.Yes,
           disable_clipboard: this.browserMedia.clipboard && this.getOption('view-only') !== 'Y' && this.getOption('disable-clipboard') !== 'Y'

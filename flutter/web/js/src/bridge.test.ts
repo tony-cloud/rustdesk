@@ -3,7 +3,6 @@ import { AccountScope } from './account_scope';
 import { installBridge, RuntimeWindow } from './bridge';
 import { BrowserSession } from './connection';
 import { DisplayInfo, OptionMessage_BoolOption, VideoFrame as WireVideoFrame } from './generated/message';
-import { translations } from './generated/translations';
 import { BrowserSettings } from './settings';
 import { BrowserTerminal } from './terminal';
 import { BrowserVideo } from './video';
@@ -46,15 +45,69 @@ test('preferences round-trip and Flutter gets the peer event with a nested JSON 
   await installBridge(browser);
   const info = { username: 'User', hostname: 'Test host', platform: 'Linux' };
   browser.localStorage.setItem('peers', JSON.stringify({ '123': { info, tm: 1 } }));
-  browser.setByName?.('option:local', JSON.stringify({ name: 'lang', value: 'es' }));
-  expect(browser.getByName?.('option:local', 'lang')).toBe('es');
-  expect(browser.getByName?.('translate', JSON.stringify({ locale: 'en', text: 'Connection Error' }))).not.toBe('Connection error');
+  browser.setByName?.('option:local', JSON.stringify({ name: 'lang', value: 'en' }));
+  expect(browser.getByName?.('option:local', 'lang')).toBe('en');
   expect(browser.getByName?.('load_recent_peers')).toBe('');
   expect(browser.onRegisteredEvent).toHaveBeenCalledWith(JSON.stringify({
     name: 'load_recent_peers', peers: JSON.stringify([{ id: '123', ...info, alias: '' }]),
   }));
   expect(browser.dialog).not.toHaveBeenCalled();
-  expect(browser.setByName?.('session_add_sync', '{"id":"123","sessionId":"no-decoder"}')).toMatch(/cannot decode/);
+});
+
+test('a video session reports unavailable decoders when it starts', async () => {
+  const browser = makeBrowser();
+  const events: Record<string, string>[] = [];
+  browser.onGlobalEvent = (value) => events.push(JSON.parse(value));
+  await installBridge(browser);
+  expect(browser.setByName?.('session_add_sync', '{"id":"123","sessionId":"no-decoder"}')).toBe('');
+  browser.setByName?.('session_start', '{"sessionId":"no-decoder"}');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(events).toContainEqual(expect.objectContaining({
+    name: 'msgbox', title: 'Connection Error', text: 'This browser cannot decode remote video',
+  }));
+  browser.setByName?.('session_close', 'no-decoder');
+});
+
+test('only video sessions wait for decoders and only the current attempt connects after a shared probe', async () => {
+  const browser = makeBrowser();
+  const decoder = globalThis.VideoDecoder;
+  const socket = globalThis.WebSocket;
+  let finish!: (result: { supported: boolean }) => void;
+  const pending = new Promise<{ supported: boolean }>((resolve) => { finish = resolve; });
+  const probe = jest.fn(() => pending);
+  const connect = jest.fn(() => { throw new Error('Test socket closed'); });
+  const start = async (sessionId: string, options = {}) => {
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: 'host', sessionId, ...options }))).toBe('');
+    browser.setByName?.('session_start', JSON.stringify({ sessionId }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  try {
+    globalThis.VideoDecoder = { isConfigSupported: probe } as unknown as typeof VideoDecoder;
+    globalThis.WebSocket = connect as unknown as typeof WebSocket;
+    await installBridge(browser);
+    await start('files', { isFileTransfer: true });
+    await start('terminal', { isTerminal: true });
+    expect(probe).not.toHaveBeenCalled();
+    expect(connect).toHaveBeenCalledTimes(2);
+    connect.mockClear();
+    await start('desktop');
+    const firstProbeCount = probe.mock.calls.length;
+    expect(firstProbeCount).toBeGreaterThan(0);
+    await start('camera', { isViewCamera: true, login_method: 'hardware-kvm-view' });
+    expect(connect).not.toHaveBeenCalled();
+    finish({ supported: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(browser.getByName?.('alternative_codecs') ?? '{}').vp9).toBe(true);
+    browser.setByName?.('reconnect', '', null, 'camera');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(probe).toHaveBeenCalledTimes(firstProbeCount);
+  } finally {
+    browser.setByName?.('session_close', 'camera');
+    globalThis.VideoDecoder = decoder;
+    globalThis.WebSocket = socket;
+  }
 });
 
 test('a malformed saved server can be replaced without falling back to the public API', async () => {
@@ -83,18 +136,27 @@ test('draft API settings leave the active server and revision intact', async () 
   expect(browser.localStorage.getItem('custom-rendezvous-server')).toBeNull();
 });
 
-test('saved language aliases and the default locale use generated tables, and About honors the document base', async () => {
+test('startup loads the saved language and a language switch notifies Flutter when ready', async () => {
   const browser = makeBrowser();
+  const events = new EventTarget();
+  Object.assign(browser, { addEventListener: events.addEventListener.bind(events) });
+  browser.localStorage.setItem('option:local:lang', 'es');
+  browser.fetch = jest.fn()
+    .mockResolvedValueOnce(Response.json({ 'Connection Error': 'Error de conexión' }))
+    .mockResolvedValueOnce(Response.json({ 'Connection Error': 'Verbindungsfehler' }))
+    .mockResolvedValueOnce(Response.json({ 'Connection Error': 'Erreur de connexion' }));
+  const read = () => browser.getByName?.('translate', JSON.stringify({ locale: 'en', text: 'Connection Error' }));
   await installBridge(browser);
-  const key = 'Connection Error';
-  const read = (locale: string) => browser.getByName?.('translate', JSON.stringify({ locale, text: key }));
-  const select = (value: string) => browser.setByName?.('option:local', JSON.stringify({ name: 'lang', value }));
-  select('default');
-  expect(read('de-DE')).toBe(translations.de[key]);
-  expect(read('zh-Hant')).toBe(translations['zh-tw'][key]);
-  expect(read('pt-AO')).toBe(translations['pt-pt'][key]);
-  select('br');
-  expect(read('en-US')).toBe(translations['pt-br'][key]);
+  expect(read()).toBe('Error de conexión');
+  await new Promise<void>((resolve) => {
+    expect(browser.setByName?.('option:local', '{"name":"lang","value":"de"}', resolve)).toBe(true);
+  });
+  expect(read()).toBe('Verbindungsfehler');
+  await browser.init?.();
+  browser.localStorage.setItem('option:local:lang', 'fr');
+  events.dispatchEvent(Object.assign(new Event('storage'), { key: 'option:local:lang' }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(read()).toBe('Erreur de connexion');
   expect(browser.getByName?.('license_notices_url')).toBe('https://controller.example/webui/js/dist/LICENSES.txt');
 });
 

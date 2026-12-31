@@ -1,0 +1,123 @@
+#startup {
+  --ink: #142743;
+  --muted: #52647b;
+  --track: #dae4f2;
+  --blue: #1768dc;
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  overflow: auto;
+  padding: 1.5rem;
+  font: 1rem/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: #f7faff;
+}
+
+@media (prefers-color-scheme: dark) {
+  #startup {
+    --ink: #f2f6ff;
+    --muted: #adbed4;
+    --track: #2b3b54;
+    --blue: #63b2ff;
+    background: #0e192b;
+  }
+}
+
+#startup > div {
+  width: min(100%, 21rem);
+  margin: auto;
+}
+
+#startup h1 {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.7rem;
+  margin: 0 0 2.25rem;
+  font-size: 1.8rem;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+}
+
+#startup-status > div {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 0.5rem;
+  margin-top: 1rem;
+  padding-bottom: 0.65rem;
+  font-size: 0.9rem;
+  font-weight: 550;
+}
+
+#startup-status span {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+#startup-status [data-state="active"] span {
+  color: var(--blue);
+}
+
+#startup-status > div::before,
+#startup-status [data-state]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 0.25rem;
+  border-radius: 1rem;
+  background: var(--track);
+}
+
+#startup-status [data-state]::after {
+  background: var(--blue);
+}
+
+#startup-status [data-state="active"]::after {
+  width: 35%;
+  animation: startup-slide 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes startup-slide {
+  to { transform: translateX(185%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #startup-status [data-state="active"]::after {
+    animation: none;
+    left: 32.5%;
+  }
+}
+
+#startup-retry {
+  margin-top: 1.5rem;
+  text-align: center;
+}
+
+#startup-retry button:not([hidden]) + span {
+  display: none;
+}
+
+/* Show the browser reload hint even if both deferred scripts stall. */
+#startup-status[role="status"] + #startup-retry {
+  animation: startup-wait 30s step-end;
+}
+
+@keyframes startup-wait {
+  from { visibility: hidden; }
+  to { visibility: visible; }
+}
+
+#startup-retry button {
+  background: #1461cc;
+  color: white;
+  font: inherit;
+  font-weight: 600;
+  padding: 0.65rem 1.5rem;
+  border: 0;
+  border-radius: 0.65rem;
+  cursor: pointer;
+}

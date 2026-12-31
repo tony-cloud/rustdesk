@@ -2,6 +2,7 @@
 """Build the TcDesk browser controller in an isolated Flutter project."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -21,6 +22,23 @@ SDK_VERSION = "3.44.9"
 
 def run(*args, directory, env=None):
     subprocess.run(args, cwd=directory, env=env, check=True)
+
+
+def precompress_assets(web: Path) -> None:
+    locales = web / "js/dist/locales"
+    for path in web.rglob("*"):
+        if "sources" in path.relative_to(web).parts:
+            continue
+        if path.suffix not in (".js", ".mjs", ".wasm", ".ttf", ".otf") and not (
+            path.parent == locales and path.suffix == ".json"
+        ):
+            continue
+        if not path.is_file() or path.stat().st_size < 1024:
+            continue
+        data = path.read_bytes()
+        compressed = gzip.compress(data, compresslevel=9, mtime=0)
+        if len(compressed) < len(data):
+            path.with_name(path.name + ".gz").write_bytes(compressed)
 
 
 def build(output, base_href, codec_source_archive):
@@ -58,7 +76,7 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
                 shutil.copytree(src_folder, project / folder)
         for name in ("pubspec.yaml", "pubspec.lock"):
             shutil.copy2(ROOT / "flutter" / name, project / name)
-        for name in ("index.html", "flutter_bootstrap.js", "sw_cleanup.js", "manifest.json", "favicon.svg", "network.json"):
+        for name in ("index.html", "startup.css", "flutter_bootstrap.js", "sw_cleanup.js", "manifest.json", "favicon.svg", "network.json"):
             shutil.copy2(ROOT / "flutter/web" / name, web / name)
         (web / "fonts").mkdir()
         shutil.copy2(ROOT / "flutter/web/fonts/sync_fonts.py", web / "fonts")
@@ -99,10 +117,10 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
             "});\n",
             encoding="utf-8",
         )
-        # Stamp a content-based build version onto sw_cleanup.js in index.html so
+        # Stamp a content-based build version onto startup assets in index.html so
         # browsers bypass stale heuristic HTTP disk caches from prior deployments.
         digest = hashlib.sha256()
-        for rel in ("main.dart.js", "js/dist/tcdesk.js", "sw_cleanup.js", "flutter_bootstrap.js"):
+        for rel in ("main.dart.js", "js/dist/tcdesk.js", "startup.css", "sw_cleanup.js", "flutter_bootstrap.js"):
             p = project / "build/web" / rel
             if p.exists():
                 digest.update(p.read_bytes())
@@ -113,12 +131,11 @@ def build_staged(flutter, output, base_href, codec_source_archive, env):
         metadata.update(version=client_version(), build_id=build_id)
         version_file.write_text(json.dumps(metadata), encoding="utf-8")
         index_html = project / "build/web/index.html"
-        index_html.write_text(
-            index_html.read_text(encoding="utf-8").replace(
-                'src="sw_cleanup.js"', f'src="sw_cleanup.js?v={build_id}"'
-            ),
-            encoding="utf-8",
-        )
+        html = index_html.read_text(encoding="utf-8")
+        for name in ("startup.css", "sw_cleanup.js", "flutter_bootstrap.js"):
+            html = html.replace(f'"{name}"', f'"{name}?v={build_id}"')
+        index_html.write_text(html, encoding="utf-8")
+        precompress_assets(project / "build/web")
         shutil.copytree(project / "build/web", output)
     print(f"Built {output}")
 

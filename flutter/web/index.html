@@ -8,10 +8,26 @@
     <meta name="theme-color" content="#226ff3">
     <title>TcDesk Web</title>
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="startup.css">
     <link rel="manifest" href="manifest.json">
   </head>
   <body>
-    <p id="startup-status" role="status">Starting TcDesk Web…</p>
+    <main id="startup">
+      <div>
+        <h1><img src="favicon.svg" width="44" height="44" alt="">TcDesk Web</h1>
+        <div id="startup-status" role="status" aria-atomic="true">
+          <div id="startup-browser" data-state="active">Browser<span>Preparing…</span></div>
+          <div id="startup-runtime">Web client<span>Waiting</span></div>
+          <div id="startup-engine">Display engine<span>Waiting</span></div>
+          <div id="startup-frame">First frame<span>Waiting</span></div>
+        </div>
+        <div id="startup-retry">
+          <button type="button" hidden>Reload</button>
+          <span>Use your browser’s Reload button to try again.</span>
+        </div>
+      </div>
+    </main>
     <script src="sw_cleanup.js" defer></script>
+    <script src="flutter_bootstrap.js" defer></script>
   </body>
 </html>

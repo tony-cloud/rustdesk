@@ -57,6 +57,7 @@ flutter/lib/generated_plugin_registrant.dart
 libsciter.dylib
 /flutter/web/*
 !/flutter/web/index.html
+!/flutter/web/startup.css
 !/flutter/web/flutter_bootstrap.js
 !/flutter/web/sw_cleanup.js
 !/flutter/web/manifest.json

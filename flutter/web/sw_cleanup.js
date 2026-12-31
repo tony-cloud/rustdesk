@@ -7,14 +7,18 @@
     buildVersion = '';
   }
   window.__tcdeskBuildVersion = buildVersion;
-  const suffix = buildVersion ? `?v=${encodeURIComponent(buildVersion)}` : '';
 
-  const loadBootstrap = () => {
-    const script = document.createElement('script');
-    script.src = `flutter_bootstrap.js${suffix}`;
-    script.defer = true;
-    document.body.appendChild(script);
-  };
+  const retry = document.querySelector('#startup-retry button');
+  retry.onclick = () => window.location.reload();
+  retry.hidden = false;
+  // DOMContentLoaded follows both deferred scripts, including a failed download.
+  document.addEventListener('DOMContentLoaded', () => {
+    if (!window.__tcdeskBootstrapStarted) {
+      const status = document.getElementById('startup-status');
+      status.setAttribute('role', 'alert');
+      status.textContent = 'TcDesk Web could not load its startup script. Reload the page to try again.';
+    }
+  }, { once: true });
 
   const usesChromiumCanvasKit = () => {
     const isBlink = navigator.vendor === 'Google Inc.' || navigator.userAgent.includes('Edg/');
@@ -29,7 +33,8 @@
 
   const isLegacyDiskCache = async () => {
     try {
-      const res = await fetch('assets/FontManifest.json');
+      const res = await fetch('assets/FontManifest.json', { mode: 'same-origin', cache: 'only-if-cached' });
+      if (!res.ok) return false;
       const server = (res.headers.get('server') || '').toLowerCase();
       const lastModified = res.headers.get('last-modified') || '';
       return server.includes('nginx') || lastModified.includes('2025');
@@ -70,13 +75,13 @@
     }
   };
 
-  const sw = navigator.serviceWorker;
   const basePath = new URL('.', document.baseURI).pathname;
   const flagKey = 'tcdesk-sw-cleaned';
 
-  (async () => {
+  window.__tcdeskCacheReady = (async () => {
     let hadStaleSw = false;
     try {
+      const sw = navigator.serviceWorker;
       if (sw && typeof sw.getRegistrations === 'function') {
         const regs = await sw.getRegistrations();
         const matching = regs.filter((reg) => {
@@ -112,7 +117,7 @@
               // Ignore storage restrictions.
             }
             window.location.reload();
-            return;
+            return false;
           }
         }
         try {
@@ -125,6 +130,6 @@
     } catch {
       // Proceed to bootstrap even if cache/SW inspection fails.
     }
-    loadBootstrap();
+    return true;
   })();
 })();

@@ -8,6 +8,7 @@ const extraAsset = 'libav-6.11.9.0.2-tcdesk-video';
 const opusCodecId = 0x1503c;
 const maxExtraPixels = 16_777_216;
 const maxExtraDimension = 8192;
+const libraryLoadTimeout = 20_000;
 const probeTimeout = 5000;
 const workerTimeout = 10_000;
 const pendingLimit = 8;
@@ -87,13 +88,12 @@ class WorkerTimeout extends Error {}
 async function withProbeLibrary(load: (signal: AbortSignal) => Promise<LibAv.LibAV>, run: (library: LibAv.LibAV) => Promise<void>): Promise<void> {
   const startup = new AbortController();
   const loading = load(startup.signal);
-  let finished = false;
   try {
-    await deadline(loading.then(async (library) => { if (!finished) await run(library); }), probeTimeout);
+    const library = await deadline(loading, libraryLoadTimeout);
+    await deadline(run(library), probeTimeout);
   } catch (error) {
     console.debug('The software decoder could not complete its probe', error);
   } finally {
-    finished = true;
     startup.abort();
     void loading.then((library) => library.terminate(), () => undefined);
   }

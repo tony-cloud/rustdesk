@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,6 +28,8 @@ const result = await build({
   metafile: true,
   legalComments: 'eof',
 });
+
+await cp(join(root, 'src/generated/locales'), join(output, 'locales'), { recursive: true });
 
 const mediaOutput = join(output, 'codecs');
 await mkdir(mediaOutput, { recursive: true });

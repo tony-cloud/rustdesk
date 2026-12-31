@@ -3,7 +3,7 @@ import { AccountHttp } from './account_http';
 import { AccountScope, type Authority } from './account_scope';
 import { BrowserAudio, probeOpus } from './audio';
 import { BrowserClipboard, TerminalClipboard } from './clipboard';
-import { stringifyBigInt, stringResult, translate, versionNumber } from './common';
+import { createTranslator, stringifyBigInt, stringResult, versionNumber } from './common';
 import { BrowserSession } from './connection';
 import { cryptoReady } from './crypto';
 import { CursorShapes } from './cursors';
@@ -68,14 +68,17 @@ interface ActiveSession {
   lastNote?: string;
 }
 
-function probePageVideo() {
-  return Promise.all([probeDecoders(), probeSoftwareDecoders()]);
+function probePageMedia() {
+  return Promise.all([
+    probeDecoders(),
+    typeof document === 'undefined' ? { video: emptyDecoders(), opus: false } : probeSoftwareDecoders(),
+    probeOpus(),
+  ]);
 }
-
-let pageVideoProbes: ReturnType<typeof probePageVideo> | undefined;
 
 export function installBridge(browser: RuntimeWindow, networkDefaults: Record<string, string> = {}): Promise<void> {
   const settings = new BrowserSettings(browser.localStorage, browser.crypto, networkDefaults);
+  const translator = createTranslator(browser);
   const accountScope = new AccountScope(settings, browser.location, networkOptions, (external) => {
     active?.files?.retireStream();
     settings.clearRecentChanges();
@@ -90,16 +93,9 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
   const terminalClipboard = new TerminalClipboard(browser);
   const streamingDownloads: StreamingDownloadSlot = {};
   let capabilities: VideoCapabilities = { native: emptyDecoders(), software: emptyDecoders() };
-  let nativeAudio = false;
-  let softwareAudio = false;
-  const videoReady = typeof document === 'undefined'
-    ? Promise.all([probeDecoders(), { video: emptyDecoders(), opus: false }])
-    : (pageVideoProbes ??= probePageVideo());
-  const runtimeReady = Promise.all([cryptoReady, videoReady, probeOpus(), redeemConsoleHandoff()]).then(([, [native, software], audio]) => {
+  let mediaReady: ReturnType<typeof probePageMedia> | undefined;
+  const runtimeReady = Promise.all([cryptoReady, translator.prepare(settings.get('option:local:lang')), redeemConsoleHandoff()]).then(() => {
     settings.identity();
-    capabilities = { native, software: software.video };
-    nativeAudio = audio;
-    softwareAudio = software.opus && typeof AudioContext === 'function';
   });
   let initialized = false;
   let active: ActiveSession | undefined;
@@ -197,7 +193,6 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     const kvm = hardwareKvmRequest(loginMethod);
     if (kvm && mode !== ConnType.VIEW_CAMERA) return 'Select a hardware KVM session';
     const videoSession = mode === ConnType.DEFAULT_CONN || mode === ConnType.VIEW_CAMERA;
-    if (videoSession && !wireCodecs.some((codec) => supportsCodec(capabilities, codec))) return 'This browser cannot decode remote video';
     const video = new BrowserVideo(browser, capabilities,
       (display) => session.send({ $case: 'misc', value: { union: { $case: 'refresh_video_display', value: display } } }),
       (message) => event('msgbox', { type: 'error', title: 'Remote video', text: message, link: '' }),
@@ -219,10 +214,6 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     const cursors = new CursorShapes(browser, (id) => session.send({
       $case: 'misc', value: { union: { $case: 'request_cursor_data', value: id } },
     }));
-    const audio: BrowserAudio | undefined = mode === ConnType.DEFAULT_CONN && (nativeAudio || softwareAudio) ? new BrowserAudio(browser, nativeAudio, softwareAudio,
-      () => session.hasPermission('audio') && session.getOption('disable-audio') !== 'Y',
-      (message) => event('toast', { text: message }),
-    ) : undefined;
     const clipboard: BrowserClipboard | undefined = mode === ConnType.DEFAULT_CONN ? new BrowserClipboard(browser,
       () => active?.session === session && session.hasPermission('clipboard') &&
         session.getOption('view-only') !== 'Y' && session.getOption('disable-clipboard') !== 'Y',
@@ -239,10 +230,27 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     const auditRevision = accountScope.revision;
     const auditAuthority = accountScope.authority();
     const addressBookOwner = accountScope.recentPeerOwner();
+    const browserMedia = { audio: false, clipboard: clipboard !== undefined };
     const session: BrowserSession = new BrowserSession({
       id, sessionId: text(payload.sessionId), password: text(payload.password), mode,
       sharedPassword: payload.is_shared_password === true, loginMethod,
     }, networkOptions(), settings, {
+      prepareMedia: videoSession ? async (signal) => {
+        const [native, software, nativeAudio] = await (mediaReady ??= probePageMedia());
+        signal.throwIfAborted();
+        if (active?.session !== session) return;
+        capabilities = { native, software: software.video };
+        if (!wireCodecs.some((codec) => supportsCodec(capabilities, codec))) throw new Error('This browser cannot decode remote video');
+        video.setCapabilities(capabilities);
+        const softwareAudio = software.opus && typeof AudioContext === 'function';
+        if (mode === ConnType.DEFAULT_CONN && !active.audio && (nativeAudio || softwareAudio)) {
+          active.audio = new BrowserAudio(browser, nativeAudio, softwareAudio,
+            () => session.hasPermission('audio') && session.getOption('disable-audio') !== 'Y',
+            (message) => event('toast', { text: message }),
+          );
+          browserMedia.audio = true;
+        }
+      } : undefined,
       event: (name, content = {}) => {
         if (active?.session !== session) return;
         if (name === 'permission' && content.clipboard === false) clipboard?.clear();
@@ -266,7 +274,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         video.close();
         cursors.close();
         files?.clear();
-        audio?.clear();
+        if (active?.session === session) active.audio?.clear();
         clipboard?.clear();
         terminal?.clear();
         terminalClipboard.cancel();
@@ -298,19 +306,19 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
           case 'cursor_position': event('cursor_position', { ...packet.value }); break;
           case 'clipboard': void clipboard?.receive([packet.value]); break;
           case 'multi_clipboards': void clipboard?.receive(packet.value.clipboards); break;
-          case 'audio_frame': audio?.push(packet.value.data); break;
+          case 'audio_frame': active.audio?.push(packet.value.data); break;
           case 'misc':
-            if (packet.value.union?.$case === 'audio_format') audio?.format(packet.value.union.value);
+            if (packet.value.union?.$case === 'audio_format') active.audio?.format(packet.value.union.value);
             break;
           case 'terminal_response': terminal?.receive(packet.value); break;
           case 'file_action':
           case 'file_response': files?.receive(message); break;
         }
       },
-    }, localPlatform, decoding, { audio: audio !== undefined, clipboard: clipboard !== undefined },
+    }, localPlatform, decoding, browserMedia,
     (server) => accountScope.revision === auditRevision && accountScope.matches(auditAuthority)
       ? accountScope.rendezvousToken(server) : '');
-    active = { session, input, video, cursors, audio, clipboard, files, terminal, auditAuthority, auditRevision };
+    active = { session, input, video, cursors, clipboard, files, terminal, auditAuthority, auditRevision };
     return '';
   }
 
@@ -376,7 +384,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       case 'can_enter_os_password': return active?.session.peerControls?.canEnterOsPassword ?? false;
       case 'translate': {
         const payload = parseObject(arg);
-        return translate(text(payload.locale), text(payload.text), settings.get('option:local:lang'));
+        return translator.translate(text(payload.locale), text(payload.text), settings.get('option:local:lang'));
       }
       case 'langs': return languages;
       case 'get_conn_status': return { status_num: active?.session.status ?? 0 };
@@ -515,6 +523,10 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         }
         if (name === 'option' && serverOptions.includes(key)) updateNetwork([[key, text(payload.value)]]);
         else settings.set(name === 'option' ? key : `${name}:${key}`, text(payload.value));
+        if (name === 'option:local' && key === 'lang') {
+          void translator.prepare(text(payload.value)).then(() => { if (typeof extra === 'function') extra(); });
+          return true;
+        }
         return;
       }
       case 'options': {
@@ -918,7 +930,12 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     browser.document.addEventListener('fullscreenchange', () => {
       browser.onFullscreenChanged?.(browser.document.fullscreenElement !== null);
     });
-    browser.addEventListener('storage', () => { void accountScope.revision; });
+    browser.addEventListener('storage', (event) => {
+      void accountScope.revision;
+      if (event.key === 'option:local:lang' || event.key === null) {
+        void translator.prepare(settings.get('option:local:lang'));
+      }
+    });
     browser.addEventListener('blur', () => active?.session.releaseHardwareKvm());
     browser.addEventListener('pagehide', () => {
       presenceQuery?.abort();

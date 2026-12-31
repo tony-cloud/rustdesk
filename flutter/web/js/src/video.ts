@@ -144,6 +144,11 @@ export class BrowserVideo {
 
   get capabilities(): VideoCapabilities { return this.activeCapabilities; }
 
+  setCapabilities(probed: VideoCapabilities): void {
+    this.probed = probed;
+    this.activeCapabilities = this.copyCapabilities();
+  }
+
   private copyCapabilities(): VideoCapabilities {
     return { native: copyDecoders(this.probed.native), software: copyDecoders(this.probed.software) };
   }

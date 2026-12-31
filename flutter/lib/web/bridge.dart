@@ -1093,6 +1093,18 @@ class RustdeskImpl {
 
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) {
+    if (key == 'lang') {
+      final ready = Completer<void>();
+      final pending = js.context.callMethod('setByName', [
+        'option:local',
+        jsonEncode({'name': key, 'value': value}),
+        () => ready.complete(),
+      ]);
+      // Earlier web bundles had every language available synchronously.
+      if (pending != true) ready.complete();
+      return ready.future;
+    }
+
     void write() {
       js.context.callMethod('setByName', [
         'option:local',

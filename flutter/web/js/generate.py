@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate the browser protocol, translations and build metadata from RustDesk sources."""
 
+import hashlib
 import json
 import os
 import re
@@ -46,16 +47,30 @@ def generate_translations():
         raise ValueError("Cannot find LANGS in src/lang.rs")
     languages = pairs(language_list[1])
     file_names = {"zh-cn": "cn", "zh-tw": "tw", "pt-br": "pt_BR", "pt-pt": "pt_PT"}
-    translations = {}
+    locales = OUTPUT / "locales"
+    locales.mkdir(exist_ok=True)
+    locale_files = {}
     for language, _ in languages:
         path = ROOT / "src/lang" / f"{file_names.get(language, language)}.rs"
-        translations[language] = dict(pairs(path.read_text(encoding="utf-8")))
+        table = dict(pairs(path.read_text(encoding="utf-8")))
+        compact = json.dumps({k: v for k, v in table.items() if v}, ensure_ascii=False, separators=(",", ":"))
+        if language == "en":
+            english = compact
+            continue
+        data = compact.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        filename = f"{language}.{digest}.json"
+        (locales / filename).write_bytes(data)
+        locale_files[language] = filename
+
+    for stale in locales.glob("*.json"):
+        if stale.name not in locale_files.values():
+            stale.unlink()
 
     (OUTPUT / "translations.ts").write_text(
         "export const languages: [string, string][] = " + json.dumps(languages) + ";\n"
-        "export const translations: Record<string, Record<string, string>> = "
-        + json.dumps(translations, sort_keys=True, indent=2)
-        + ";\n",
+        f"export const english: Record<string, string> = {english};\n"
+        f"export const localeFiles: Record<string, string> = {json.dumps(locale_files)};\n",
         encoding="utf-8",
     )
 

@@ -1,5 +1,5 @@
 import { appName } from './generated/metadata';
-import { translations } from './generated/translations';
+import { english, localeFiles } from './generated/translations';
 
 const languageAliases = new Map([
   ['kk', 'kz'], ['ka', 'ge'], ['iw', 'he'], ['in', 'id'], ['no', 'nb'], ['nn', 'nb'], ['br', 'pt-br'],
@@ -17,13 +17,49 @@ function languageFor(locale: string): string {
   return languageAliases.get(language) ?? language;
 }
 
-export function translate(locale: string, text: string, savedLanguage: string): string {
-  const selected = savedLanguage.toLowerCase();
-  const table = translations[languageFor(selected && selected !== 'default' ? selected : locale)];
+export function createTranslator(browser: Window) {
+  const tables = new Map<string, Record<string, string>>();
+
+  function selectedLanguage(saved: string, locale?: string) {
+    return languageFor(saved && saved.toLowerCase() !== 'default' ? saved : locale || browser.navigator.language || 'en');
+  }
+
+  async function prepare(savedLanguage: string): Promise<void> {
+    const code = selectedLanguage(savedLanguage);
+    if (!Object.hasOwn(localeFiles, code) || tables.has(code)) return;
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 4000);
+    try {
+      const url = new URL(`js/dist/locales/${localeFiles[code]}`, browser.document.baseURI);
+      if (url.origin !== browser.location.origin) return;
+      const response = await browser.fetch(url, {
+        credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: request.signal,
+      });
+      if (!response.ok) return;
+      const table = await response.json();
+      if (table && typeof table === 'object' && !Array.isArray(table) &&
+        Object.values(table).every((value) => typeof value === 'string')) {
+        tables.set(code, table);
+      }
+    } catch {
+      // Keep English available offline and retry the next time this language is selected.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function translate(locale: string, text: string, savedLanguage: string): string {
+    return translateText(text, tables.get(selectedLanguage(savedLanguage, locale)));
+  }
+
+  return { prepare, translate };
+}
+
+function translateText(text: string, table?: Record<string, string>): string {
   const placeholder = /\{(.*?)\}/.exec(text);
   const key = text.replace(/\{.*?\}/, '{}');
   const value = (table && Object.hasOwn(table, key) && table[key]) ||
-    (Object.hasOwn(translations.en, key) && translations.en[key]) || key;
+    (Object.hasOwn(english, key) && english[key]) || key;
   const branded = key.startsWith('upgrade_rustdesk_server_pro') || key === 'powered_by_me'
     ? value : value.replaceAll('RustDesk', appName);
   return placeholder ? branded.replaceAll('{}', () => placeholder[1]) : branded;

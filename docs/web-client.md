@@ -51,6 +51,25 @@ Set `WEB_CLIENT_URL=https://remote.example.org/webui/` on the server to use the 
 
 When mounting the API under a URL prefix, also route the server’s OAuth callback at `/api/oidc/callback`. The owned server’s OIDC provider registration uses that root path.
 
+## Startup and compression
+
+Deploy the build as a unit, including the original files and their generated `.gz` copies. The API server supports gzip negotiation from `rustdesk-server` commit `08a4f58`. Older hosts can serve the originals uncompressed. Replace both files together and remove stale or manually created `.gz` copies. A stale copy can serve different code to browsers that accept gzip.
+
+The JavaScript client and Flutter engine load in parallel. The client includes English and fetches only the selected non-English translation by its content-hashed filename. The loading screen stays visible until Flutter reports its first frame. **Reload** appears on startup failure or after 30 seconds. The first video connection on each page may take longer while the browser loads and tests software decoders.
+
+### Startup measurements
+
+Both builds used v1.5.15 on the same loopback API server. To repeat the comparison, serve each build at `/webui/` through a proxy that adds 80 ms per request and shares 8 Mbps across responses. Use headless Chrome 159 with `zh-CN` and a 1280 × 800 viewport. Start three fresh browser sessions per build and reload the first two with their caches intact.
+
+Measure from navigation to the second `requestAnimationFrame` callback after `flutter-first-frame` to estimate when the interface appears. Count completed response bodies as transmitted through two seconds later, excluding headers and interrupted downloads. The table shows medians for each measurement.
+
+| Build | Cold time | Cold bytes | Reload time | Reload bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline commit `ff7555fd8` | 24.60 s | 21,357,465 | 3.73 s | 2,978,679 |
+| Optimized build ID `825908d28361` | 5.04 s | 4,493,354 | 0.48 s | 34,670 |
+
+Four cold Chrome visits to the production v1.5.5 deployment had a median of 21.19 s. The release and network differed, so use the matched local runs to compare startup performance. These timings exclude remote session setup.
+
 ## Browser capabilities
 
 The browser negotiates the video codecs it can decode. It uses WebCodecs for VP8, VP9, AV1, H.264 and HEVC when the engine accepts the configuration. The same-origin software decoder supplies VP8 and VP9 through RGBA rendering when WebCodecs is unavailable. AV1, H.264 and HEVC require a supported WebCodecs profile in this build. The controller can select up to eight displays at once.

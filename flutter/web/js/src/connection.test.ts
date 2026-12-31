@@ -266,6 +266,7 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
       }
       expect(login).toHaveBeenCalledTimes(1);
       const request = login.mock.calls[0][0];
+      expect(request.option?.supported_decoding).toBeUndefined();
       expect(request.password).toHaveLength(0);
       if (!confirmed && scenario !== 'wrong confirmation') {
         expect(events).toContainEqual(expect.objectContaining({ type: 'input-password' }));
@@ -714,7 +715,7 @@ test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-
   '%s waits for OS credentials, sends the separate terminal service ID and preserves the remembered peer hash', async (method, prompt) => {
     await cryptoReady;
     const login = jest.fn<void, [LoginRequest]>();
-    const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false, port_forward_multi_target: false, port_forward_udp: false } });
+    const { key } = pair(peerId, 1, login, false, undefined, { platform: 'Windows', features: { terminal: true, privacy_mode: false, port_forward_mux: false, port_forward_multi_target: false, port_forward_udp: false, usb_tunnel: 0 } });
     const password = saltedPassword('correct', salt);
     const saved = { password: sodium.to_base64(password, sodium.base64_variants.ORIGINAL), password_salt: salt,
       'terminal-service-id': 'regular', 'terminal-admin-service-id': 'admin' };
@@ -734,6 +735,7 @@ test.each([['terminal-admin', 'terminal-admin-login'], ['terminal-admin-request-
         controller.start();
       });
       expect(login.mock.calls).toHaveLength(1);
+      expect(login.mock.calls[0][0].option?.supported_decoding).toBeUndefined();
       expect(login.mock.calls[0][0]).toMatchObject({
         union: { $case: 'terminal', value: { service_id: 'admin' } },
         os_login: { username: 'Administrator', password: 'example' },
