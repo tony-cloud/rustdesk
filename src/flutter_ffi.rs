@@ -3011,6 +3011,10 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     if let Some(url) = key.strip_prefix("can-install-fork-update:") {
         return SyncReturn(crate::platform::can_install_fork_update(url).to_string());
     }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if key == "connection-card-settings" {
+        return SyncReturn(crate::managed_policy::overlay::connection_card_settings());
+    }
     if key == "managed-branding" {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         return SyncReturn(crate::managed_policy::delivery::branding::current());

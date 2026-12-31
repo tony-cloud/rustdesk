@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/connection_location.dart';
@@ -57,7 +58,7 @@ void main() {
       if (ip.isEmpty || ip == 'invalid') {
         expect(find.byType(Text), findsNothing);
       } else {
-        expect(find.text(ip), findsOneWidget);
+        expect(find.text(ip), findsNothing);
         final private = ip.startsWith('192.') ||
             ip.startsWith('::ffff:') ||
             ip.startsWith('fd') ||
@@ -74,7 +75,7 @@ void main() {
     final first = Completer<Map<String, dynamic>?>();
     await tester
         .pumpWidget(card(ConnectionOrigin('8.8.8.8', (_) => first.future)));
-    expect(find.text('8.8.8.8'), findsOneWidget);
+    expect(find.text('8.8.8.8'), findsNothing);
     const ipv6 = '2606:4700:4700::1111';
     final next = ConnectionOrigin(ipv6, (ip) async => {
           'ip': ip,
@@ -85,7 +86,7 @@ void main() {
     await tester.pumpWidget(card(next, width: 160));
     first.complete({'ip': '8.8.8.8', 'city': 'Paris'});
     await tester.pumpAndSettle();
-    expect(find.text('≈ Sydney, New South Wales, Australia'), findsOneWidget);
+    expect(find.text('Sydney, New South Wales, Australia'), findsOneWidget);
     expect(find.textContaining('Paris'), findsNothing);
     expect(tester.takeException(), isNull);
 
@@ -98,6 +99,80 @@ void main() {
     await tester.pumpWidget(card(ConnectionOrigin('::ffff:8.8.4.4',
         (_) async => {'ip': '8.8.4.4', 'country_code': 'US'})));
     await tester.pumpAndSettle();
-    expect(find.text('≈ US'), findsOneWidget);
+    expect(find.text('US'), findsOneWidget);
+  });
+
+  testWidgets('location alone never exposes the address in text or tooltip',
+      (tester) async {
+    const ip = '120.200.18.39';
+    for (final status in [
+      '',
+      '{',
+      '{}',
+      jsonEncode({'show-connection-ip': 'true'}),
+    ]) {
+      await tester.pumpWidget(card(ConnectionOrigin(
+          ip, (value) async => {'ip': value, 'city': 'Sydney'},
+          cardSettings: status)));
+      await tester.pumpAndSettle();
+      expect(find.text('Sydney'), findsOneWidget);
+      expect(find.textContaining(ip), findsNothing);
+      expect(find.byTooltip('Approximate location\nSydney'), findsOneWidget);
+    }
+  });
+
+  testWidgets('IP only masks the host and skips location lookup',
+      (tester) async {
+    final sent = <String>[];
+    final status = jsonEncode({
+      'show-connection-location': false,
+      'show-connection-ip': true,
+    });
+    for (final entry in {
+      '120.200.18.39': '120.200.18.*',
+      '::ffff:120.200.18.39': '120.200.18.*',
+      '2606:4700::1111': '2606:4700:0:0:*',
+      '2606:4700:a:b:1:2:3:4': '2606:4700:a:b:*',
+    }.entries) {
+      await tester.pumpWidget(card(ConnectionOrigin(entry.key, (value) async {
+        sent.add(value);
+        return null;
+      }, cardSettings: status)));
+      expect(find.text(entry.value), findsOneWidget);
+      expect(find.byTooltip(entry.value), findsOneWidget);
+      expect(find.byType(Text), findsOneWidget);
+    }
+    expect(sent, isEmpty);
+  });
+
+  testWidgets('location and tooltip follow IP masking and visibility',
+      (tester) async {
+    const ip = '120.200.18.39';
+    for (final mask in [true, false]) {
+      await tester.pumpWidget(card(ConnectionOrigin(
+          ip, (value) async => {'ip': value, 'city': 'Sydney'},
+          cardSettings: jsonEncode({
+            'show-connection-ip': true,
+            'mask-connection-ip': mask,
+          }))));
+      await tester.pumpAndSettle();
+      final address = mask ? '120.200.18.*' : ip;
+      expect(find.text(address), findsOneWidget);
+      expect(find.text('Sydney'), findsOneWidget);
+      expect(find.byTooltip('$address\nApproximate location\nSydney'),
+          findsOneWidget);
+    }
+
+    final sent = <String>[];
+    await tester.pumpWidget(card(ConnectionOrigin(ip, (value) async {
+      sent.add(value);
+      return null;
+    }, cardSettings: jsonEncode({
+      'show-connection-location': false,
+      'show-connection-ip': false,
+    }))));
+    expect(sent, isEmpty);
+    expect(find.byType(Text), findsNothing);
+    expect(find.byType(Tooltip), findsNothing);
   });
 }

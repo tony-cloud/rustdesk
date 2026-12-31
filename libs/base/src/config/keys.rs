@@ -166,6 +166,9 @@ pub const OPTION_ENABLE_WEBRTC: &str = "enable-webrtc";
 pub const OPTION_RELAY_FALLBACK_DELAY: &str = "relay-fallback-delay";
 pub const OPTION_ALLOW_KCP_CC: &str = "allow-kcp-congestion-control";
 pub const OPTION_HIDE_USERNAME_ON_CARD: &str = "hide-username-on-card";
+pub const OPTION_SHOW_CONNECTION_IP: &str = "show-connection-ip";
+pub const OPTION_MASK_CONNECTION_IP: &str = "mask-connection-ip";
+pub const OPTION_SHOW_CONNECTION_LOCATION: &str = "show-connection-location";
 pub const OPTION_HIDE_HELP_CARDS: &str = "hide-help-cards";
 pub const OPTION_DEFAULT_CONNECT_PASSWORD: &str = "default-connect-password";
 pub const OPTION_HIDE_TRAY: &str = "hide-tray";
@@ -411,6 +414,9 @@ pub const KEYS_BUILDIN_SETTINGS: &[&str] = &[
     OPTION_HIDE_TOOLBAR_DISPLAY_SETTINGS,
     OPTION_HIDE_TOOLBAR_KEYBOARD_SETTINGS,
     OPTION_HIDE_USERNAME_ON_CARD,
+    OPTION_SHOW_CONNECTION_IP,
+    OPTION_MASK_CONNECTION_IP,
+    OPTION_SHOW_CONNECTION_LOCATION,
     OPTION_HIDE_HELP_CARDS,
     OPTION_DEFAULT_CONNECT_PASSWORD,
     OPTION_HIDE_TRAY,

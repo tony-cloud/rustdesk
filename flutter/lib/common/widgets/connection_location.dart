@@ -10,7 +10,14 @@ class ConnectionLocation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (origin.ip.isEmpty) return const SizedBox.shrink();
+    if (!origin.visible) return const SizedBox.shrink();
+    final ip = origin.displayIp;
+    final address = Text(ip,
+        textDirection: TextDirection.ltr,
+        style: const TextStyle(fontSize: 12),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis);
+    if (!origin.showLocation) return Tooltip(message: ip, child: address);
     return FutureBuilder<String?>(
       key: ObjectKey(origin),
       future: origin.location,
@@ -22,22 +29,18 @@ class ConnectionLocation extends StatelessWidget {
                 ? '…'
                 : place == null
                     ? translate('Location unavailable')
-                    : '≈ $place';
+                    : place;
         final tooltip = place == null
             ? detail
             : "${translate('Approximate location')}\n$place";
         return Tooltip(
-          message: '${origin.ip}\n$tooltip',
+          message: ip.isEmpty ? tooltip : '$ip\n$tooltip',
           child: Row(
             children: [
-              Flexible(
-                child: Text(origin.ip,
-                    textDirection: TextDirection.ltr,
-                    style: const TextStyle(fontSize: 12),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis),
-              ),
-              const SizedBox(width: 8),
+              if (ip.isNotEmpty) ...[
+                Flexible(child: address),
+                const SizedBox(width: 8),
+              ],
               Expanded(
                 child: Text(detail,
                     style: const TextStyle(fontSize: 12),

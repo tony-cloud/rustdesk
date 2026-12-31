@@ -370,7 +370,7 @@ Widget buildConnectionCard(Client client) {
       key: ValueKey(client.id),
       children: [
         _CmHeader(client: client),
-        if (!client.disconnected && client.ip.isNotEmpty)
+        if (client.hasVisibleOrigin)
           ConnectionLocation(client.origin, translate: translate)
               .paddingSymmetric(horizontal: 6),
         if (client.hardwareKvm != null)
@@ -539,8 +539,7 @@ class _CmHeaderState extends State<_CmHeader>
           ],
         ),
       ),
-      margin: EdgeInsets.fromLTRB(
-          5, 10, 5, !client.disconnected && client.ip.isNotEmpty ? 2 : 10),
+      margin: EdgeInsets.fromLTRB(5, 10, 5, client.hasVisibleOrigin ? 2 : 10),
       padding: EdgeInsets.only(
         top: 10.0,
         bottom: 10.0,

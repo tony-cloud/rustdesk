@@ -877,7 +877,12 @@ class Client {
     incomingVoiceCall = json['incoming_voice_call'];
   }
 
-  ConnectionOrigin get origin => _origin ??= ConnectionOrigin(ip, _lookupIp);
+  bool get hasVisibleOrigin => !disconnected && ip.isNotEmpty && origin.visible;
+
+  ConnectionOrigin get origin => _origin ??= ConnectionOrigin(ip, _lookupIp,
+      cardSettings: isDesktop
+          ? bind.mainGetCommonSync(key: 'connection-card-settings')
+          : '');
 
   void _updateIp(String value) {
     if (value.isEmpty || value == ip) return;

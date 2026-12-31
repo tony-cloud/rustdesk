@@ -927,7 +927,7 @@ class ClientInfo extends StatelessWidget {
                   ]))
             ],
           ),
-          if (!client.disconnected && client.ip.isNotEmpty)
+          if (client.hasVisibleOrigin)
             ConnectionLocation(client.origin, translate: translate),
         ]));
   }

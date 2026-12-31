@@ -1,5 +1,8 @@
 use super::{active_snapshot, read_record, store, State};
-use base::managed_policy::{Disposition, EffectiveSource, Snapshot};
+use base::{
+    config::keys,
+    managed_policy::{Disposition, EffectiveSource, Snapshot},
+};
 use hbb_common::{
     config::{self, Config, LocalConfig},
     ResultType,
@@ -58,7 +61,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("video-save-directory", Kind::Local),
     ("allow-remote-cm-modification", Kind::Local),
     ("pre-elevate-service", Kind::Local),
-    // Built-in settings (25)
+    // Built-in settings (28)
     ("allow-logon-screen-password", Kind::Builtin),
     ("enable-perm-change-in-accept-window", Kind::Builtin),
     ("disable-change-permanent-password", Kind::Builtin),
@@ -74,6 +77,9 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("hide-remote-printer-settings", Kind::Builtin),
     ("hide-general-settings", Kind::Builtin),
     ("hide-username-on-card", Kind::Builtin),
+    (keys::OPTION_SHOW_CONNECTION_IP, Kind::Builtin),
+    (keys::OPTION_MASK_CONNECTION_IP, Kind::Builtin),
+    (keys::OPTION_SHOW_CONNECTION_LOCATION, Kind::Builtin),
     ("hide-help-cards", Kind::Builtin),
     ("remove-preset-password-warning", Kind::Builtin),
     (
@@ -143,8 +149,43 @@ pub(super) fn is_key(key: &str) -> bool {
     kind(key).is_some()
 }
 
+const CONNECTION_CARD_KEYS: [&str; 3] = [
+    keys::OPTION_SHOW_CONNECTION_IP,
+    keys::OPTION_MASK_CONNECTION_IP,
+    keys::OPTION_SHOW_CONNECTION_LOCATION,
+];
+
 pub(super) fn unsupported(key: &str) -> bool {
-    key == "windows-service-video-save-directory" && !cfg!(windows)
+    (key == "windows-service-video-save-directory" && !cfg!(windows))
+        || (!cfg!(feature = "flutter") && CONNECTION_CARD_KEYS.contains(&key))
+}
+
+#[cfg(feature = "flutter")]
+pub(crate) fn connection_card_settings() -> String {
+    if store::installed() {
+        if let Err(error) = read_current() {
+            hbb_common::log::trace!("Could not refresh connection card settings: {error}");
+            return connection_card_values(None).to_string();
+        }
+    }
+    connection_card_values(Some(&config::BUILTIN_SETTINGS.read().unwrap())).to_string()
+}
+
+#[cfg(any(feature = "flutter", test))]
+fn connection_card_values(settings: Option<&HashMap<String, String>>) -> Value {
+    let Some(settings) = settings else {
+        // A failed policy read must not reveal a previously hidden address or location.
+        return json!({"show-connection-ip": false, "show-connection-location": false});
+    };
+    let mut values = json!({});
+    for key in CONNECTION_CARD_KEYS {
+        match settings.get(key).map(String::as_str) {
+            Some("Y") => values[key] = Value::Bool(true),
+            Some("N") => values[key] = Value::Bool(false),
+            _ => {}
+        }
+    }
+    values
 }
 
 pub(crate) fn initialize() {
@@ -734,6 +775,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_card_reports_typed_defaults_and_enforcement_only_on_flutter() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let base = BuildBaseline::capture();
+        let snapshot = make_snapshot(
+            vec![(keys::OPTION_SHOW_CONNECTION_IP, json!(true))],
+            vec![
+                (keys::OPTION_MASK_CONNECTION_IP, json!(true)),
+                (keys::OPTION_SHOW_CONNECTION_LOCATION, json!(false)),
+            ],
+        );
+        apply_snapshot_with_baseline(Some(&snapshot), &base, false);
+        let actual = connection_card_values(Some(&config::BUILTIN_SETTINGS.read().unwrap()));
+        apply_snapshot_with_baseline(None, &base, false);
+        if cfg!(feature = "flutter") {
+            assert_eq!(
+                actual,
+                json!({"show-connection-ip": true, "mask-connection-ip": true,
+                    "show-connection-location": false})
+            );
+        } else {
+            assert_eq!(actual, json!({}));
+        }
+        assert_eq!(
+            connection_card_values(None),
+            json!({"show-connection-ip": false, "show-connection-location": false})
+        );
+    }
+
+    #[test]
     fn overlay_covers_all_newly_unlocked_catalog_keys_without_duplication() {
         let mut seen = std::collections::HashSet::new();
         for &(key, _) in ENTRIES {
@@ -743,6 +813,6 @@ mod tests {
                 "overlay key missing from catalog: {key}"
             );
         }
-        assert_eq!(ENTRIES.len(), 64);
+        assert_eq!(ENTRIES.len(), 67);
     }
 }

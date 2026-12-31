@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:uuid/uuid.dart';
 
@@ -72,25 +74,61 @@ _Scope _scope(List<int> bytes) {
   return _Scope.public;
 }
 
+Map<String, dynamic> _visibilitySettings(String raw) {
+  if (raw.isEmpty) return const {};
+  try {
+    final settings = jsonDecode(raw);
+    if (settings is Map<String, dynamic>) return settings;
+  } on FormatException {
+    // Fall back to the same privacy defaults as an unmanaged connection.
+  }
+  return const {};
+}
+
+String _maskIp(List<int> bytes) {
+  if (bytes.length == 4) return "${bytes.take(3).join('.')}.*";
+  final prefix = [
+    for (var i = 0; i < 8; i += 2)
+      (bytes[i] * 256 + bytes[i + 1]).toRadixString(16),
+  ];
+  return "${prefix.join(':')}:*";
+}
+
 class ConnectionOrigin {
-  final String ip;
+  final String displayIp;
+  final bool showLocation;
   final _Scope _network;
   final Future<String?>? location;
 
   bool get isPrivate => _network == _Scope.private;
+  bool get visible => showLocation || displayIp.isNotEmpty;
 
-  ConnectionOrigin._(this.ip, this._network, this.location);
+  ConnectionOrigin._(
+      this.displayIp, this.showLocation, this._network, this.location);
 
   factory ConnectionOrigin(
-      String ip, Future<Map<String, dynamic>?> Function(String) lookup) {
-    final _Scope network;
+      String ip, Future<Map<String, dynamic>?> Function(String) lookup,
+      {String cardSettings = ''}) {
+    final List<int> bytes;
     try {
-      network = _scope(_addressBytes(ip));
+      bytes = _addressBytes(ip);
     } on FormatException {
-      return ConnectionOrigin._('', _Scope.reserved, null);
+      return ConnectionOrigin._('', false, _Scope.reserved, null);
     }
+    final settings = _visibilitySettings(cardSettings);
+    final showLocation = settings['show-connection-location'] != false;
+    final showIp = settings['show-connection-ip'] == true;
+    final maskIp = settings['mask-connection-ip'] != false;
+    final network = _scope(bytes);
     return ConnectionOrigin._(
-        ip, network, network == _Scope.public ? _resolve(ip, lookup) : null);
+        !showIp
+            ? ''
+            : maskIp
+                ? _maskIp(bytes)
+                : ip,
+        showLocation,
+        network,
+        showLocation && network == _Scope.public ? _resolve(ip, lookup) : null);
   }
 
   static Future<String?> _resolve(

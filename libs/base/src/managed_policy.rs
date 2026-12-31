@@ -27,6 +27,8 @@ const CATALOG_59: &[u8] = include_bytes!("../policy/catalog-v1-59.json");
 const CATALOG_59_SHA256: &str = "ea70e1e952d4740f2342a49417650b8d2f833996643fbd1ba50e0634c0707b9f";
 const CATALOG_72: &[u8] = include_bytes!("../policy/catalog-v1-72.json");
 const CATALOG_72_SHA256: &str = "d4beea19472a0e19ebdce4b3582f11f1d0793418283bda3cb65c4fe98e7c4f5f";
+const CATALOG_136: &[u8] = include_bytes!("../policy/catalog-v1-136.json");
+const CATALOG_136_SHA256: &str = "0f061cdc29e87193015456d9e5066307317728ca859b1e3c8cf67e36cf12bbd8";
 const SNAPSHOT_CONTEXT: &[u8] = b"TcDesk/policy/v1/snapshot\0";
 const PROOF_CONTEXT: &[u8] = b"TcDesk/policy/v1/device-proof\0";
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -137,6 +139,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
     static PARSED_54: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_59: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     static PARSED_72: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
+    static PARSED_136: OnceLock<Result<Catalog, serde_json::Error>> = OnceLock::new();
     match digest {
         PREDECESSOR_SHA256 => parse_catalog(PREDECESSOR_CATALOG, &PARSED_20),
         CATALOG_23_SHA256 => parse_catalog(CATALOG_23, &PARSED_23),
@@ -146,6 +149,7 @@ fn predecessor_catalog(digest: &str) -> ResultType<&'static [CatalogEntry]> {
         CATALOG_54_SHA256 => parse_catalog(CATALOG_54, &PARSED_54),
         CATALOG_59_SHA256 => parse_catalog(CATALOG_59, &PARSED_59),
         CATALOG_72_SHA256 => parse_catalog(CATALOG_72, &PARSED_72),
+        CATALOG_136_SHA256 => parse_catalog(CATALOG_136, &PARSED_136),
         _ => Err(anyhow!("unsupported policy catalog")),
     }
 }
@@ -542,6 +546,9 @@ mod tests {
         assert_eq!(s.defaults["peer-sorting"].value, "Status");
         assert_eq!(s.defaults["relay-fallback-delay"].value, 0.3);
         assert_eq!(s.enforced["enable-tcp-punch"].value, false);
+        assert_eq!(s.defaults["show-connection-ip"].value, true);
+        assert_eq!(s.enforced["mask-connection-ip"].value, true);
+        assert_eq!(s.enforced["show-connection-location"].value, false);
         assert_eq!(s.defaults["allow-remove-wallpaper"].value, true);
         assert_eq!(s.defaults["enable-abr"].value, false);
         assert_eq!(s.enforced["keep-awake-during-incoming-sessions"].value, false);
@@ -589,6 +596,12 @@ mod tests {
         );
         assert_eq!(claim["effective_sources"]["trackpad-speed"], "enforced");
         assert_eq!(claim["effective_sources"]["enable-hwcodec"], "enforced");
+        assert_eq!(claim["effective_sources"]["show-connection-ip"], "default");
+        assert_eq!(claim["effective_sources"]["mask-connection-ip"], "enforced");
+        assert_eq!(
+            claim["effective_sources"]["show-connection-location"],
+            "enforced"
+        );
         assert_eq!(
             claim["effective_sources"]["one-way-clipboard-redirection"],
             "permission_ceiling",
@@ -614,6 +627,7 @@ mod tests {
         assert_eq!(digest(CATALOG_54), CATALOG_54_SHA256);
         assert_eq!(digest(CATALOG_59), CATALOG_59_SHA256);
         assert_eq!(digest(CATALOG_72), CATALOG_72_SHA256);
+        assert_eq!(digest(CATALOG_136), CATALOG_136_SHA256);
         let fixture: Value = serde_json::from_str(include_str!("../policy/wire-v1.json")).unwrap();
         for (name, digest) in [
             ("predecessor_snapshot", PREDECESSOR_SHA256),
@@ -624,6 +638,7 @@ mod tests {
             ("predecessor_54_snapshot", CATALOG_54_SHA256),
             ("predecessor_59_snapshot", CATALOG_59_SHA256),
             ("predecessor_72_snapshot", CATALOG_72_SHA256),
+            ("predecessor_136_snapshot", CATALOG_136_SHA256),
         ] {
             assert_stored_policy_upgrade(&fixture, name, digest);
         }
@@ -683,6 +698,8 @@ mod tests {
             serde_json::from_value(fixture["predecessor_59_revocation"].clone()).unwrap()
         } else if digest == CATALOG_72_SHA256 {
             serde_json::from_value(fixture["predecessor_72_revocation"].clone()).unwrap()
+        } else if digest == CATALOG_136_SHA256 {
+            serde_json::from_value(fixture["predecessor_136_revocation"].clone()).unwrap()
         } else {
             sign_snapshot(&payload)
         };
