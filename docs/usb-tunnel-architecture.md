@@ -310,6 +310,8 @@ Import requires the separately packaged [USB host controller helper](../crates/u
 
 The [macOS controller](../crates/usb-tunnel/usb-tunnel-platform/src/macos/controller.m) permits a virtual enumeration reset before device creation and I/O. A later in-place reset returns `NotPermitted`, disconnects the virtual port and ends the generation. Reattach to start a new session with the device. An electrical reset requires physical reattachment.
 
+When a pause arrives during a Bulk IN read, the controller keeps the transfer mapped until the local importer resolves cancellation. It reports a completed read or `EndpointStopped` before acknowledging the pause. For endpoint creation and updates, it validates the descriptor against the command address. Apple's endpoint state machine reports address zero until creation completes.
+
 ## Verification and release gates
 
 To build USB-enabled Windows, macOS and Linux Flutter clients, manually run [CI](../.github/workflows/ci.yml) with `usb_tunnel` enabled. The `usb-tunnel-desktop` job calls [flutter-build.yml](../.github/workflows/flutter-build.yml) with `upload-artifact: false`. The build flag defaults to off and stays off for artifact uploads. Hosted builds do not test physical device sharing.
@@ -317,6 +319,12 @@ To build USB-enabled Windows, macOS and Linux Flutter clients, manually run [CI]
 The [Ubuntu 24.04 x86_64 workflow](../.github/workflows/ci.yml) specifies the standalone suite and USB-enabled root library tests filtered by `usb`. The root workspace suite covers the adapter. When artifact uploads are disabled, the [Windows x86_64 and macOS ARM64 test steps](../.github/workflows/flutter-build.yml) run the standalone suite, adapter library tests and USB-filtered root tests. The Linux job also checks the host binary with `cargo check --locked -p rustdesk --target=${{ matrix.job.target }} --features usb-tunnel --bin tcdesk-usb-host`. The Windows job checks the viewer with `cargo check --locked --release -p tcdesk_usb --features share-cli --bin tcdesk-usb-share`.
 
 At `37480f414`, ten [USB CI jobs](https://github.com/tony-cloud/rustdesk/actions/runs/52871876931) passed, including Windows and Linux on both x64 and ARM64, and macOS on Intel. Neither the first attempt nor the [retry](https://github.com/tony-cloud/rustdesk/actions/runs/52871876931/attempts/2) obtained an Apple Silicon runner.
+
+At `60c6969e6`, all 76 standalone tests passed on [Intel macOS in CI](https://github.com/tony-cloud/rustdesk/actions/runs/52999944200/job/164103349165) and locally on Apple Silicon. Both release builds of the import helper targeted macOS 13.0.
+
+Local tests of the fixes used Apple's IOUSBHost endpoint state machine with an in-memory ring and interrupt sink. Endpoint creation succeeded. Successful reads of four and zero bytes and cancellation (`-104`, `EndpointStopped`) all allowed pause. A stall (`-32`, `StallError`) left the endpoint halted and pause returned `NotPermitted`.
+
+A second harness paired the production importer, helper and controller with a simulated exporter and endpoint. It varied the order of read completion, pause and retry. All 40 runs across four orderings delivered `ABCDEFGH` exactly once in order. In the 20 cancellation runs, local pause acknowledgements took 70 to 331 µs while simulated WAN replies took 301 to 303 ms. Physical macOS import remains unverified.
 
 ### Local verification
 
@@ -390,6 +398,18 @@ In each of three simultaneous full-duplex runs, all four distinct 1,024-byte pay
 With both adapters shared and both TTY handles closed, the test dropped all relay output to both peers. USB cleanup took 2,603.0 ms on the viewer and 2,652.4 ms on the controlled desktop, including SSH dispatch and 249.9 ms to install the rules. Probes checked every 10 ms for `ftdi_sio` restored, `match_busid` empty, all VHCI ports free and no imported TTY. Both native adapters then passed another simultaneous full-duplex exchange byte for byte. Two TCP connections per client remained visible immediately after cleanup. The test did not measure broker lease counts.
 
 The kernels logged `speed not set` during enumeration, endpoint 0 stalls, unlink status `-104` and zero-byte headers at disconnect. Kernel taint stayed zero on both guests. This run used emulated USB devices and simulated WAN delay. It covered Linux peers only.
+
+#### Same-port replacement and relay loss during a read
+
+In a separate run with the same installed Ubuntu ARM64 clients and relay delay, both guests registered `0403:fe72` through `ftdi_sio/new_id`. QEMU replaced the viewer's emulated `0403:6001` with `0403:fe72` on the same port during a blocking 4,096-byte read. Both open Flutter dialogs showed the new product and **Connected** without user action. Both adapters echoed six payload lengths exactly, with no extra bytes in 400 ms.
+
+An incorrect comparison invalidated the first timing probe. After correcting the probe, we switched back to `6001` and then to `fe72`. On the final switch, the reader saw EOF at 92.8 ms, replug finished at 656.2 ms, `usbip-host` rebound at 1,005.6 ms and the imported TTY returned at 3,642.3 ms. On the reverse switch, the native driver was visible at 1,000.9 ms before capture at 1,011.4 ms.
+
+In a follow-up on `d1b7cbdcd`, an unprivileged desktop process in `dialout` opened the local serial port read-only before recapture in one of six cycles. It closed the port immediately, so the test did not establish whether access could persist or data could pass. All six reattachments and 36 remote echoes succeeded.
+
+The connection manager shared a second adapter in the opposite direction. When a keyboard replaced it, `usbhid` retained the keyboard locally. It never appeared on remote VHCI during a 14-second watch. **Refresh** showed **Protected input (Keyboard)**. The original share still passed all six echoes.
+
+With another read blocked on the surviving share, we dropped all relay egress traffic to both clients. Elapsed times include 253.4 ms to apply the loss. The native driver returned and `match_busid` cleared by 2,265.8 ms, the reader saw EOF at 2,605.0 ms and VHCI cleared by 2,618.9 ms. Local echoes passed. Each guest had 16 free VHCI ports, no open USB serial descriptors, an empty `match_busid` and zero kernel taint. The kernels logged USB errors without a BUG, Oops or WARNING. One TCP connection per client remained established immediately after cleanup. The test did not measure broker leases.
 
 ### Native desktop sessions through an isolated relay
 
