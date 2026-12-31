@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{duplex, split, DuplexStream},
+    io::{duplex, split, AsyncReadExt, DuplexStream},
     sync::oneshot,
     task::unconstrained,
     time::{timeout_at, Instant},
@@ -19,6 +19,8 @@ use usb_tunnel_proto::{
 
 const WRITE_LIMIT: Duration = Duration::from_millis(100);
 const MAX_PENDING: usize = 512;
+const USBIP_HEADER_SIZE: usize = 48;
+const UNLINK_PADDING_START: usize = 24;
 
 pub(super) struct Drain {
     stop: oneshot::Sender<()>,
@@ -62,7 +64,13 @@ async fn relay(
     let outcome = {
         let forward = async {
             loop {
-                let command = read_command(&mut input).await?;
+                let mut header = [0; USBIP_HEADER_SIZE];
+                input.read_exact(&mut header).await?;
+                // UDE reuses the header and only writes through the unlink target.
+                if header.starts_with(&CMD_UNLINK.to_be_bytes()) {
+                    header[UNLINK_PADDING_START..].fill(0);
+                }
+                let command = read_command(&mut header.as_slice().chain(&mut input)).await?;
                 {
                     let mut live = pending.lock().unwrap();
                     if live.contains_key(&command.seqnum) {
@@ -163,11 +171,8 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::timeout,
-    };
-    use usb_tunnel_proto::{Urb, DIR_IN};
+    use tokio::{io::AsyncWriteExt, time::timeout};
+    use usb_tunnel_proto::{Urb, DIR_IN, DIR_OUT};
 
     fn command(seqnum: u32, unlink_seqnum: u32) -> Urb {
         Urb {
@@ -179,8 +184,8 @@ mod tests {
             seqnum,
             unlink_seqnum,
             devid: 0x10001,
-            ep: 1,
-            direction: DIR_IN,
+            ep: if unlink_seqnum == 0 { 1 } else { 0 },
+            direction: if unlink_seqnum == 0 { DIR_IN } else { DIR_OUT },
             length: if unlink_seqnum == 0 { 32 } else { 0 },
             ..Default::default()
         }
@@ -200,8 +205,17 @@ mod tests {
             command(4, 0),
             command(5, 2),
         ] {
-            write_urb(&mut kernel, &request).await.unwrap();
+            if request.seqnum == 3 {
+                // Simulate a reused UDE header before the next independent submit.
+                let mut bytes = Vec::new();
+                write_urb(&mut bytes, &request).await.unwrap();
+                bytes[UNLINK_PADDING_START..].fill(0xa5);
+                kernel.write_all(&bytes).await.unwrap();
+            } else {
+                write_urb(&mut kernel, &request).await.unwrap();
+            }
             let forwarded = read_command(&mut client).await.unwrap();
+            assert_eq!(forwarded, request);
             pending.insert(forwarded.seqnum, Pending::from(&forwarded));
         }
         write_urb(&mut client, &pending[&2].completion(0, vec![42]))
