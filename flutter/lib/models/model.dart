@@ -206,7 +206,7 @@ class FfiModel with ChangeNotifier {
         'receipt': '$receipt',
       }));
 
-  void _handleHardwareKvmStatus(Map<String, dynamic> event) {
+  void _handleHardwareKvmStatus(Map<String, dynamic> event, String peerId) {
     if (!_hardwareKvmRequested) return;
     final round = int.tryParse(event['round']?.toString() ?? '');
     final previous = _hardwareKvmRound;
@@ -241,6 +241,7 @@ class FfiModel with ChangeNotifier {
     isRefreshing = false;
     _pi.isSet.value = true;
     _updateSessionWidthHeight(sessionId);
+    _queryAuditGuid(peerId, false);
   }
 
   Future<void> _handleHardwareKvmTexture(Map<String, dynamic> event) async {
@@ -485,7 +486,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'peer_info') {
         if (!_hardwareKvmRequested) handlePeerInfo(evt, peerId, false);
       } else if (name == 'hardware_kvm_status') {
-        _handleHardwareKvmStatus(evt);
+        _handleHardwareKvmStatus(evt, peerId);
       } else if (name == 'hardware_kvm_texture') {
         await _handleHardwareKvmTexture(evt);
       } else if (name == 'sync_peer_info') {
@@ -1513,37 +1514,36 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  void _queryAuditGuid(String peerId) {
-    unawaited(http.runWebAccountOperation(() => _queryAuditGuidForAccount(peerId)));
+  void _queryAuditGuid(String peerId, bool isCache) {
+    unawaited(http.runWebAccountOperation(
+        () => _queryAuditGuidForAccount(peerId, isCache)));
   }
 
-  Future<void> _queryAuditGuidForAccount(String peerId) async {
+  Future<void> _queryAuditGuidForAccount(String peerId, bool isCache) async {
     try {
-      if (bind.isDisableAccount()) {
+      if (bind.isDisableAccount() || peerId.trim().isEmpty || peerId == '0') {
         return;
       }
-      if (bind
-          .sessionGetAuditServerSync(sessionId: sessionId, typ: "conn/active")
-          .isEmpty) {
+      final legacyNotes = !_hardwareKvmRequested &&
+          mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
+      // A moved tab may replay a guest session. Direct and cross-server
+      // targets can contain private addresses or a server key.
+      if (!legacyNotes &&
+          (isCache || !RegExp(r'^[a-zA-Z0-9_-]{6,}$').hasMatch(peerId))) {
         return;
       }
-      if (!mainGetLocalBoolOptionSync(
-          kOptionAllowAskForNoteAtEndOfConnection)) {
-        return;
-      }
-      if (bind.sessionGetAuditGuid(sessionId: sessionId).isNotEmpty) {
-        debugPrint('Get cached audit GUID');
-        return;
-      }
-      final url = bind.sessionGetAuditServerSync(
+      String auditServer() => bind.sessionGetAuditServerSync(
           sessionId: sessionId, typ: "conn/active");
-      if (url.isEmpty) {
+      final url = auditServer();
+      if (url.isEmpty ||
+          bind.sessionGetAuditGuid(sessionId: sessionId).isNotEmpty) {
         return;
       }
       final initialConnSessionId =
           bind.sessionGetConnSessionId(sessionId: sessionId);
+      if (!RegExp(r'^[1-9][0-9]*$').hasMatch(initialConnSessionId)) return;
       final connType = switch (parent.target?.connType) {
-        ConnType.defaultConn => 0,
+        ConnType.defaultConn => _hardwareKvmRequested ? 5 : 0,
         ConnType.fileTransfer => 1,
         ConnType.portForward => 2,
         ConnType.rdp => 2,
@@ -1552,47 +1552,74 @@ class FfiModel with ChangeNotifier {
         _ => 0,
       };
 
+      final endpoint = Uri.parse(url);
+      final token = bind.mainGetLocalOption(key: 'access_token');
+      if (token.isEmpty) return;
+      final host = endpoint.host.replaceFirst(RegExp(r'\.+$'), '');
+      if (!legacyNotes &&
+          (endpoint.scheme != 'https' ||
+              host.isEmpty ||
+              host == 'rustdesk.com' ||
+              host.endsWith('.rustdesk.com') ||
+              endpoint.userInfo.isNotEmpty ||
+              endpoint.hasQuery ||
+              endpoint.hasFragment)) {
+        return;
+      }
+      final fullUrl = endpoint.replace(queryParameters: {
+        'id': peerId,
+        'session_id': initialConnSessionId,
+        'conn_type': connType.toString(),
+      });
+
+      // Older native builds lack the redirect-free audit transport and return
+      // an empty value for this selector. Web binds requests to its revision.
+      Future<String> account() =>
+          bind.mainGetCommon(key: 'connection-audit-bound-account');
+      final snapshot = !isWeb && !legacyNotes ? await account() : null;
+      if (snapshot != null) {
+        if (snapshot.isEmpty) return;
+        final credentials = jsonDecode(snapshot) as Map<String, dynamic>;
+        if (credentials['token'] != token ||
+            endpoint !=
+                Uri.parse("${credentials['api']}/api/audit/conn/active")) {
+          return;
+        }
+      }
+
+      bool current() =>
+          http.isCurrentWebAccount() &&
+          !bind.isDisableAccount() &&
+          parent.target?.closed == false &&
+          auditServer() == url &&
+          bind.sessionGetConnSessionId(sessionId: sessionId) ==
+              initialConnSessionId &&
+          bind.mainGetLocalOption(key: 'access_token') == token;
+
       const retryIntervals = [1, 1, 2, 2, 3, 3];
 
       for (int attempt = 1; attempt <= retryIntervals.length; attempt++) {
-        if (!http.isCurrentWebAccount()) return;
-        final currentConnSessionId =
-            bind.sessionGetConnSessionId(sessionId: sessionId);
-        if (currentConnSessionId != initialConnSessionId) {
-          debugPrint('connSessionId changed, stopping audit GUID query');
+        if (attempt > 1 && snapshot != null && await account() != snapshot) {
           return;
         }
-
-        final fullUrl =
-            '$url?id=$peerId&session_id=$currentConnSessionId&conn_type=$connType';
-
-        debugPrint(
-            'Querying audit GUID, attempt $attempt/${retryIntervals.length}');
+        if (!current()) return;
         try {
-          var headers = getHttpHeaders();
-          headers['Content-Type'] = "application/json";
-
-          final response = await http.get(
-            Uri.parse(fullUrl),
-            headers: headers,
-          );
-
-          if (!http.isCurrentWebAccount()) return;
-          if (response.statusCode == 200) {
-            final guid = jsonDecode(response.body) as String?;
-            if (guid != null && guid.isNotEmpty) {
-              bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
-              debugPrint('Successfully retrieved audit GUID');
-              return;
-            }
-          } else {
-            debugPrint(
-                'Failed to query audit GUID. Status: ${response.statusCode}, Body: ${response.body}');
+          final response = snapshot != null
+              ? await http.HttpService().getBoundAuditGuid(fullUrl, token)
+              : await http.get(fullUrl, headers: {
+                  'Authorization': 'Bearer $token',
+                  'Content-Type': 'application/json',
+                });
+          if (snapshot != null && await account() != snapshot) return;
+          if (!current() || response.statusCode != 200) return;
+          final guid = jsonDecode(response.body) as String?;
+          if (guid != null && guid.isNotEmpty) {
+            await bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
             return;
           }
-        } catch (e) {
-          if (!http.isCurrentWebAccount()) return;
-          debugPrint('Error querying audit GUID (attempt $attempt): $e');
+        } catch (_) {
+          if (!current()) return;
+          debugPrint('Error querying audit GUID (attempt $attempt)');
         }
 
         if (attempt < retryIntervals.length) {
@@ -1602,8 +1629,8 @@ class FfiModel with ChangeNotifier {
 
       debugPrint(
           'Failed to retrieve audit GUID after ${retryIntervals.length} attempts');
-    } catch (e) {
-      debugPrint('Error in _queryAuditGuid: $e');
+    } catch (_) {
+      debugPrint('Could not query audit GUID');
     }
   }
 
@@ -1616,7 +1643,7 @@ class FfiModel with ChangeNotifier {
         : () => true;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
-    _queryAuditGuid(peerId);
+    _queryAuditGuid(peerId, isCache);
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.

@@ -1284,6 +1284,10 @@ pub fn http_request(url: String, method: String, body: Option<String>, header: S
         .insert(url.clone(), " ".to_owned());
     std::thread::spawn(move || {
         let res = match crate::http_request_sync(url.clone(), method, body, header) {
+            Err(err) if crate::common::bound_audit_endpoint(&url).is_some() => {
+                log::trace!("{err}");
+                err.to_string()
+            }
             Err(err) => {
                 log::error!("{}", err);
                 err.to_string()
@@ -1298,7 +1302,10 @@ pub fn http_request(url: String, method: String, body: Option<String>, header: S
 pub fn get_async_http_status(url: String) -> Option<String> {
     let mut requests = ASYNC_HTTP_STATUS.lock().unwrap();
     let status = requests.get(&url)?;
-    if status != " " && crate::common::connection_geo_endpoint(&url).is_some() {
+    if status != " "
+        && (crate::common::connection_geo_endpoint(&url).is_some()
+            || crate::common::bound_audit_endpoint(&url).is_some())
+    {
         return requests.remove(&url);
     }
     Some(status.clone())

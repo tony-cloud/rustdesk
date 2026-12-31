@@ -2107,6 +2107,43 @@ async fn connection_geo_request(
     .to_string())
 }
 
+// The fragment identifies a single local poll and never goes to the server.
+pub(crate) fn bound_audit_endpoint(url: &str) -> Option<&str> {
+    let (endpoint, _) = url.split_once("#bound-audit-")?;
+    let (path, _) = endpoint.split_once('?')?;
+    path.ends_with("/api/audit/conn/active").then_some(endpoint)
+}
+
+async fn bound_audit_request(url: &str, method: &str, header: &str) -> ResultType<String> {
+    let endpoint = url::Url::parse(url)?;
+    let headers: Value = serde_json::from_str(header)?;
+    let (api, token) = tokio::task::spawn_blocking(connection_geo_account)
+        .await?
+        .context("Missing audit account")?;
+    if !method.eq_ignore_ascii_case("get")
+        || endpoint.fragment().is_some()
+        || &endpoint[..url::Position::AfterPath] != format!("{api}/api/audit/conn/active")
+        || headers["Authorization"]
+            .as_str()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            != Some(token.as_str())
+    {
+        bail!("Audit account changed");
+    }
+    let response = crate::hbbs_http::create_release_check_client()?
+        .get(endpoint)
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = if status == reqwest::StatusCode::OK {
+        response.text().await?
+    } else {
+        String::new()
+    };
+    Ok(json!({"status_code": status.as_u16(), "headers": {}, "body": body}).to_string())
+}
+
 /// HTTP request with raw TCP proxy support.
 #[tokio::main(flavor = "current_thread")]
 pub async fn http_request_sync(
@@ -2115,6 +2152,11 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    if let Some(endpoint) = bound_audit_endpoint(&url) {
+        return bound_audit_request(endpoint, &method, &header)
+            .await
+            .map_err(|_| anyhow!("Connection audit unavailable"));
+    }
     // The location request carries credentials. Bypass both TLS retries and raw TCP fallback.
     if let Some(endpoint) = connection_geo_endpoint(&url) {
         return connection_geo_request(endpoint, &method, body, &header)
@@ -3242,6 +3284,18 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn bound_audit_endpoint_removes_only_the_local_poll_key() {
+        let url = "https://example.test/prefix/api/audit/conn/active?id=123456789&session_id=42&conn_type=0";
+        let keyed = format!("{url}#bound-audit-c5b9aeac-5c5b-4751-ad38-313038726bae");
+        assert_eq!(bound_audit_endpoint(&keyed), Some(url));
+        assert_eq!(bound_audit_endpoint(url), None);
+        assert_eq!(
+            bound_audit_endpoint(&keyed.replace("conn/active", "conn")),
+            None
+        );
+    }
 
     #[test]
     fn connection_geo_requires_the_signed_in_api_and_token() {

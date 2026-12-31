@@ -2901,7 +2901,7 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
-    if key == "connection-geo-bound-account" {
+    if key == "connection-geo-bound-account" || key == "connection-audit-bound-account" {
         return crate::common::connection_geo_account()
             .map(|(api, token)| serde_json::json!({ "api": api, "token": token }).to_string())
             .unwrap_or_default();

@@ -37,6 +37,17 @@ Future<T> runWebAccountOperation<T>(Future<T> Function() action) {
 }
 
 class HttpService {
+  Future<http.Response> getBoundAuditGuid(Uri url, String token) async {
+    // Rust strips this per-request key before sending the authenticated GET.
+    final key = url.replace(fragment: 'bound-audit-${const Uuid().v4()}');
+    await bind.mainHttpRequest(
+        url: key.toString(),
+        method: 'get',
+        header: jsonEncode({'Authorization': 'Bearer $token'}));
+    return _parseHttpResponse(await _pollForResponse(key.toString()),
+        sensitive: true);
+  }
+
   Future<http.Response> sendRequest(
     Uri url,
     HttpMethod method, {

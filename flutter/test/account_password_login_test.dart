@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -103,6 +105,87 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String> mainAccountAuthResult({dynamic hint}) async => authResult;
 }
 
+class _AuditBinding extends _Binding {
+  String token = 'first';
+  String guid = '';
+  String? result = 'audit-guid';
+  final requests = <Uri>[];
+  String? authorization;
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      key == 'access_token' ? token : super.mainGetLocalOption(key: key);
+
+  @override
+  Future<String> mainGetCommon({required String key, dynamic hint}) async =>
+      key == 'connection-audit-bound-account'
+          ? jsonEncode({'api': apiServer, 'token': token})
+          : '';
+
+  @override
+  String sessionGetAuditServerSync(
+          {required SessionID sessionId, required String typ, dynamic hint}) =>
+      '$apiServer/api/audit/$typ';
+
+  @override
+  String sessionGetConnSessionId(
+          {required SessionID sessionId, dynamic hint}) =>
+      '18446744073709551615';
+
+  @override
+  String sessionGetAuditGuid({required SessionID sessionId, dynamic hint}) =>
+      guid;
+
+  @override
+  Future<void> sessionSetAuditGuid(
+      {required SessionID sessionId,
+      required String guid,
+      dynamic hint}) async {
+    this.guid = guid;
+  }
+
+  @override
+  Future<void> mainHttpRequest(
+      {required String url,
+      required String method,
+      String? body,
+      required String header,
+      dynamic hint}) async {
+    requests.add(Uri.parse(url));
+    authorization = jsonDecode(header)['Authorization'];
+  }
+
+  @override
+  Future<String?> mainGetHttpStatus(
+          {required String url, dynamic hint}) async =>
+      jsonEncode(
+          {'body': jsonEncode(result), 'headers': {}, 'status_code': 200});
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+  @override
+  bool isSupportMultiUiSession({required String version, dynamic hint}) =>
+      false;
+  @override
+  int peerGetSessionsCount(
+          {required String id, required int connType, dynamic hint}) =>
+      1;
+  @override
+  String mainGetInputSource({dynamic hint}) => '';
+  @override
+  Future<String?> sessionGetKeyboardMode(
+          {required SessionID sessionId, dynamic hint}) async =>
+      null;
+  @override
+  bool sessionIsKeyboardModeSupported(
+          {required SessionID sessionId, required String mode, dynamic hint}) =>
+      false;
+  @override
+  String? sessionGetUseAllMyDisplaysForTheRemoteSession(
+          {required SessionID sessionId, dynamic hint}) =>
+      null;
+}
+
 void main() {
   final binding = _Binding();
 
@@ -110,6 +193,67 @@ void main() {
     isTest = true;
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
+  });
+
+  Future<void> openSession(_AuditBinding audit, WidgetTester tester) async {
+    platformFFI.setBindingForTesting(audit);
+    gFFI.connType = ConnType.terminal;
+    addTearDown(() {
+      platformFFI.setBindingForTesting(binding);
+      gFFI.connType = ConnType.defaultConn;
+    });
+    await gFFI.ffiModel.handlePeerInfo({
+      'version': '1.4.0',
+      'username': '',
+      'hostname': '',
+      'platform': kPeerPlatformAndroid,
+      'current_display': '0',
+    }, '123456789', false);
+    await tester.pump();
+  }
+
+  testWidgets('a signed-in session is attributed with note prompts off',
+      (tester) async {
+    final audit = _AuditBinding();
+    await openSession(audit, tester);
+    final request = audit.requests.single;
+    expect(request.path, '/api/audit/conn/active');
+    expect(request.queryParameters, {
+      'id': '123456789',
+      'session_id': '18446744073709551615',
+      'conn_type': '4',
+    });
+    expect(audit.authorization, 'Bearer first');
+    expect(audit.guid, 'audit-guid');
+    expect(allowAskForNoteAtEndOfConnection(gFFI, true), isFalse);
+  });
+
+  testWidgets('an audit retry stops when another account signs in',
+      (tester) async {
+    final audit = _AuditBinding()..result = null;
+    await openSession(audit, tester);
+    expect(audit.requests, hasLength(1));
+    audit.token = 'second';
+    audit.result = 'another-guid';
+    await tester.pump(const Duration(seconds: 1));
+    expect(audit.requests, hasLength(1));
+    expect(audit.guid, isEmpty);
+  });
+
+  testWidgets('only a live session with a local server ID can be attributed',
+      (tester) async {
+    final audit = _AuditBinding()..token = '';
+    await openSession(audit, tester);
+    audit.token = 'first';
+    final model = gFFI.ffiModel;
+    await model.handlePeerInfo(
+        model.cachedPeerData.peerInfo, '123456789', true);
+    for (final target in ['192.0.2.1', 'host:21118', '123456789@host?key=x']) {
+      await model.handlePeerInfo(model.cachedPeerData.peerInfo, target, false);
+    }
+    await tester.pump();
+    expect(audit.requests, isEmpty);
+    expect(audit.guid, isEmpty);
   });
 
   test('connection locations use the API that issued the login token',
