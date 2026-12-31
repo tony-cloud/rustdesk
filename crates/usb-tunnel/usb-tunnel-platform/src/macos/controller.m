@@ -97,6 +97,8 @@ typedef NS_ENUM(uint8_t, ControlPhase) {
 @property uint64_t setup;
 @property ControlPhase phase;
 @property uint8_t interval;
+@property uint8_t transferType;
+@property IOUSBHostCIMessage pendingPause;
 @end
 
 @implementation TunnelEndpoint
@@ -188,8 +190,22 @@ typedef NS_ENUM(uint8_t, ControlPhase) {
             if (ep.phase == ControlDataPending)
                 ep.phase = status == 0 ? ControlStatusPending : ControlIdle;
         }
-        if (![machine enqueueTransferCompletionForMessage:message status:transferStatus(status)
+        IOUSBHostCIMessage pause = ep.pendingPause;
+        IOUSBHostCIMessageStatus result = transferStatus(status);
+        if (pause.control && status == -104 && !length)
+            result = IOUSBHostCIMessageStatusEndpointStopped;
+        if (![machine enqueueTransferCompletionForMessage:message status:result
                                          transferLength:length error:NULL]) return NO;
+        if (pause.control) {
+            ep.pendingPause = (IOUSBHostCIMessage){0};
+            // A transfer error can halt the endpoint before the pause response.
+            IOUSBHostCIEndpointState state = machine.endpointState;
+            if (state != IOUSBHostCIEndpointStateActive && state != IOUSBHostCIEndpointStateHalted)
+                return NO;
+            IOUSBHostCIMessageStatus response = state == IOUSBHostCIEndpointStateActive
+                ? IOUSBHostCIMessageStatusSuccess : IOUSBHostCIMessageStatusNotPermitted;
+            return [machine respondToCommand:&pause status:response error:NULL];
+        }
         return [self service:ep];
     }
     // Endpoint pause or destruction won the race. Never dereference a retired ring.
@@ -319,8 +335,25 @@ typedef NS_ENUM(uint8_t, ControlPhase) {
     if (type == IOUSBHostCIMessageTypeEndpointCreate || type == IOUSBHostCIMessageTypeEndpointUpdate) {
         const IOUSBEndpointDescriptor *descriptor =
             endpointDescriptor((const IOUSBDescriptorHeader *)command->data1);
-        if (!descriptor || descriptor->bEndpointAddress != ep.machine.endpointAddress) return NO;
+        // The state machine publishes its address only after the Create response.
+        uint8_t address = (command->data0 & IOUSBHostCICommandMessageData0EndpointAddress) >>
+                          IOUSBHostCICommandMessageData0EndpointAddressPhase;
+        if (!descriptor || descriptor->bEndpointAddress != address) return NO;
         ep.interval = descriptor->bInterval;
+        ep.transferType = IOUSBGetEndpointType(descriptor);
+    }
+    if (type == IOUSBHostCIMessageTypeEndpointPause && ep.sequence &&
+        ep.transferType == kIOUSBEndpointTypeBulk &&
+        ep.machine.endpointState == IOUSBHostCIEndpointStateActive) {
+        uint8_t address = ep.machine.endpointAddress;
+        IOUSBHostCIMessage issued = ep.transfer;
+        if ((address & 0x80) && (address & 0x0f) &&
+            IOUSBHostCIMessageTypeFromMessage(&issued) == IOUSBHostCIMessageTypeNormalTransfer) {
+            // Keep the slot mapped until the local proxy decides whether the read won.
+            ep.pendingPause = *command;
+            return ++_sequence && usb_tunnel_request(_sequence, ep.sequence, address, 0,
+                                                     false, 0, NULL, 0);
+        }
     }
     if ((type == IOUSBHostCIMessageTypeEndpointPause ||
          type == IOUSBHostCIMessageTypeEndpointDestroy) && ![self stopEndpoint:ep]) return NO;

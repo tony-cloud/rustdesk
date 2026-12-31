@@ -132,12 +132,16 @@ async fn serve(mut socket: UnixStream, mut requests: mpsc::Receiver<Urb>) -> io:
                 .borrow_mut()
                 .remove(&reply.seqnum)
                 .ok_or_else(|| io::Error::other("Unknown USB controller request"))?;
-            if reply.command == RET_UNLINK {
-                if reply.status == -104 {
-                    pending.borrow_mut().remove(&request.unlink_seqnum);
+            let seqnum = if reply.command == RET_UNLINK {
+                // Only a winning cancellation replaces the submit completion.
+                let target = request.unlink_seqnum;
+                if reply.status != -104 || pending.borrow_mut().remove(&target).is_none() {
+                    continue;
                 }
-                continue;
-            }
+                target
+            } else {
+                reply.seqnum
+            };
             let status = match reply.iso.first() {
                 Some(packet) if reply.status == 0 => packet.status,
                 _ => reply.status,
@@ -149,7 +153,7 @@ async fn serve(mut socket: UnixStream, mut requests: mpsc::Receiver<Urb>) -> io:
             };
             // read_reply checks the requested length, direction and ISO layout.
             // The controller copies IN bytes before this synchronous call returns.
-            if !unsafe { usb_tunnel_complete(reply.seqnum, status, bytes, reply.length) } {
+            if !unsafe { usb_tunnel_complete(seqnum, status, bytes, reply.length) } {
                 return Err(io::Error::other("USB controller rejected a transfer"));
             }
         }
