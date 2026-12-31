@@ -300,7 +300,9 @@ The [macOS controller](../crates/usb-tunnel/usb-tunnel-platform/src/macos/contro
 
 To build USB-enabled Windows, macOS and Linux Flutter clients, manually run [CI](../.github/workflows/ci.yml) with `usb_tunnel` enabled. The `usb-tunnel-desktop` job calls [flutter-build.yml](../.github/workflows/flutter-build.yml) with `upload-artifact: false`. The build flag defaults to off and stays off for artifact uploads. Hosted builds do not test physical device sharing.
 
-The [Ubuntu 24.04 x86_64 workflow](../.github/workflows/ci.yml) specifies the standalone suite and USB-enabled root library tests filtered by `usb`. The root workspace suite covers the adapter. When artifact uploads are disabled, the [Windows x86_64 and macOS ARM64 test steps](../.github/workflows/flutter-build.yml) run the standalone suite, adapter library tests and USB-filtered root tests. The Linux job also checks the host binary with `cargo check --locked -p rustdesk --target=${{ matrix.job.target }} --features usb-tunnel --bin tcdesk-usb-host`. The Windows job checks the viewer with `cargo check --locked --release -p tcdesk_usb --features share-cli --bin tcdesk-usb-share`. Hosted execution remains unverified. CI scheduled no runs for three verification pushes.
+The [Ubuntu 24.04 x86_64 workflow](../.github/workflows/ci.yml) specifies the standalone suite and USB-enabled root library tests filtered by `usb`. The root workspace suite covers the adapter. When artifact uploads are disabled, the [Windows x86_64 and macOS ARM64 test steps](../.github/workflows/flutter-build.yml) run the standalone suite, adapter library tests and USB-filtered root tests. The Linux job also checks the host binary with `cargo check --locked -p rustdesk --target=${{ matrix.job.target }} --features usb-tunnel --bin tcdesk-usb-host`. The Windows job checks the viewer with `cargo check --locked --release -p tcdesk_usb --features share-cli --bin tcdesk-usb-share`.
+
+At `37480f414`, ten [USB CI jobs](https://github.com/tony-cloud/rustdesk/actions/runs/52871876931) passed, including Windows and Linux on both x64 and ARM64, and macOS on Intel. Neither the first attempt nor the [retry](https://github.com/tony-cloud/rustdesk/actions/runs/52871876931/attempts/2) obtained an Apple Silicon runner.
 
 ### Local verification
 
@@ -308,7 +310,8 @@ The latest macOS ARM64 run includes three `vhci_probe` checks. The earlier Rust 
 
 | Environment | Local results |
 | --- | --- |
-| macOS ARM64 | 68 standalone, 19 adapter and 11 Flutter widget tests passed. The USB-enabled root library passed 11 tests matching `usb`. Earlier runs covered the root library with and without Flutter. The Flutter build passed all five admission tests with USB enabled and all four with USB disabled. |
+| macOS ARM64 at `1760844b0` | The USB-enabled app built with ad hoc signing. 465 root, 22 clipboard, 73 standalone and 19 adapter tests passed. This run used no production USB host controller entitlement and did not verify physical device sharing. |
+| Earlier macOS ARM64 runs | 68 standalone, 19 adapter and 11 Flutter widget tests passed. The USB-enabled root library passed 11 tests matching `usb`. Earlier runs covered the root library with and without Flutter. The Flutter build passed all five admission tests with USB enabled and all four with USB disabled. |
 | macOS ARM64 minimum toolchain | With Rust and Cargo 1.81.0, `cargo test --locked --manifest-path crates/usb-tunnel/Cargo.toml` passed all 64 standalone tests, exited 0 and left the lockfile unchanged. |
 | macOS ARM64 Rust release build | In a clean temporary workspace with Rust 1.90.0 and `MACOSX_DEPLOYMENT_TARGET=13.0`, `cargo build --locked --release --lib --bin service --features flutter,usb-tunnel` succeeded. The build linked IOUSBHost and emitted no USB warnings. |
 | macOS x86_64 under Rosetta | 64 standalone tests passed. |
