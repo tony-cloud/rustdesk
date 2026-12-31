@@ -1543,8 +1543,7 @@ class RustdeskImpl {
 
   Future<void> sessionSendNote(
       {required UuidValue sessionId, required String note, dynamic hint}) {
-    return Future(
-        () => _setSession(sessionId, ['send_note', note]));
+    return _setPeerControl(sessionId, ['send_note', note]);
   }
 
   Future<String> sessionAlternativeCodecs(
@@ -2254,8 +2253,7 @@ class RustdeskImpl {
 
   Future<void> sessionSetAuditGuid(
       {required UuidValue sessionId, required String guid, dynamic hint}) {
-    return Future(
-        () => _setSession(sessionId, ['audit_guid', guid]));
+    return _setPeerControl(sessionId, ['audit_guid', guid]);
   }
 
   String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {

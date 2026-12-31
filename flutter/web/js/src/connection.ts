@@ -747,6 +747,7 @@ export class BrowserSession {
     }
     this.peer = info;
     this.peerEncoding = info.encoding;
+    const repeatLogin = this.authenticated;
     this.authenticated = true;
     this.startVideoQuality();
     if (this.kvm && info.hardware_kvm) {
@@ -778,6 +779,7 @@ export class BrowserSession {
     const { displays, features, resolutions, ...peerInfo } = info;
     this.callbacks.event('peer_info', {
       ...peerInfo, displays: displays.map(displayEvent), features: features ?? {}, resolutions: resolutions?.resolutions ?? [],
+      ...(repeatLogin && { repeat_login: true }),
     });
     this.callbacks.inputAllowed(this.hasPermission('keyboard'));
     this.peerControls?.offerWindowsSessions();

@@ -1535,15 +1535,22 @@ class FfiModel with ChangeNotifier {
       String auditServer() => bind.sessionGetAuditServerSync(
           sessionId: sessionId, typ: "conn/active");
       final url = auditServer();
-      if (url.isEmpty ||
-          bind.sessionGetAuditGuid(sessionId: sessionId).isNotEmpty) {
+      if (url.isEmpty) return;
+      final sameAttempt = capturePeerControlAttempt(sessionId);
+      final previousGuid = bind.sessionGetAuditGuid(sessionId: sessionId);
+      if (isWeb && !isCache) {
+        // A Web reconnect can reuse the wire session ID for a new audit row.
+        if (!sameAttempt()) return;
+        unawaited(bind.sessionSetAuditGuid(sessionId: sessionId, guid: ''));
+      } else if (previousGuid.isNotEmpty) {
         return;
       }
       final initialConnSessionId =
           bind.sessionGetConnSessionId(sessionId: sessionId);
       if (!RegExp(r'^[1-9][0-9]*$').hasMatch(initialConnSessionId)) return;
       final connType = switch (parent.target?.connType) {
-        ConnType.defaultConn => _hardwareKvmRequested ? 5 : 0,
+        _ when _hardwareKvmRequested => 5,
+        ConnType.defaultConn => 0,
         ConnType.fileTransfer => 1,
         ConnType.portForward => 2,
         ConnType.rdp => 2,
@@ -1588,6 +1595,7 @@ class FfiModel with ChangeNotifier {
       }
 
       bool current() =>
+          sameAttempt() &&
           http.isCurrentWebAccount() &&
           !bind.isDisableAccount() &&
           parent.target?.closed == false &&
@@ -1613,7 +1621,7 @@ class FfiModel with ChangeNotifier {
           if (snapshot != null && await account() != snapshot) return;
           if (!current() || response.statusCode != 200) return;
           final guid = jsonDecode(response.body) as String?;
-          if (guid != null && guid.isNotEmpty) {
+          if (guid != null && guid.isNotEmpty && guid != previousGuid) {
             await bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
             return;
           }
@@ -1643,7 +1651,9 @@ class FfiModel with ChangeNotifier {
         : () => true;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
-    _queryAuditGuid(peerId, isCache);
+    if (!isWeb || evt['repeat_login'] != 'true') {
+      _queryAuditGuid(peerId, isCache);
+    }
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.

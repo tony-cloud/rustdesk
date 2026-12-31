@@ -28,7 +28,8 @@ interface TrustPeer {
 
 function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginRequest) => void, approval = false,
   cameraStatus?: KvmStatus | null, terminalPeer?: Partial<PeerInfo> | string, trust?: TrustPeer,
-  managed?: { offer: (key: Uint8Array) => string; success: Uint8Array; deny?: boolean }) {
+  managed?: { offer: (key: Uint8Array) => string; success: Uint8Array; deny?: boolean },
+  accountToken = managed ? 'account-token' : '') {
   const server = sodium.crypto_sign_keypair();
   const host = sodium.crypto_sign_keypair();
   const ephemeral = sodium.crypto_box_keypair();
@@ -59,7 +60,7 @@ function pair(signedId: string, exchangeVersion: number, onLogin: (login: LoginR
       if (this.url.pathname === '/ws/id') {
         const request = RendezvousMessage.decode(data).union;
         expect(request?.$case).toBe('punch_hole_request');
-        if (request?.$case === 'punch_hole_request') expect(request.value.token).toBe(managed ? 'account-token' : '');
+        if (request?.$case === 'punch_hole_request') expect(request.value.token).toBe(accountToken);
         this.reply(RendezvousMessage.encode({ union: { $case: 'relay_response', value: RelayResponse.fromPartial({
           uuid: '99999999-8888-4777-8666-555555555555', union: { $case: 'pk', value: signedHost },
         }) } }).finish());
@@ -307,6 +308,72 @@ test.each(['confirmed', 'wrong confirmation', 'different host key', 'different i
       browser.setByName?.('session_close', sessionId);
     }
   });
+
+test('a reconnect with the same session ID keeps notes tied to the right audit row', async () => {
+  await cryptoReady();
+  const { installBridge } = jest.requireActual<typeof import('./bridge')>('./bridge');
+  const peer = pair(peerId, 1, jest.fn(), false, undefined, { hostname: peerId }, undefined, undefined, 'fixture');
+  const issuer = 'https://account.test';
+  const storage = new Map([['web-account-credential', JSON.stringify({
+    token: 'fixture', issuer, rendezvous: 'wss://test.invalid/ws/id', key: peer.key,
+  })]]);
+  const fetch = jest.fn(async (_url: URL, _options: RequestInit) => new Response('{}'));
+  const events: Record<string, string>[] = [];
+  const browser = {
+    localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
+    crypto, fetch, navigator: { userAgent: 'Windows NT' }, location: new URL('https://page.invalid/webui/'),
+    document: { addEventListener: jest.fn() }, addEventListener: jest.fn(),
+    onGlobalEvent: (value: string) => events.push(JSON.parse(value)),
+  } as unknown as RuntimeWindow;
+  const sessionId = 'audit';
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const read = (name: string) => browser.getByName?.(name, '', sessionId);
+  const write = (name: string, value = '') => browser.setByName?.(name, value, null, sessionId);
+  let finish!: (response: Response) => void;
+  try {
+    await installBridge(browser, { 'api-server': issuer, 'custom-rendezvous-server': 'wss://test.invalid', key: peer.key });
+    expect(browser.setByName?.('session_add_sync', JSON.stringify({ id: peerId, sessionId, password: 'test', isFileTransfer: true }))).toBe('');
+    browser.setByName?.('session_start', JSON.stringify({ sessionId }));
+    await flush();
+    expect(events).toContainEqual(expect.objectContaining({ name: 'peer_info' }));
+    const wireId = read('conn_session_id');
+    write('audit_guid', '');
+    write('send_note', 'legacy');
+    await flush();
+    expect(fetch.mock.calls[0][1].method).toBe('POST');
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ id: peerId, session_id: Number(wireId), note: 'legacy' });
+    write('audit_guid', 'first');
+    peer.sendFromPeer({ $case: 'login_response', value: LoginResponse.fromPartial({
+      union: { $case: 'peer_info', value: { hostname: peerId } },
+    }) });
+    await flush();
+    fetch.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    write('send_note', 'pending');
+    write('reconnect');
+    expect([read('audit_guid'), read('last_audit_note')]).toEqual(['first', 'legacy']);
+    await flush();
+    expect(read('conn_session_id')).toBe(wireId);
+    expect(events.filter(e => e.name === 'peer_info').map(e => e.repeat_login)).toEqual([undefined, 'true', undefined]);
+    write('audit_guid', '');
+    write('send_note', 'ambiguous');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(events).toContainEqual({ name: 'toast', text: 'Could not save the session note' });
+    expect([read('audit_guid'), read('last_audit_note')]).toEqual(['', '']);
+    write('audit_guid', 'second');
+    write('send_note', 'new');
+    await flush();
+    const [url, options] = fetch.mock.calls[2];
+    expect([String(url), options.method, JSON.parse(String(options.body))]).toEqual([
+      issuer + '/api/audit', 'PUT', { guid: 'second', note: 'new' },
+    ]);
+    finish(new Response('{}'));
+    await flush();
+    expect(read('last_audit_note')).toBe('new');
+  } finally {
+    finish?.(new Response('{}'));
+    browser.setByName?.('session_close', sessionId);
+  }
+});
 
 test('a signed Windows peer can stream on classic WebSocket and waits for all 32 writes before the EOF grant', async () => {
   await cryptoReady();

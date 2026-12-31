@@ -835,20 +835,32 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         if (active?.session.hasPermission('restart')) sendMisc({ $case: 'restart_remote_device', value: true });
         return;
       case 'audit_guid':
-        if (active && auditServer('conn')) active.auditGuid = value;
+        if (active && auditServer('conn')) {
+          if (!value) active.lastNote = undefined;
+          // Only sessions that never had a GUID can use the legacy note endpoint.
+          if (value || active.auditGuid !== undefined) active.auditGuid = value;
+        }
         return;
       case 'send_note': {
         const current = active;
         const url = auditServer('conn');
         if (!current || !url) return;
+        const guid = current.auditGuid;
+        const failed = () => event('toast', { text: 'Could not save the session note' });
+        if (guid === '') return failed();
+        const attempt = current.session.peerControlAttempt;
+        const canReport = () => current === active && current.session.peerControlAttempt === attempt &&
+          auditServer('conn') === url && (!guid || guid === current.auditGuid);
         void accountHttp.request({
-          url, method: 'post', revision: String(current.auditRevision), header: JSON.stringify({ 'Content-Type': 'application/json', Authorization: `Bearer ${accountScope.token()}` }),
-          body: JSON.stringify({ id: current.session.request.id, session_id: Number(current.session.sessionId), note: value }),
+          url: guid ? url.replace(/\/conn$/, '') : url, method: guid ? 'put' : 'post',
+          revision: String(current.auditRevision), header: JSON.stringify({ 'Content-Type': 'application/json', Authorization: `Bearer ${accountScope.token()}` }),
+          body: JSON.stringify(guid ? { guid, note: value } :
+            { id: current.session.request.id, session_id: Number(current.session.sessionId), note: value }),
         }).then((response) => {
           if (response.status_code < 200 || response.status_code >= 300) throw new Error('Could not save the session note');
-          if (current === active) current.lastNote = value;
+          if (canReport()) current.lastNote = value;
         }).catch(() => {
-          if (current === active) event('toast', { text: 'Could not save the session note' });
+          if (canReport()) failed();
         });
         return;
       }
