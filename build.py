@@ -735,7 +735,7 @@ def build_flutter_deb(version, features):
     generate_control_file(version)
     system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
     md5_file_folder("tmpdeb/")
-    system2('dpkg-deb -b tmpdeb tcdesk.deb;')
+    _pack_staged_deb('usb-tunnel' in features.split(','))
 
     system2('/bin/rm -rf tmpdeb/')
     system2('/bin/rm -rf ../res/DEBIAN/control')
@@ -791,7 +791,29 @@ def assert_staged_binary_is_drm():
             'the cargo line that produced it is missing the feature: --features ...,drm,drm-wake')
 
 
-def build_deb_from_folder(version, binary_folder):
+def _pack_staged_deb(require_usb):
+    # --package and --skip-cargo can supply a USB build without passing --usb-tunnel.
+    app = Path('tmpdeb/usr/share/tcdesk/tcdesk')
+    library = app.parent / 'lib/librustdesk.so'
+    linked = any(p.is_symlink() for p in reversed(list(library.parents))) or library.is_symlink()
+    if require_usb and linked:
+        raise RuntimeError(f'--usb-tunnel does not allow symlinks in {library}')
+    if not library.is_file() or not _carries_drmtap_marker(library, b'/run/tcdesk-usb-v1.sock'):
+        if require_usb:
+            raise RuntimeError(f'--usb-tunnel requires {library} built with the usb-tunnel feature')
+        system2('dpkg-deb -b tmpdeb tcdesk.deb;')
+        return
+    if linked or app.is_symlink() or not app.is_file():
+        raise RuntimeError(f'USB packages require regular files at {app} and {library} without symlinks')
+    # The broker checks the executable and its parents. The seat user needs access
+    # even when the builder used a restrictive umask.
+    system2(r'find tmpdeb/usr \( -type d -o -type f \) -exec chmod a+rX,go-w {} +')
+    system2('find tmpdeb -maxdepth 1 -type d -exec chmod 755 {} +')
+    system2(f'chmod 755 {app}')
+    system2('dpkg-deb --root-owner-group -b tmpdeb tcdesk.deb;')
+
+
+def build_deb_from_folder(version, binary_folder, require_usb=False):
     os.chdir('flutter')
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
@@ -855,7 +877,7 @@ def build_deb_from_folder(version, binary_folder):
     generate_control_file(version)
     system2('cp -a ../res/DEBIAN/* tmpdeb/DEBIAN/')
     md5_file_folder("tmpdeb/")
-    system2('dpkg-deb -b tmpdeb tcdesk.deb;')
+    _pack_staged_deb(require_usb)
 
     system2('/bin/rm -rf tmpdeb/')
     system2('/bin/rm -rf ../res/DEBIAN/control')
@@ -1027,7 +1049,7 @@ def main():
     portable = args.portable
     package = args.package
     if package:
-        build_deb_from_folder(version, package)
+        build_deb_from_folder(version, package, args.usb_tunnel)
         return
     res_dir = 'resources'
     external_resources(flutter, args, res_dir)

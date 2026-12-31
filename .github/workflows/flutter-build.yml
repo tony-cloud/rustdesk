@@ -2317,6 +2317,37 @@ jobs:
             echo "::error::$deb was not built with the drm feature"
             exit 1
           fi
+          if [[ -n "$USB_TUNNEL_ARG" ]]; then
+            dpkg-deb --fsys-tarfile "$deb" | python3 -c '
+          import sys, tarfile
+          from pathlib import PurePosixPath
+
+          app = PurePosixPath("usr/share/tcdesk/tcdesk")
+          lib = app.parent / "lib/librustdesk.so"
+          required = {app, lib, *lib.parents} - {PurePosixPath(".")}
+          missing = required.copy()
+          with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+              for entry in archive:
+                  path = PurePosixPath(entry.name)
+                  if path not in required:
+                      continue
+                  valid_type = entry.isfile() if path in (app, lib) else entry.isdir()
+                  if not valid_type or entry.uid or entry.gid or entry.mode & 0o022:
+                      sys.exit(f"::error::Unsafe USB tunnel package entry: {entry.name}")
+                  if path != lib and not entry.mode & 0o001:
+                      sys.exit(f"::error::Other users cannot execute or traverse {path}")
+                  if path in (app, lib) and not entry.mode & 0o004:
+                      sys.exit(f"::error::Other users cannot read {path}")
+                  missing.discard(path)
+          sys.stdin.buffer.read()  # Drain tar padding so dpkg-deb can finish writing.
+          if missing:
+              sys.exit(f"::error::Missing USB tunnel package entries: {missing}")
+          '
+            if ! grep -qF /run/tcdesk-usb-v1.sock /tmp/deb/usr/share/tcdesk/lib/librustdesk.so; then
+              echo "::error::$deb was not built with the USB tunnel socket"
+              exit 1
+            fi
+          fi
         shell: bash
 
       - name: Upload deb
