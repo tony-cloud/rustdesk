@@ -14,7 +14,7 @@ use std::{
     io,
     pin::Pin,
     sync::{Arc, OnceLock},
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
 };
 use tokio::{
     io::{duplex, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
@@ -42,14 +42,22 @@ pub fn prepare(stream: &mut Stream) -> io::Result<()> {
     Ok(())
 }
 
+/// Keep the shutdown acknowledgement with the duplex endpoint so a borrowed
+/// connection cannot report success before the encrypted sink closes.
+pub struct Bridge(DuplexStream, oneshot::Sender<()>);
+
 /// Terminal handoff. Drop the connection on return or cancellation. A partially
 /// sent record cannot be retried and the split receive counter lives in this pump.
-pub async fn drive(stream: &mut Stream, mut local: DuplexStream) -> io::Result<()> {
+pub async fn drive(stream: &mut Stream, Bridge(mut local, drained): Bridge) -> io::Result<()> {
     prepare(stream)?;
-    pump(stream, &mut local).await
+    pump(stream, &mut local, drained).await
 }
 
-async fn pump(stream: &mut Stream, local: &mut DuplexStream) -> io::Result<()> {
+async fn pump(
+    stream: &mut Stream,
+    local: &mut DuplexStream,
+    drained: oneshot::Sender<()>,
+) -> io::Result<()> {
     let Stream::Tcp(tcp) = stream else {
         return Err(io::ErrorKind::Unsupported.into());
     };
@@ -65,7 +73,9 @@ async fn pump(stream: &mut Stream, local: &mut DuplexStream) -> io::Result<()> {
         loop {
             let n = reader.read(&mut buf).await?;
             if n == 0 {
-                return sink.close().await;
+                sink.close().await?;
+                let _ = drained.send(());
+                return Ok(());
             }
             sink.send(Bytes::from(tx.enc(&buf[..n]))).await?;
         }
@@ -90,16 +100,18 @@ async fn pump(stream: &mut Stream, local: &mut DuplexStream) -> io::Result<()> {
 pub fn owned(mut stream: Stream, guard: impl Send + 'static) -> io::Result<crate::BoxStream> {
     prepare(&mut stream)?;
     let (io, mut local) = duplex(CAPACITY);
+    let (drained, shutdown) = oneshot::channel();
     let failure = Arc::new(OnceLock::new());
     let report = Arc::clone(&failure);
     let task = tokio::spawn(async move {
         let _guard = guard;
-        if let Err(error) = pump(&mut stream, &mut local).await {
+        if let Err(error) = pump(&mut stream, &mut local, drained).await {
             report.get_or_init(|| error);
         }
     });
     Ok(Box::new(Connection {
         io,
+        shutdown: Some(shutdown),
         _guard: AbortOnDropHandle::new(task),
         failure: Some(failure),
     }))
@@ -109,23 +121,26 @@ pub fn owned(mut stream: Stream, guard: impl Send + 'static) -> io::Result<crate
 /// duplex EOF alone would strand the socket if the peer stopped reading.
 pub fn borrowed() -> (
     crate::BoxStream,
-    DuplexStream,
+    Bridge,
     impl Future<Output = ()> + Send + 'static,
 ) {
     let (io, local) = duplex(CAPACITY);
+    let (drained, shutdown) = oneshot::channel();
     let (guard, closed) = oneshot::channel::<()>();
     let stream = Connection {
         io,
+        shutdown: Some(shutdown),
         _guard: guard,
         failure: None,
     };
-    (Box::new(stream), local, async move {
+    (Box::new(stream), Bridge(local, drained), async move {
         let _ = closed.await;
     })
 }
 
 struct Connection<G> {
     io: DuplexStream,
+    shutdown: Option<oneshot::Receiver<()>>,
     _guard: G,
     failure: Option<Arc<OnceLock<io::Error>>>,
 }
@@ -161,7 +176,14 @@ impl<G: Unpin> AsyncWrite for Connection<G> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
+        if let Some(done) = &mut self.shutdown {
+            if done.is_terminated() || ready!(Pin::new(done).poll(cx)).is_err() {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            self.shutdown = None;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 

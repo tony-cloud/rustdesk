@@ -379,11 +379,14 @@ pub async fn run_exporter<L: TunnelStream, W: TunnelStream>(
             .get(&seq)
             .map(|entry| entry.req.clone())
     };
-    loop {
+    let outcome = 'pump: loop {
         let read = read_reply(&mut reader, lookup);
         tokio::pin!(read);
         loop {
+            // A refill can fail on driver close while earlier replies are still
+            // buffered. Those reads are bounded by the outstanding submissions.
             tokio::select! {
+                biased;
                 _ = link::stopped(&mut stop) => return Ok(()),
                 result = &mut drive => return result.map_err(|err| {
                     if err.kind() == io::ErrorKind::NotConnected {
@@ -392,13 +395,31 @@ pub async fn run_exporter<L: TunnelStream, W: TunnelStream>(
                         err
                     }
                 }),
-                result = &mut write => return result,
                 result = &mut read => {
-                    state.reply(result.map_err(physical_error)?)?;
+                    if let Err(err) = result.map_err(physical_error).and_then(|urb| state.reply(urb)) {
+                        break 'pump Err(err);
+                    }
                     break;
                 }
+                result = &mut write => break 'pump result,
                 Some((body, compressed)) = rx.recv() => state.receive(body, compressed)?,
             }
         }
+    };
+    if outcome
+        .as_ref()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotConnected)
+    {
+        let drain = tokio::select! {
+            _ = link::stopped(&mut stop) => return Ok(()),
+            result = state.wan.shutdown(drive) => result,
+        };
+        drain.map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("physical USB disconnected, WAN drain failed: {err}"),
+            )
+        })?;
     }
+    outcome
 }

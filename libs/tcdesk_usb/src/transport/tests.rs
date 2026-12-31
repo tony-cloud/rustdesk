@@ -58,6 +58,36 @@ async fn preserves_login_counters_and_distinguishes_keepalives_from_usb_bytes() 
 }
 
 #[tokio::test]
+async fn shutdown_delivers_the_last_reply_before_drop() {
+    for borrowed_socket in [false, true] {
+        let (mut client, mut peer) = pair().await;
+        let mut usb = if borrowed_socket {
+            let (usb, bridge, revoked) = borrowed();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = revoked => (),
+                    result = drive(&mut client, bridge) => result.unwrap(),
+                }
+            });
+            usb
+        } else {
+            owned(client, ()).unwrap()
+        };
+        timeout(Duration::from_secs(3), async {
+            usb.write_all(b"final reply").await.unwrap();
+            usb.shutdown().await.unwrap();
+            usb.shutdown().await.unwrap();
+            drop(usb);
+            assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"final reply");
+            assert!(peer.next().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn dropping_a_backpressured_tunnel_releases_the_relay_guard() {
     let (client, mut peer) = pair().await;
     let (guard, released) = oneshot::channel::<()>();

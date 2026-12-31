@@ -6,7 +6,7 @@ use tokio::{
 };
 use usb_tunnel_proto::{
     read_command, read_frame, read_reply, write_frame, write_urb, Body, Descriptor,
-    DescriptorSnapshot, Pending, Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT, RET_SUBMIT,
+    DescriptorSnapshot, Frame, Pending, Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT, RET_SUBMIT,
     RET_UNLINK,
 };
 use usb_tunnel_proxy::{run_exporter, run_importer, PumpOptions};
@@ -519,6 +519,101 @@ async fn final_bulk_in_before_eof_completes_once() {
             .unwrap_err();
         assert_eq!(host.read(&mut [0]).await.unwrap(), 0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_bulk_in_before_driver_close_completes_once() {
+    // Exercise fragmented writes and a whole burst buffered before EOF.
+    for (read_ahead_depth, capacity) in [(0, 8), (2, 8), (4, 8192)] {
+        let (host, vhci) = duplex(8192);
+        let (device, stub) = duplex(8192);
+        let (left, right) = duplex(capacity);
+        let (_stop, rx) = watch::channel(false);
+        let opts = PumpOptions {
+            read_ahead_depth,
+            ..options()
+        };
+        let export = tokio::spawn(run_exporter(
+            stub,
+            right,
+            snapshot(0x303a),
+            opts.clone(),
+            rx.clone(),
+        ));
+        let import = tokio::spawn(run_importer(vhci, left, snapshot(0x303a), opts, rx));
+        let mut link = Link {
+            host,
+            device,
+            _stop,
+        };
+        let requests: Vec<_> = (1..=u32::from(read_ahead_depth.max(2)))
+            .map(|seq| input(seq, 1, 64))
+            .collect();
+        for request in &requests {
+            write_urb(&mut link.host, request).await.unwrap();
+        }
+        // A local descriptor hit confirms all waiters are registered.
+        let barrier = Urb {
+            setup: [0x80, 6, 0, 1, 0, 0, 8, 0],
+            ..input(5, 0, 8)
+        };
+        assert_eq!(link.local(&barrier).await.status, 0);
+        let mut physical = Vec::new();
+        for _ in &requests {
+            physical.push(link.physical_request().await);
+        }
+        for (submit, request) in physical.iter().zip(&requests) {
+            link.complete(submit, &[request.seqnum as u8]).await;
+        }
+        drop(link.device);
+
+        let importer = timeout(IO_TIMEOUT, import)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        for request in &requests {
+            let result = reply(&mut link.host, request).await;
+            assert_eq!(
+                result.status, 0,
+                "depth {read_ahead_depth}, seq {}, importer {importer:?}",
+                request.seqnum
+            );
+            assert_eq!(result.data, [request.seqnum as u8]);
+        }
+        let err = timeout(IO_TIMEOUT, export)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(link.host.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_close_with_stalled_wan_still_returns_disconnect() {
+    let (mut device, stub) = duplex(8192);
+    let (mut peer, wan) = duplex(8);
+    let (_stop, rx) = watch::channel(false);
+    let export = tokio::spawn(run_exporter(stub, wan, snapshot(0x303a), options(), rx));
+    let frame = Frame {
+        device_id: 1,
+        generation: 1,
+        body: Body::Urb(input(1, 1, 64)),
+    };
+    write_frame(&mut peer, &frame, true, true).await.unwrap();
+    let submit = read_command(&mut device).await.unwrap();
+    write_urb(&mut device, &submit.completion(0, vec![42]))
+        .await
+        .unwrap();
+    drop(device);
+    let err = timeout(IO_TIMEOUT, export)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
 }
 
 #[tokio::test(start_paused = true)]

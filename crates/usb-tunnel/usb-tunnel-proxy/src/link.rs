@@ -1,17 +1,18 @@
 use super::{invalid, PumpOptions, MAX_BYTES, MAX_PENDING, WINDOW};
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{
-    io::split,
+    io::{split, AsyncWriteExt},
     sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
-    time::{interval_at, sleep_until, Instant, MissedTickBehavior},
+    time::{interval_at, sleep, sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use usb_tunnel_proto::{read_frame, write_frame, Body, Frame, TunnelStream, MAX_DATA};
 
 type Outgoing = (Body, bool, OwnedSemaphorePermit);
+const DRAIN: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub(super) struct Sender {
-    tx: mpsc::Sender<Outgoing>,
+    tx: mpsc::Sender<Option<Outgoing>>,
     budget: Arc<Semaphore>,
 }
 
@@ -28,8 +29,27 @@ impl Sender {
             .try_acquire_many_owned(bytes as u32)
             .map_err(|_| invalid("USB link write budget exhausted"))?;
         self.tx
-            .try_send((body, bulk, permit))
+            .try_send(Some((body, bulk, permit)))
             .map_err(|_| invalid("USB link write queue unavailable"))
+    }
+
+    pub(super) async fn shutdown(
+        &self,
+        drive: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        // Queue the shutdown behind every accepted reply, including any frame
+        // the writer has already started. Keep driving a full queue for space.
+        let close = async {
+            self.tx
+                .send(None)
+                .await
+                .map_err(|_| invalid("USB sender stopped"))
+        };
+        timeout(DRAIN, async {
+            tokio::try_join!(drive, close)?;
+            Ok(())
+        })
+        .await?
     }
 }
 
@@ -136,7 +156,10 @@ fn open_link<W: TunnelStream>(
             }
         };
         let write = async {
-            while let Some((body, bulk, _permit)) = writes.recv().await {
+            while let Some(message) = writes.recv().await {
+                let Some((body, bulk, _permit)) = message else {
+                    return writer.shutdown().await;
+                };
                 let frame = Frame {
                     device_id: options.device_id,
                     generation: options.generation,
@@ -146,10 +169,30 @@ fn open_link<W: TunnelStream>(
             }
             Err(invalid("USB sender stopped"))
         };
-        let result = tokio::select! {
-            result = read => result,
-            result = write => result,
-            result = heartbeat(out.clone(), pong_rx) => result,
+        let heartbeat = heartbeat(out.clone(), pong_rx);
+        let result = if drain_replies {
+            tokio::pin!(read, heartbeat);
+            tokio::select! {
+                result = &mut heartbeat => result,
+                result = &mut read => result,
+                result = write => {
+                    // A failed credit write can race several buffered replies.
+                    // Finish reading them without retrying the write or replacing its error.
+                    tokio::select! {
+                        biased;
+                        _ = sleep(DRAIN) => (),
+                        _ = heartbeat => (),
+                        _ = read => (),
+                    }
+                    result
+                }
+            }
+        } else {
+            tokio::select! {
+                result = read => result,
+                result = write => result,
+                result = heartbeat => result,
+            }
         };
         wait_for_delivery().await?;
         result
