@@ -27,6 +27,8 @@ python3 build.py --flutter --usb-tunnel
 
 The flag requires `--flutter` on macOS 13+, Windows or a Linux deb or pacman build. On macOS it sets the deployment target to 13.0 for both Cargo and Flutter's Xcode build. Add `--print-features` to inspect the Cargo feature list without building. `--skip-cargo` reuses the existing native artifacts and `--package <folder>` packages a staged Debian build. Both require artifacts already built with `usb-tunnel`. The optional `--rkmpp` combination requires a native Linux ARM64 build without either reuse flag.
 
+For Debian USB packages, stage `/usr/share/tcdesk/tcdesk` and `/usr/share/tcdesk/lib/librustdesk.so` as regular files with no symlinks in either path. With `--usb-tunnel`, `build.py` requires the USB socket marker (`/run/tcdesk-usb-v1.sock`) in the staged library. Since `07504583e`, it packages USB builds with root ownership and removes group and other write permissions from files and directories under `/usr` so the broker can verify the launcher.
+
 Install the appropriate [native drivers and helpers](#native-deployment) and verify that the installed service recognizes the local console process. A portable binary alone cannot acquire a privileged lease.
 
 1. Connect using an encrypted TCP desktop session with a verified host identity. Use Auto or TCP in the connection settings. Open **USB devices** in the viewer toolbar or the host connection manager.
@@ -520,6 +522,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Export probe failed' }
 Expect two matching one-byte replies, each taking at least 150 ms, then EOF on both pumps and lease release. On success or failure, check the native driver and COM port without opening it. Verify that `HKLM\SOFTWARE\usbipd-win\Devices` has no lease keys and TCP 3240 has no established connections. Review PnP, SetupAPI and Code Integrity logs before returning the adapter to its host and restoring the snapshot.
 
 ### Reproduce Windows UDE import over a simulated WAN
+
+The [Windows Server 2025 x64 run](https://github.com/tony-cloud/rustdesk/actions/runs/52902690995/job/163781007982) used image `20261213.340.1`, Rust 1.100.1 and temporary commit `bf4ee6937` with USB code unchanged from `bd0beb7de`. The usbip-win2 0.9.8.1 installer passed pinned SHA-256 and Authenticode checks. Both drivers passed Microsoft Windows Hardware Compatibility Publisher signature checks on their SYS and CAT files and kernel-policy catalog verification. Setup requested a restart, but the test ran before reboot. With 80 ms of delay each way, the synthetic CDC device echoed 256 bytes through the real UDE driver in 173 ms. Cutting the link aborted the pending read with an I/O error. Both pumps reported `UnexpectedEof`, and the PnP device and UDE port were gone within 401 ms. The image had test signing enabled by default. The run changed no security settings and verified functionality only. It did not qualify strict signature enforcement or Windows 10 or 11 clients.
 
 On Windows 11 ARM64 build 22621 in Parallels with Rust 1.90.0, Authenticode verification passed for the usbip-win2 v.0.9.8.1 installer. Both drivers’ SYS and CAT files verified against Microsoft Windows Hardware Compatibility Publisher. Compact setup requested a restart. The UDE controller and filter were running, and all tests ran before any restart.
 
