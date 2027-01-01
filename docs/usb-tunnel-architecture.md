@@ -217,9 +217,14 @@ Once the importer accepts, both peers establish the first dedicated data stream 
 
 The [endpoint selector](../crates/usb-tunnel/usb-tunnel-proxy/src/edge.rs) starts read-ahead automatically for CDC-ACM data and known serial bridges on stable interfaces. A stable interface has no alternate settings and the device has one configuration. ADB and multifunction FTDI devices (`0403:6010`, `0403:6011`, `0403:6014`) retain late data without automatic read-ahead. A standalone caller can explicitly select eligible FTDI pipes in `PumpOptions.streaming_endpoints`.
 
-The importer also retains late bytes on unique, stable Bulk IN endpoint `0x81` for the [ESP32-S3 USB Serial/JTAG controller](https://github.com/espressif/openocd-esp32/blob/master/doc/usb_adapters/esp_usb_jtag/303a_1001_esp_usb_jtag.txt#L38-L130) (`303a:1001`, interface class/subclass/protocol `0a/02/00` with ACM control) and [QEMU's FTDI serial adapter](https://github.com/qemu/qemu/blob/master/hw/usb/dev-serial.c#L118-L174) (`0403:fe72`, `ff/ff/ff`). By default these pipes use ordinary SUBMIT and UNLINK even on Windows, so older v1 exporters need no new subscription. To enable read-ahead, select the endpoint explicitly on both peers.
+The importer also retains late bytes on the following Bulk IN endpoints when each address is unique and its interface is stable.
 
-For these two direct pipes, a reset, purge or other [control affecting the pipe](#control-requests-and-resets) discards buffered bytes and leaves pending transfers with the physical driver. Until the importer receives the control reply, only the original waiter can consume a completion. After that reply, the importer again retains late bytes in submission order, including bytes from a transfer posted before the control.
+* `0x81` on the [ESP32-S3 USB Serial/JTAG controller](https://github.com/espressif/openocd-esp32/blob/master/doc/usb_adapters/esp_usb_jtag/303a_1001_esp_usb_jtag.txt#L38-L130) (`303a:1001`, interface class/subclass/protocol `0a/02/00` with ACM control) and [QEMU's FTDI serial adapter](https://github.com/qemu/qemu/blob/master/hw/usb/dev-serial.c#L118-L174) (`0403:fe72`, `ff/ff/ff`).
+* `0x82` on `ff/01/02` interfaces for four IDs in the [Linux CH341 driver](https://github.com/torvalds/linux/blob/master/drivers/usb/serial/ch341.c#L80-L87) (`1a86:5523`, `4348:5523`, `9986:7523` and `2184:0057`). A device reporting `2184:0057` with a different layout does not qualify.
+
+By default these pipes use ordinary v1 requests even on Windows, so older exporters need no new subscription. To enable read-ahead, select the endpoint explicitly on both peers.
+
+For these direct pipes, a reset, purge or other [control affecting the pipe](#control-requests-and-resets) discards buffered bytes and leaves pending transfers with the physical driver. Until the importer receives the control reply, only the original waiter can consume a completion. After that reply, the importer again retains late bytes in submission order, including bytes from a transfer posted before the control.
 
 Even with multiple configurations or alternate settings, the importer can retain late Bulk IN data for eligible serial and ADB endpoints. CDC data requires an ACM control interface in the same configuration. If an endpoint address recurs, every occurrence must qualify and have the same class, subclass, protocol and maximum packet size. Reused addresses never use read-ahead or compression.
 
@@ -412,6 +417,16 @@ At `bb635002f`, both checks for `0403:fe72` passed only with endpoint `0x81` exp
 At `4d896dcbd`, the default pumps recovered late serial data without read-ahead. All 84 harness scenarios passed, including runs with older exporters (`80fe78ebf`, `bd0beb7de` and `417596a25`), an older importer (`417596a25`), CLEAR_HALT and the FTDI PURGE_RX cutoff.
 
 In a networkless Debian ARM64 QEMU guest (Linux 6.12.117), a FunctionFS gadget emulated `0403:fe72` (`ff/ff/ff`) through `usbip-host`, VHCI and usbfs. With 120 ms delay each way and a 180 ms read timeout, the exporter returned 31 bytes before UNLINK. The retry recovered all 31 bytes in 2.8 ms end to end without another remote read. The next read returned a distinct payload. The native driver rebound and all virtual ports were free.
+
+### CH341 reads over a simulated WAN
+
+With a simulated 160 ms round trip, all 32 in-memory cancellation cases recovered four bytes exactly once. The probes combined the four CH341 IDs above with Windows or unspecified exporter platforms and four exporter versions (`80fe78ebf`, `bd0beb7de`, `f7308260a` and `a617ff016`). Older importers also completed 16 ordinary reads against the `a617ff016` exporter. None of the 48 default cases sent ReadAhead. With endpoint `0x82` selected on both peers, all 48 cases preposted two reads.
+
+In a macOS ARM64 debug build, 101 buffered reads per ID took 27.5 to 29.2 µs at the median and 35.2 to 36.8 µs at the 95th percentile across IDs. These probes used synthetic descriptors and data. They did not test a physical adapter.
+
+A networkless Debian ARM64 QEMU guest (Linux `6.12.117+deb13-arm64`) ran the default proxy pumps with `vhci-hcd` and usbfs on the importer. The exporter simulated `1a86:5523` (`ff/01/02`, Bulk IN `0x82`) without a kernel exporter or physical hardware. With 120 ms delay each way, the initial read timed out after 180 ms on both builds.
+
+At `f7308260a`, the retry lost the 12 pending bytes and returned the next payload after 263.43 ms, failing the test. At `a617ff016`, the retry recovered all 12 bytes unchanged in 0.438 ms without another device request. The next read returned a distinct payload after 256.00 ms. Detach freed the virtual port in 9.26 ms.
 
 ### Debugger storage through Linux VHCI
 
@@ -659,6 +674,10 @@ A temporary fixture paired a synthetic WinUSB interface with the signed usbip-wi
 Follow-up runs used the same hosted configuration, unmodified signed driver and synthetic devices only. At raw IPC disconnect or simulated WAN loss, [`b1067c752`](https://github.com/tony-cloud/rustdesk/actions/runs/53081159002) returned `-62` (`ETIME`) for independent IN requests except control and isochronous transfers. On both paths WinUSB reported error 995 for the aborted read and 31 for the independent read. Cleanup took 79 ms over IPC and 53 ms over the WAN. Both CDC WAN trials passed, but CDC over raw IPC failed.
 
 In [repeat CDC IPC trials at `821ac0a38`](https://github.com/tony-cloud/rustdesk/actions/runs/53081806018), all three `-104` baseline runs passed in 22, 22 and 32 ms. Two of three `-62` runs passed and one timed out at 1,739 ms. [Returning `-71` (`EPROTO`) at `c3af7a3f1`](https://github.com/tony-cloud/rustdesk/actions/runs/53082216707) passed both WinUSB paths and CDC over the WAN, but one of three CDC IPC trials timed out at 1,691 ms. In both timed-out trials, the relay drained two pending IN reads in under 1 ms. Detach reached its 900 ms timeout and the wait exceeded the 1,400 ms proxy release limit. The PnP device was gone afterward. Neither alternative reliably handled both device classes, so production behavior remains unchanged.
+
+[WinUSB traces at `bd478277e`](https://github.com/tony-cloud/rustdesk/actions/runs/53096445714/job/164419403788) used the unmodified signed usbip-win2 0.9.8.1 driver on hosted Windows x64 with test signing enabled. Each trial issued one 512-byte read on synthetic endpoint `0x82` without calling `AbortPipe`. While attached, the fixture sent an empty `RET_SUBMIT` for each request and throttled replies after 128 retries. The two `-104` trials recorded 298 and 317 additional reads. The `-2` trial recorded 305. In all three, the original read was still pending at 2 seconds and just before IPC disconnect. After the detach signal, WinUSB reported a successful 512-byte read, but the sentinel buffer was unchanged.
+
+While still attached, status `0` returned zero bytes and `-108` failed with Windows error 433 and zero bytes. Neither triggered retries. No trial recorded an unlink, reset or clear-halt request. Lease timeouts in the `-2` trial and one `-104` trial failed the job. All five trials cleaned up without leaving a device or port behind.
 
 On Windows 11 ARM64 build 22621 in Parallels with Rust 1.90.0, Authenticode verification passed for the usbip-win2 v.0.9.8.1 installer. Both drivers’ SYS and CAT files verified against Microsoft Windows Hardware Compatibility Publisher. Compact setup requested a restart. The UDE controller and filter were running, and all tests ran before any restart.
 
