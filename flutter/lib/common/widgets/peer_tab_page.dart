@@ -204,6 +204,10 @@ class _PeerTabPageState extends State<PeerTabPage>
     } else {
       if (model.visibleEnabledOrderedIndexs.contains(model.currentTab)) {
         child = entries[model.currentTab].widget;
+        if (isDesktop && model.currentTab == PeerTabIndex.ab.index) {
+          final book = child;
+          child = Obx(() => TickerMode(enabled: isInHomePage(), child: book));
+        }
       } else {
         debugPrint("should not happen! currentTab not in visibleIndexs");
         Future.delayed(Duration.zero, () {

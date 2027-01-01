@@ -8,7 +8,9 @@ import 'package:flutter_hbb/web/launch.dart';
 import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
+import '../../common/widgets/address_book.dart';
 import '../../common/widgets/chat_page.dart';
+import '../../models/peer_tab_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
 import 'connection_page.dart';
@@ -63,13 +65,24 @@ class HomePageState extends State<HomePage> {
     _pages.add(SettingsPage());
   }
 
+  void _selectPage(int index) {
+    _selectedIndex = index;
+    if (_pages[index] is ConnectionPage) {
+      final tabs = gFFI.peerTabModel;
+      if (tabs.currentTab == PeerTabIndex.ab.index &&
+          tabs.isVisibleEnabled[tabs.currentTab]) {
+        refreshVisibleAddressBookPeers(context);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return WillPopScope(
         onWillPop: () async {
           if (_selectedIndex != 0) {
             setState(() {
-              _selectedIndex = 0;
+              _selectPage(0);
             });
           } else {
             return true;
@@ -96,7 +109,7 @@ class HomePageState extends State<HomePage> {
             onTap: (index) => setState(() {
               // close chat overlay when go chat page
               if (_selectedIndex != index) {
-                _selectedIndex = index;
+                _selectPage(index);
                 if (isChatPageCurrentTab) {
                   gFFI.chatModel.hideChatIconOverlay();
                   gFFI.chatModel.hideChatWindowOverlay();

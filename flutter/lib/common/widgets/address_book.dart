@@ -33,6 +33,21 @@ void refreshAddressBookTagOptions() {
   }
 }
 
+void refreshVisibleAddressBookPeers(BuildContext context) {
+  if (!context.mounted ||
+      ModalRoute.of(context)?.isCurrent == false ||
+      WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+      (isDesktop && !isInHomePage()) ||
+      !stateGlobal.isWebVisible ||
+      (isWeb &&
+          bind.mainGetCommonSync(key: 'web-document-visibility') != 'visible') ||
+      !stateGlobal.isInMainPage ||
+      !gFFI.abModel.canRefreshPeers) {
+    return;
+  }
+  gFFI.abModel.pullAb(force: ForcePullAb.currentPeers, quiet: true);
+}
+
 class AddressBook extends StatefulWidget {
   final EdgeInsets? menuPadding;
   const AddressBook({Key? key, this.menuPadding}) : super(key: key);
@@ -45,27 +60,29 @@ class AddressBook extends StatefulWidget {
 
 class _AddressBookState extends State<AddressBook> {
   var menuPos = RelativeRect.fill;
-  late final Timer _refreshTimer;
+  late Timer _refreshTimer;
 
   @override
   void initState() {
     super.initState();
     refreshAddressBookTagOptions();
-    _refreshTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (!mounted ||
-          ModalRoute.of(context)?.isCurrent == false ||
-          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
-          (isDesktop && !isInHomePage()) ||
-          !stateGlobal.isWebVisible ||
-          (isWeb &&
-              bind.mainGetCommonSync(key: 'web-document-visibility') !=
-                  'visible') ||
-          !stateGlobal.isInMainPage ||
-          !gFFI.abModel.canRefreshPeers) {
-        return;
-      }
-      gFFI.abModel.pullAb(force: ForcePullAb.currentPeers, quiet: true);
-    });
+    _startRefreshTimer();
+  }
+
+  void _startRefreshTimer() {
+    _refreshTimer = Timer.periodic(const Duration(minutes: 1),
+        (_) => refreshVisibleAddressBookPeers(context));
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!TickerMode.of(context)) {
+      _refreshTimer.cancel();
+    } else if (!_refreshTimer.isActive) {
+      _startRefreshTimer();
+      refreshVisibleAddressBookPeers(context);
+    }
   }
 
   @override
