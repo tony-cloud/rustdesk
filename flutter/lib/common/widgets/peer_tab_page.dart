@@ -60,6 +60,10 @@ class _PeerTabPageState extends State<PeerTabPage>
         ),
         ({dynamic hint}) {
           refreshAddressBookTagOptions();
+          if (hint == true && gFFI.abModel.canRefreshPeers) {
+            return gFFI.abModel
+                .pullAb(force: ForcePullAb.currentPeers, quiet: true);
+          }
           return gFFI.abModel.pullAb(
               force: hint == null ? ForcePullAb.listAndCurrent : null,
               quiet: false);
@@ -94,11 +98,12 @@ class _PeerTabPageState extends State<PeerTabPage>
 
   Future<void> handleTabSelection(int tabIndex) async {
     if (tabIndex < entries.length) {
-      if (tabIndex != gFFI.peerTabModel.currentTab) {
+      final changed = tabIndex != gFFI.peerTabModel.currentTab;
+      if (changed) {
         gFFI.peerTabModel.setCurrentTabCachedPeers([]);
       }
       gFFI.peerTabModel.setCurrentTab(tabIndex);
-      entries[tabIndex].load?.call(hint: false);
+      entries[tabIndex].load?.call(hint: changed);
     }
   }
 

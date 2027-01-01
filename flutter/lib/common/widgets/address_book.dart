@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:bot_toast/bot_toast.dart';
@@ -44,11 +45,30 @@ class AddressBook extends StatefulWidget {
 
 class _AddressBookState extends State<AddressBook> {
   var menuPos = RelativeRect.fill;
+  late final Timer _refreshTimer;
 
   @override
   void initState() {
     super.initState();
     refreshAddressBookTagOptions();
+    _refreshTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent == false ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          (isDesktop && !isInHomePage()) ||
+          !stateGlobal.isWebVisible ||
+          !stateGlobal.isInMainPage ||
+          !gFFI.abModel.canRefreshPeers) {
+        return;
+      }
+      gFFI.abModel.pullAb(force: ForcePullAb.currentPeers, quiet: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer.cancel();
+    super.dispose();
   }
 
   @override

@@ -41,6 +41,7 @@ const kUntagged = "Untagged";
 enum ForcePullAb {
   listAndCurrent,
   current,
+  currentPeers,
 }
 
 class AbModel {
@@ -177,7 +178,12 @@ class AbModel {
       {required ForcePullAb? force, required bool quiet}) async {
     if (force == null && listInitialized && current.initialized) return;
     debugPrint("pullAb, force: $force, quiet: $quiet");
-    if (!listInitialized || force == ForcePullAb.listAndCurrent) {
+    if (force == ForcePullAb.currentPeers) {
+      final ab = current;
+      if (!canRefreshPeers || ab is! Ab || !await ab._refreshPeers()) {
+        return;
+      }
+    } else if (!listInitialized || force == ForcePullAb.listAndCurrent) {
       try {
         // Read personal guid every time to avoid upgrading the server without closing the main window
         _personalAbGuid = null;
@@ -862,6 +868,15 @@ class AbModel {
     return _personalAddressBookName;
   }
 
+  bool get canRefreshPeers {
+    final ab = current;
+    return listInitialized &&
+        ab is Ab &&
+        ab.initialized &&
+        ab.profile.guid.isNotEmpty &&
+        (ab.personal || ShareRule.fromValue(ab.profile.rule) != null);
+  }
+
   Future<void> setCurrentName(String name) =>
       http.runWebAccountOperation(() async {
         if (!http.isCurrentWebAccount()) return;
@@ -877,6 +892,9 @@ class AbModel {
             _currentName.value = '';
           }
         }
+        final refreshPeers = oldName != _currentName.value &&
+            addressbooks.containsKey(oldName) &&
+            canRefreshPeers;
         if (!current.initialized) {
           await current.pullAb(quiet: false);
         }
@@ -885,6 +903,9 @@ class AbModel {
         if (oldName != _currentName.value) {
           _syncAllFromRecent = true;
           _saveCache();
+          if (refreshPeers) {
+            await pullAb(force: ForcePullAb.currentPeers, quiet: true);
+          }
         }
       });
 
@@ -1544,6 +1565,27 @@ class Ab extends BaseAb {
     } else {
       return profile.rule == ShareRule.fullControl.value;
     }
+  }
+
+  Future<bool> _refreshPeers() async {
+    if (abPulling) return false;
+    final guid = profile.guid;
+    final previous = peers();
+    final updated = <Peer>[];
+    if (!await _fetchPeers(updated, quiet: true, webGuid: guid)) {
+      return false;
+    }
+    // A pull after an edit takes priority over this background read.
+    if (!http.isCurrentWebAccount() ||
+        !identical(gFFI.abModel.current, this) ||
+        profile.guid != guid ||
+        !gFFI.abModel.canRefreshPeers ||
+        abPulling ||
+        !identical(peers(), previous)) {
+      return false;
+    }
+    peers.value = updated;
+    return true;
   }
 
   @override
