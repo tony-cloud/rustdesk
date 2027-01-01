@@ -414,6 +414,17 @@ impl Actor {
                         self.rtt.send_replace(start.elapsed());
                         sent.retain(|&key, _| key > id);
                     }
+                    Body::Control(control) if !self.ready => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(timeout("USB heartbeat lost"));
+                        }
+                        self.control(control)?;
+                        if self.ready {
+                            // Pings start only after the handshake, so give the first pong a full deadline.
+                            last = now;
+                        }
+                    }
                     Body::Control(control) => self.control(control)?,
                     _ => return Err(invalid("unexpected control frame")),
                 },

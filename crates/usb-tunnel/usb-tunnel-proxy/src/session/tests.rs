@@ -888,7 +888,7 @@ async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
     let (session, mut events, task) = start(local, lab.clone(), lab, config(true));
     assert!(session.rtt() > Duration::from_millis(25));
     let _hello = read_frame(&mut remote, false).await.unwrap();
-    time::advance(Duration::from_millis(160)).await;
+    time::advance(Duration::from_millis(1600)).await;
     peer(
         &mut remote,
         1,
@@ -903,19 +903,20 @@ async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
     .await;
     peer(&mut remote, 1, Op::Ack).await;
     assert!(matches!(event(&mut events).await, Event::Ready { .. }));
-    assert_eq!(session.rtt(), Duration::from_millis(160));
+    assert_eq!(session.rtt(), Duration::from_millis(1600));
     let _ack = read_frame(&mut remote, false).await.unwrap();
     let (mut ping, _) = read_frame(&mut remote, false).await.unwrap();
     let Body::Ping(nonce) = ping.body else {
         panic!("expected ping")
     };
     let sent = Instant::now();
-    time::advance(Duration::from_millis(800)).await;
+    time::sleep(Duration::from_millis(1500)).await;
+    let pong_rtt = sent.elapsed();
     ping.body = Body::Pong(nonce);
     write_frame(&mut remote, &ping, false, false).await.unwrap();
     peer(&mut remote, 2, Op::List).await;
     assert!(matches!(event(&mut events).await, Event::List { .. }));
-    assert_eq!(session.rtt(), Duration::from_millis(800));
+    assert_eq!(session.rtt(), pong_rtt);
     let error = task.await.unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!((3000..=3010).contains(&sent.elapsed().as_millis()));
