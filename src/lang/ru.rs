@@ -962,5 +962,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Location unavailable", "Местоположение недоступно"),
         ("Approximate location", "Примерное местоположение"),
         ("Reconnect the remote desktop to try USB sharing again.", "Подключитесь к удалённому рабочему столу заново и повторите попытку общего доступа к USB-устройствам."),
+        ("High network latency can slow file transfers. Disconnecting during a write can corrupt the file system.", ""),
     ].iter().cloned().collect();
 }

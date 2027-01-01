@@ -339,7 +339,13 @@ impl Status {
                 }
                 let mut approval = approval.clone();
                 approval.context.rtt = rtt;
-                approval.check(device)?;
+                if approval.check(device).is_err() {
+                    *row = Row::local(id, device.clone(), approval.context);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "USB sharing requirements changed. Review the warnings and try again.",
+                    ));
+                }
                 let default = row.composite_msc && !row.advanced_msc;
                 row.squelch = squelch.unwrap_or(default);
                 let export = Export {
@@ -671,6 +677,33 @@ mod tests {
         assert_eq!(reply["devices"][1]["state"], "pending");
         assert_eq!(reply["devices"][1]["squelch"], true);
         assert!(reply.get("prompt").is_none());
+    }
+
+    #[test]
+    fn higher_rtt_requires_confirmation_of_the_new_isochronous_warning() {
+        let broker = Arc::new(Broker::new("peer".into()));
+        let mut probe = device(0xff);
+        probe.facts.interfaces[0].endpoint_attributes = vec![1];
+        let mut status = Status {
+            export: true,
+            devices: vec![Row::local(1, probe, PolicyContext::default())],
+            ..Default::default()
+        };
+        let mut work = vec![];
+        let rtt = Duration::from_millis(26);
+        let mut share = |status: &mut Status, warnings, confirmed| {
+            let request = json!({"op":"share", "id":1, "generation":1,
+                                 "warnings":warnings, "confirmed":confirmed});
+            status.request(from_value(request).unwrap(), &broker, &mut work, rtt)
+        };
+        assert!(share(&mut status, 0, false).is_err());
+        let row = &to_value(&status).unwrap()["devices"][0];
+        assert_eq!(row["state"], "local");
+        assert_eq!(row["warnings"], ISOCHRONOUS);
+        assert!(share(&mut status, 0, true).is_err());
+        assert!(share(&mut status, ISOCHRONOUS, false).is_err());
+        share(&mut status, ISOCHRONOUS, true).unwrap();
+        assert_eq!(to_value(status).unwrap()["devices"][0]["state"], "pending");
     }
 
     #[test]

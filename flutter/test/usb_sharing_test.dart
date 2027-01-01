@@ -364,7 +364,10 @@ void main() {
     });
     await tester.tap(find.text('Offer'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('file system'), findsOneWidget);
+    expect(
+        find.text('High network latency can slow file transfers. '
+            'Disconnecting during a write can corrupt the file system.'),
+        findsOneWidget);
     expect(find.text('Settings'), findsNothing);
     expect(find.byType(Checkbox), findsNothing);
   });

@@ -274,7 +274,7 @@ class _UsbDeviceState extends State<_UsbDevice> {
             : state == 'offered' && warnings & 1 == 0);
     final notices = [
       if (warnings & 1 != 0)
-        t('Storage may be slow. Disconnecting during a write can corrupt the file system.'),
+        t('High network latency can slow file transfers. Disconnecting during a write can corrupt the file system.'),
       if (warnings & 2 != 0)
         t('Paired Bluetooth keyboards and mice will disconnect from the sharing computer.'),
       if (warnings & 4 != 0)
