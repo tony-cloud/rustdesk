@@ -605,6 +605,12 @@ Teardown cleared all pending requests and removed the lease. VBoxUSB remained se
 
 ### Headless reattachment on Linux
 
+At `5869ac887`, a physical ST-LINK (`0483:3748`) ran with signed WinUSB and patched usbipd-win 5.3.0 on Windows 11 ARM64 in Parallels. Ubuntu 22.04.4 ARM64 (kernel `5.15.0-208`) imported it over an encrypted headless desktop session on a private LAN. Both commands used `--reconnect`. The isolated CLI build used project version 1.5.15. An earlier build without version metadata failed login before capture.
+
+The test closed only the exporter's loopback USB service socket, leaving the probe plugged in. The probe reported `V2J40S7` before and after the cut. No commands went to the target. Windows observed the old lease gone at 140 ms, WinUSB restored at 517 ms and a new lease at 537 ms. Ubuntu released the VHCI port, attached the replacement and read the version about 1.47 seconds after the cut by comparing guest clocks. Ubuntu alone measured 1.434 seconds from release to read. The viewer kept one desktop session and printed `usb_active` once. Both commands exited 0 and all 16 VHCI ports were free.
+
+The test MSI was unsigned. The drivers were signed. Windows logged one VBoxUSB PnP event 411 (problem 0, status `0xc00000e5`). SetupAPI reported success. WinUSB was healthy and no leases remained before the Windows snapshot was restored and the ST-LINK returned to the Mac.
+
 Six runs on Debian ARM64 under QEMU/HVF (kernel `6.12.117`) exercised `host_import`, stream tickets, the unprivileged child, its inherited lease channel and kernel VHCI. A Linux USB gadget simulated the Windows export, and private sockets replaced the authenticated desktop session. These runs did not test a live Windows reset.
 
 With `--reconnect`, bidirectional bulk transfers resumed in 1.34 seconds. A separate run also succeeded with 16 reads pending at disconnect. Each used one control grant and freed the VHCI port before the replacement data grant. With reconnect disabled, a changed PID, a new warning or a ten-second timeout, the host issued only the initial data grant. All VHCI ports were free after each run.
