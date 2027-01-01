@@ -529,6 +529,16 @@ With both adapters shared and both TTY handles closed, the test dropped all rela
 
 The kernels logged `speed not set` during enumeration, endpoint 0 stalls, unlink status `-104` and zero-byte headers at disconnect. Kernel taint stayed zero on both guests. This run used emulated USB devices and simulated WAN delay. It covered Linux peers only.
 
+#### Detaching or dropping one active share
+
+Two QEMU/HVF desktops ran the [Ubuntu ARM64 build](https://github.com/tony-cloud/rustdesk/actions/runs/53131484791/job/164530819232) at `fc739c006` (kernel `6.8.0-155-generic`). Each shared an emulated FTDI `0403:6001` over an isolated relay (mean RTT 189.636 ms). Over 90 seconds, all four simultaneous streams delivered 225 indexed 128-byte frames each, byte-exact with no extras. Frames went out every 400 ms. The longest gap was 439.5 ms.
+
+Injecting data for six seconds after **Detach** initially produced a local mismatch. On repeat, injection stopped at detach in the controlled desktop's GUI. Its native driver returned in 489.2 ms and the viewer freed the matching VHCI port in 579.5 ms.
+
+After re-sharing, we dropped only that share's relay pair. The UI reported **USB data heartbeat lost**. Each direction delivered 45/48 frames. VHCI released the port in 1,870.8 ms and the native driver returned in 1,962.1 ms, including command dispatch. Desktop and control sockets stayed connected.
+
+On the opposite share, 100/100 frames matched each way in both tests. Both native adapters then delivered 25/25 matching frames each way. Logs showed FTDI flow-control and endpoint errors.
+
 #### Same-port replacement and relay loss during a read
 
 QEMU uses `0403:fe72` for its [braille device](https://github.com/qemu/qemu/blob/master/hw/usb/dev-serial.c#L136-L174). The proxy does not start read-ahead automatically for this ID.
