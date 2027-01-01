@@ -196,16 +196,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a disposable Linux guest with vhci-hcd loaded and root privileges"]
     async fn vhci_synthetic_attach_detach() -> io::Result<()> {
+        check_vhci_attach_detach(3, 0x0200, 64).await?;
+        check_vhci_attach_detach(6, 0x0310, 9).await
+    }
+
+    async fn check_vhci_attach_detach(speed: u32, bcd_usb: u16, ep0: u8) -> io::Result<()> {
+        let [minor, major] = bcd_usb.to_le_bytes();
         let snapshot = DescriptorSnapshot {
             devid: 0x00fe_007e,
-            speed: 3,
+            speed,
             descriptors: vec![
                 Descriptor {
                     kind: 1,
                     index: 0,
                     w_index: 0,
                     data: vec![
-                        18, 1, 0, 2, 0, 0, 0, 64, 255, 255, 254, 255, 0, 1, 0, 0, 0, 1,
+                        18, 1, minor, major, 0, 0, 0, ep0, 255, 255, 254, 255, 0, 1, 0, 0, 0, 1,
                     ],
                 },
                 Descriptor {
@@ -217,8 +223,9 @@ mod tests {
             ],
         };
         let mut attached = LinuxBackend::default().attach(&snapshot).await?;
-        let result =
-            tokio::time::timeout(Duration::from_secs(3), read_command(&mut attached.stream)).await;
+        // We leave the first descriptor request unanswered, which can delay the next enumeration.
+        let timeout = Duration::from_secs(if speed == 6 { 15 } else { 3 });
+        let result = tokio::time::timeout(timeout, read_command(&mut attached.stream)).await;
         let start = Instant::now();
         attached.lease.release().await?;
         let elapsed = start.elapsed();
@@ -235,7 +242,7 @@ mod tests {
         assert_eq!(&command.setup[..4], &[0x80, 6, 0, 1]);
         assert!(elapsed < Duration::from_secs(2));
         eprintln!(
-            "Kernel requested the device descriptor and released the virtual port in {elapsed:?}"
+            "Kernel requested the device descriptor and released the virtual port in {elapsed:?} (requested speed {speed})"
         );
         Ok(())
     }

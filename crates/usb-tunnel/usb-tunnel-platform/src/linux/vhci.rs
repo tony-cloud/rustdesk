@@ -125,8 +125,16 @@ pub(super) fn attach(devid: u32, speed: u32) -> io::Result<Attached> {
                 continue;
             }
             let index = p.index;
-            let data = format!("{index} {} {devid} {speed}", kernel.as_raw_fd());
-            match fs::write(root.join("attach"), data) {
+            let attach = |speed: u32| {
+                let data = format!("{index} {} {devid} {speed}", kernel.as_raw_fd());
+                fs::write(root.join("attach"), data)
+            };
+            // Older vhci-hcd kernels reject SuperSpeedPlus but accept SuperSpeed.
+            let result = match attach(speed) {
+                Err(e) if speed == 6 && e.raw_os_error() == Some(libc::EINVAL) => attach(5),
+                result => result,
+            };
+            match result {
                 Ok(()) => {
                     let lease = Lease::new(move || detach(path, index, devid, kernel));
                     return Ok(Attached { stream, lease });

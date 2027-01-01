@@ -303,6 +303,8 @@ Only the USB-enabled Ubuntu `.deb` installs the [systemd drop-in](../res/usb-ser
 
 Import writes a free speed-compatible port, FD, device number and speed to VHCI attach. Neither path launches usbip or usbipd. Release unbinds, reprobes and checks the original driver and kernel match. A stale `match_busid` entry can block recapture. A failing kernel unbind or retained match requires local inspection.
 
+[Linux 6.12](https://github.com/torvalds/linux/blob/v6.12/drivers/usb/usbip/vhci_sysfs.c#L265-L278) accepts SuperSpeedPlus (6). Only if VHCI rejects 6 with `EINVAL`, as on [Linux 6.8](https://github.com/torvalds/linux/blob/v6.8/drivers/usb/usbip/vhci_sysfs.c#L265-L277), does import retry once at SuperSpeed (5) with the same port, socket and device ID. The wire protocol stays unchanged.
+
 ### Windows 10 and 11
 
 Follow the [driver packaging guide](../crates/usb-tunnel/usb-tunnel-platform/src/windows/README.md). Export requires a dedicated [patched usbipd-win 5.3.0 service](../crates/usb-tunnel/usb-tunnel-platform/src/windows/usbipd-win-5.3.0.patch) with signed VBoxUSB and VBoxUSBMon drivers. It binds only to `127.0.0.1:3240`, omits the subnet firewall rule and issues a fresh connection GUID matched to a volatile registry entry. The stock wildcard service is rejected. This installation occupies the normal usbipd service slot and changes access for WSL and other clients.
@@ -700,6 +702,12 @@ Both Ubuntu ARM64 guests ran the test three times with 80 ms delay each way. In 
 In the earlier Parallels runs, Bulk IN and OUT took 167.38 to 169.14 ms. Port release took 0.48 to 12.72 ms.
 
 Ubuntu 24.04.5 under QEMU/HVF used signed `usbip-core` and `vhci-hcd` modules on kernel `6.8.0-139-generic`. Bulk OUT took 165.84 to 172.34 ms and IN took 166.14 to 177.95 ms. The read timed out after 51.58 to 57.95 ms. Port release took 0.408 to 0.442 ms. All 16 VHCI ports were free after teardown and kernel taint was zero. The guest lacked `dummy_hcd`, so this test covered import only.
+
+On Ubuntu ARM64 `6.8.0-163-generic` (QEMU/HVF), speed 6 failed with `EINVAL` at `6a3687a05`. With fallback, synthetic USB 3.10 reported 5 Gbps and a 50-byte BOS. Speed 5 passed unchanged. With 80 ms each way, production pumps took 169.8 ms OUT and 221.8 ms IN. Cancellation took 53.1 ms (50 ms timeout). Retries recovered both replies in order. Release took 5.8 ms after WAN loss.
+
+Debian ARM64 6.12.117 (QEMU) traced a direct speed-6 attach and first `GET_DESCRIPTOR`. Release took 3.26 ms. Neither guest tested hardware or 10 Gbps throughput.
+
+Deliberately leaving the first request unanswered can delay the next `GET_DESCRIPTOR` by about six seconds. Only the test waits up to 15 seconds. Release must finish within two seconds.
 
 ### Reproduce Windows physical export
 
