@@ -406,6 +406,7 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
         const payload = parseObject(arg);
         return translator.translate(text(payload.locale), text(payload.text), settings.get('option:local:lang'));
       }
+      case 'startup_font': return translator.startupFont(settings.get('option:local:lang'));
       case 'langs': return languages;
       case 'get_conn_status': return { status_num: active?.session.status ?? 0 };
       case 'api_server': return settings.apiServer(browser.location, arg);

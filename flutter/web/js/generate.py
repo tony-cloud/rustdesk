@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate the browser protocol, translations and build metadata from RustDesk sources."""
 
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OUTPUT = HERE / "src/generated"
+CHINESE_LOCALES = {"zh-cn": "cn", "zh-tw": "tw"}
+STARTUP_KEYS = (
+    "Control Remote Desktop", "Remote ID", "empty_recent_tip",
+    "empty_favorite_tip", "empty_address_book_tip", "Login",
+)
 RUST_STRING = r'"(?:[^"\\]|\\[\s\S])*"'
 PAIR = re.compile(rf"\(\s*({RUST_STRING})\s*,\s*({RUST_STRING})\s*,?\s*\),?")
 ESCAPE = re.compile(r"\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|\r?\n\s*|.)")
@@ -40,19 +46,30 @@ def pairs(source):
     return [(rust_string(pair[1]), rust_string(pair[2])) for pair in matches]
 
 
+def startup_font(language, table):
+    characters = sorted({ch for key in STARTUP_KEYS for ch in table[key] if not ch.isascii()})
+    digest = hashlib.sha256("".join(characters).encode("utf-8")).hexdigest()[:16]
+    return characters, HERE / "startup-fonts" / f"{language}.{digest}.woff2"
+
+
 def generate_translations():
     source = (ROOT / "src/lang.rs").read_text(encoding="utf-8")
     language_list = re.search(r"pub const LANGS:.*?= &\[(.*?)\];", source, re.DOTALL)
     if language_list is None:
         raise ValueError("Cannot find LANGS in src/lang.rs")
     languages = pairs(language_list[1])
-    file_names = {"zh-cn": "cn", "zh-tw": "tw", "pt-br": "pt_BR", "pt-pt": "pt_PT"}
+    file_names = {**CHINESE_LOCALES, "pt-br": "pt_BR", "pt-pt": "pt_PT"}
     locales = OUTPUT / "locales"
     locales.mkdir(exist_ok=True)
     locale_files = {}
     for language, _ in languages:
         path = ROOT / "src/lang" / f"{file_names.get(language, language)}.rs"
         table = dict(pairs(path.read_text(encoding="utf-8")))
+        if language in CHINESE_LOCALES:
+            _, font = startup_font(language, table)
+            if not font.is_file():
+                raise ValueError(f"Missing {font.name}. Regenerate with subset_startup_fonts.py")
+            table["__startup_font"] = base64.b64encode(font.read_bytes()).decode("ascii")
         compact = json.dumps({k: v for k, v in table.items() if v}, ensure_ascii=False, separators=(",", ":"))
         if language == "en":
             english = compact

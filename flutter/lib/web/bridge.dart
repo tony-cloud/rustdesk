@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:js' as js;
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import 'dart:html' as html;
@@ -1406,7 +1407,7 @@ class RustdeskImpl {
     throw UnimplementedError("cmCheckClientsLength");
   }
 
-  Future<void> mainInit({required String appDir, dynamic hint}) {
+  Future<void> mainInit({required String appDir, dynamic hint}) async {
     // JS -> Dart shortcut bridge. The matcher in flutter/web/js/src/
     // shortcut_matcher.ts calls `window.onShortcutTriggered(actionId)` when a
     // binding fires; route it to the active session's ShortcutModel.
@@ -1418,7 +1419,14 @@ class RustdeskImpl {
       }
     };
     mainReloadKeyboardShortcuts();
-    return Future.value();
+    final font = mainGetCommonSync(key: 'web-startup-font');
+    if (font.isNotEmpty) {
+      try {
+        await ui.loadFontFromList(base64Decode(font), fontFamily: kWebStartupFont);
+      } catch (error) {
+        debugPrint('Could not load the startup font: $error');
+      }
+    }
   }
 
   Future<void> mainDeviceId({required String id, dynamic hint}) {
@@ -2094,6 +2102,15 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    if (key == 'web-startup-font') {
+      try {
+        final font = js.context.callMethod('getByName', ['startup_font']);
+        return font is String ? font : '';
+      } catch (_) {
+        // Older cached Web clients throw on unknown queries.
+        return '';
+      }
+    }
     if (key == 'web-account-revision') {
       return js.context.callMethod('getByName', ['account_scope_revision']);
     }

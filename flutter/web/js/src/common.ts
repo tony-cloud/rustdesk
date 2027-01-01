@@ -49,10 +49,15 @@ export function createTranslator(browser: Window) {
   }
 
   function translate(locale: string, text: string, savedLanguage: string): string {
+    if (text === '__startup_font') return text;
     return translateText(text, tables.get(selectedLanguage(savedLanguage, locale)));
   }
 
-  return { prepare, translate };
+  function startupFont(savedLanguage: string): string {
+    return tables.get(selectedLanguage(savedLanguage))?.__startup_font ?? '';
+  }
+
+  return { prepare, translate, startupFont };
 }
 
 function translateText(text: string, table?: Record<string, string>): string {

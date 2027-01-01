@@ -18,6 +18,7 @@ const kAllDisplayValue = -1;
 const kKeyLegacyMode = 'legacy';
 const kKeyMapMode = 'map';
 const kKeyTranslateMode = 'translate';
+const kWebStartupFont = 'TcDesk Startup';
 
 const String kPlatformAdditionsIsWayland = "is_wayland";
 const String kPlatformAdditionsIsInstalled = "is_installed";

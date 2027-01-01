@@ -60,9 +60,11 @@ for (const name of [...packages].sort()) {
 }
 
 const license = await readFile(join(root, '../../../LICENCE'), 'utf8');
+const startupFontLicense = await readFile(join(root, 'startup-fonts/OFL.txt'), 'utf8');
 const videoNotices = await readFile(join(mediaOutput, videoVariant, 'LICENSES.txt'), 'utf8');
 await writeFile(join(output, 'LICENSES.txt'), [
   'TcDesk web client\n\n' + license,
+  startupFontLicense,
   ...sections,
   `tcdesk-video\n\nCorresponding sources and relink instructions are in codecs/${videoVariant}/sources/.\n\n${videoNotices}`,
 ].join('\n\n------------------------------------------------------------\n\n'));
