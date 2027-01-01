@@ -963,5 +963,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Approximate location", "Omtrentlig posisjon"),
         ("Reconnect the remote desktop to try USB sharing again.", ""),
         ("High network latency can slow file transfers. Disconnecting during a write can corrupt the file system.", ""),
+        ("To use a USB device here, share it from the other computer.", "For å bruke en USB-enhet her må du dele den fra den andre datamaskinen."),
+        ("This computer can share USB devices but cannot receive them.", "Denne datamaskinen kan dele USB-enheter, men kan ikke ta imot dem."),
     ].iter().cloned().collect();
 }

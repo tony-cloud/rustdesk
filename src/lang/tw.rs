@@ -963,5 +963,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Approximate location", "大概位置"),
         ("Reconnect the remote desktop to try USB sharing again.", "請重新連線到遠端桌面，再嘗試分享 USB 裝置。"),
         ("High network latency can slow file transfers. Disconnecting during a write can corrupt the file system.", "網路延遲過高可能會降低檔案傳輸速度。寫入時中斷連線可能會損毀檔案系統。"),
+        ("To use a USB device here, share it from the other computer.", "若要在這裡使用 USB 裝置，請在另一台電腦上分享該裝置。"),
+        ("This computer can share USB devices but cannot receive them.", "這台電腦可以分享 USB 裝置，但無法接收其他電腦分享的 USB 裝置。"),
     ].iter().cloned().collect();
 }

@@ -150,6 +150,8 @@ class _UsbSharingDialogState extends State<_UsbSharingDialog> {
     final status = _status;
     final session = status?['session'] as String? ?? '';
     final available = status?['available'] == true && session.isNotEmpty;
+    final receiveOnly =
+        available && status?['export'] == false && status?['import'] == true;
     final devices = (status?['devices'] as List? ?? []).cast<_Status>();
     final error = status?['error'] as String? ?? '';
     return Dialog(
@@ -164,13 +166,21 @@ class _UsbSharingDialogState extends State<_UsbSharingDialog> {
               child: Text(_translate('USB devices'),
                   style: Theme.of(context).textTheme.titleMedium),
             ),
-            IconButton(
-              tooltip: _translate('Refresh'),
-              icon: const Icon(Icons.refresh),
-              onPressed: available && !_starting
-                  ? () => _send({'op': 'list', 'session': session})
-                  : null,
-            ),
+            if (receiveOnly && error.isNotEmpty)
+              TextButton(
+                onPressed: _starting
+                    ? null
+                    : () => _send({'op': 'list', 'session': session}),
+                child: Text(_translate('Clear')),
+              ),
+            if (!receiveOnly)
+              IconButton(
+                tooltip: _translate('Refresh'),
+                icon: const Icon(Icons.refresh),
+                onPressed: available && !_starting
+                    ? () => _send({'op': 'list', 'session': session})
+                    : null,
+              ),
             IconButton(
               tooltip: _translate('Close'),
               icon: const Icon(Icons.close),
@@ -193,8 +203,13 @@ class _UsbSharingDialogState extends State<_UsbSharingDialog> {
                     Text(error,
                         style: TextStyle(
                             color: Theme.of(context).colorScheme.error)),
+                  if (status['export'] == true && status['import'] == false)
+                    Text(_translate(
+                        'This computer can share USB devices but cannot receive them.')),
                   if (devices.isEmpty)
-                    Text(_translate('No USB devices available')),
+                    Text(_translate(receiveOnly
+                        ? 'To use a USB device here, share it from the other computer.'
+                        : 'No USB devices available')),
                   for (final device in devices)
                     _UsbDevice(
                       key: ValueKey((

@@ -68,6 +68,55 @@ void main() {
     expect(find.text('Share'), findsNothing);
   });
 
+  testWidgets('receive-only USB explains where to share and can clear errors',
+      (tester) async {
+    final status = <String, dynamic>{
+      'export': false,
+      'import': true,
+      'error': 'USB share declined',
+    };
+    await mount(tester, status, action: (command) {
+      expect(command, {'op': 'list', 'session': 'login-1'});
+      status['error'] = '';
+    });
+    await tester.tap(find.text('USB'));
+    await tester.pumpAndSettle();
+    expect(find.text('USB share declined'), findsOneWidget);
+    await tester.tap(find.text('Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('USB share declined'), findsNothing);
+    expect(find.text('Clear'), findsNothing);
+    expect(find.byIcon(Icons.refresh), findsNothing);
+    expect(find.text('No USB devices available'), findsNothing);
+    expect(
+        find.text(
+            'To use a USB device here, share it from the other computer.'),
+        findsOneWidget);
+  });
+
+  testWidgets('export-only USB keeps local sharing and refresh available',
+      (tester) async {
+    final commands = <Map<String, dynamic>>[];
+    await mount(
+        tester,
+        {
+          'export': true,
+          'import': false,
+          'devices': [device],
+        },
+        action: commands.add);
+    await tester.tap(find.text('USB'));
+    await tester.pumpAndSettle();
+    expect(
+        find.text(
+            'This computer can share USB devices but cannot receive them.'),
+        findsOneWidget);
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pumpAndSettle();
+    expect(commands.single, {'op': 'list', 'session': 'login-1'});
+    expect(find.text('Share'), findsOneWidget);
+  });
+
   testWidgets('one Share click waits for the device to connect and detach',
       (tester) async {
     final commands = <Map<String, dynamic>>[];
@@ -286,6 +335,8 @@ void main() {
       'squelch': true,
     };
     await mount(tester, {
+      'export': false,
+      'import': true,
       'devices': [offer]
     }, action: (command) {
       commands.add(command);

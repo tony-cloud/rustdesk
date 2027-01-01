@@ -38,7 +38,7 @@ Install the appropriate [native drivers and helpers](#native-deployment) and ver
 3. If the device has warnings, review them and confirm **Share**. On the receiving computer, review the offer and select **Decline** or confirm **Attach** in the warning dialog.
 4. Wait for **Connected** before using the device. To stop sharing, finish any writes, safely eject mounted storage and select **Detach**. Select **Cancel** to stop a pending connection.
 
-Opening **USB devices** preserves the last sharing or attachment error. While USB is available, select **Refresh** to clear the message and rescan local devices. If USB setup fails after negotiation, the dialog shows the reason. Reconnect the remote desktop to try setup again.
+Opening **USB devices** preserves the last sharing or attachment error. If this computer can only receive devices, start sharing on the other computer and use **Clear** to dismiss any error here. If this computer can share devices, **Refresh** clears the error and rescans local devices. The dialog tells you if this computer can share but cannot receive devices. If USB setup fails after negotiation, the dialog shows the reason. Reconnect the remote desktop to try setup again.
 
 If an action is unavailable, check the feature on both builds, the negotiated route, broker identity and driver support for the requested direction. Neither peer can override a blocked device.
 

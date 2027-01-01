@@ -208,7 +208,7 @@ impl Row {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "USB selection changed. Refresh the device list.",
+        "USB selection changed. Check the device list and try again.",
     )
 }
 

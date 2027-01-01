@@ -963,5 +963,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Approximate location", "대략적인 위치"),
         ("Reconnect the remote desktop to try USB sharing again.", "원격 데스크톱에 다시 연결한 후 USB 공유를 다시 시도하세요."),
         ("High network latency can slow file transfers. Disconnecting during a write can corrupt the file system.", ""),
+        ("To use a USB device here, share it from the other computer.", "여기에서 USB 장치를 사용하려면 다른 컴퓨터에서 해당 장치를 공유하세요."),
+        ("This computer can share USB devices but cannot receive them.", "이 컴퓨터는 USB 장치를 공유할 수 있지만 다른 컴퓨터에서 공유한 USB 장치를 받을 수 없습니다."),
     ].iter().cloned().collect();
 }
