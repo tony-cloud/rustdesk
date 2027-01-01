@@ -228,7 +228,7 @@ impl Importer {
                         stream.waiting.remove(index);
                         // usbipd-win can abort the entire pipe and discard a
                         // completed transfer. Keep its reserved slot until reply.
-                        if self.windows_exporter && self.device.monitored(endpoint) {
+                        if self.windows_exporter {
                             return Ok(vec![reply]);
                         }
                     }
@@ -261,9 +261,7 @@ impl Importer {
             let pipe = self.streams.entry(ep).or_default();
             if !pipe.buffered.is_empty()
                 || self.device.speculative(ep)
-                || (self.windows_exporter
-                    && self.device.monitored(ep)
-                    && pipe.reads.0.len() > pipe.waiting.len())
+                || (self.windows_exporter && pipe.reads.0.len() > pipe.waiting.len())
             {
                 pipe.waiting.push_back(seq);
                 return self.serve(ep);
@@ -325,7 +323,7 @@ impl Importer {
                     stream.bytes -= len;
                 }
             } else if posted.is_some() {
-                let keep_alive = self.windows_exporter && self.device.monitored(ep);
+                let keep_alive = self.windows_exporter;
                 let mut retained = 0;
                 match reply {
                     Some(reply)

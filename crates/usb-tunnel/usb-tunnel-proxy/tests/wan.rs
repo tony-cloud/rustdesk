@@ -301,15 +301,45 @@ async fn direct_serial_reads_keep_late_bytes_without_subscribing() {
             exporter_platform: Some(Platform::Windows),
             ..Default::default()
         };
-        let mut link = Link::with_snapshot(device, options);
+        let mut link = Link::with_snapshot(device.clone(), options);
         let first = input(1, ep, 128);
+        let retry = input(3, ep, 64);
+        write_urb(&mut link.host, &first).await.unwrap();
+        let physical = link.physical_request().await;
+        assert_eq!(physical.length, first.length);
+        assert_eq!(link.local(&unlink(2, &first)).await.status, -104);
+        write_urb(&mut link.host, &retry).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), read_command(&mut link.device))
+                .await
+                .is_err()
+        );
+        let bytes: Vec<_> = (0..68).collect();
+        link.complete(&physical, &bytes).await;
+        let result = reply(&mut link.host, &retry).await;
+        assert_eq!(result.status, 0);
+        assert_eq!(result.data, bytes[..64]);
+        assert_eq!(link.local(&input(4, ep, 64)).await.data, bytes[64..]);
+        let next = input(5, ep, 32);
+        write_urb(&mut link.host, &next).await.unwrap();
+        let physical = link.physical_request().await;
+        assert_eq!(physical.command, CMD_SUBMIT);
+        assert_eq!(physical.length, next.length);
+        assert_eq!(link.local(&unlink(6, &next)).await.status, -104);
+        let waiting = input(7, ep, 32);
+        write_urb(&mut link.host, &waiting).await.unwrap();
+        link.complete(&physical, &[]).await;
+        let result = reply(&mut link.host, &waiting).await;
+        assert_eq!(result.status, 0);
+        assert!(result.data.is_empty());
+
+        let mut link = Link::with_snapshot(device, PumpOptions::default());
         write_urb(&mut link.host, &first).await.unwrap();
         let physical = link.physical_request().await;
         assert_eq!(physical.length, first.length);
         assert_eq!(link.local(&unlink(2, &first)).await.status, -104);
         let cancel = link.physical_request().await;
         assert_eq!(cancel.unlink_seqnum, physical.seqnum);
-        let retry = input(3, ep, 64);
         write_urb(&mut link.host, &retry).await.unwrap();
         let next = link.physical_request().await;
         link.complete(&physical, b"\x01\x60late").await;

@@ -236,7 +236,9 @@ For these direct pipes, a reset, purge or other [control affecting the pipe](#co
 
 Even with multiple configurations or alternate settings, the importer can retain late Bulk IN data for eligible serial and ADB endpoints. CDC data requires an ACM control interface in the same configuration. If an endpoint address recurs, every occurrence must qualify and have the same class, subclass, protocol and maximum packet size. Reused addresses never use read-ahead or compression.
 
-For Windows exports, cancelling a monitored read removes the local waiter and lets a retry reuse the outstanding transfer. Sending an unlink to usbipd-win could abort the whole pipe and lose completed bytes. Sessions get the exporter's platform from Hello. Direct callers of `run_importer` should set `PumpOptions.exporter_platform` to `Some(Platform::Windows)` for Windows exports.
+For Windows exports, cancelling a buffered Bulk IN read removes the local waiter and leaves the physical read pending, including on the direct serial pipes above. On unlink, [usbipd-win](https://github.com/dorssel/usbipd-win/blob/aa3db8b82c4cb5071fd31bc54211606c70886912/Usbipd/AttachedClient.cs#L85-L150) can abort the whole pipe and suppress the target's reply even if it contains data. A shorter retry still waits for the original transfer to complete at its requested length or with a short packet. The importer returns what fits and buffers the rest. The same [control and reset rules](#control-requests-and-resets) apply.
+
+Sessions get the exporter's platform from Hello. Direct callers of `run_importer` should set `PumpOptions.exporter_platform` to `Some(Platform::Windows)` for Windows exports.
 
 For FTDI VID `0403`, the exporter suppresses a repeated two-byte status report if it arrives less than one second after the last one it forwarded on that read-ahead pipe. Status changes, errors and payload pass immediately. When a short read splits a buffered packet, the [importer](../crates/usb-tunnel/usb-tunnel-proxy/src/import.rs) repeats that packet's two status bytes on each continuation. For example, a packet with status `AB` and payload `xyz` can return `ABx` then `AByz`. If the buffer cannot fit the header and at least one pending payload byte, the read returns -EOVERFLOW and keeps the bytes for a retry.
 
@@ -474,6 +476,12 @@ At `bb635002f`, both checks for `0403:fe72` passed only with endpoint `0x81` exp
 At `4d896dcbd`, the default pumps recovered late serial data without read-ahead. All 84 harness scenarios passed, including runs with older exporters (`80fe78ebf`, `bd0beb7de` and `417596a25`), an older importer (`417596a25`), CLEAR_HALT and the FTDI PURGE_RX cutoff.
 
 In a networkless Debian ARM64 QEMU guest (Linux 6.12.117), a FunctionFS gadget emulated `0403:fe72` (`ff/ff/ff`) through `usbip-host`, VHCI and usbfs. With 120 ms delay each way and a 180 ms read timeout, the exporter returned 31 bytes before UNLINK. The retry recovered all 31 bytes in 2.8 ms end to end without another remote read. The next read returned a distinct payload. The native driver rebound and all virtual ports were free.
+
+### ESP32-S3 reads over a simulated WAN
+
+At `c214206dd`, a simulated Windows exporter had two reads pending on `0x81` with 80 ms delay each way. At both 50 ms and 100 ms timeouts, suppressing the unlinked read's completion lost the first 16 bytes. With the fix, both 8-byte and 64-byte retries recovered all 64 bytes exactly once.
+
+All 21 mixed-version cases passed with 85 ms delay each way and exporter pumps from `80fe78ebf`, `4d896dcbd` and `c214206dd`. They covered clearing a halt with a read pending, reversed completions, zero-length replies, repeated timeouts, STALL and shutdown. These tests used no physical Windows device.
 
 ### CH341 reads over a simulated WAN
 
