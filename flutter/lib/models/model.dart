@@ -1526,10 +1526,13 @@ class FfiModel with ChangeNotifier {
       }
       final legacyNotes = !_hardwareKvmRequested &&
           mainGetLocalBoolOptionSync(kOptionAllowAskForNoteAtEndOfConnection);
+      // Native --connect can pass the relay suffix through to the UI.
+      final localId = RegExp(r'^([a-zA-Z0-9_-]{6,})(?:[/\\]r)?$')
+          .firstMatch(peerId)
+          ?.group(1);
       // A moved tab may replay a guest session. Direct and cross-server
       // targets can contain private addresses or a server key.
-      if (!legacyNotes &&
-          (isCache || !RegExp(r'^[a-zA-Z0-9_-]{6,}$').hasMatch(peerId))) {
+      if (!legacyNotes && (isCache || localId == null)) {
         return;
       }
       String auditServer() => bind.sessionGetAuditServerSync(
@@ -1574,7 +1577,7 @@ class FfiModel with ChangeNotifier {
         return;
       }
       final fullUrl = endpoint.replace(queryParameters: {
-        'id': peerId,
+        'id': localId ?? peerId,
         'session_id': initialConnSessionId,
         'conn_type': connType.toString(),
       });

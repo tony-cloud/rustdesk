@@ -251,9 +251,19 @@ void main() {
     for (final target in ['192.0.2.1', 'host:21118', '123456789@host?key=x']) {
       await model.handlePeerInfo(model.cachedPeerData.peerInfo, target, false);
     }
+    for (final target in ['192.0.2.1/r', '123456789/r@host?key=x']) {
+      await model.handlePeerInfo(model.cachedPeerData.peerInfo, target, false);
+    }
     await tester.pump();
     expect(audit.requests, isEmpty);
     expect(audit.guid, isEmpty);
+    for (final target in ['123456789/r', r'123456789\r']) {
+      audit.guid = '';
+      await model.handlePeerInfo(model.cachedPeerData.peerInfo, target, false);
+      await tester.pump();
+      expect(audit.guid, 'audit-guid');
+      expect(audit.requests.last.queryParameters['id'], '123456789');
+    }
   });
 
   test('connection locations use the API that issued the login token',
