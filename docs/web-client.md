@@ -78,6 +78,8 @@ On cold visits to the optimized build, codec requests began 81 to 89 ms after th
 
 Four cold Chrome visits to the production v1.5.5 deployment had a median of 21.19 s. The release and network differed, so use the matched local runs to compare startup performance. These timings exclude remote session setup.
 
+Using Chrome 159 (`zh-CN`, 1280×800) over loopback (80 ms/request, shared 8 Mbps), we tested the signed-in home screen in [CI build `f7308260a`](https://github.com/tony-cloud/rustdesk/actions/runs/53086238298) (artifact `18379568822`). We seeded both the address book and group caches with 1,000 or 10,000 synthetic peers each, using three fresh browsers per size. Median first contentful paint was 200 ms for both sizes. The loading logo and progress indicator appeared. Median time to `flutter-first-frame` itself was 4.608 s and 4.533 s, respectively, excluding both animation callbacks. Chrome loaded only the `zh-cn` locale. Media workers started after both callbacks and codec Wasm downloads finished within 2.73 s of the frame. No ID was set, API refreshes returned empty results and no remote session started.
+
 ### Startup with deferred libsodium loading
 
 To isolate the JavaScript change in `dc18dc247`, we kept the Flutter build fixed and swapped only the JavaScript bundles. This separate loopback test used Chrome 159 (`en-US`) with the cache disabled, 10 Mbps down, 2 Mbps up and 80 ms latency. We measured time from navigation to `flutter-first-frame` itself and summed encoded resource body sizes at that event, excluding the navigation document and headers.
