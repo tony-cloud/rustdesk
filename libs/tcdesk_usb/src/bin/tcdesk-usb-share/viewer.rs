@@ -27,13 +27,15 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-const USAGE: &str = "Usage: tcdesk-usb-share --peer IP:PORT --vid HEX --pid HEX --timeout SECONDS";
+const USAGE: &str =
+    "Usage: tcdesk-usb-share --peer IP:PORT --vid HEX --pid HEX --timeout SECONDS [--reconnect]";
 
 struct Options {
     endpoint: SocketAddr,
     vid: u16,
     pid: u16,
     deadline: Instant,
+    reconnect: bool,
 }
 
 fn options() -> Option<Options> {
@@ -43,7 +45,12 @@ fn options() -> Option<Options> {
     let vid = u16::from_str_radix(&value("--vid")?, 16).ok()?;
     let pid = u16::from_str_radix(&value("--pid")?, 16).ok()?;
     let seconds = value("--timeout")?.parse().ok()?;
-    if args.next().is_some() || seconds == 0 {
+    let reconnect = match args.next().as_deref() {
+        None => false,
+        Some("--reconnect") if args.next().is_none() => true,
+        _ => return None,
+    };
+    if seconds == 0 {
         return None;
     }
     Some(Options {
@@ -51,6 +58,7 @@ fn options() -> Option<Options> {
         vid,
         pid,
         deadline: Instant::now().checked_add(Duration::from_secs(seconds))?,
+        reconnect,
     })
 }
 
@@ -310,8 +318,16 @@ pub async fn run() -> Result<(), &'static str> {
         .map_err(|_| "Desktop login or keyframe timed out")?
         .map_err(|_| "Desktop login or video failed")?;
     println!("desktop_ready");
-    let mut parent = viewer_export(host.id.clone(), host, instance, port, opts.vid, opts.pid)
-        .map_err(|_| "USB export unavailable")?;
+    let mut parent = viewer_export(
+        host.id.clone(),
+        host,
+        instance,
+        port,
+        opts.vid,
+        opts.pid,
+        opts.reconnect,
+    )
+    .map_err(|_| "USB export unavailable")?;
     let result = timeout_at(
         opts.deadline,
         share(&mut stream, &parent, &viewer, &mut video, &mut input),
@@ -324,9 +340,17 @@ pub async fn run() -> Result<(), &'static str> {
     }
     .map_err(|error| {
         // Session errors can contain peer text or local device identifiers.
+        if error.starts_with("USB capture denied by local policy:") {
+            return "USB policy requires a different device or interactive approval";
+        }
         [
             "Selected USB device unavailable",
             "USB selection is ambiguous or the instance or location changed",
+            "USB device changed, select it again",
+            "USB operation outside the authorized desktop session",
+            "USB replacement window expired",
+            "USB device setup timed out",
+            "USB device detached",
             "USB policy blocked sharing because network checks were incomplete",
             "USB policy requires a different device or interactive approval",
         ]

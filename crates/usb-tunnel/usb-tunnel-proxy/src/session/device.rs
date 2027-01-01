@@ -290,6 +290,7 @@ impl Worker {
             device = self
                 .bounded(STICKY + DEADLINE, async {
                     let (request, candidate) = next.recv().await.ok_or_else(closed)?;
+                    self.backend.check_replacement(&candidate)?;
                     let (grant, ready) = oneshot::channel();
                     self.updates
                         .try_send(Notice::Cycle(request, candidate.clone(), grant))

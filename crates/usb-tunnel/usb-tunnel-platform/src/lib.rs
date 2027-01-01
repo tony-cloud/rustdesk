@@ -121,6 +121,11 @@ pub trait Backend: Send + Sync {
     ) -> io::Result<Attached> {
         self.attach(snapshot).await
     }
+    /// Replacements bypass the initial offer event. A restricted importer must
+    /// check its local selection before the proxy accepts or issues a data grant.
+    fn check_replacement(&self, _device: &usb_tunnel_proto::Device) -> io::Result<()> {
+        Ok(())
+    }
     /// Include a replacement that appeared while the previous lease was being released.
     async fn wait_for_arrival(&self, port: &str) -> io::Result<DeviceInfo>;
 }

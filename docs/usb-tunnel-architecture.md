@@ -44,7 +44,7 @@ If an action is unavailable, check the feature on both builds, the negotiated ro
 
 ### Headless Windows export to Linux
 
-The [Windows viewer](../libs/tcdesk_usb/src/bin/tcdesk-usb-share/viewer.rs) selects and shares one device with the [Linux host](../src/usb_host_cli.rs) in one invocation. Both ends require `Allow`. No one needs to click **Share** or **Attach**. Use the desktop UI for warnings. Protected and blocked devices remain unavailable. The Linux supervisor checks descriptors assuming three seconds of RTT, so it rejects isochronous devices even on a fast LAN. Each run permits one login, one device and one generation. Restart both commands after disconnect or re-enumeration.
+The [Windows viewer](../libs/tcdesk_usb/src/bin/tcdesk-usb-share/viewer.rs) selects and shares one device with the [Linux host](../src/usb_host_cli.rs) in one invocation. Both ends require `Allow`. No one needs to click **Share** or **Attach**. Use the desktop UI for warnings. Protected and blocked devices remain unavailable. The Linux supervisor checks descriptors assuming three seconds of RTT, so it rejects isochronous devices even on a fast LAN. Each run permits one login and one device. By default, restart both commands after a disconnect or re-enumeration.
 
 Use trusted, isolated guests on a private LAN. Restrict the Linux TCP port to the Windows guest, disable writable host shares and pass through only the approved idle device. Close local applications using it. The Linux guest gets ordinary USB access, including writes and resets. Install the [patched Windows export service and signed drivers](#windows-10-and-11) and load `vhci-hcd` on Linux with a free virtual port. These commands use their own privileged lease owners instead of the installed desktop broker.
 
@@ -61,6 +61,8 @@ cargo build --locked -p tcdesk_usb --features share-cli --bin tcdesk-usb-share
 ```
 
 Stage the executables from `target/debug` in administrator-controlled directories. Start an isolated X11 display such as Xvfb with TCP disabled and a private Xauthority cookie readable by a dedicated non-root account. Use its numeric UID and GID, display number and absolute authority path below. The root supervisor owns VHCI and runs the desktop child without supplementary groups. The CLI disables desktop control permissions. Replace the example LAN address and four-digit hexadecimal VID and PID on both ends. Keep the flags in the order shown.
+
+To allow automatic reattachment, append `--reconnect` to **both** commands, after the credentials file on Linux and after `--timeout 300` on Windows. With only the host opted in, Windows never retries. With only the viewer opted in, Windows may briefly recapture the device before Linux refuses the replacement.
 
 ```sh
 sudo /usr/local/sbin/tcdesk-usb-host --listen 192.168.50.2:21118 --vid 1a86 --pid 55d3 \
@@ -83,6 +85,10 @@ Write five newline-terminated UTF-8 lines in order, flush and keep the pipe open
 5. Its first **Location paths** entry.
 
 Exactly one enumerated device must match the VID/PID. The [Windows selector](../libs/tcdesk_usb/src/headless/windows.rs) ignores ASCII case in the device instance path and requires an exact location path. The viewer prints `desktop_ready` after login and the first encoded keyframe. Wait for `usb_active` before using the device. Video and USB traffic can run concurrently on separate encrypted connections. The viewer tracks changes in encoded frame bytes without decoding or rendering the desktop.
+
+With `--reconnect`, a local driver error of `NotConnected` starts a ten-second watch on the same port. This can also happen if the Windows USB service socket closes while the device is still plugged in. Release time counts toward those ten seconds. The device must still be the sole VID/PID match, with the same Windows instance and exact location path. Both ends must again return `Allow` with no warnings. A bootloader with a different identity needs a new run. Without a unique serial number, Windows may give an identical unit on the same port the same instance path. Keep physical access to the port restricted.
+
+Reattachment stays within the existing desktop session and does not extend the viewer timeout or recover a lost network connection. The viewer prints `usb_active` only once. Wait for the device to reappear on Linux before resuming I/O. In this mode the [Linux supervisor](../libs/tcdesk_usb/src/headless/lease.rs) keeps a private control channel to the child, uses a fresh data socket for each generation and acknowledges VHCI release before the next attachment. The network protocol is unchanged.
 
 Finish I/O, then write `stop` plus a newline as line six and flush. Sending `stop` before `usb_active`, closing stdin early or exceeding the overall viewer timeout fails the run. The timeout in seconds includes initial input and login. The viewer reports `video_frames_during_usb` on stop. Check for `usb_stopped` on viewer stdout and `host_stopped` on host stderr. Require both exit codes to be zero because `usb_stopped` can also follow a failure. To abort on Linux, send SIGINT or SIGTERM to the supervisor. Verify VHCI release and Windows driver restoration even on failure. The supervisor removes the credentials file on exit. Remove any private copies and check for leftovers after an abrupt termination.
 
@@ -262,7 +268,7 @@ After attachment, the importer requires one configuration, a stable class 02, 03
 | Broker after authorization | The broker waits up to 75 seconds for the initial capture request and three seconds for a replacement capture request after arrival. It waits 15 seconds for the first import attach request and 28 seconds for each replacement request. Each import snapshot has a separate three-second receive deadline. |
 | Initial connection | Both peers allow ten seconds to establish the first data stream. Capture has a separate three-second limit. |
 | Physical disconnect | Only a physical `NotConnected` starts a ten-second watch on the same topology port, including release time. The importer releases the old port before waiting up to 13 seconds for a replacement offer. |
-| Replacement | The exporter increments the generation, clears any explicit streaming endpoint list and rechecks policy. It captures within three seconds before reoffering. It then allows three seconds for acceptance. Both peers have a separate ten seconds to establish the new stream. The importer also clears explicit endpoint selection. A bootloader can change the label and VID/PID. |
+| Replacement | The exporter increments the generation, clears any explicit streaming endpoint list and rechecks policy. It captures within three seconds before reoffering. It then allows three seconds for acceptance. Both peers have a separate ten seconds to establish the new stream. The importer also clears explicit endpoint selection. A bootloader can change the label and VID/PID in desktop mode. The [headless commands](#headless-windows-export-to-linux) require the original VID/PID. |
 | Every snapshot | The importer allows three seconds to receive the snapshot, another three seconds to validate it and attach the device, then up to three seconds to send `Pong(0)`. The exporter must send the snapshot and receive that acknowledgment within three seconds of the data stream and capture becoming ready. |
 | Lost control or data stream | Each stream has a three-second watchdog. EOF and explicit cancellation start cleanup immediately. Losing control stops all device workers. Losing a data stream ends that generation. |
 | Pending local transfers | The importer allows 250 ms for final local writes. It returns `-ECONNRESET` for submits and `-ENOENT` for unlinks, except that Windows UDE imports leave pending positive-length Bulk IN reads to the relay. |
@@ -596,6 +602,12 @@ For the diagnostic run, the signed VBoxUSB driver was preselected for the exact 
 The encrypted headless TcDesk CLI desktop session received 1,783 video frames during USB sharing. On Ubuntu 24.04.5 ARM64, `vhci_hcd` and `cdc_acm` exposed `/dev/ttyACM0`. After one user reset, Windows recorded 743 successful Bulk IN completions on endpoint `0x82` totaling 41,829 bytes. Ubuntu `usbmon` matched both counts. The tty reader received 41,829 bytes with 661 newlines, 99.928% printable or whitespace characters, and DDR, RK3506, U-Boot and Linux boot markers. No Bulk OUT transfers occurred. No payload was retained, so only counts were compared.
 
 Teardown cleared all pending requests and removed the lease. VBoxUSB remained selected until an explicit unforce restored a healthy native WCH driver with a different COM port number. This run did not verify native driver recovery within five seconds, the standard Windows capture path, the UI or WAN operation.
+
+### Headless reattachment on Linux
+
+Six runs on Debian ARM64 under QEMU/HVF (kernel `6.12.117`) exercised `host_import`, stream tickets, the unprivileged child, its inherited lease channel and kernel VHCI. A Linux USB gadget simulated the Windows export, and private sockets replaced the authenticated desktop session. These runs did not test a live Windows reset.
+
+With `--reconnect`, bidirectional bulk transfers resumed in 1.34 seconds. A separate run also succeeded with 16 reads pending at disconnect. Each used one control grant and freed the VHCI port before the replacement data grant. With reconnect disabled, a changed PID, a new warning or a ten-second timeout, the host issued only the initial data grant. All VHCI ports were free after each run.
 
 ### Ubuntu service access under QEMU/HVF
 

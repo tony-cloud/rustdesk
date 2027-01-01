@@ -1,7 +1,11 @@
 //! One locally authorized device on a single authenticated CLI desktop connection.
 //! The caller verifies desktop identity and encrypted transport before starting USB.
-use crate::{tickets::Connector, Grant};
-use std::{io, sync::Arc, time::Duration};
+use crate::{tickets::Publish, Grant};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -23,7 +27,7 @@ enum State {
 
 pub struct HeadlessParent {
     revoke: watch::Sender<bool>,
-    connector: Option<Arc<Connector>>,
+    receive_grant: Option<Publish>,
     state: watch::Receiver<State>,
 }
 
@@ -36,8 +40,7 @@ impl Drop for HeadlessParent {
 impl HeadlessParent {
     /// The viewer verifies the grant's peer ID against its own desktop login ID.
     pub fn grant(&self, grant: Grant) -> io::Result<()> {
-        check_scope(&grant)?;
-        self.connector.as_ref().ok_or_else(denied)?.grant(grant)
+        self.receive_grant.as_ref().ok_or_else(denied)?(grant)
     }
 
     pub async fn wait_active(&self, limit: Duration) -> Result<(), String> {
@@ -108,11 +111,26 @@ fn denied() -> io::Error {
     )
 }
 
-fn check_scope(grant: &Grant) -> io::Result<()> {
-    if !matches!((grant.device_id, grant.generation), (0, 0) | (1, 1)) {
-        return Err(denied());
+fn next_scope(generation: u32, reconnect: bool) -> Option<(u64, u32)> {
+    if generation == 0 || reconnect {
+        Some((1, generation.checked_add(1)?))
+    } else {
+        None
     }
-    Ok(())
+}
+
+fn scoped_grants(reconnect: bool, send: Publish) -> Publish {
+    let next = Mutex::new(Some((0, 0)));
+    Arc::new(move |grant| {
+        let mut expected = next.lock().unwrap();
+        if *expected != Some((grant.device_id, grant.generation)) {
+            return Err(denied());
+        }
+        let generation = grant.generation;
+        send(grant)?;
+        *expected = next_scope(generation, reconnect);
+        Ok(())
+    })
 }
 
 fn check_peer(peer: &str) -> Result<(), String> {
@@ -130,59 +148,71 @@ pub fn viewer_export(
     port: String,
     vid: u16,
     pid: u16,
+    reconnect: bool,
 ) -> Result<HeadlessParent, String> {
     check_peer(&peer)?;
-    let backend = windows::exporter(instance, port, vid, pid).map_err(|e| e.to_string())?;
+    let backend =
+        windows::exporter(instance, port, vid, pid, reconnect).map_err(|e| e.to_string())?;
     let (revoke, stop) = watch::channel(false);
-    let provider = Arc::new(Connector::new(dial, stop));
+    let provider = Arc::new(crate::tickets::Connector::new(dial, stop));
+    let connector = provider.clone();
     Ok(launch(
         revoke,
-        Some(provider.clone()),
+        Some(scoped_grants(
+            reconnect,
+            Arc::new(move |g| connector.grant(g)),
+        )),
         provider,
         backend,
         (vid, pid),
+        reconnect,
     ))
 }
 
 #[cfg(target_os = "linux")]
 pub fn host_import(
     peer: String,
-    publish: crate::tickets::Publish,
+    publish: Publish,
     vid: u16,
     pid: u16,
     socket: std::os::unix::net::UnixStream,
+    reconnect: bool,
 ) -> Result<HeadlessParent, String> {
     check_peer(&peer)?;
-    let backend = lease::backend(socket, vid, pid).map_err(|e| e.to_string())?;
+    let backend = lease::backend(socket, vid, pid, reconnect).map_err(|e| e.to_string())?;
     let (revoke, stop) = watch::channel(false);
     let provider = Arc::new(crate::tickets::Listener {
         peer,
-        publish: Arc::new(move |grant| {
-            // The proxy can request another data connection after a physical reset.
-            check_scope(&grant)?;
-            publish(grant)
-        }),
+        publish: scoped_grants(reconnect, publish),
         revoked: stop,
     });
-    Ok(launch(revoke, None, provider, backend, (vid, pid)))
+    Ok(launch(
+        revoke,
+        None,
+        provider,
+        backend,
+        (vid, pid),
+        reconnect,
+    ))
 }
 
 fn launch(
     revoke: watch::Sender<bool>,
-    connector: Option<Arc<Connector>>,
+    receive_grant: Option<Publish>,
     provider: Arc<dyn StreamProvider>,
     backend: Arc<dyn Backend>,
     target: (u16, u16),
+    reconnect: bool,
 ) -> HeadlessParent {
     let (status, state) = watch::channel(State::Starting);
     let parent = HeadlessParent {
         revoke: revoke.clone(),
-        connector,
+        receive_grant,
         state,
     };
     let mut stop = revoke.subscribe();
     tokio::spawn(async move {
-        let result = run(provider, backend, target, &mut stop, &status).await;
+        let result = run(provider, backend, target, reconnect, &mut stop, &status).await;
         revoke.send_replace(true);
         status.send_replace(State::Ended(result));
     });
@@ -193,6 +223,7 @@ async fn run(
     provider: Arc<dyn StreamProvider>,
     backend: Arc<dyn Backend>,
     target: (u16, u16),
+    reconnect: bool,
     stop: &mut watch::Receiver<bool>,
     status: &watch::Sender<State>,
 ) -> io::Result<()> {
@@ -222,7 +253,7 @@ async fn run(
     let result = tokio::select! {
         biased;
         _ = stop.changed() => Ok(()),
-        result = serve(&session, events, backend, target, status) => result,
+        result = serve(&session, events, backend, target, reconnect, status) => result,
     };
     session.close();
     match task.await.map_err(io::Error::other)? {
@@ -233,10 +264,7 @@ async fn run(
 }
 
 fn authorized(device: &Device, target: (u16, u16)) -> bool {
-    device.device_id == 1
-        && device.generation == 1
-        && device.warnings == 0
-        && (device.vid, device.pid) == target
+    device.device_id == 1 && device.warnings == 0 && (device.vid, device.pid) == target
 }
 
 async fn serve(
@@ -244,8 +272,10 @@ async fn serve(
     mut events: mpsc::Receiver<Event>,
     _backend: Arc<dyn Backend>,
     target: (u16, u16),
+    reconnect: bool,
     status: &watch::Sender<State>,
 ) -> io::Result<()> {
+    let mut next_active = Some((1, 1));
     while let Some(event) = events.recv().await {
         match event {
             #[cfg(windows)]
@@ -273,7 +303,7 @@ async fn serve(
                 request_id,
                 device,
                 squelch: None,
-            } if authorized(&device, target) => {
+            } if device.generation == 1 && authorized(&device, target) => {
                 session
                     .send(Command::Accept {
                         request_id,
@@ -281,7 +311,15 @@ async fn serve(
                     })
                     .await?;
             }
-            Event::Active { device, .. } if authorized(&device, target) => {
+            Event::Active {
+                device_id,
+                generation,
+                device,
+            } if next_active == Some((device_id, generation))
+                && generation == device.generation
+                && authorized(&device, target) =>
+            {
+                next_active = next_scope(generation, reconnect);
                 status.send_replace(State::Active);
             }
             Event::Failure { error, .. } => return Err(error),
@@ -300,6 +338,29 @@ mod tests {
     use tokio::io::duplex;
     use usb_tunnel_proto::{write_frame, Body, Control, Frame, Op};
 
+    #[test]
+    fn reconnect_allows_only_the_next_data_grant() {
+        for reconnect in [false, true] {
+            let send = scoped_grants(reconnect, Arc::new(|_| Ok(())));
+            let grant = |device_id, generation| {
+                send(Grant {
+                    ticket: [generation as u8 + 1; 32],
+                    device_id,
+                    generation,
+                    peer_id: "viewer".into(),
+                })
+            };
+            assert!(grant(1, 1).is_err());
+            grant(0, 0).unwrap();
+            assert!(grant(0, 0).is_err());
+            grant(1, 1).unwrap();
+            assert!(grant(1, 1).is_err());
+            assert!(grant(2, 2).is_err());
+            assert!(grant(1, 3).is_err());
+            assert_eq!(grant(1, 2).is_ok(), reconnect);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_the_approved_offer_receives_a_data_ticket() {
         for (pid, warnings, override_msc) in
@@ -313,6 +374,7 @@ mod tests {
                 1,
                 2,
                 socket,
+                false,
             )
             .unwrap();
             let (mut viewer, host) = duplex(4096);

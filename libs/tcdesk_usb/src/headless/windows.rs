@@ -49,6 +49,7 @@ struct Exporter {
     instance: String,
     port: String,
     target: (u16, u16),
+    reconnect: bool,
 }
 
 pub(super) fn exporter(
@@ -56,6 +57,7 @@ pub(super) fn exporter(
     port: String,
     vid: u16,
     pid: u16,
+    reconnect: bool,
 ) -> io::Result<Arc<dyn Backend>> {
     require_elevation()?;
     if instance.trim().is_empty() || port.trim().is_empty() {
@@ -65,6 +67,7 @@ pub(super) fn exporter(
         instance,
         port,
         target: (vid, pid),
+        reconnect,
     }))
 }
 
@@ -129,8 +132,13 @@ impl Backend for Exporter {
         Err(denied())
     }
 
-    async fn wait_for_arrival(&self, _: &str) -> io::Result<DeviceInfo> {
-        Err(denied())
+    async fn wait_for_arrival(&self, port: &str) -> io::Result<DeviceInfo> {
+        if !self.reconnect || port != self.port {
+            return Err(denied());
+        }
+        // The native wait inspects only this port. Capture repeats the full
+        // enumeration to reject another device with the same VID/PID.
+        self.select(vec![WindowsBackend.wait_for_arrival(port).await?])
     }
 }
 
@@ -138,13 +146,20 @@ impl Backend for Exporter {
 mod tests {
     use super::*;
 
-    #[test]
-    fn selection_ignores_only_instance_id_case() {
+    #[tokio::test]
+    async fn reconnect_requires_the_original_port_and_instance() {
         let mut selector = Exporter {
             instance: r"USB\VID_1234&PID_ABCD\ABC".into(),
             port: "PCIROOT(0)#USB(1)".into(),
             target: (0x1234, 0xabcd),
+            reconnect: false,
         };
+        assert!(selector.wait_for_arrival(&selector.port).await.is_err());
+        selector.reconnect = true;
+        assert!(selector
+            .wait_for_arrival("PCIROOT(0)#USB(2)")
+            .await
+            .is_err());
         let device = DeviceInfo {
             id: r"USB\VID_1234&PID_ABCD\abc".into(),
             port: selector.port.clone(),
@@ -156,10 +171,13 @@ mod tests {
             },
         };
         assert_eq!(selector.select(vec![device.clone()]).unwrap(), device);
-        assert!(selector.select(vec![device.clone(), device.clone()]).is_err());
-        selector.instance.push('1');
-        assert!(selector.select(vec![device.clone()]).is_err());
-        selector.instance.pop();
+        let mut replacement = device.clone();
+        replacement.facts.pid += 1;
+        assert!(selector.select(vec![replacement]).is_err());
+        let mut other = device.clone();
+        other.id.push('1');
+        assert!(selector.select(vec![other.clone()]).is_err());
+        assert!(selector.select(vec![device.clone(), other]).is_err());
         selector.port.make_ascii_lowercase();
         assert!(selector.select(vec![device]).is_err());
     }

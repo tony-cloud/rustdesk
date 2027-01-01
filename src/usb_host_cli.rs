@@ -1,4 +1,4 @@
-//! Single-use X11 desktop and USB import. Only the supervisor owns VHCI.
+//! One X11 desktop and USB import. Only the supervisor owns VHCI.
 use crate::{client::secure_lan::is_lan_ip, server};
 use base::message_proto::{message, misc, usb_bootstrap::Kind, Message};
 use hbb_common::{
@@ -39,12 +39,13 @@ use tcdesk_usb::{
 };
 
 const STARTUP: Duration = Duration::from_secs(120);
-const USAGE: &str = "Usage: tcdesk-usb-host --listen IP:PORT --vid HEX --pid HEX --uid UID --gid GID --display :N --xauthority PATH --credentials NEW_FILE";
+const USAGE: &str = "Usage: tcdesk-usb-host --listen IP:PORT --vid HEX --pid HEX --uid UID --gid GID --display :N --xauthority PATH --credentials NEW_FILE [--reconnect]";
 
 struct Offer {
     socket: LeaseSocket,
     vid: u16,
     pid: u16,
+    reconnect: bool,
     owner: oneshot::Sender<(HeadlessParent, oneshot::Receiver<()>)>,
 }
 
@@ -112,7 +113,14 @@ pub(crate) fn import(
             Role::Redemption => None,
         })
         .ok_or("USB import unavailable")?;
-    let parent = headless::host_import(peer, publish, offer.vid, offer.pid, offer.socket)?;
+    let parent = headless::host_import(
+        peer,
+        publish,
+        offer.vid,
+        offer.pid,
+        offer.socket,
+        offer.reconnect,
+    )?;
     let (guard, revoked) = oneshot::channel();
     offer
         .owner
@@ -146,7 +154,7 @@ async fn connection(
     .await
 }
 
-async fn desktop(addr: SocketAddr, vid: u16, pid: u16) -> ResultType<()> {
+async fn desktop(addr: SocketAddr, vid: u16, pid: u16, reconnect: bool) -> ResultType<()> {
     ensure!(
         unsafe {
             libc::geteuid() != 0
@@ -200,6 +208,7 @@ async fn desktop(addr: SocketAddr, vid: u16, pid: u16) -> ResultType<()> {
         socket,
         vid,
         pid,
+        reconnect,
         owner,
     };
     let desktop = connection(
@@ -269,6 +278,7 @@ async fn supervise(
     pid: u16,
     profile: &Path,
     credentials: File,
+    reconnect: bool,
 ) -> ResultType<()> {
     let uid = args[7].parse::<u32>()?;
     let gid = args[9].parse::<u32>()?;
@@ -288,6 +298,7 @@ async fn supervise(
     command
         .arg("--desktop")
         .args(&args[..6])
+        .args(reconnect.then_some("--reconnect"))
         .env_clear()
         .env("HOME", profile)
         .env("XDG_CONFIG_HOME", profile)
@@ -322,7 +333,7 @@ async fn supervise(
     let mut child = command.spawn()?;
     drop(command);
     let (exit, exited) = oneshot::channel();
-    let lease = headless::lease::serve(channel, vid, pid, exited);
+    let lease = headless::lease::serve(channel, vid, pid, exited, reconnect);
     tokio::pin!(lease);
     let status = tokio::select! {
         result = &mut lease => {
@@ -343,9 +354,10 @@ async fn supervise(
             status?
         }
         _ = async { tokio::select! { _ = term.recv() => (), _ = interrupt.recv() => () } } => {
-            child.kill().await?;
+            let killed = child.kill().await;
             let _ = exit.send(());
             lease.await?;
+            killed?;
             bail!("Host interrupted");
         }
     };
@@ -353,17 +365,14 @@ async fn supervise(
     Ok(())
 }
 
-pub async fn run() -> ResultType<()> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["--help"] {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let (desktop_child, args) = match args.as_slice() {
+fn parse_args(args: &[String]) -> ResultType<(&[String], bool, bool)> {
+    let (desktop_child, args) = match args {
         [flag, rest @ ..] if flag == "--desktop" => (true, rest),
         other => (false, other),
+    };
+    let (args, reconnect) = match args {
+        [rest @ .., flag] if flag == "--reconnect" => (rest, true),
+        _ => (args, false),
     };
     let flags = [
         "--listen",
@@ -384,6 +393,18 @@ pub async fn run() -> ResultType<()> {
         args.len() == flags.len() * 2 && args.iter().step_by(2).eq(flags.iter().copied()),
         USAGE
     );
+    Ok((args, desktop_child, reconnect))
+}
+
+pub async fn run() -> ResultType<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (args, desktop_child, reconnect) = parse_args(&args)?;
     let addr = args[1].parse::<SocketAddr>()?;
     ensure!(
         is_lan_ip(addr.ip()) && addr.port() != 0,
@@ -393,7 +414,7 @@ pub async fn run() -> ResultType<()> {
     let vid = u16::from_str_radix(&args[3], 16)?;
     let pid = u16::from_str_radix(&args[5], 16)?;
     if desktop_child {
-        return desktop(addr, vid, pid).await;
+        return desktop(addr, vid, pid, reconnect).await;
     }
     ensure!(
         unsafe { libc::geteuid() == 0 },
@@ -410,7 +431,7 @@ pub async fn run() -> ResultType<()> {
         .context("Cannot create credentials file")?;
     let result = async {
         fs::DirBuilder::new().mode(0o700).create(&profile)?;
-        let result = supervise(args, vid, pid, &profile, credentials).await;
+        let result = supervise(args, vid, pid, &profile, credentials, reconnect).await;
         fs::remove_dir_all(&profile)?;
         result
     }
@@ -429,6 +450,21 @@ pub async fn run() -> ResultType<()> {
 mod tests {
     use super::*;
     use base::message_proto::LoginRequest;
+
+    #[test]
+    fn reconnect_is_an_optional_trailing_flag_for_both_processes() {
+        for args in [
+            "--listen ip --vid 0001 --pid 0002 --uid 1 --gid 2 --display :0 --xauthority /x --credentials /c",
+            "--desktop --listen ip --vid 0001 --pid 0002",
+        ] {
+            let mut args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert!(!parse_args(&args).unwrap().2);
+            args.push("--reconnect".into());
+            assert!(parse_args(&args).unwrap().2);
+            args.push("--reconnect".into());
+            assert!(parse_args(&args).is_err());
+        }
+    }
 
     fn login() -> Message {
         let mut message = Message::new();
