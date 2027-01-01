@@ -253,6 +253,9 @@ pub(super) fn prefetch(usb: &File, snapshot: &mut DescriptorSnapshot) {
             }
         }
     }
+    crate::prefetch_hid_name(snapshot, indices, lang, |index| {
+        get(usb, 3, index, lang, 255).ok()
+    });
 }
 
 #[cfg(test)]

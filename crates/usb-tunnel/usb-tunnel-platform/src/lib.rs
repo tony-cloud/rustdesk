@@ -120,6 +120,41 @@ pub trait Backend: Send + Sync {
     async fn wait_for_arrival(&self, port: &str) -> io::Result<DeviceInfo>;
 }
 
+// Both capture paths have already validated the configuration boundaries.
+// Allow one extra control transfer for probes identified by their HID name.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn prefetch_hid_name(
+    snapshot: &mut DescriptorSnapshot,
+    device_strings: [u8; 3],
+    lang: u16,
+    read: impl FnOnce(u8) -> Option<usb_tunnel_proto::Descriptor>,
+) {
+    for config in snapshot.descriptors.iter().filter(|d| d.kind == 2) {
+        let mut bytes = config.data.as_slice();
+        while !bytes.is_empty() {
+            let (descriptor, rest) = bytes.split_at(usize::from(bytes[0]));
+            bytes = rest;
+            if descriptor[1] != 4 || descriptor[5] != 3 {
+                continue;
+            }
+            let index = descriptor[8];
+            if matches!(index, 0 | 0xee)
+                || device_strings.contains(&index)
+                || snapshot.get(3, index, lang).is_some()
+            {
+                continue;
+            }
+            if let Some(name) = read(index) {
+                snapshot.descriptors.push(name);
+                if snapshot.validate().is_err() {
+                    snapshot.descriptors.pop();
+                }
+            }
+            return;
+        }
+    }
+}
+
 // interfaces() has already checked the descriptor boundaries. A short report
 // can end at a complete vendor collection and omit a later keyboard collection.
 fn validate_hid_reports(snapshot: &DescriptorSnapshot) -> io::Result<()> {
@@ -260,6 +295,43 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn daplink_hid_name_is_available_after_the_storage_interface() {
+        let mut probe = snapshot(vec![
+            9, 2, 36, 0, 2, 1, 0, 128, 1, 9, 4, 0, 0, 0, 8, 6, 80, 5, 9, 4, 1, 0, 0, 3, 0, 0, 6, 9,
+            0x21, 0x11, 1, 0, 1, 0x22, 8, 0,
+        ]);
+        let mut name = vec![20, 3];
+        name.extend("CMSIS-DAP".encode_utf16().flat_map(u16::to_le_bytes));
+        prefetch_hid_name(&mut probe, [1, 2, 3], 0x0409, |index| {
+            Some(Descriptor {
+                kind: 3,
+                index,
+                w_index: 0x0409,
+                data: name.clone(),
+            })
+        });
+        assert_eq!(probe.get(3, 6, 0x0409), Some(name.as_slice()));
+    }
+
+    #[test]
+    fn malformed_hid_name_leaves_a_valid_snapshot() {
+        let mut probe = snapshot(vec![
+            9, 2, 27, 0, 1, 1, 0, 128, 1, 9, 4, 0, 0, 0, 3, 0, 0, 6, 9, 0x21, 0x11, 1, 0, 1, 0x22,
+            8, 0,
+        ]);
+        prefetch_hid_name(&mut probe, [1, 2, 3], 0x0409, |index| {
+            Some(Descriptor {
+                kind: 3,
+                index,
+                w_index: 0x0409,
+                data: vec![20, 3, 67, 0],
+            })
+        });
+        assert!(probe.get(3, 6, 0x0409).is_none());
+        probe.validate().unwrap();
     }
 
     fn observed(snapshot: &DescriptorSnapshot) -> DeviceInfo {

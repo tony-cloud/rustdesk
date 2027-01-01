@@ -156,6 +156,12 @@ impl Host {
                         }
                     }
                 }
+                crate::prefetch_hid_name(snapshot, strings, lang, |index| {
+                    if Instant::now() + Duration::from_millis(250) > deadline {
+                        return None;
+                    }
+                    self.read(3, index, lang, 255)
+                });
             }
         }
         snapshot.validate()
