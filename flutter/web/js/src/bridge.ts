@@ -928,14 +928,18 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
     } catch {
       return;
     }
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 10_000);
     try {
       const response = await browser.fetch(redeemUrl.toString(), {
         method: 'POST',
+        signal: request.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code }),
       });
       if (!response.ok) return;
       const body = parseObject(await response.text());
+      if (request.signal.aborted) return;
       const token = text(body.access_token);
       if (!token) return;
       const issuer = text(body.issuer).replace(/\/$/, '');
@@ -953,6 +957,8 @@ export function installBridge(browser: RuntimeWindow, networkDefaults: Record<st
       }
     } catch {
       // Ignore transient handoff errors; user can still sign in manually.
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

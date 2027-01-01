@@ -492,3 +492,26 @@ test('installBridge redeems console handoff hash before runtimeReady resolves an
   expect(browser.getByName?.('option:local', 'access_token')).toBe('console-session-token');
   expect(JSON.parse(browser.getByName?.('option:local', 'user_info') ?? '{}')).toMatchObject({ name: 'admin' });
 });
+
+test('Flutter starts after ten seconds without accepting a late handoff token', async () => {
+  const browser = makeBrowser();
+  browser.location.hash = '#handoff=one-time-code';
+  browser.fetch = async (_, options) => ({
+    ok: true,
+    text: () => new Promise<string>((resolve) => {
+      options?.signal?.addEventListener('abort', () => resolve('{"access_token":"late"}'));
+    }),
+  } as Response);
+  jest.useFakeTimers();
+  try {
+    void installBridge(browser);
+    void browser.init?.();
+    await jest.advanceTimersByTimeAsync(9_999);
+    expect(browser.onInitFinished).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(browser.onInitFinished).toHaveBeenCalledTimes(1);
+    expect(browser.getByName?.('option:local', 'access_token')).toBe('');
+  } finally {
+    jest.useRealTimers();
+  }
+});
