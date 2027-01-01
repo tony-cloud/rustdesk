@@ -42,6 +42,71 @@ index a2afe60..8c02bc7 100644
 -                    />
                  </File>
                  <ServiceInstall
+diff --git a/UnitTests/ClientContext_Tests.cs b/UnitTests/ClientContext_Tests.cs
+index d820aeb..22cadf4 100644
+--- a/UnitTests/ClientContext_Tests.cs
++++ b/UnitTests/ClientContext_Tests.cs
+@@ -4,4 +4,6 @@
+
+ using System.Net;
++using System.Net.Sockets;
++using Usbipd.Automation;
+
+ namespace UnitTests;
+@@ -10,4 +12,53 @@ namespace UnitTests;
+ sealed class ClientContext_Tests
+ {
++    public TestContext TestContext { get; set; }
++
++    [TestMethod]
++    [DataRow(false)]
++    [DataRow(true)]
++    public async Task ClaimDevice_InterruptedDuringRetry(bool stopService)
++    {
++        using var listener = new TcpListener(IPAddress.Loopback, 0);
++        listener.Start();
++        using var context = new ClientContext();
++        var token = TestContext.CancellationTokenSource.Token;
++        await context.TcpClient.ConnectAsync((IPEndPoint)listener.LocalEndpoint, token);
++        using var peer = await listener.AcceptTcpClientAsync(token);
++        await AssertClaimInterruptedAsync(context, peer, stopService, token);
++    }
++
++    static async Task AssertClaimInterruptedAsync(ClientContext context, TcpClient peer, bool stopService, CancellationToken token)
++    {
++        using var service = CancellationTokenSource.CreateLinkedTokenSource(token);
++        // Real bus and port numbers are limited to 1 through 99.
++        var missing = new BusId { Bus = ushort.MaxValue, Port = ushort.MaxValue };
++        var claim = VBoxUsb.ClaimDevice(missing, context, service.Token);
++        try
++        {
++            Assert.IsFalse(claim.IsCompleted);
++
++            if (stopService)
++            {
++                await service.CancelAsync();
++                await Assert.ThrowsAsync<OperationCanceledException>(() => claim.WaitAsync(TimeSpan.FromSeconds(1), token));
++            }
++            else
++            {
++                peer.Client.Shutdown(SocketShutdown.Send);
++                await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => claim.WaitAsync(TimeSpan.FromSeconds(1), token));
++            }
++        }
++        finally
++        {
++            await service.CancelAsync();
++            try
++            {
++                await claim;
++            }
++            catch (OperationCanceledException) { }
++            catch (EndOfStreamException) { }
++        }
++    }
++
+     [TestMethod]
+     public void DefaultConstructor()
 diff --git a/UnitTests/Tools_Tests.cs b/UnitTests/Tools_Tests.cs
 index 67d39c9..8c7da75 100644
 --- a/UnitTests/Tools_Tests.cs
@@ -842,8 +907,27 @@ index 78b0f5e..32323f4 100644
 +        }
          if (UnlinkHoldoffCount >= pendingSubmits)
          {
+diff --git a/Usbipd/ClientContext.cs b/Usbipd/ClientContext.cs
+index 68e29ed..f878fa3 100644
+--- a/Usbipd/ClientContext.cs
++++ b/Usbipd/ClientContext.cs
+@@ -19,4 +19,14 @@ sealed partial class ClientContext : IDisposable
+     public DeviceFile? AttachedDevice { get; set; }
+
++    public void ThrowIfDisconnected(CancellationToken cancellationToken)
++    {
++        cancellationToken.ThrowIfCancellationRequested();
++        var socket = TcpClient.Client;
++        if (socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0)
++        {
++            throw new EndOfStreamException();
++        }
++    }
++
+     void IDisposable.Dispose()
+     {
 diff --git a/Usbipd/ConnectedClient.cs b/Usbipd/ConnectedClient.cs
-index 7c6eefc..995777d 100644
+index 7c6eefc..17fa835 100644
 --- a/Usbipd/ConnectedClient.cs
 +++ b/Usbipd/ConnectedClient.cs
 @@ -27,10 +27,17 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
@@ -921,8 +1005,23 @@ index 7c6eefc..995777d 100644
 +                d => d.Guid == LeaseId && d.BusId.HasValue && d.BusId.Value == busId);
              if (usbDevice is null)
              {
-@@ -195,5 +186,8 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
-             (var vboxDevice, ClientContext.AttachedDevice) = await VBoxUsb.ClaimDevice(usbDevice.BusId.Value);
+@@ -170,4 +161,5 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+                     return;
+                 }
++                ClientContext.ThrowIfDisconnected(cancellationToken);
+                 // We use the modern way to restart the device, which works much better than the obsolete VBoxUsbMon port cycling.
+                 using var restartingDevice = new RestartingDevice(device);
+@@ -180,4 +172,5 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+                         throw new NotSupportedException($"VBoxUsbMon version {version.major}.{version.minor} is not supported.");
+                     }
++                    ClientContext.ThrowIfDisconnected(cancellationToken);
+                     filterId = await mon.AddFilter(exportedDevice);
+                 }
+@@ -193,7 +186,10 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             var sw = new Stopwatch();
+             sw.Start();
+-            (var vboxDevice, ClientContext.AttachedDevice) = await VBoxUsb.ClaimDevice(usbDevice.BusId.Value);
++            (var vboxDevice, ClientContext.AttachedDevice) = await VBoxUsb.ClaimDevice(usbDevice.BusId.Value, ClientContext, cancellationToken);
              sw.Stop();
 -            Logger.Debug($"Claiming took {sw.ElapsedMilliseconds} ms");
 +            if (Logger.IsEnabled(LogLevel.Debug))
@@ -931,6 +1030,20 @@ index 7c6eefc..995777d 100644
 +            }
              ClientContext.AttachedBusId = usbDevice.BusId;
 
+@@ -202,4 +198,5 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             try
+             {
++                ClientContext.ThrowIfDisconnected(cancellationToken);
+                 status = Status.ST_OK;
+                 await SendOpCodeAsync(OpCode.OP_REP_IMPORT, Status.ST_OK);
+@@ -282,4 +279,7 @@ sealed class ConnectedClient(ILogger<ConnectedClient> logger, ClientContext clie
+             if (status != Status.ST_OK)
+             {
++                // Release this handle's filters and devices before the failure reply can block.
++                mon?.Dispose();
++                mon = null;
+                 try
+                 {
 diff --git a/Usbipd/Interop/Linux.cs b/Usbipd/Interop/Linux.cs
 index b59b187..3797640 100644
 --- a/Usbipd/Interop/Linux.cs
@@ -1024,6 +1137,31 @@ index 74069c2..db67451 100644
 +
      [DoesNotReturn]
      public static void ThrowWin32Error(string function)
+diff --git a/Usbipd/VBoxUsb.cs b/Usbipd/VBoxUsb.cs
+index 66974c6..2a81200 100644
+--- a/Usbipd/VBoxUsb.cs
++++ b/Usbipd/VBoxUsb.cs
+@@ -64,5 +64,6 @@ static class VBoxUsb
+     }
+
+-    public static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDevice(BusId busId)
++    public static async Task<(WindowsDevice vboxDevice, DeviceFile deviceInterfaceFile)> ClaimDevice(
++        BusId busId, ClientContext clientContext, CancellationToken cancellationToken)
+     {
+         var sw = new Stopwatch();
+@@ -70,4 +71,5 @@ static class VBoxUsb
+         while (true)
+         {
++            clientContext.ThrowIfDisconnected(cancellationToken);
+             try
+             {
+@@ -80,5 +82,5 @@ static class VBoxUsb
+                     throw;
+                 }
+-                await Task.Delay(100);
++                await Task.Delay(100, cancellationToken);
+             }
+         }
 diff --git a/Usbipd/packages.lock.json b/Usbipd/packages.lock.json
 index 50c3294..a27a4d1 100644
 --- a/Usbipd/packages.lock.json

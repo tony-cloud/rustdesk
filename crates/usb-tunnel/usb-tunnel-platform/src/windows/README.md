@@ -14,10 +14,14 @@ From the upstream checkout, build the service and run the focused tests for the 
 dotnet tool restore
 dotnet restore UnitTests --locked-mode --configfile nuget.config
 dotnet build UnitTests -c Release --no-restore -p:Platform=arm64
-dotnet UnitTests\bin\arm64\Release\net10.0\UnitTests.dll --filter 'FullyQualifiedName~LoopbackDisconnectReleasesOnlyItsOwnLease|FullyQualifiedName~ReadMessageAsync_Parts|FullyQualifiedName~ReadNonIsoUrb_UnsuccessfulIoctl'
+dotnet UnitTests\bin\arm64\Release\net10.0\UnitTests.dll --filter 'FullyQualifiedName~ClaimDevice_InterruptedDuringRetry|FullyQualifiedName~LoopbackDisconnectReleasesOnlyItsOwnLease|FullyQualifiedName~ReadMessageAsync_Parts|FullyQualifiedName~ReadNonIsoUrb_UnsuccessfulIoctl'
 ```
 
-All three focused tests passed on Windows 11 ARM64. A failed or cancelled non-isochronous IOCTL can leave the original request length and a success status in the buffer. The service returns `-EIO` (−5) with zero bytes in either case. The lease test uses two loopback connections and a temporary registry key under the current user. It checks that each connection receives a distinct lease and that disconnecting removes only that connection's key. It needs no drivers.
+All five focused tests and the Native AOT build passed on each [GitHub-hosted Windows runner](https://github.com/tony-cloud/rustdesk/actions/runs/53084709004) (x64 and Windows 11 ARM64) with patch SHA-256 `197a9542c1e6b6339df57cd4e444c2ba8256d3f85a669c4a473d05f118c6b022`. The run covered functional tests over loopback and builds. It used no USB drivers or physical devices and signed no packages.
+
+The claim test uses an unreachable bus and port on a real loopback connection. It requires the pending retry to exit within one second of either broker EOF or service cancellation.
+
+A failed or cancelled non-isochronous IOCTL can leave the original request length and a success status in the buffer. The service returns `-EIO` (−5) with zero bytes in either case. The lease test uses two loopback connections and a temporary registry key under the current user. It checks that each connection receives a distinct lease and that disconnecting removes only that connection's key. It needs no drivers.
 
 Follow the [release workflow](https://github.com/dorssel/usbipd-win/blob/v5.3.0/.github/workflows/build-installer.yml) for the architecture-specific publish and MSI steps. Sign the package and retain the signed VBoxUSB and VBoxUSBMon drivers. Distribute the modified service with its GPL-3.0-only license and corresponding source.
 
@@ -27,7 +31,7 @@ Each connection begins with a new 36-byte ASCII GUID from the service. Restrict 
 
 Some hub drivers expose only the active configuration. Capture requires complete configuration, HID and network evidence.
 
-The [RK3506 export probe](../../../../../docs/usb-tunnel-architecture.md#reproduce-windows-physical-export) exercised the corrected service on Windows 11 ARM64 with a locally built unsigned test MSI and signed drivers under normal enforcement. The x64 MSI checks used an earlier patch and covered packaging only. Sign release packages before deployment.
+The [RK3506 export probe](../../../../../docs/usb-tunnel-architecture.md#reproduce-windows-physical-export) predates claim cancellation. It ran on Windows 11 ARM64 with a locally built unsigned test MSI and signed drivers under normal enforcement. The x64 MSI checks used an earlier patch and covered packaging only. Sign release packages before deployment.
 
 ## Import
 
