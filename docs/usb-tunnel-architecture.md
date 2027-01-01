@@ -207,6 +207,8 @@ Once the importer accepts, both peers establish the first dedicated data stream 
 ### Local operations
 
 * **EP0 cache.** The exporter gathers device and configuration descriptors, BOS, HID reports and common strings as available. The importer answers matching standard IN GET_DESCRIPTOR requests locally, truncating to the requested length. Misses and reads after cache invalidation go to the exporter. For successful standard device, configuration and HID report descriptor reads, the [importer](../crates/usb-tunnel/usb-tunnel-proxy/src/edge.rs) checks the reply against the approved snapshot truncated to the requested length. An unapproved descriptor or byte mismatch ends the generation before the reply reaches the virtual driver.
+
+  After the device strings, Linux and macOS exporters try at most one additional HID `iInterface` index in the first advertised language. For example, [DAPLink `0d28:0204`](https://github.com/STMicroelectronics/OpenOCD/blob/openocd-cubeide-r7/doc/usb_adapters/cmsis_dap/0d28_0204_nxp_daplink.txt#L59-L68) names its HID interface `CMSIS-DAP` at index 6. Linux uses a 150 ms usbfs timeout. macOS requires at least 250 ms left in the capture budget. Windows importers can use the cached name until SET_CONFIGURATION invalidates the cache. Windows exporters fetch HID interface names on demand because they cannot safely abandon an outstanding read on the same stream.
 * **Cancellation.** Unlink U targets submit S. If S already completed, the importer returns `RET_SUBMIT(S)` once and `RET_UNLINK(U, 0)`. If cancellation wins, it returns only `RET_UNLINK(U, -104)` and removes the local waiter. The WAN mapping survives until completion or confirmed cancellation. Valid late serial and ADB Bulk IN bytes stay in submission order per endpoint. A later request consumes only what fits and leaves the remainder buffered. OUT transfers are never replayed.
 * **Read-ahead.** In v1 the importer may subscribe only to pipes the exporter enables. The exporter closes that device stream on an unauthorized subscription without reading the pipe. The TcDesk UI uses matching defaults. Standalone callers should match any explicit FTDI endpoint selections on both sides. The exporter uses the smaller of the two positive depths (2 through 4, default 2). Depth 0 disables speculative reads while retaining ordered late reads. If the exporter sets 0, the importer must also set 0.
 
@@ -427,6 +429,19 @@ In a macOS ARM64 debug build, 101 buffered reads per ID took 27.5 to 29.2 µs at
 A networkless Debian ARM64 QEMU guest (Linux `6.12.117+deb13-arm64`) ran the default proxy pumps with `vhci-hcd` and usbfs on the importer. The exporter simulated `1a86:5523` (`ff/01/02`, Bulk IN `0x82`) without a kernel exporter or physical hardware. With 120 ms delay each way, the initial read timed out after 180 ms on both builds.
 
 At `f7308260a`, the retry lost the 12 pending bytes and returned the next payload after 263.43 ms, failing the test. At `a617ff016`, the retry recovered all 12 bytes unchanged in 0.438 ms without another device request. The next read returned a distinct payload after 256.00 ms. Detach freed the virtual port in 9.26 ms.
+
+### HID interface names before configuration
+
+All five in-memory v1 peer combinations passed. With the prefetched snapshot from `4863d8b8f`, importers at `80fe78ebf`, `560620b8e` and `4863d8b8f` returned exact and truncated names locally. In the two reverse cases, the older snapshots lacked the name, so the `4863d8b8f` importer forwarded the request to the device. Requests for another language or after SET_CONFIGURATION went to the exporter. A simulated macOS IOUSBHost device returned `CMSIS-DAP`. No physical adapter was tested.
+
+A networkless Debian ARM64 QEMU guest (Linux 6.12.117) exported a vendor HID gadget on `dummy_hcd` through the Linux backend to VHCI with a simulated 220 ms round trip. The harness delayed driver binding to request the 28-byte name descriptor (index 4, first LANGID `0x0409`) before configuration. The debug baseline forwarded once and took 240 ms. Prefetch eliminated that round trip. Linux still forwarded its automatic name read after configuration.
+
+The Rust 1.90 release build measured 100 warm reads per boot across four boots. The slowest cold usbfs ioctl took 1.679 ms, including 1.610 ms before the request reached the importer. Explicit reads after configuration took 228 to 236 ms.
+
+| Warm read interval | Median | 95th percentile | Maximum |
+| --- | ---: | ---: | ---: |
+| Entire usbfs ioctl | 40.17 µs | 96 µs | 127.29 µs |
+| Importer, complete request received through reply write | 2.44 µs | 4.17 µs | 23.75 µs |
 
 ### Debugger storage through Linux VHCI
 
