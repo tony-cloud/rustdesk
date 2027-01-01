@@ -479,9 +479,13 @@ In a networkless Debian ARM64 QEMU guest (Linux 6.12.117), a FunctionFS gadget e
 
 ### ESP32-S3 reads over a simulated WAN
 
-At `c214206dd`, a simulated Windows exporter had two reads pending on `0x81` with 80 ms delay each way. At both 50 ms and 100 ms timeouts, suppressing the unlinked read's completion lost the first 16 bytes. With the fix, both 8-byte and 64-byte retries recovered all 64 bytes exactly once.
+In an in-memory test at `c214206dd`, a simulated Windows exporter had two reads pending on `0x81` with 80 ms delay each way. At both 50 ms and 100 ms timeouts, suppressing the unlinked read's completion lost the first 16 bytes. With the fix, both 8-byte and 64-byte retries recovered all 64 bytes exactly once.
 
 All 21 mixed-version cases passed with 85 ms delay each way and exporter pumps from `80fe78ebf`, `4d896dcbd` and `c214206dd`. They covered clearing a halt with a read pending, reversed completions, zero-length replies, repeated timeouts, STALL and shutdown. These tests used no physical Windows device.
+
+A separate [Windows x64 and ARM64 run](https://github.com/tony-cloud/rustdesk/actions/runs/53208618243) connected the production Rust pumps over loopback to usbipd-win 5.3.0 (`aa3db8b82`). It used upstream `AttachedClient`, a patched `AttachedEndpoint` and synthetic `DeviceFile` completions. The run installed no signed driver and used neither USB hardware nor UDE.
+
+With 80 ms of delay each way, cancellations targeted at 50 ms and 100 ms occurred at 63 to 65 ms and 106 to 115 ms, respectively. At `c214206dd`, UNLINK reached the physical-device path and the writer suppressed bytes 0 through 67, returning `-104`. At `0a0763b71`, cancellation stayed local and four reads delivered all 164 numbered bytes exactly once in chunks of 64, 4, 64 and 32 bytes.
 
 ### CH341 reads over a simulated WAN
 
