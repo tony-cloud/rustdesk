@@ -259,6 +259,8 @@ The [Linux USB/IP host](https://github.com/torvalds/linux/blob/master/drivers/us
 
 When Bluetooth or isochronous warnings require confirmation, the receiving computer offers the same choice and defaults at **Attach**. A storage warning hides the option and disables storage hiding. Offers carry no interface layout, so the importer checks for a companion disk using the snapshot.
 
+On automatic reattachment, the importer keeps the storage choice if both the VID and PID match. If either changes, the importer uses the new model's default. A storage warning always keeps the volume visible.
+
 After attachment, the importer requires one configuration, a stable class 02, 03 or ff companion and exactly one stable SCSI Bulk-Only mass storage interface (`08/06/50`) with one unique Bulk IN and one unique Bulk OUT endpoint. Other layouts pass through. For a match, TEST UNIT READY and READ CAPACITY receive failed status wrappers. A following REQUEST SENSE for the same logical unit reports NOT READY / Medium Not Present (`02/3a/00`). Other commands, including writes, and other interfaces use the ordinary path. This option does not provide write protection.
 
 ### Timeouts and restoration

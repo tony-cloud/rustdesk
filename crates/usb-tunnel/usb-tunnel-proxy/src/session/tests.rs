@@ -64,6 +64,8 @@ impl StreamProvider for Lab {
 }
 
 const CAPTURE_NIC: u8 = 10;
+const COMPOSITE_MSC: u8 = 11;
+const OTHER_MSC: u8 = 12;
 
 fn snapshot(pid: u8) -> DescriptorSnapshot {
     let mut snapshot = DescriptorSnapshot {
@@ -91,6 +93,15 @@ fn snapshot(pid: u8) -> DescriptorSnapshot {
     };
     if pid == CAPTURE_NIC {
         snapshot.descriptors[1].data[14..17].copy_from_slice(&[2, 6, 0]);
+    }
+    if matches!(pid, COMPOSITE_MSC | OTHER_MSC) {
+        let config = &mut snapshot.descriptors[1].data;
+        config[2] = 48;
+        config[4] = 2;
+        config[20] = 3;
+        config.extend_from_slice(&[
+            9, 4, 1, 0, 2, 8, 6, 0x50, 0, 7, 5, 2, 2, 0, 2, 0, 7, 5, 0x81, 2, 0, 2, 0,
+        ]);
     }
     snapshot
 }
@@ -240,28 +251,16 @@ async fn storage_override_is_scoped_to_the_offered_device() {
     let (left, right) = duplex(256);
     let lab = Arc::new(Lab::default());
     let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
-    let (server, mut remote, second) = start(right, lab.clone(), lab, config(false));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
     assert!(matches!(event(&mut local).await, Event::Ready { .. }));
     assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
-    for (device_id, squelch) in [(1, Some(true)), (3, None)] {
-        let mut board = device("1-2", 1);
-        board
-            .facts
-            .interfaces
-            .push(usb_tunnel_policy::InterfaceFacts {
-                configuration: 1,
-                number: 1,
-                class: 8,
-                subclass: 6,
-                protocol: 0x50,
-                ..Default::default()
-            });
+    for (device_id, squelch) in [(1, Some(true)), (3, None), (5, Some(true))] {
         client
             .send(Command::Share {
                 request_id: None,
                 export: Export {
                     device_id,
-                    device: board,
+                    device: device("1-2", COMPOSITE_MSC),
                     approval: Approval::default(),
                     options: PumpOptions {
                         squelch_composite_msc: squelch,
@@ -280,10 +279,40 @@ async fn storage_override_is_scoped_to_the_offered_device() {
             panic!("expected offer");
         };
         assert_eq!(received, squelch);
-        server.send(Command::Reject { request_id }).await.unwrap();
-        assert!(
-            matches!(event(&mut local).await, Event::Failure { device_id: Some(id), .. } if id == device_id)
-        );
+        if device_id != 5 {
+            server.send(Command::Reject { request_id }).await.unwrap();
+            assert!(
+                matches!(event(&mut local).await, Event::Failure { device_id: Some(id), .. } if id == device_id)
+            );
+            continue;
+        }
+        server
+            .send(Command::Accept {
+                request_id,
+                options: PumpOptions {
+                    squelch_composite_msc: received,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        for rx in [&mut local, &mut remote] {
+            assert!(matches!(event(rx).await, Event::Active { .. }));
+        }
+        lab.arrived.lock().unwrap().push(device("1-2", OTHER_MSC));
+        lab.physical.lock().unwrap().take();
+        for rx in [&mut local, &mut remote] {
+            assert!(matches!(
+                event(rx).await,
+                Event::Active { generation: 2, .. }
+            ));
+        }
+        let mut test_unit_ready = [0; 31];
+        test_unit_ready[..4].copy_from_slice(b"USBC");
+        test_unit_ready[14] = 6;
+        time::timeout(DEADLINE, bulk_out(&lab, &lab, 1, &test_unit_ready))
+            .await
+            .unwrap();
     }
     client.close();
     let _closed = tokio::try_join!(first, second).unwrap();

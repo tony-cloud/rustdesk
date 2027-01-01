@@ -287,7 +287,7 @@ impl Worker {
             }
             // Data EOF can precede a replacement offer or detach. Check cancellation
             // first in bounded even when the detach arrived during driver release.
-            device = self
+            let replacement = self
                 .bounded(STICKY + DEADLINE, async {
                     let (request, candidate) = next.recv().await.ok_or_else(closed)?;
                     self.backend.check_replacement(&candidate)?;
@@ -299,6 +299,12 @@ impl Worker {
                     Ok(candidate)
                 })
                 .await?;
+            if replacement.warnings & MASS_STORAGE != 0 {
+                self.options.squelch_composite_msc = Some(false);
+            } else if (replacement.vid, replacement.pid) != (device.vid, device.pid) {
+                self.options.squelch_composite_msc = None;
+            }
+            device = replacement;
             self.options.generation = device.generation;
             self.options.streaming_endpoints = None;
         }
