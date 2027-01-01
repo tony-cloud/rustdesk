@@ -2102,6 +2102,9 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    if (key == 'web-document-visibility') {
+      return html.document.visibilityState;
+    }
     if (key == 'web-startup-font') {
       try {
         final font = js.context.callMethod('getByName', ['startup_font']);

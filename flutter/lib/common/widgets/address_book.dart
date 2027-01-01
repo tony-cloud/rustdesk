@@ -57,6 +57,9 @@ class _AddressBookState extends State<AddressBook> {
           WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
           (isDesktop && !isInHomePage()) ||
           !stateGlobal.isWebVisible ||
+          (isWeb &&
+              bind.mainGetCommonSync(key: 'web-document-visibility') !=
+                  'visible') ||
           !stateGlobal.isInMainPage ||
           !gFFI.abModel.canRefreshPeers) {
         return;
