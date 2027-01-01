@@ -268,7 +268,9 @@ After attachment, the importer requires one configuration, a stable class 02, 03
 | Pending local transfers | The importer attempts local completions with -ECONNRESET for submits and -ENOENT for unlinks before releasing the virtual port. Its final write drain is limited to 250 ms. |
 | Shutdown | The session allows two seconds for restoration. The exporter allows two seconds for lease release. The importer reserves 600 ms for pump drain and 1.4 seconds for release. Overdue or failed restoration reports an error. Cleanup already running may outlive the waiter. |
 
-The [control watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) starts before Hello and sends pings once the session is ready. The [data watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/link.rs) starts with the pump after attachment. Until the first valid heartbeat pong, each deadline runs from watchdog startup. After that, the deadline is three seconds from the original send time of the last acknowledged ping. This counts time in flight against detection and leaves a separate two seconds for restoration. Pings go out one second apart, so the next ping has roughly two seconds to make the round trip. A sudden RTT spike above that can end the session. The local broker uses its own heartbeat byte and read timeout.
+The Hello exchange has its own three-second deadline. The [control watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) starts once, when the handshake succeeds and the session reaches `Ready`, before either peer acquires a USB lease. Older peers still enforce their own startup timeout.
+
+The [data watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/link.rs) starts with the pump after attachment. Until the first valid heartbeat pong, each deadline runs from watchdog startup. After that, the deadline is three seconds from the original send time of the last acknowledged ping. This counts time in flight against detection and leaves a separate two seconds for restoration. Pings go out one second apart, so the next ping has roughly two seconds to make the round trip. A sudden RTT spike above that can end the session. The local broker uses its own heartbeat byte and read timeout.
 
 On physical disconnect, the exporter gives ready driver replies priority over a failed read refill. It allows up to 250 ms to finish the current WAN frame, send queued replies in FIFO order and shut down the writer. The [encrypted adapter](../libs/tcdesk_usb/src/transport.rs) acknowledges shutdown locally only after its outbound sink closes. This does not confirm peer receipt. A stalled drain can lose final replies and still returns `NotConnected`. Explicit cancellation can interrupt the drain.
 
@@ -403,7 +405,15 @@ A temporary in-memory relay ran the production pumps with simulated USB leases. 
 
 At `e96b071b4`, 7 of 42 data cuts at 800 ms RTT took longer than five seconds to release the exporter. The slowest took 5.506 seconds. At `b137f41f8`, all 66 data cuts at 240 ms RTT, 42 data cuts at 800 ms RTT and 15 control-only cuts at 800 ms RTT met the five-second goal. Exporter release took at most 4.701 seconds. The pending read returned a single `-104` followed by EOF within 2.996 seconds. After each data cut the peers shared the device again over the same control stream.
 
-One established session switched from 800 to 1,500 ms RTT and transferred data after 31 seconds of idle time. Cold starts at 1,500 ms RTT timed out in all ten attempts on each revision.
+One established session switched from 800 to 1,500 ms RTT and transferred data after 31 seconds of idle time. At both `e96b071b4` and `b137f41f8`, all ten cold starts per revision timed out at 1,500 ms RTT.
+
+#### Simulated cold starts
+
+Temporary tests ran the production proxy with Tokio's clock paused and simulated USB leases. At `ea47ee0cd`, all 20 starts at 1,500 ms RTT timed out before either peer acquired a lease. The peers sent Hello at 0 ms, reached `Ready` and sent Ping at 1,500 ms. Pong and Accept were due at 3,000 ms, exactly when the control watchdog expired.
+
+At `fc739c006`, all 20 starts at 1,500 ms RTT succeeded. Both export directions worked at 800, 1,200, 1,450, 1,500, 1,550 and 1,800 ms RTT and with asymmetric one-way delays of 50 and 1,450 ms. A missing Ack timed out at three seconds without reaching `Ready` or acquiring a lease. The proxy rejected an incorrect Ack. When the first control Pong never arrived after `Ready` at 1.6 seconds, both leases were released at 4.6 seconds with zero simulated unbind delay.
+
+In memory, pairing `fc739c006` with `ea47ee0cd` or `80fe78ebf` succeeded in all 16 combinations at 800 and 1,200 ms RTT. The older peer timed out in all 96 trials at the 1,500 ms boundary and all eight at 1,600 ms. No device attached in those trials, and the exporter released any capture it had acquired.
 
 #### Installed Flutter desktops
 
@@ -417,6 +427,14 @@ Each transfer matched all 256 bytes in each direction. Times to EOF, VHCI releas
 | 800 | 35.37 | 801.81 | 1969.3 | 1979.9 | 2069.5 | 809.91 |
 
 The added RTT rose to 800 ms while the previous share was active. The final share started at 800 ms. Logs showed stalls, unlink status `-104` and speed and flow-control errors. Both kernels remained untainted. These runs did not exercise physical hardware or a slow unbind.
+
+#### Installed desktops at 1,500 ms RTT
+
+[Package run 53131484791](https://github.com/tony-cloud/rustdesk/actions/runs/53131484791) built `fc739c006`. The installed Flutter clients ran in isolated Ubuntu ARM64 QEMU guests with Linux USB drivers, an emulated FTDI adapter and a relay. At 1,508.57 ms RTT, `b137f41f8` reported USB heartbeat loss while the desktop stayed connected. At 1,505.35 ms RTT, `fc739c006` started successfully. The TTY appeared about 20 seconds after clicking Share. All 256 bytes matched in each direction on the first transfer (1,507.73 ms), after 35.3 seconds idle (1,502.22 ms) and after sharing again (1,505.84 ms).
+
+When the relay silently dropped only USB data traffic during a blocked read, the native driver returned after 716 ms, the reader saw EOF after 943 ms and VHCI was free after 953 ms. Detaching from the GUI took 271, 1,020 and 1,020 ms respectively for the same milestones.
+
+At 1,505 ms RTT, FTDI data/parity and baud rate errors were consistent with the [one-second timeout in Linux 6.8](https://github.com/torvalds/linux/blob/v6.8/drivers/usb/serial/ftdi_sio.c#L1116-L1117). At 182.78 ms RTT, both opens succeeded without those errors. Both runs logged speed warnings, `-104` and a flow-control error on detach. The emulator could not confirm the settings on physical hardware.
 
 ### Frame sizes and FTDI reads over a simulated WAN
 
