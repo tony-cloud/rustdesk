@@ -262,7 +262,7 @@ async fn cancel_during_return_flight_preserves_every_byte_and_completes_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn esp_serial_and_qemu_ftdi_keep_late_bytes_without_subscribing() {
+async fn direct_serial_reads_keep_late_bytes_without_subscribing() {
     let mut esp = snapshot(0x303a);
     esp.descriptors[0].data[10..12].copy_from_slice(&0x1001u16.to_le_bytes());
     esp.descriptors[1].data = vec![
@@ -278,20 +278,38 @@ async fn esp_serial_and_qemu_ftdi_keep_late_bytes_without_subscribing() {
         9, 2, 32, 0, 1, 1, 0, 0xa0, 50, 9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 0, 7, 5, 0x81, 2, 64, 0,
         0, 7, 5, 2, 2, 64, 0, 0,
     ];
-    for device in [esp, ftdi] {
+    let ch341 = |vid, pid: u16| {
+        let mut device = snapshot(vid);
+        device.descriptors[0].data[10..12].copy_from_slice(&pid.to_le_bytes());
+        device.descriptors[1].data = vec![
+            9, 2, 39, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 3, 0xff, 1, 2, 0, // CH341 UART
+            7, 5, 0x82, 2, 32, 0, 0, // Bulk IN
+            7, 5, 2, 2, 32, 0, 0, // Bulk OUT
+            7, 5, 0x81, 3, 8, 0, 1, // Interrupt IN
+        ];
+        (device, 2)
+    };
+    for (device, ep) in [
+        (esp, 1),
+        (ftdi, 1),
+        ch341(0x1a86, 0x5523),
+        ch341(0x4348, 0x5523),
+        ch341(0x9986, 0x7523),
+        ch341(0x2184, 0x0057),
+    ] {
         let options = PumpOptions {
             exporter_platform: Some(Platform::Windows),
             ..Default::default()
         };
         let mut link = Link::with_snapshot(device, options);
-        let first = input(1, 1, 128);
+        let first = input(1, ep, 128);
         write_urb(&mut link.host, &first).await.unwrap();
         let physical = link.physical_request().await;
         assert_eq!(physical.length, first.length);
         assert_eq!(link.local(&unlink(2, &first)).await.status, -104);
         let cancel = link.physical_request().await;
         assert_eq!(cancel.unlink_seqnum, physical.seqnum);
-        let retry = input(3, 1, 64);
+        let retry = input(3, ep, 64);
         write_urb(&mut link.host, &retry).await.unwrap();
         let next = link.physical_request().await;
         link.complete(&physical, b"\x01\x60late").await;
@@ -300,7 +318,7 @@ async fn esp_serial_and_qemu_ftdi_keep_late_bytes_without_subscribing() {
 
         let clear = Urb {
             direction: DIR_OUT,
-            setup: [2, 1, 0, 0, 0x81, 0, 0, 0],
+            setup: [2, 1, 0, 0, 0x80 | ep as u8, 0, 0, 0],
             ..input(4, 0, 0)
         };
         write_urb(&mut link.host, &clear).await.unwrap();
@@ -310,7 +328,7 @@ async fn esp_serial_and_qemu_ftdi_keep_late_bytes_without_subscribing() {
         assert_eq!(reply(&mut link.host, &clear).await.status, 0);
         link.complete(&next, b"\x01\x60next").await;
         sleep(Duration::from_millis(250)).await;
-        assert_eq!(link.local(&input(5, 1, 64)).await.data, b"\x01\x60next");
+        assert_eq!(link.local(&input(5, ep, 64)).await.data, b"\x01\x60next");
     }
 }
 

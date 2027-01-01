@@ -19,12 +19,17 @@ struct Framing {
 }
 
 // Older v1 exporters accept only direct reads on these pipes by default.
-fn direct_serial_device(endpoint: u8, class: (u8, u8, u8)) -> Option<(u16, u16)> {
-    match (endpoint, class) {
-        (0x81, (0x0a, 2, 0)) => Some((0x303a, 0x1001)),
-        (0x81, (0xff, 0xff, 0xff)) => Some((0x0403, 0xfe72)),
-        _ => None,
-    }
+fn direct_serial_device(id: (u16, u16), endpoint: u8, class: (u8, u8, u8)) -> bool {
+    matches!(
+        (id, endpoint, class),
+        ((0x303a, 0x1001), 0x81, (0x0a, 2, 0))
+            | ((0x0403, 0xfe72), 0x81, (0xff, 0xff, 0xff))
+            | (
+                (0x1a86 | 0x4348, 0x5523) | (0x9986, 0x7523) | (0x2184, 0x0057),
+                0x82,
+                (0xff, 1, 2)
+            )
+    )
 }
 
 pub(crate) struct Edge {
@@ -91,9 +96,8 @@ impl Edge {
                 let bulk = ep.attributes & 3 == 2;
                 let input = ep.address & 0x80 != 0;
                 let packet_size = ep.max_packet_size & 0x07ff;
-                let direct = stable(iface)
-                    && (vendor || acm)
-                    && direct_serial_device(ep.address, class) == Some(id);
+                let direct =
+                    stable(iface) && (vendor || acm) && direct_serial_device(id, ep.address, class);
                 let late = (bulk && input && (preserve || direct))
                     .then_some(Framing { class, packet_size });
                 // Reused addresses cannot be streamed or compressed. A completed read
@@ -163,10 +167,12 @@ impl Edge {
     }
 
     pub(crate) fn direct_replay(&self, endpoint: u8) -> bool {
-        self.late
-            .get(&endpoint)
-            .and_then(|pipe| direct_serial_device(endpoint, pipe.class))
-            .is_some_and(|id| self.can_stream(endpoint) && self.snapshot.vid_pid().ok() == Some(id))
+        self.can_stream(endpoint)
+            && self.late.get(&endpoint).is_some_and(|pipe| {
+                self.snapshot
+                    .vid_pid()
+                    .is_ok_and(|id| direct_serial_device(id, endpoint, pipe.class))
+            })
     }
 
     pub(crate) fn streaming_endpoints(&self) -> Vec<u8> {
