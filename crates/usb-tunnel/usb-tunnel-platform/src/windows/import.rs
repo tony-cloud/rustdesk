@@ -1,6 +1,9 @@
 mod relay;
 
-use super::{devices::cm, invalid};
+use super::{
+    devices::{cm, winusb_interfaces},
+    invalid,
+};
 use crate::{Attached, Lease};
 use std::{
     io,
@@ -112,6 +115,7 @@ async fn recover_port(exe: &Path, uri: &str) -> io::Result<u16> {
 }
 
 pub(super) async fn attach(snapshot: &DescriptorSnapshot) -> io::Result<Attached> {
+    let bulk = relay::BulkIn::new(snapshot)?;
     let exe = executable()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let service = listener.local_addr()?.port().to_string();
@@ -160,7 +164,6 @@ pub(super) async fn attach(snapshot: &DescriptorSnapshot) -> io::Result<Attached
     write_operation(&mut stream, &imported).await?;
     // Only after the IMPORT reply can UDE claim a port. Keep the bounded
     // receipt and rollback alive across cancellation from this point on.
-    let (client, drain) = relay::start(stream);
     tokio::spawn(async move {
         let receipt: io::Result<u16> = async {
             let result = timeout(Duration::from_millis(450), output).await??;
@@ -177,6 +180,7 @@ pub(super) async fn attach(snapshot: &DescriptorSnapshot) -> io::Result<Attached
             Ok(port) => Ok(*port),
             Err(_) => recover_port(&exe, &uri).await,
         };
+        let (client, drain) = relay::start(stream, receipt.as_ref().ok().copied(), bulk);
         let lease = Lease::new(move || {
             let drained = drain.finish();
             let detached = port.and_then(|number| detach(&exe, number));

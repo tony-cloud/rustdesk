@@ -21,7 +21,7 @@ use usb_tunnel_platform::{Backend, WindowsBackend};
 use usb_tunnel_proto::{
     read_command, write_urb, Descriptor, DescriptorSnapshot, Urb, CMD_SUBMIT, CMD_UNLINK,
 };
-use usb_tunnel_proxy::{run_exporter, run_importer, PumpOptions};
+use usb_tunnel_proxy::{run_exporter, run_ude_importer, PumpOptions};
 
 fn snapshot(serial: &str) -> DescriptorSnapshot {
     let mut string = vec![2 + 2 * serial.len() as u8, 3];
@@ -325,7 +325,7 @@ async fn ude_bulk_over_wan() -> io::Result<()> {
         options.clone(),
         rx.clone(),
     ));
-    let importer = tokio::spawn(run_importer(
+    let importer = tokio::spawn(run_ude_importer(
         attached.stream,
         import_wan,
         snapshot.clone(),

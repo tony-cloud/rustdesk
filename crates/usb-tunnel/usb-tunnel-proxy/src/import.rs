@@ -10,7 +10,7 @@ use std::{
 use tokio::{io::split, sync::watch, time::timeout};
 use usb_tunnel_proto::{
     read_command, write_urb, Body, DescriptorSnapshot, Pending, Platform, TunnelStream, Urb,
-    CMD_SUBMIT, CMD_UNLINK, MAX_DATA, RET_UNLINK,
+    CMD_SUBMIT, CMD_UNLINK, DIR_IN, MAX_DATA, RET_UNLINK,
 };
 
 #[derive(Default)]
@@ -430,7 +430,30 @@ pub async fn run_importer<L: TunnelStream, W: TunnelStream>(
     wan: W,
     snapshot: DescriptorSnapshot,
     options: PumpOptions,
+    stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    run(local, wan, snapshot, options, stop, false).await
+}
+
+/// Use only with the Windows UDE relay, which owns the final Bulk IN completions.
+#[cfg(any(windows, test))]
+pub async fn run_ude_importer<L: TunnelStream, W: TunnelStream>(
+    local: L,
+    wan: W,
+    snapshot: DescriptorSnapshot,
+    options: PumpOptions,
+    stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    run(local, wan, snapshot, options, stop, true).await
+}
+
+async fn run<L: TunnelStream, W: TunnelStream>(
+    local: L,
+    wan: W,
+    snapshot: DescriptorSnapshot,
+    options: PumpOptions,
     mut stop: watch::Receiver<bool>,
+    ude: bool,
 ) -> io::Result<()> {
     let device = Device::new(&snapshot, &options)?;
     let windows_exporter = options.exporter_platform == Some(Platform::Windows);
@@ -475,6 +498,16 @@ pub async fn run_importer<L: TunnelStream, W: TunnelStream>(
     };
     timeout(Duration::from_millis(250), async {
         for (_, req) in state.local.drain() {
+            // Only the relay can identify the active Windows driver at disconnect.
+            if ude
+                && req.command == CMD_SUBMIT
+                && req.direction == DIR_IN
+                && req.length > 0
+                && req.iso.is_empty()
+                && state.device.edge.is_bulk(address(&req))
+            {
+                continue;
+            }
             let status = if req.command == CMD_UNLINK {
                 -2
             } else {

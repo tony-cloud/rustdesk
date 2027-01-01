@@ -1,6 +1,6 @@
 //! IPC can disappear before the desktop proxy's final completions reach UDE.
 //! Keep ownership here through the last local write.
-use super::invalid;
+use super::{invalid, winusb_interfaces};
 use std::{
     collections::HashMap,
     io,
@@ -14,13 +14,77 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use usb_tunnel_proto::{
-    read_command, read_reply, write_urb, Pending, TunnelStream, CMD_SUBMIT, CMD_UNLINK, RET_UNLINK,
+    read_command, read_reply, write_urb, DescriptorSnapshot, Pending, TunnelStream, Urb,
+    CMD_SUBMIT, CMD_UNLINK, DIR_IN, RET_UNLINK,
 };
 
 const WRITE_LIMIT: Duration = Duration::from_millis(100);
+const LOOKUP_LIMIT: Duration = Duration::from_millis(25);
 const MAX_PENDING: usize = 512;
 const USBIP_HEADER_SIZE: usize = 48;
 const UNLINK_PADDING_START: usize = 24;
+
+#[derive(Default)]
+pub(super) struct BulkIn {
+    devid: u32,
+    interfaces: [Option<u8>; 16],
+}
+
+impl BulkIn {
+    pub(super) fn new(snapshot: &DescriptorSnapshot) -> io::Result<Self> {
+        let mut bulk = Self {
+            devid: snapshot.devid,
+            ..Self::default()
+        };
+        // The relay does not track configuration or alternate selection.
+        if snapshot.descriptors.iter().filter(|d| d.kind == 2).count() != 1 {
+            return Ok(bulk);
+        }
+        let interfaces = snapshot.interfaces()?;
+        let mut alternate = [false; 256];
+        for interface in &interfaces {
+            alternate[interface.number as usize] |= interface.alternate != 0;
+        }
+        let mut seen = [false; 16];
+        for interface in interfaces {
+            for ep in interface.endpoints {
+                if ep.address & 0x80 != 0 {
+                    let index = (ep.address & 15) as usize;
+                    bulk.interfaces[index] = (!seen[index]
+                        && ep.attributes & 3 == 2
+                        && !alternate[interface.number as usize])
+                        .then_some(interface.number);
+                    seen[index] = true;
+                }
+            }
+        }
+        Ok(bulk)
+    }
+
+    fn interface(&self, request: &Pending) -> Option<u8> {
+        if request.command == CMD_SUBMIT
+            && request.devid == self.devid
+            && request.direction == DIR_IN
+            && request.length > 0
+            && request.iso.is_empty()
+        {
+            self.interfaces[request.ep as usize]
+        } else {
+            None
+        }
+    }
+
+    fn disconnect(&self, submit: &Pending, winusb: &[bool; 256]) -> Urb {
+        // WinUSB retries ECONNRESET and can return an untouched buffer as a
+        // successful read on detach. ESHUTDOWN terminates that read.
+        let status = if self.interface(submit).is_some_and(|i| winusb[i as usize]) {
+            -108
+        } else {
+            -104
+        };
+        submit.completion(status, Vec::new())
+    }
+}
 
 pub(super) struct Drain {
     stop: oneshot::Sender<()>,
@@ -37,12 +101,16 @@ impl Drain {
     }
 }
 
-pub(super) fn start(driver: impl TunnelStream) -> (DuplexStream, Drain) {
+pub(super) fn start(
+    driver: impl TunnelStream,
+    port: Option<u16>,
+    bulk: BulkIn,
+) -> (DuplexStream, Drain) {
     let (client, ipc) = duplex(128 * 1024);
     let (stop, cancelled) = oneshot::channel();
     let (tx, done) = mpsc::channel();
     tokio::spawn(async move {
-        let result = relay(driver, ipc, cancelled).await;
+        let result = relay(driver, ipc, cancelled, port, bulk).await;
         if let Err(e) = &result {
             log::trace!("UDE relay stopped: {e}");
         }
@@ -55,6 +123,8 @@ async fn relay(
     driver: impl TunnelStream,
     ipc: DuplexStream,
     mut cancelled: oneshot::Receiver<()>,
+    port: Option<u16>,
+    bulk: BulkIn,
 ) -> io::Result<()> {
     let (mut input, mut output) = split(driver);
     let (mut replies, mut requests) = split(ipc);
@@ -126,7 +196,8 @@ async fn relay(
         }
     };
     let mut pending = pending.into_inner().unwrap();
-    timeout_at(drain_deadline.unwrap_or_else(write_deadline), async {
+    let deadline = drain_deadline.unwrap_or_else(write_deadline);
+    timeout_at(deadline, async {
         // A successful unlink retires its target without a second completion.
         let unlinks: Vec<_> = pending
             .values()
@@ -147,8 +218,20 @@ async fn relay(
             };
             write_urb(&mut output, &unlink.completion(status, Vec::new())).await?;
         }
+        let mut winusb = [false; 256];
+        let lookup_deadline = Instant::now() + LOOKUP_LIMIT;
+        if let Some(port) = port.filter(|_| {
+            lookup_deadline < deadline && pending.values().any(|p| bulk.interface(p).is_some())
+        }) {
+            let lookup = crate::blocking(move || winusb_interfaces(port));
+            match timeout_at(lookup_deadline, lookup).await {
+                Ok(Ok(drivers)) => winusb = drivers,
+                Ok(Err(e)) => log::trace!("UDE driver lookup failed: {e}"),
+                Err(_) => log::trace!("UDE driver lookup timed out"),
+            }
+        }
         for submit in pending.into_values() {
-            write_urb(&mut output, &submit.completion(-104, Vec::new())).await?;
+            write_urb(&mut output, &bulk.disconnect(&submit, &winusb)).await?;
         }
         Ok::<_, io::Error>(())
     })
@@ -172,7 +255,7 @@ async fn relay(
 mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, time::timeout};
-    use usb_tunnel_proto::{Urb, DIR_IN, DIR_OUT};
+    use usb_tunnel_proto::DIR_OUT;
 
     fn command(seqnum: u32, unlink_seqnum: u32) -> Urb {
         Urb {
@@ -191,12 +274,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_winusb_bulk_reads_report_shutdown_on_disconnect() {
+        #[rustfmt::skip]
+        let snapshot = crate::tests::snapshot(vec![
+            9, 2, 62, 0, 2, 1, 0, 128, 1,
+            9, 4, 0, 0, 2, 0xff, 0, 0, 0,
+            7, 5, 0x82, 2, 64, 0, 0,
+            7, 5, 0x84, 2, 64, 0, 0,
+            9, 4, 1, 0, 3, 0xff, 0, 0, 0,
+            7, 5, 0x81, 2, 64, 0, 0,
+            7, 5, 0x83, 3, 16, 0, 1,
+            7, 5, 0x84, 2, 64, 0, 0,
+        ]);
+        let bulk = BulkIn::new(&snapshot).unwrap();
+        let mut winusb = [false; 256];
+        winusb[1] = true;
+        let mut read = Pending::from(&command(1, 0));
+        read.devid = snapshot.devid;
+        assert_eq!(
+            bulk.disconnect(&read, &winusb),
+            read.completion(-108, vec![])
+        );
+        for (ep, length) in [(2, 32), (3, 32), (4, 32), (1, 0)] {
+            read.ep = ep;
+            read.length = length;
+            assert_eq!(
+                bulk.disconnect(&read, &winusb),
+                read.completion(-104, vec![])
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ipc_loss_drains_once_even_with_interleaved_unlinks() {
         let (mut kernel, driver) = duplex(1024);
         let (mut client, ipc) = duplex(1024);
         let (_stop, rx) = oneshot::channel();
-        let task = tokio::spawn(relay(driver, ipc, rx));
+        let task = tokio::spawn(relay(driver, ipc, rx, None, BulkIn::default()));
         let mut pending = HashMap::new();
         for request in [
             command(1, 0),
@@ -244,7 +359,7 @@ mod tests {
         let (mut kernel, driver) = duplex(128 * 1024);
         let (mut client, ipc) = duplex(128 * 1024);
         let (stop, rx) = oneshot::channel();
-        let task = tokio::spawn(relay(driver, ipc, rx));
+        let task = tokio::spawn(relay(driver, ipc, rx, None, BulkIn::default()));
         let mut batch = Vec::new();
         for seq in 1..=MAX_PENDING as u32 {
             write_urb(&mut kernel, &command(seq, 0)).await.unwrap();
@@ -277,7 +392,7 @@ mod tests {
         let (mut kernel, driver) = duplex(16);
         let (mut client, ipc) = duplex(1024);
         let (stop, rx) = oneshot::channel();
-        let task = tokio::spawn(relay(driver, ipc, rx));
+        let task = tokio::spawn(relay(driver, ipc, rx, None, BulkIn::default()));
         write_urb(&mut kernel, &command(1, 0)).await.unwrap();
         let request = read_command(&mut client).await.unwrap();
         write_urb(&mut client, &request.completion(0, vec![42]))

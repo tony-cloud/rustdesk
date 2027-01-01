@@ -23,6 +23,15 @@ fn pair_with(
     exporter: Platform,
     dual_ftdi: bool,
 ) -> (DuplexStream, DuplexStream, watch::Sender<bool>) {
+    let (snapshot, options) = pump_config(depth, exporter, dual_ftdi);
+    pump_pair(snapshot, options)
+}
+
+fn pump_config(
+    depth: u8,
+    exporter: Platform,
+    dual_ftdi: bool,
+) -> (DescriptorSnapshot, PumpOptions) {
     let mut descriptors = [
         vec![18, 1, 0, 2, 0, 0, 0, 64, 0x3a, 0x30, 1, 0, 0, 1, 0, 0, 0, 1],
         vec![
@@ -55,7 +64,7 @@ fn pair_with(
         streaming_endpoints: Some(endpoints),
         ..Default::default()
     };
-    pump_pair(snapshot, options)
+    (snapshot, options)
 }
 
 fn pump_pair(
@@ -106,6 +115,34 @@ async fn reply(driver: &mut DuplexStream, request: &Urb) -> Urb {
     .await
     .unwrap()
     .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ude_leaves_only_pending_bulk_reads_to_the_relay_on_wan_loss() {
+    use tokio::io::AsyncReadExt;
+    use usb_tunnel_proto::read_frame;
+
+    let (snapshot, options) = pump_config(0, Platform::Linux, false);
+    let (mut driver, import) = duplex(4096);
+    let (wan, mut peer) = duplex(4096);
+    let (_stop, rx) = watch::channel(false);
+    let pump = tokio::spawn(super::import::run_ude_importer(
+        import, wan, snapshot, options, rx,
+    ));
+    let read = input(1, 64);
+    let control = control(2, [0x40, 0x81, 0, 0, 0, 0, 0, 0]);
+    for request in [&read, &control] {
+        write_urb(&mut driver, request).await.unwrap();
+        let (frame, _) = read_frame(&mut peer, false).await.unwrap();
+        assert_eq!(frame.body, usb_tunnel_proto::Body::Urb(request.clone()));
+    }
+    drop(peer);
+    assert_eq!(reply(&mut driver, &control).await.status, -104);
+    assert!(driver.read_u8().await.is_err());
+    assert_eq!(
+        pump.await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
 }
 
 #[tokio::test(start_paused = true)]

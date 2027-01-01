@@ -16,6 +16,8 @@ use usb_tunnel_proto::{DescriptorSnapshot, Platform, Urb, CMD_SUBMIT, DIR_OUT};
 
 pub use export::run_exporter;
 pub use import::run_importer;
+#[cfg(windows)]
+pub use import::run_ude_importer;
 
 #[derive(Clone, Debug)]
 pub struct PumpOptions {

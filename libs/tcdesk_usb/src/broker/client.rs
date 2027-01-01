@@ -182,6 +182,11 @@ fn lease(channel: Channel, mut control: BoxStream) -> Lease {
 
 #[async_trait::async_trait]
 impl Backend for Broker {
+    #[cfg(windows)]
+    fn uses_ude_relay(&self) -> bool {
+        true
+    }
+
     async fn enumerate(&self) -> io::Result<Vec<DeviceInfo>> {
         let mut stream = auth::connect().await?;
         send(&mut stream, &Request::Enumerate).await?;

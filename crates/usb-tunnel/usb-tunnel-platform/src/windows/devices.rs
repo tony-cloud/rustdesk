@@ -18,7 +18,7 @@ use windows_sys::{
         Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*, Usb::*},
         Foundation::GENERIC_WRITE,
         Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
-        System::IO::DeviceIoControl,
+        System::{Registry::REG_DWORD, IO::DeviceIoControl},
     },
 };
 
@@ -74,6 +74,115 @@ fn parent(node: u32) -> io::Result<u32> {
     let mut hub = 0;
     cm(unsafe { CM_Get_Parent(&mut hub, node, 0) })?;
     Ok(hub)
+}
+
+fn children(node: u32) -> io::Result<Vec<u32>> {
+    let mut nodes = Vec::new();
+    let mut child = 0;
+    let mut code = unsafe { CM_Get_Child(&mut child, node, 0) };
+    while code != CR_NO_SUCH_DEVNODE {
+        cm(code)?;
+        if nodes.len() >= 256 {
+            return Err(invalid("too many USB children"));
+        }
+        nodes.push(child);
+        let previous = child;
+        code = unsafe { CM_Get_Sibling(&mut child, previous, 0) };
+    }
+    Ok(nodes)
+}
+
+fn started_service(node: u32) -> io::Result<String> {
+    let (mut status, mut problem) = (0, 0);
+    cm(unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) })?;
+    if status & DN_STARTED == 0 || problem != 0 {
+        return Err(invalid("USB driver not started"));
+    }
+    property(node, CM_DRP_SERVICE)
+}
+
+fn address(node: u32) -> io::Result<u32> {
+    let (mut value, mut kind, mut size) = (0u32, 0, 4);
+    cm(unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            node,
+            CM_DRP_ADDRESS,
+            &mut kind,
+            (&mut value as *mut u32).cast(),
+            &mut size,
+            0,
+        )
+    })?;
+    if kind != REG_DWORD || size != 4 {
+        return Err(invalid("invalid USB port address"));
+    }
+    Ok(value)
+}
+
+// The attach receipt names a port on the UDE root hub. Physical hubs and
+// other virtual controllers can have identical devices at the same address.
+pub(super) fn winusb_interfaces(port: u16) -> io::Result<[bool; 256]> {
+    let service = wide("usbip2_ude");
+    let flags =
+        CM_GETIDLIST_FILTER_SERVICE | CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_DONOTGENERATE;
+    let mut ids = [0; MAX_DEVICE_ID_LEN as usize + 1];
+    cm(unsafe {
+        CM_Get_Device_ID_ListW(service.as_ptr(), ids.as_mut_ptr(), ids.len() as u32, flags)
+    })?;
+    let mut ids = strings(&ids);
+    let (Some(id), None) = (ids.next(), ids.next()) else {
+        return Err(invalid("expected one UDE controller"));
+    };
+    let controller = locate(&id)?;
+    let [hub] = *children(controller)?.as_slice() else {
+        return Err(invalid("expected one UDE root hub"));
+    };
+    if !started_service(controller)?.eq_ignore_ascii_case("usbip2_ude")
+        || !instance(hub)?
+            .to_ascii_uppercase()
+            .starts_with(r"USB\ROOT_HUB")
+        || !started_service(hub)?.eq_ignore_ascii_case("usbhub3")
+    {
+        return Err(invalid("unrecognized UDE root hub"));
+    }
+    let mut found = None;
+    for node in children(hub)? {
+        if address(node)? == u32::from(port) && found.replace(node).is_some() {
+            return Err(invalid("ambiguous UDE port address"));
+        }
+    }
+    let node = found.ok_or_else(|| invalid("missing UDE port"))?;
+    let id = instance(node)?.to_ascii_uppercase();
+    let (device, _) = id
+        .rsplit_once('\\')
+        .ok_or_else(|| invalid("missing USB ID"))?;
+    if !device.starts_with(r"USB\VID_") || device.contains("&MI_") {
+        return Err(invalid("expected a direct USB device"));
+    }
+    let service = started_service(node)?;
+    if service.eq_ignore_ascii_case("winusb") {
+        return Ok([true; 256]);
+    }
+    if !service.eq_ignore_ascii_case("usbccgp") {
+        return Ok([false; 256]);
+    }
+    let mut functions = [None; 256];
+    let prefix = format!("{device}&MI_");
+    for child in children(node)? {
+        let id = instance(child)?.to_ascii_uppercase();
+        let number = id
+            .strip_prefix(&prefix)
+            .and_then(|s| s.split_once('\\'))
+            .map(|(number, _)| number)
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .ok_or_else(|| invalid("unknown USB composite function"))?;
+        let winusb = started_service(child)?.eq_ignore_ascii_case("winusb");
+        if functions[number as usize].replace(winusb).is_some() {
+            return Err(invalid("ambiguous USB interface driver"));
+        }
+    }
+    Ok(functions.map(|driver| driver == Some(true)))
 }
 
 fn virtual_ancestor(mut node: u32) -> io::Result<bool> {

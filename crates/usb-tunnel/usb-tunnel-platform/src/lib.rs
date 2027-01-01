@@ -108,6 +108,11 @@ pub trait Backend: Send + Sync {
     async fn enumerate(&self) -> io::Result<Vec<DeviceInfo>>;
     async fn capture(&self, device: &DeviceInfo, approval: &Approval) -> io::Result<Captured>;
     async fn attach(&self, snapshot: &DescriptorSnapshot) -> io::Result<Attached>;
+    /// The Windows UDE relay completes pending Bulk IN reads when the stream closes.
+    #[cfg(windows)]
+    fn uses_ude_relay(&self) -> bool {
+        false
+    }
     /// A broker must distinguish simultaneous approvals for identical VID/PID pairs.
     async fn attach_approved(
         &self,
@@ -276,7 +281,7 @@ mod tests {
     use super::*;
     use usb_tunnel_proto::Descriptor;
 
-    fn snapshot(config: Vec<u8>) -> DescriptorSnapshot {
+    pub(super) fn snapshot(config: Vec<u8>) -> DescriptorSnapshot {
         DescriptorSnapshot {
             devid: 0x10002,
             speed: 3,

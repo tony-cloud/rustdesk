@@ -239,6 +239,18 @@ impl Worker {
         let result = async {
             self.bounded(DEADLINE, self.send(&mut wan, Body::Pong(0)))
                 .await?;
+            #[cfg(windows)]
+            if self.backend.uses_ude_relay() {
+                return self
+                    .pump(crate::run_ude_importer(
+                        stream,
+                        wan,
+                        snapshot,
+                        self.options.clone(),
+                        self.cancel.clone(),
+                    ))
+                    .await;
+            }
             self.pump(run_importer(
                 stream,
                 wan,

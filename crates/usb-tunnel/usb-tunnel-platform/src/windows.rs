@@ -22,6 +22,10 @@ impl WindowsBackend {
 
 #[async_trait::async_trait]
 impl Backend for WindowsBackend {
+    fn uses_ude_relay(&self) -> bool {
+        true
+    }
+
     async fn enumerate(&self) -> io::Result<Vec<DeviceInfo>> {
         blocking(|| devices::enumerate(None)).await
     }
