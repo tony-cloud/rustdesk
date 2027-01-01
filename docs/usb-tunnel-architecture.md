@@ -264,9 +264,11 @@ After attachment, the importer requires one configuration, a stable class 02, 03
 | Physical disconnect | Only a physical `NotConnected` starts a ten-second watch on the same topology port, including release time. The importer releases the old port before waiting up to 13 seconds for a replacement offer. |
 | Replacement | The exporter increments the generation, clears any explicit streaming endpoint list and rechecks policy. It captures within three seconds before reoffering. It then allows three seconds for acceptance. Both peers have a separate ten seconds to establish the new stream. The importer also clears explicit endpoint selection. A bootloader can change the label and VID/PID. |
 | Every snapshot | The importer allows three seconds to receive the snapshot, another three seconds to validate it and attach the device, then up to three seconds to send `Pong(0)`. The exporter must send the snapshot and receive that acknowledgment within three seconds of the data stream and capture becoming ready. |
-| Lost control or data stream | Each sends pings every second with a three-second valid-pong deadline. EOF and explicit cancellation start cleanup immediately. Losing control stops all device workers. Losing a data stream ends that generation. |
+| Lost control or data stream | Each stream has a three-second watchdog. EOF and explicit cancellation start cleanup immediately. Losing control stops all device workers. Losing a data stream ends that generation. |
 | Pending local transfers | The importer attempts local completions with -ECONNRESET for submits and -ENOENT for unlinks before releasing the virtual port. Its final write drain is limited to 250 ms. |
 | Shutdown | The session allows two seconds for restoration. The exporter allows two seconds for lease release. The importer reserves 600 ms for pump drain and 1.4 seconds for release. Overdue or failed restoration reports an error. Cleanup already running may outlive the waiter. |
+
+The [control watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) starts before Hello and sends pings once the session is ready. The [data watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/link.rs) starts with the pump after attachment. Until the first valid heartbeat pong, each deadline runs from watchdog startup. After that, the deadline is three seconds from the original send time of the last acknowledged ping. This counts time in flight against detection and leaves a separate two seconds for restoration. Pings go out one second apart, so the next ping has roughly two seconds to make the round trip. A sudden RTT spike above that can end the session. The local broker uses its own heartbeat byte and read timeout.
 
 On physical disconnect, the exporter gives ready driver replies priority over a failed read refill. It allows up to 250 ms to finish the current WAN frame, send queued replies in FIFO order and shut down the writer. The [encrypted adapter](../libs/tcdesk_usb/src/transport.rs) acknowledges shutdown locally only after its outbound sink closes. This does not confirm peer receipt. A stalled drain can lose final replies and still returns `NotConnected`. Explicit cancellation can interrupt the drain.
 
@@ -394,6 +396,27 @@ Before the IOCTL fix, unsigned x64 and ARM64 usbipd Release MSIs built without w
 On both architectures, SignTool `/pa /all` verified the embedded Oracle and Microsoft signatures on both SYS files. Standalone `/kp` checked only the primary Oracle signature and reported an untrusted root. SignTool rejected combining `/kp` with `/all` or `/ds`. On all four files, SignTool from SDK 10.0.26100.0 also rejected `/kp /ms` before evaluating signatures, both with and without a target OS. Kernel-policy catalog verification passed for the VBoxUSB SYS and INF. The catalog excludes VBoxUSBMon. Windows subsequently loaded the monitor under normal signature enforcement on ARM64. The x64 MSI and drivers have no runtime verification here.
 
 Release MSI signing and qualification remain open. The RK3506 control-read probe used an in-process importer. It did not test serial payloads on the physical adapter, a real remote consumer or a full desktop session over a WAN.
+
+### Silent loss on established USB streams
+
+A temporary in-memory relay ran the production pumps with simulated USB leases. Unbind took either zero or 1.7 seconds. After 31 seconds of virtual idle time, the relay left the streams open and silently dropped traffic in one direction or both. Timings from cutoff used wall-clock time. These runs measured simulated cleanup without physical drivers.
+
+At `e96b071b4`, 7 of 42 data cuts at 800 ms RTT took longer than five seconds to release the exporter. The slowest took 5.506 seconds. At `b137f41f8`, all 66 data cuts at 240 ms RTT, 42 data cuts at 800 ms RTT and 15 control-only cuts at 800 ms RTT met the five-second goal. Exporter release took at most 4.701 seconds. The pending read returned a single `-104` followed by EOF within 2.996 seconds. After each data cut the peers shared the device again over the same control stream.
+
+One established session switched from 800 to 1,500 ms RTT and transferred data after 31 seconds of idle time. Cold starts at 1,500 ms RTT timed out in all ten attempts on each revision.
+
+#### Installed Flutter desktops
+
+[Run 53119901503](https://github.com/tony-cloud/rustdesk/actions/runs/53119901503) built the ARM64 package at `b137f41f8`. We tested that package on local Ubuntu 24.04.5 ARM64 desktop guests (kernel `6.8.0-155`, QEMU 11.1.3 with HVF). The installed clients shared an emulated FTDI adapter through the Linux USB drivers and an isolated relay. During a blocked 4,096-byte read, the test dropped traffic in both directions on the USB data connection alone. The sockets stayed established. Video and remote input continued to work. Sharing the adapter again from the GUI reused the same control connection.
+
+Each transfer matched all 256 bytes in each direction. Times to EOF, VHCI release and native driver restoration include rule dispatch and polling every 10 ms.
+
+| Added RTT (ms) | Idle (s) | Transfer before loss (ms) | EOF (ms) | All VHCI ports free (ms) | `ftdi_sio` restored (ms) | Transfer after sharing again (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 180 | 35.26 | 185.54 | 2660.6 | 2661.3 | 2747.2 | 184.25 |
+| 800 | 35.37 | 801.81 | 1969.3 | 1979.9 | 2069.5 | 809.91 |
+
+The added RTT rose to 800 ms while the previous share was active. The final share started at 800 ms. Logs showed stalls, unlink status `-104` and speed and flow-control errors. Both kernels remained untainted. These runs did not exercise physical hardware or a slow unbind.
 
 ### Frame sizes and FTDI reads over a simulated WAN
 
