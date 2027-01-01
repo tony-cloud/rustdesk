@@ -909,14 +909,16 @@ async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
     let Body::Ping(nonce) = ping.body else {
         panic!("expected ping")
     };
-    time::advance(Duration::from_millis(20)).await;
+    let sent = Instant::now();
+    time::advance(Duration::from_millis(800)).await;
     ping.body = Body::Pong(nonce);
     write_frame(&mut remote, &ping, false, false).await.unwrap();
     peer(&mut remote, 2, Op::List).await;
     assert!(matches!(event(&mut events).await, Event::List { .. }));
-    assert_eq!(session.rtt(), Duration::from_millis(20));
-    session.close();
-    task.await.unwrap().unwrap();
+    assert_eq!(session.rtt(), Duration::from_millis(800));
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!((3000..=3010).contains(&sent.elapsed().as_millis()));
 }
 
 #[tokio::test(start_paused = true)]

@@ -410,8 +410,8 @@ impl Actor {
                     Body::Pong(id) if self.ready => {
                         let start = sent.remove(&id).filter(|start| start.elapsed() < DEADLINE)
                             .ok_or_else(|| invalid("expired or unexpected pong"))?;
-                        last = Instant::now();
-                        self.rtt.send_replace(last - start);
+                        last = start;
+                        self.rtt.send_replace(start.elapsed());
                         sent.retain(|&key, _| key > id);
                     }
                     Body::Control(control) => self.control(control)?,

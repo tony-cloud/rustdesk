@@ -85,7 +85,7 @@ async fn heartbeat(out: Sender, mut pongs: mpsc::Receiver<u64>) -> io::Result<()
                     return Err(invalid("unexpected USB data pong"));
                 }
                 received = nonce;
-                deadline = Instant::now() + 3 * second;
+                deadline = since[nonce as usize % 3] + 3 * second;
             }
         }
     }

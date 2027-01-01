@@ -535,6 +535,25 @@ async fn lose_data_link(stall: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delayed_pong_counts_toward_the_data_heartbeat_deadline() {
+    let (_host, vhci) = duplex(8192);
+    let (wan, mut peer) = duplex(8192);
+    let (_stop, rx) = watch::channel(false);
+    let pump = tokio::spawn(run_importer(vhci, wan, snapshot(0x303a), options(), rx));
+    let (mut ping, _) = read_frame(&mut peer, true).await.unwrap();
+    let Body::Ping(nonce) = ping.body else {
+        panic!("expected ping")
+    };
+    let sent = Instant::now();
+    sleep(Duration::from_millis(800)).await;
+    ping.body = Body::Pong(nonce);
+    write_frame(&mut peer, &ping, true, false).await.unwrap();
+    let error = pump.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!((3000..=3010).contains(&sent.elapsed().as_millis()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_link_with_jitter_survives_the_heartbeat_deadline() {
     let mut link = Link::new(0x303a, options());
     sleep(Duration::from_secs(6)).await;
