@@ -499,6 +499,10 @@ At `bb635002f`, a diskless Debian ARM64 guest under QEMU/HVF (kernel `6.12.117+d
 
 In both modes INQUIRY succeeded and vendor echoes matched at 31, 257 and 1,023 bytes. Native storage returned within 1.31 seconds of each detach and all 240 VHCI ports were free. The kernel logged offline reads during recapture and a `sendmsg` error (-32) at disconnect. The test used no physical debugger, desktop UI or relay. It did not exercise writes or explicit `Some(true)`. Hiding the volume is not access control.
 
+### Standalone storage through Linux VHCI
+
+At `8fe9522a3`, diskless Debian ARM64 6.12.117 (QEMU/HVF) connected a 256 KiB tmpfs disk through `dummy_hcd`, `usbip-host` and VHCI (168 to 173 ms RTT). Production sessions blocked sharing until the test harness accepted the storage warning. `usbmon` confirmed WRITE(10) transfers of 512, 4096, 65536 and 512 bytes and explicit SYNCHRONIZE CACHE(10). All bytes matched after flush, detach, reattach and final detach. Untouched sectors stayed zero. The two detaches restored native drivers and freed all 240 ports in 92 and 86 ms, respectively. One disconnect flush failed with `DID_NO_CONNECT` after the explicit flush succeeded. This tested neither hardware nor power loss.
+
 ### Physical ST-LINK through a deployed relay
 
 The TcDesk CLI shared a physical ST-LINK/V2 (`0483:3748`) from Windows 11 ARM64 in Parallels to Ubuntu 24.04.5 ARM64 in a restricted QEMU guest. Temporary private socket bridges opened three independent TCP `RequestRelay` pairs on a deployed `hbbr` server. One carried the encrypted desktop session. The other two carried the ticket-authorized USB control and device streams. There was no direct fallback. The relay needed no server changes. This test bypassed `hbbs` discovery and the GUI. It queried the probe firmware version without debugging or flashing a target.
@@ -708,6 +712,15 @@ On Ubuntu ARM64 `6.8.0-163-generic` (QEMU/HVF), speed 6 failed with `EINVAL` at 
 Debian ARM64 6.12.117 (QEMU) traced a direct speed-6 attach and first `GET_DESCRIPTOR`. Release took 3.26 ms. Neither guest tested hardware or 10 Gbps throughput.
 
 Deliberately leaving the first request unanswered can delay the next `GET_DESCRIPTOR` by about six seconds. Only the test waits up to 15 seconds. Release must finish within two seconds.
+
+### Synthetic mode switches and Bluetooth on Linux
+
+At `8fe9522a3`, production sessions ran under QEMU/HVF ARM64 with 80 ms added each way. Debian 6.12.117 routed FunctionFS gadgets through `dummy_hcd`, `usbip-host` and VHCI. Both trials needed one Share/Accept each, matched the initial bulk echo, restored native drivers and freed VHCI ports. After a 550 ms unbind, generation 2 re-enumerated on port `1-1` with new descriptors. Times start at unbind.
+
+* ADB (`18d1:4ee7 ff/42/01`) to Fastboot (`18d1:4ee0 ff/42/03`) took 1.878 s. `getvar:product` returned `OKAYsynthetic` at 2.227 s.
+* usbmux (`05ac:12a8 ff/fe/02`) to control-only DFU (`05ac:1227 fe/01/02`) took 1.825 s. GETSTATUS returned `00 00 00 00 02 00` at 2.012 s.
+
+On Ubuntu 6.8.0-163, `btusb` bound both synthetic HCI interfaces. At 171 ms RTT, the offer included Bluetooth and ISO warnings. Four command/interrupt pairs took 211 to 256 ms. Seven ACL payloads (10 to 1023 bytes) matched both ways in 195 to 310 ms. The socket rejected 1024 bytes before USB. Cleanup took 18 ms. ISO stayed inactive. Tests excluded physical phones, firmware, full phone protocols, radio, GATT and SCO.
 
 ### Reproduce Windows physical export
 
