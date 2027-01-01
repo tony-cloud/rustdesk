@@ -909,6 +909,31 @@ def build_deb_from_folder(version, binary_folder, require_usb=False):
     os.chdir("..")
 
 
+def _require_staged_usb(path, *markers, mac_arch=None):
+    error = (f'--usb-tunnel requires a USB-enabled {path}. '
+             'Rebuild with --usb-tunnel without --skip-cargo.')
+    if not path.is_file():
+        raise RuntimeError(error)
+    try:
+        if mac_arch:
+            archs = subprocess.check_output(['lipo', '-archs', path]).decode().split()
+            if mac_arch not in archs:
+                raise RuntimeError(f'{error} Missing {mac_arch} slice.')
+            # The service can run natively even when the GUI runs under Rosetta.
+            if len(archs) > 1:
+                with tempfile.TemporaryDirectory() as tmp:
+                    for arch in archs:
+                        part = Path(tmp) / arch
+                        subprocess.check_call(['lipo', path, '-thin', arch, '-output', part])
+                        if not any(_carries_drmtap_marker(part, marker) for marker in markers):
+                            raise RuntimeError(f'{error} Missing USB marker in {arch} slice.')
+                return
+        if not any(_carries_drmtap_marker(path, marker) for marker in markers):
+            raise RuntimeError(error)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(error) from exc
+
+
 def build_flutter_dmg(version, features):
     # The ARM64 workflow rewrites literal deployment target assignments to 12.3.
     target_key = 'MACOSX_DEPLOYMENT_TARGET'
@@ -932,6 +957,11 @@ def build_flutter_dmg(version, features):
         f'{xcode_target}'
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/TcDesk.app/Contents/MacOS/')
+    if usb_target:
+        contents = Path(flutter_build_dir) / 'TcDesk.app/Contents'
+        for binary in ('Frameworks/liblibrustdesk.dylib', 'MacOS/service'):
+            _require_staged_usb(contents / binary, b'/private/var/db/tcdesk/usb/tcdesk-usb-v1.sock',
+                                mac_arch=mac_arch)
     '''
     system2(
         "create-dmg --volname \"TcDesk Installer\" --window-pos 200 120 --window-size 800 400 --icon-size 100 --app-drop-link 600 185 --icon TcDesk.app 200 190 --hide-extension TcDesk.app tcdesk.dmg ./build/macos/Build/Products/Release/TcDesk.app")
@@ -947,6 +977,8 @@ def build_flutter_arch_manjaro(version, features):
     os.chdir('flutter')
     system2('flutter build linux --release')
     system2(f'strip {flutter_build_dir}/lib/librustdesk.so')
+    if 'usb-tunnel' in features.split(','):
+        _require_staged_usb(Path(flutter_build_dir) / 'lib/librustdesk.so', b'/run/tcdesk-usb-v1.sock')
     # PKGBUILD installs the library from third_party/libdrmtap/build-pkg.
     if 'drm' in features.split(','):
         build_libdrmtap_so()
@@ -963,6 +995,10 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('flutter')
     system2('flutter build windows --release')
     os.chdir('..')
+    if 'usb-tunnel' in features.split(','):
+        pipe = r'\\.\pipe\TcDesk-USB-v1'
+        _require_staged_usb(Path(flutter_build_dir_2) / 'librustdesk.dll',
+                            pipe.encode('ascii'), pipe.encode('utf-16le'))
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
     if skip_portable_pack:
