@@ -340,7 +340,11 @@ Local tests of the fixes used Apple's IOUSBHost endpoint state machine with an i
 
 A second harness paired the production importer, helper and controller with a simulated exporter and endpoint. It varied the order of read completion, pause and retry. All 40 runs across four orderings delivered `ABCDEFGH` exactly once in order. In the 20 cancellation runs, local pause acknowledgements took 70 to 331 µs while simulated WAN replies took 301 to 303 ms. Physical macOS import remains unverified.
 
+At `4d896dcbd`, all 11 applicable jobs passed in [CI with `usb_tunnel=true`](https://github.com/tony-cloud/rustdesk/actions/runs/53068920592), including USB-enabled desktop builds for Windows, Linux and macOS on both x64 and ARM64. The run published no release and tested no physical devices.
+
 ### Local verification
+
+In local runs before the push of `4d896dcbd`, all 77 standalone tests passed on macOS ARM64 with Rust 1.90.0. On Ubuntu 22.04.4 ARM64 in Parallels, 78 tests passed and three privileged tests were ignored.
 
 The latest macOS ARM64 run includes three `vhci_probe` checks. The earlier Rust 1.81 and Rosetta runs include only the original two probe checks. Of the two Windows standalone runs, only x64 predates the test for a detach crossing acceptance of a replacement generation. The Debian x86_64 run included that test and the Linux change to wait for missing HID and network evidence.
 
@@ -358,6 +362,7 @@ The latest macOS ARM64 run includes three `vhci_probe` checks. The earlier Rust 
 | Ubuntu 24.04.5 ARM64 under QEMU/HVF | With Rust 1.90.0 and locked offline dependencies, 67 standalone tests passed and three opt-in tests were skipped. The latest Linux runs passed 21 adapter tests and 14 root tests matching `usb`, including two CLI tests and two unrelated matches. Separate runs exercised the [service](#ubuntu-service-access-under-qemuhvf) and [kernel VHCI](#reproduce-the-linux-kernel-wan-test). |
 | Debian x86_64 under QEMU 11.1.3 TCG | On kernel `6.12.117+deb13-amd64`, 67 ordinary tests and all three opt-in kernel tests passed with Rust 1.90.0 targeting `x86_64-unknown-linux-musl`. USB devices were synthetic. VHCI Bulk OUT took 181.93 ms and IN took 181.23 ms. A read with a 50 ms timeout cancelled after 60.88 ms and retries recovered both replies in order. Port release took 26.62 ms. The slowest native driver restoration took 1.017 seconds. After each kernel test, the native driver was back, `match_busid` was empty, VHCI ports were free and kernel taint was zero. The kernel logged `recv a header` (0 and -512), `lock for reset` and `vhci_device speed not set` during teardown. There was no kernel WARNING, oops or panic. |
 | Debian ARM64 under QEMU/HVF | On kernel `6.12.107+deb13-arm64`, 67 ordinary tests and three opt-in tests passed, including [capture and recovery](#reproduce-linux-capture-and-recovery). A separate [two-session test](#linux-capture-to-vhci-over-a-simulated-wan) verified same-port reattachment. |
+| ASIX filtering at `1d8109d6e` | The [network adapter list](#network-adapters) matched 37 exact ASIX pairs, including 34 additions, and excluded `066b:20f9`. On Debian ARM64 under QEMU (Linux 6.12.107), both import and export blocked driverless class `ff` devices `05ac:1402` and `0b95:772a` on `dummy_hcd`. The same checks allowed `05ac:1227` and `05ac:12a8`. |
 | [WAN simulation](../crates/usb-tunnel/usb-tunnel-proxy/tests/wan.rs) | Paused Tokio time modeled 160 to 186 ms RTT, 17-byte fragments and blocked writes. The harness covers descriptor hits, both unlink outcomes, byte ordering, FTDI filtering, heartbeat and disconnect cleanup. A zero simulated delay shows that the response avoided a WAN round trip. Wall-clock latency needs separate measurement. |
 | Simulated driver close | In-memory WAN tests check that final Bulk IN replies arrive once and in order at read-ahead depths 0, 2 and 4, and that a stalled writer still returns `NotConnected`. |
 | Vendor HID through Linux VHCI | An emulated device exchanged three 8-byte reports each way through `hidraw`. The cached device descriptor took 282 µs. After SET_CONFIGURATION invalidated the cache, the HID report descriptor took 260 ms over the simulated WAN. Native `hidraw` returned in 273 ms. |
@@ -400,7 +405,11 @@ LZ4 also covers the 48-byte USB/IP header. Its repeated fields can shrink a fram
 
 The FTDI probe used the [WAN harness](../crates/usb-tunnel/usb-tunnel-proxy/tests/wan.rs) with delays cycling through 80, 93, 84 and 89 ms each way. For synthetic `0403:6001` and `0403:6015`, it cancelled a 64-byte Bulk IN read 10 ms after the device completed it, while the reply was in flight. With default settings, the retry 250 ms later immediately returned all six bytes (`01 60 42 00 ff a5`). In a separate check, no duplicate idle status `01 60` reached the host during a 250 ms wait. The next packet `01 60 42` passed through.
 
-For `0403:fe72`, both checks passed only with endpoint `0x81` explicitly selected on both pumps. With defaults, the retry timed out after 500 ms without new data and the duplicate status reached the host.
+At `bb635002f`, both checks for `0403:fe72` passed only with endpoint `0x81` explicitly selected on both pumps. With defaults, the retry timed out after 500 ms without new data and the duplicate status reached the host.
+
+At `4d896dcbd`, the default pumps recovered late serial data without read-ahead. All 84 harness scenarios passed, including runs with older exporters (`80fe78ebf`, `bd0beb7de` and `417596a25`), an older importer (`417596a25`), CLEAR_HALT and the FTDI PURGE_RX cutoff.
+
+In a networkless Debian ARM64 QEMU guest (Linux 6.12.117), a FunctionFS gadget emulated `0403:fe72` (`ff/ff/ff`) through `usbip-host`, VHCI and usbfs. With 120 ms delay each way and a 180 ms read timeout, the exporter returned 31 bytes before UNLINK. The retry recovered all 31 bytes in 2.8 ms end to end without another remote read. The next read returned a distinct payload. The native driver rebound and all virtual ports were free.
 
 ### Debugger storage through Linux VHCI
 
@@ -524,6 +533,13 @@ On macOS ARM64, a release build ran the production proxy pumps with in-memory en
 | --- | ---: | ---: | ---: | ---: |
 | Cached EP0 GET_DESCRIPTOR, 8 bytes | 13.292 | 15.459 | 19.959 | 50.250 |
 | Bulk IN from the recovered FIFO, 1 byte | 13.292 | 16.084 | 20.209 | 40.042 |
+
+At `4d896dcbd`, a Rust 1.90 release build on macOS ARM64 timed 1,001 retries per emulated device with the default pumps and simulated WAN delay. Wall-clock timing ran from the in-memory USB/IP request through decoding the reply. No retry sent another remote request.
+
+| Serial retry | Median (µs) | p95 (µs) | Maximum (µs) |
+| --- | ---: | ---: | ---: |
+| ESP32-S3 `303a:1001` | 13.542 | 16.459 | 42.959 |
+| FTDI `0403:fe72` | 13.417 | 15.833 | 199.167 |
 
 ### Regression surface in existing files
 
