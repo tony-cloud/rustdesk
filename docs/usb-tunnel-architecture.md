@@ -166,7 +166,7 @@ TcDesk denies recognized network adapters on both sides. Export requires complet
 | Match | Values |
 | --- | --- |
 | Class/subclass/protocol (`*` means any protocol) | `02/06/*`, `02/0d/*`, `02/0e/*`, `02/0c/07`, `02/02/ff`, `e0/01/03`, `ef/01/01`, `ef/04/01` |
-| VID and PID alone | `0bda` with `8050`, `8053`, `8152`, `8153`, `8155` through `8157`, `815a` or `8176`. `0b95` with `7720`, `772b` or `1780`. |
+| VID and PID alone | `0bda` with `8050`, `8053`, `8152`, `8153`, `8155` through `8157`, `815a` or `8176`. All pairs in the [Linux v6.12 ASIX product table](https://github.com/torvalds/linux/blob/v6.12/drivers/net/usb/asix_devices.c#L1338-L1498), including Apple `05ac:1402`, except `066b:20f9` because the driver flags possible vendor ID reuse. |
 | VID and PID with a matching function | `0b95:1790` or `0b95:178a` with `ff/ff/00` at device or interface level. `2c7c:0125` with an `ff/ff/ff` interface. |
 
 Standalone callers can approve an idle capture NIC for generation 1. Set `PolicyConfig.allow_unrouted_capture_nic` in the exporter's `Approval.config`. The OS must positively identify the NIC and all activity checks must pass. A descriptor match alone cannot authorize capture. On the importer, set the same flag in `PumpOptions.import_policy` for that offer's `Command::Accept`. The importer can check descriptors but cannot verify the remote OS network state. Only grant this exception to an exporter you trust to perform those checks. Both sides revert to the default denial on replacement.

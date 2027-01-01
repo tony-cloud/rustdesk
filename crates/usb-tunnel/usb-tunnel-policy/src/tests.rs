@@ -66,8 +66,11 @@ fn wired_wireless_and_cellular_descriptors_block_before_a_driver_binds() {
     for (vid, pid, function) in [
         (0, 0, interface(2, 0x0c, 7)),
         (0x0bda, 0x8176, interface(0xff, 0, 0)),
+        (0x05ac, 0x1402, interface(0xff, 0, 0)),
         (0x0b95, 0x7720, interface(0xff, 0, 0)),
+        (0x0b95, 0x772a, interface(0xff, 0, 0)),
         (0x0b95, 0x772b, interface(0xff, 0, 0)),
+        (0x0b95, 0x7e2b, interface(0xff, 0, 0)),
         (0x0b95, 0x1780, interface(0xff, 0, 0)),
         (0x2c7c, 0x0125, interface(0xff, 0xff, 0xff)),
     ] {
