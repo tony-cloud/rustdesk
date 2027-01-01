@@ -6,8 +6,8 @@ use tokio::{
 };
 use usb_tunnel_proto::{
     read_command, read_frame, read_reply, write_frame, write_urb, Body, Descriptor,
-    DescriptorSnapshot, Frame, Pending, Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT, RET_SUBMIT,
-    RET_UNLINK,
+    DescriptorSnapshot, Frame, Pending, Platform, Urb, CMD_SUBMIT, CMD_UNLINK, DIR_IN, DIR_OUT,
+    RET_SUBMIT, RET_UNLINK,
 };
 use usb_tunnel_proxy::{run_exporter, run_importer, PumpOptions};
 
@@ -79,6 +79,10 @@ struct Link {
 
 impl Link {
     fn new(vid: u16, options: PumpOptions) -> Self {
+        Self::with_snapshot(snapshot(vid), options)
+    }
+
+    fn with_snapshot(snapshot: DescriptorSnapshot, options: PumpOptions) -> Self {
         let (host, vhci) = duplex(8192);
         let (device, stub) = duplex(8192);
         let (import_wan, left) = duplex(8192);
@@ -91,11 +95,11 @@ impl Link {
         tokio::spawn(run_exporter(
             stub,
             export_wan,
-            snapshot(vid),
+            snapshot.clone(),
             options.clone(),
             rx.clone(),
         ));
-        tokio::spawn(run_importer(vhci, import_wan, snapshot(vid), options, rx));
+        tokio::spawn(run_importer(vhci, import_wan, snapshot, options, rx));
         Self {
             host,
             device,
@@ -255,6 +259,59 @@ async fn cancel_during_return_flight_preserves_every_byte_and_completes_once() {
     link.complete(&physical, &[42; 512]).await;
     assert_eq!(reply(&mut link.host, &next).await.data, [42; 512]);
     assert_eq!(link.local(&unlink(35, &next)).await.status, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn esp_serial_and_qemu_ftdi_keep_late_bytes_without_subscribing() {
+    let mut esp = snapshot(0x303a);
+    esp.descriptors[0].data[10..12].copy_from_slice(&0x1001u16.to_le_bytes());
+    esp.descriptors[1].data = vec![
+        9, 2, 71, 0, 3, 1, 0, 0xc0, 250, 9, 4, 0, 0, 1, 2, 2, 0, 0, 7, 5, 0x82, 3, 64, 0,
+        1, // ACM
+        9, 4, 1, 0, 2, 10, 2, 0, 0, 7, 5, 1, 2, 64, 0, 1, 7, 5, 0x81, 2, 64, 0, 1, // Data
+        9, 4, 2, 0, 2, 0xff, 0xff, 1, 0, 7, 5, 2, 2, 64, 0, 1, 7, 5, 0x83, 2, 64, 0,
+        1, // JTAG
+    ];
+    let mut ftdi = snapshot(0x0403);
+    ftdi.descriptors[0].data[10..12].copy_from_slice(&0xfe72u16.to_le_bytes());
+    ftdi.descriptors[1].data = vec![
+        9, 2, 32, 0, 1, 1, 0, 0xa0, 50, 9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 0, 7, 5, 0x81, 2, 64, 0,
+        0, 7, 5, 2, 2, 64, 0, 0,
+    ];
+    for device in [esp, ftdi] {
+        let options = PumpOptions {
+            exporter_platform: Some(Platform::Windows),
+            ..Default::default()
+        };
+        let mut link = Link::with_snapshot(device, options);
+        let first = input(1, 1, 128);
+        write_urb(&mut link.host, &first).await.unwrap();
+        let physical = link.physical_request().await;
+        assert_eq!(physical.length, first.length);
+        assert_eq!(link.local(&unlink(2, &first)).await.status, -104);
+        let cancel = link.physical_request().await;
+        assert_eq!(cancel.unlink_seqnum, physical.seqnum);
+        let retry = input(3, 1, 64);
+        write_urb(&mut link.host, &retry).await.unwrap();
+        let next = link.physical_request().await;
+        link.complete(&physical, b"\x01\x60late").await;
+        link.complete(&cancel, &[]).await;
+        assert_eq!(reply(&mut link.host, &retry).await.data, b"\x01\x60late");
+
+        let clear = Urb {
+            direction: DIR_OUT,
+            setup: [2, 1, 0, 0, 0x81, 0, 0, 0],
+            ..input(4, 0, 0)
+        };
+        write_urb(&mut link.host, &clear).await.unwrap();
+        let control = link.physical_request().await;
+        assert_eq!(control.setup, clear.setup);
+        link.complete(&control, &[]).await;
+        assert_eq!(reply(&mut link.host, &clear).await.status, 0);
+        link.complete(&next, b"\x01\x60next").await;
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(link.local(&input(5, 1, 64)).await.data, b"\x01\x60next");
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -102,7 +102,12 @@ impl Importer {
             if !barrier.affects(ep) {
                 return true;
             }
+            let monitored = self.device.monitored(ep);
             for waiter in &stream.waiting {
+                // Exporters leave unmonitored direct reads in flight across a control.
+                if !monitored && self.remote.contains_key(waiter) {
+                    continue;
+                }
                 if let Some(req) = self.local.get(waiter) {
                     cancelled.push(req.completion(CANCELLED, Vec::new()));
                 }
@@ -116,6 +121,19 @@ impl Importer {
                 .map(|(req, _)| req.length as usize)
                 .sum();
             self.bytes -= stream.bytes - outstanding;
+            if !monitored && outstanding > 0 {
+                // A late packet may already have satisfied a later read whose
+                // physical transfer can still receive data after the control.
+                stream
+                    .reads
+                    .0
+                    .retain(|(seq, _)| self.remote.contains_key(seq));
+                stream.waiting.retain(|seq| self.remote.contains_key(seq));
+                stream.buffered.clear();
+                stream.offset = 0;
+                stream.bytes = outstanding;
+                return true;
+            }
             false
         });
         cancelled
@@ -204,12 +222,13 @@ impl Importer {
             }
             let reply = request.completion(CANCELLED, Vec::new());
             if let Some(original) = self.local.remove(&target) {
-                if let Some(stream) = self.streams.get_mut(&address(&original)) {
+                let endpoint = address(&original);
+                if let Some(stream) = self.streams.get_mut(&endpoint) {
                     if let Some(index) = stream.waiting.iter().position(|&s| s == target) {
                         stream.waiting.remove(index);
                         // usbipd-win can abort the entire pipe and discard a
                         // completed transfer. Keep its reserved slot until reply.
-                        if self.windows_exporter {
+                        if self.windows_exporter && self.device.monitored(endpoint) {
                             return Ok(vec![reply]);
                         }
                     }
@@ -226,7 +245,7 @@ impl Importer {
             return Ok(vec![reply]);
         }
         let len = request.length as usize;
-        let stream_read = len > 0 && request.iso.is_empty() && self.device.monitored(ep);
+        let stream_read = len > 0 && request.iso.is_empty() && self.device.buffers_reads(ep);
         let barrier = self.device.barrier(&request);
         if self.local.len() > MAX_PENDING
             || self
@@ -242,7 +261,9 @@ impl Importer {
             let pipe = self.streams.entry(ep).or_default();
             if !pipe.buffered.is_empty()
                 || self.device.speculative(ep)
-                || (self.windows_exporter && pipe.reads.0.len() > pipe.waiting.len())
+                || (self.windows_exporter
+                    && self.device.monitored(ep)
+                    && pipe.reads.0.len() > pipe.waiting.len())
             {
                 pipe.waiting.push_back(seq);
                 return self.serve(ep);
@@ -292,11 +313,23 @@ impl Importer {
             }
         }
         if let Some(stream) = self.streams.get_mut(&ep) {
-            if stream.reads.0.iter().any(|(s, _)| *s == seq) {
+            let posted = stream.reads.0.iter().position(|(s, _)| *s == seq);
+            if self
+                .configuring
+                .is_some_and(|(_, barrier)| barrier.affects(ep))
+            {
+                // Until the control reply, only the original waiter can consume a direct read.
+                if let Some(index) = posted {
+                    stream.reads.0.remove(index);
+                    stream.waiting.retain(|&s| s != seq);
+                    stream.bytes -= len;
+                }
+            } else if posted.is_some() {
+                let keep_alive = self.windows_exporter && self.device.monitored(ep);
                 let mut retained = 0;
                 match reply {
                     Some(reply)
-                        if self.windows_exporter
+                        if keep_alive
                             || self.local.contains_key(&seq)
                             || !reply.data.is_empty() =>
                     {
@@ -310,7 +343,7 @@ impl Importer {
                 while let Some(ordered) = stream.reads.pop() {
                     // A retry sharing an outstanding Windows read must complete
                     // even if the device returns a zero-length packet or an error.
-                    let reused = self.windows_exporter
+                    let reused = keep_alive
                         && stream.waiting.len() > stream.reads.0.len() + stream.buffered.len();
                     if reused
                         || self.local.contains_key(&ordered.seqnum)

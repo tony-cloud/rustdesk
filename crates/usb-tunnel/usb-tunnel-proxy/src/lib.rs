@@ -128,8 +128,13 @@ impl Device {
         self.depth > 0 && self.streams.contains_key(&ep)
     }
 
-    fn monitored(&self, ep: u8) -> bool {
+    fn buffers_reads(&self, ep: u8) -> bool {
         self.streams.contains_key(&ep) || self.edge.preserve_late(ep)
+    }
+
+    fn monitored(&self, ep: u8) -> bool {
+        self.streams.contains_key(&ep)
+            || (self.edge.preserve_late(ep) && !self.edge.direct_replay(ep))
     }
 
     fn barrier(&self, request: &Urb) -> Option<Barrier> {
@@ -150,7 +155,7 @@ impl Device {
         };
         let inputs = match request.setup {
             [1, 11, _, 0, interface, 0, 0, 0] => interface_inputs(interface),
-            [2, 1, 0, 0, ep, 0, 0, 0] if self.monitored(ep) => 1 << (ep & 0x0f),
+            [2, 1, 0, 0, ep, 0, 0, 0] if self.buffers_reads(ep) => 1 << (ep & 0x0f),
             // FTDI SIO_RESET and PURGE_RX use one-based channel numbers.
             [0x40, 0, 0 | 1, 0, port, 0, 0, 0] if self.edge.is_ftdi() => {
                 interface_inputs(port.saturating_sub(1))
