@@ -49,6 +49,8 @@ Route the public `/ws/id` WebSocket to hbbs port 21118 and `/ws/relay` to hbbr p
 
 Set `WEB_CLIENT_URL=https://remote.example.org/webui/` on the server to use the controller from the console. The console appends the device ID through `?id=` or fills a configured `{id}` placeholder. When the API and web app have different origins, add the complete controller origin (scheme, host and port) to the server's `API_CORS_ALLOWED_ORIGINS`. Use HTTPS API addresses for public deployments. [Server deployment documentation](https://github.com/tony-cloud/rustdesk-server/blob/main/docs/deployment.md)
 
+When you open a device while signed in, the new tab may stay blank for up to 10 seconds while the console (`d609a52`) requests a sign-in code. The web client (`ed9eb6c6b`) starts its own 10-second timer when it tries to redeem the code during startup. If either step fails, a same-origin session may keep you signed in. Otherwise, sign in if prompted. Reloading cannot retry a code removed from the URL. Reopen the device from the console for a new code.
+
 When mounting the API under a URL prefix, also route the server’s OAuth callback at `/api/oidc/callback`. The owned server’s OIDC provider registration uses that root path.
 
 ## Startup and compression
