@@ -749,11 +749,17 @@ In [repeat CDC IPC trials at `821ac0a38`](https://github.com/tony-cloud/rustdesk
 
 While still attached, status `0` returned zero bytes and `-108` failed with Windows error 433 and zero bytes. Neither triggered retries. No trial recorded an unlink, reset or clear-halt request. Lease timeouts in the `-2` trial and one `-104` trial failed the job. All five trials cleaned up without leaving a device or port behind.
 
-The [USB 2 baseline](https://github.com/tony-cloud/rustdesk/actions/runs/53152466790) recorded seven port-to-service mappings. USB 3 and composite interface identification still need runtime verification.
+The [USB 2 baseline](https://github.com/tony-cloud/rustdesk/actions/runs/53152466790) recorded seven port-to-service mappings.
 
 After an installer retry on a fresh runner, [temporary commit `3d87382fd`](https://github.com/tony-cloud/rustdesk/actions/runs/53154254076) tested the exact USB patch on Windows Server 2025 x64 with signed usbip-win2 0.9.8.1 drivers and test signing allowed. All 12 synthetic device probes, four relay tests and 15 WAN tests passed.
 
 Seven WinUSB probes covered three IPC disconnects, three WAN cuts and one WAN cut on port 2 while CDC stayed attached on port 1. Each recorded a matching unlink. The aborted read on `0x81` failed with error 995, though the driver could report 512 bytes. The independent read on `0x82` failed with error 433 and zero bytes. Both sentinel buffers stayed unchanged. All five CDC probes echoed 256 bytes and the pending reads failed with error 995. All 24 port and PnP checks passed. Cleanup took less than 329 ms.
+
+Two synthetic tests used signed usbip-win2 0.9.8.1 on hosted Windows Server 2025 x64 with test signing allowed. Neither tested physical hardware. In the [SuperSpeed run](https://github.com/tony-cloud/rustdesk/actions/runs/53165227868) (temporary commit `10a36baad` over `6a3687a05`), the USB/IP attach receipt, port listing and WinUSB device address all identified port 31. The listing showed 5 Gbps. WinUSB exposed two 1,024-byte bulk IN pipes. Three IPC disconnects and three WAN cuts passed. WAN vendor requests took 169, 294 and 334 ms round trip. Cleanup took 55 to 113 ms.
+
+The [composite run](https://github.com/tony-cloud/rustdesk/actions/runs/53165079043) (`9b54d4029`) held reads pending on both functions of one high-speed USBCCGP device on port 1. Both trials recorded matching unlinks for WinUSB (`MI_00`). The usbser function (`MI_01`) echoed 256 bytes in 8 ms over IPC and 173 ms over the WAN. Cleanup took 223 and 274 ms, respectively. Pending CDC reads failed with error 995.
+
+In both runs, aborted WinUSB reads failed with error 995 despite reported counts of 1,024 bytes for SuperSpeed and 512 for composite. Independent reads failed with error 433 and zero bytes. Both buffers stayed unchanged. No ports remained attached.
 
 On Windows 11 ARM64 build 22621 in Parallels with Rust 1.90.0, Authenticode verification passed for the usbip-win2 v.0.9.8.1 installer. Both drivers’ SYS and CAT files verified against Microsoft Windows Hardware Compatibility Publisher. Compact setup requested a restart. The UDE controller and filter were running, and all tests ran before any restart.
 
