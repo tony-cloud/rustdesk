@@ -160,14 +160,17 @@ The [classifier](../crates/usb-tunnel/usb-tunnel-policy/src/lib.rs) checks the w
 
 1. `HardBlocked` covers hubs, virtual USB/IP devices, unknown ancestry, missing interfaces, incomplete network evidence, network adapters by default and unknown HID functions.
 2. `ProtectedInput` covers boot keyboards and mice, top-level Generic Desktop Pointer, Mouse, Keyboard and Keypad applications (page 01, usages 01, 02, 06, 07) and all Digitizer applications (page 0d). A vendor-defined or FIDO application alone does not trigger input protection.
-3. `AllowWithWarning` combines the warning bits below. The UI checks the selection and displayed warning mask. The core checks the current RTT and importer platform again at capture and attachment. Unknown bits or newly required warnings prevent attachment.
-4. `Allow` requires no device-specific warning. Vendor HID, serial adapters, debuggers and bootloader modes qualify by their evidence. Neither Apple VID 05ac nor built-in status alone blocks a device.
+3. `AllowWithWarning` combines bits 1, 2 and 4 as applicable. The UI checks the selection and displayed warning mask. The core checks the current RTT and importer platform again at capture and attachment. Unknown bits or newly required warnings prevent attachment.
+4. `Allow` means the classifier found no warnings. Vendor HID, serial adapters, debuggers and bootloader modes qualify by their evidence. Neither Apple VID 05ac nor built-in status alone blocks a device.
+
+The classifier returns `Allow` for an eligible idle NIC with no other warnings. The standalone session adds bit 8 when `describe` builds the offer.
 
 | Bit | Condition | User impact |
 | --- | --- | --- |
 | 1 | Standalone mass storage (class 08) | WAN throughput may be low. A disconnect during writes can corrupt the filesystem. |
 | 2 | Bluetooth controller e0/01/01, internal or external | Locally paired Bluetooth keyboards and mice will disconnect. |
 | 4 | Isochronous endpoint with either RTT above 25 ms or a macOS importer | Audio or video may stutter or stop. |
+| 8 | Idle capture NIC identified by the exporter OS (standalone sessions only) | The exporter loses local access to the adapter. The viewer must approve this device. |
 
 Any storage interface triggers bit 1 unless it has a class 02, 03 or ff companion on a **different interface number** at alternate setting zero in the **same known configuration**. An alternate of the storage interface cannot qualify. A class 08 device with no class 08 interface also triggers the warning.
 
@@ -185,7 +188,14 @@ TcDesk denies recognized network adapters on both sides. Export requires complet
 | VID and PID with an `ff/ff/00` interface | [AX88179](https://github.com/torvalds/linux/blob/v6.12/drivers/net/usb/ax88179_178a.c#L1776-L1824) pairs `04b4:3610`, `04e8:a100`, `050d:0128`, `0711:0179`, `07c9:000e` through `07c9:0010`, `0930:0a13`, `0df6:0072`, `17ef:304b`, `2001:4a00` |
 | VID and PID with an `ff/ff/ff` interface | [Realtek](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireless/realtek/rtl8xxxu/core.c#L7644-L7655) `0bda` with `8178`, `817f`, `819a`, `8754` or `817c`. [Quectel](https://github.com/torvalds/linux/blob/v6.12/drivers/net/usb/qmi_wwan.c#L1015-L1021) `2c7c` with `0122`, `0125`, `0306`, `0512`, `0620`, `0800` or `0801`. |
 
-Standalone callers can approve an idle capture NIC for generation 1. Set `PolicyConfig.allow_unrouted_capture_nic` in the exporter's `Approval.config`. The OS must positively identify the NIC and all activity checks must pass. A descriptor match alone cannot authorize capture. On the importer, set the same flag in `PumpOptions.import_policy` for that offer's `Command::Accept`. The importer can check descriptors but cannot verify the remote OS network state. Only grant this exception to an exporter you trust to perform those checks. Both sides revert to the default denial on replacement.
+The standalone exception applies only to generation 1. Use [`session::start_with_unrouted_capture_nic_support`](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) on both ends only when local policy permits it and the authenticated parent connection has confirmed mutual support. The viewer is the dialer. The listener can run unattended.
+
+Linux exporters must pass the verified local session socket's interface index to [`LinuxBackend::with_session_interface`](../crates/usb-tunnel/usb-tunnel-platform/src/linux.rs). The default backend marks network evidence incomplete for detected NICs, so capture stays blocked.
+
+* When the viewer exports, approve the selected NIC by setting `Approval.config.allow_unrouted_capture_nic` on its `Command::Share`. The listener can send `Command::Accept` with default `PumpOptions`.
+* When the listener exports, its local policy must enable the same export flag for the selected device. The viewer must confirm the `session::UNROUTED_CAPTURE_NIC` warning and set `PumpOptions.import_policy.allow_unrouted_capture_nic` on that offer's `Command::Accept`. Without it the viewer rejects the offer before opening a data stream or capturing the device.
+
+The exporter must identify the NIC through the OS and recheck network activity before capture. A descriptor match alone cannot authorize capture. Bit 8 also covers vendor interfaces whose descriptors do not identify them as NICs. The importer must trust the exporter to check its OS network state. Other blocks and warnings still apply. The exception never carries over to an unflagged device or a replacement. TcDesk desktop, broker and CLI paths keep their default denial.
 
 ## Wire protocol
 
@@ -209,6 +219,7 @@ The 48-byte URB header contains command, sequence, device, direction, endpoint a
 | 24 | 4 | Decoded body length |
 
 * Control uses zero device ID and generation. Its body starts with a nonzero u64 request ID and u8 operation tag. Request IDs increase strictly within each direction. Replies echo the request ID. Hello negotiates version, OS, export, import and LZ4. Other operations are List, Devices, Offer, Request, Accept, Reject, Detach, Ack and Error. The maximum is 64 KiB with up to 256 list entries and 1,024 bytes per UTF-8 text field.
+* Hello version 1 does not negotiate bit 8. Older USB peers close the session on unknown warning bits in Devices or Offer. Use `session::start` whenever support is unknown. It omits flagged catalogue entries and reports a local failure for a capture NIC share. Standalone callers constructing a catalogue must mark idle NIC entries with bit 8. The session derives the offer bit from OS evidence on Share.
 * A [standard Offer](../crates/usb-tunnel/usb-tunnel-proto/src/control.rs) uses operation tag 4. Only a change from the local storage default sends OfferWithSquelch (tag 11), which appends one byte to the device record (0 to show the volume, 1 to hide it). The receiver accepts this operation only for generation 1 with no warnings. Older USB prototypes that lack tag 11 can close the USB session on an unknown operation. Leave the default unchanged with those peers.
 * Device records require nonzero ID and generation. A snapshot has u32 device number, u32 speed, u16 record count and up to 4,096 descriptors within 1 MiB. Each record contains kind and index bytes, u16 wIndex, u32 length and bytes. HID reports use the interface number as wIndex. Strings use the language ID.
 * Urb carries one transfer. ReadAhead carries an IN endpoint byte, signed i32 status and packet or credit data. Either body is limited to 4 MiB. Negotiated LZ4 applies only to qualifying Bulk data over 128 bytes when the compressed body is smaller. Decoding must produce exactly the bounded declared size.

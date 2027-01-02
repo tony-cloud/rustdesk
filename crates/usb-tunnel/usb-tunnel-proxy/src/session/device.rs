@@ -148,6 +148,9 @@ impl Worker {
         // driver bound until a stream exists. Sticky recapture still runs first.
         let mut initial = Some(self.bounded(CONNECT, self.stream()).await?);
         let mut approved = mask(&approval.warnings);
+        if approval.config.allow_unrouted_capture_nic {
+            approved |= UNROUTED_CAPTURE_NIC;
+        }
         loop {
             approval.context.rtt = *self.rtt.borrow();
             let offer = describe(

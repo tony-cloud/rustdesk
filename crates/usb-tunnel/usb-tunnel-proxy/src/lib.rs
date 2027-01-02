@@ -27,7 +27,8 @@ pub struct PumpOptions {
     /// in-flight reads. Sessions supply the peer's Hello platform.
     pub exporter_platform: Option<Platform>,
     /// Local policy for the first generation of a session `Command::Accept`.
-    /// An importer must trust the exporter to verify that a capture NIC is idle.
+    /// For a flagged capture NIC the dialer must opt in here. The listener
+    /// may use defaults. Both must trust the exporter to verify the NIC is idle.
     pub import_policy: PolicyConfig,
     pub compression: bool,
     pub squelch_composite_msc: Option<bool>,

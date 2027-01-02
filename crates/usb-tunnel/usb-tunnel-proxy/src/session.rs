@@ -34,6 +34,9 @@ const MAX_IDS: usize = 4096;
 pub const MASS_STORAGE: u32 = 1;
 pub const BLUETOOTH: u32 = 2;
 pub const ISOCHRONOUS: u32 = 4;
+/// Generation-one capture NIC approved by the dialer on Share or Accept.
+pub const UNROUTED_CAPTURE_NIC: u32 = 8;
+const STANDARD_WARNINGS: u32 = MASS_STORAGE | BLUETOOTH | ISOCHRONOUS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SessionConfig {
@@ -145,6 +148,35 @@ pub fn start(
     backend: Arc<dyn Backend>,
     config: SessionConfig,
 ) -> (Session, mpsc::Receiver<Event>, JoinHandle<io::Result<()>>) {
+    start_with_warnings(control, provider, backend, config, STANDARD_WARNINGS)
+}
+
+/// Use only when local policy permits idle capture NICs and the authenticated
+/// parent confirmed both peers support bit 8. Hello does not negotiate it.
+/// The dialer must approve each NIC on Share or Accept. The listener may use
+/// a preconfigured export approval and default import options.
+pub fn start_with_unrouted_capture_nic_support(
+    control: impl TunnelStream,
+    provider: Arc<dyn StreamProvider>,
+    backend: Arc<dyn Backend>,
+    config: SessionConfig,
+) -> (Session, mpsc::Receiver<Event>, JoinHandle<io::Result<()>>) {
+    start_with_warnings(
+        control,
+        provider,
+        backend,
+        config,
+        STANDARD_WARNINGS | UNROUTED_CAPTURE_NIC,
+    )
+}
+
+fn start_with_warnings(
+    control: impl TunnelStream,
+    provider: Arc<dyn StreamProvider>,
+    backend: Arc<dyn Backend>,
+    config: SessionConfig,
+    supported_warnings: u32,
+) -> (Session, mpsc::Receiver<Event>, JoinHandle<io::Result<()>>) {
     let (commands, requests) = mpsc::channel(MAX_PENDING);
     let (events, listener) = mpsc::channel(MAX_PENDING);
     let (close, stop) = watch::channel(false);
@@ -156,6 +188,7 @@ pub fn start(
         let (updates, devices) = mpsc::channel(MAX_PENDING);
         let mut actor = Actor {
             config,
+            supported_warnings,
             provider,
             backend,
             events,
@@ -247,7 +280,7 @@ fn describe(
     approval: &Approval,
 ) -> io::Result<Device> {
     approval.check(device)?;
-    let warnings = match classify(&device.facts, &approval.config, &approval.context) {
+    let mut warnings = match classify(&device.facts, &approval.config, &approval.context) {
         PolicyDecision::Allow => 0,
         PolicyDecision::AllowWithWarning(current) => mask(&current),
         _ => {
@@ -257,6 +290,9 @@ fn describe(
             ))
         }
     };
+    if device.facts.network.is_nic {
+        warnings |= UNROUTED_CAPTURE_NIC;
+    }
     Ok(Device {
         device_id: id,
         generation,
@@ -293,6 +329,7 @@ enum Notice {
 
 struct Actor {
     config: SessionConfig,
+    supported_warnings: u32,
     provider: Arc<dyn StreamProvider>,
     backend: Arc<dyn Backend>,
     events: mpsc::Sender<Event>,
@@ -352,7 +389,7 @@ impl Actor {
             || device.device_id == 0
             || self.local(device.device_id) != local
             || device.generation != 1
-            || device.warnings & !7 != 0
+            || device.warnings & !self.supported_warnings != 0
             || !self.used.insert(device.device_id)
         {
             return Err(invalid("invalid or reused device offer"));
@@ -494,8 +531,11 @@ impl Actor {
             Command::List if self.config.import => self.request(Op::List, Awaiting::List),
             Command::Devices {
                 request_id,
-                devices,
+                mut devices,
             } if matches!(self.incoming.get(&request_id), Some(Op::List)) => {
+                if self.supported_warnings & UNROUTED_CAPTURE_NIC == 0 {
+                    devices.retain(|d| d.warnings & UNROUTED_CAPTURE_NIC == 0);
+                }
                 self.advertised = self.catalogue(&devices, true)?;
                 self.incoming.remove(&request_id);
                 self.reply(request_id, Op::Devices(devices))
@@ -525,7 +565,15 @@ impl Actor {
                 let approval = &mut export.approval;
                 approval.context.importer_macos = self.remote == Some(Platform::MacOS);
                 approval.context.rtt = *self.rtt.borrow();
+                // Reinspection can discover a NIC after an ordinary offer.
+                approval.config.allow_unrouted_capture_nic &= export.device.facts.network.is_nic;
                 let device = describe(export.device_id, 1, &export.device, approval)?;
+                if device.warnings & !self.supported_warnings != 0 {
+                    return self.failure(
+                        Some(device.device_id),
+                        "USB capture NIC support was not negotiated",
+                    );
+                }
                 if export.options.squelch_composite_msc.is_some() && device.warnings != 0 {
                     return Err(invalid("storage override requires a warning-free offer"));
                 }
@@ -560,13 +608,19 @@ impl Actor {
             }
             Command::Accept {
                 request_id,
-                options,
+                mut options,
             } => {
                 let Some(Op::Offer(device)) = self.incoming.get(&request_id).cloned() else {
                     return Err(invalid("no matching USB offer"));
                 };
                 let id = device.device_id;
                 let generation = device.generation;
+                let nic = device.warnings & UNROUTED_CAPTURE_NIC != 0;
+                if nic && self.config.dialer && !options.import_policy.allow_unrouted_capture_nic {
+                    self.command(Command::Reject { request_id })?;
+                    return self.failure(Some(id), "USB capture NIC requires client approval");
+                }
+                options.import_policy.allow_unrouted_capture_nic = nic;
                 self.start_import(device, options)?;
                 self.incoming.remove(&request_id);
                 self.reply(
@@ -654,7 +708,7 @@ impl Actor {
             if device.device_id == 0
                 || self.local(device.device_id) != local
                 || device.generation != 1
-                || device.warnings & !7 != 0
+                || device.warnings & !self.supported_warnings != 0
                 || entries.insert(device.device_id, device.clone()).is_some()
             {
                 return Err(invalid("invalid device list"));
@@ -736,6 +790,7 @@ impl Actor {
                         .as_ref()
                         .ok_or_else(|| invalid("wrong exporter"))?;
                     if live.device.generation.checked_add(1) != Some(device.generation)
+                        || device.warnings & UNROUTED_CAPTURE_NIC != 0
                         || device.warnings & !live.device.warnings != 0
                     {
                         return Err(invalid("unapproved replacement device"));
@@ -751,7 +806,7 @@ impl Actor {
                 }
                 // A replacement can cross our detach even after the worker exits.
                 if device.generation > 1
-                    && device.warnings & !7 == 0
+                    && device.warnings & !STANDARD_WARNINGS == 0
                     && !self.local(device.device_id)
                     && self.used.contains(&device.device_id)
                     && !self

@@ -405,23 +405,40 @@ async fn blocked_control_writer_cannot_postpone_liveness_deadline() {
 }
 
 #[tokio::test]
-async fn idle_capture_nic_requires_both_local_opt_ins_and_never_rebinds() {
-    for accept_nic in [false, true] {
+async fn idle_capture_nic_requires_viewer_approval_and_never_rebinds() {
+    // PID 9 has only a vendor interface. The exporter OS identifies the NIC.
+    for (viewer_exports, approve, pid) in [
+        (true, false, CAPTURE_NIC),
+        (true, true, CAPTURE_NIC),
+        (false, false, 9),
+        (false, true, 9),
+        (false, true, CAPTURE_NIC),
+    ] {
         let (left, right) = duplex(256);
         let lab = Arc::new(Lab::default());
-        let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
-        let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+        let (exporter, mut local, first) = start_with_unrouted_capture_nic_support(
+            left,
+            lab.clone(),
+            lab.clone(),
+            config(viewer_exports),
+        );
+        let (importer, mut remote, second) = start_with_unrouted_capture_nic_support(
+            right,
+            lab.clone(),
+            lab.clone(),
+            config(!viewer_exports),
+        );
         assert!(matches!(event(&mut local).await, Event::Ready { .. }));
         assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
-        let mut nic = device("1-2", CAPTURE_NIC);
+        let mut nic = device("1-2", pid);
         nic.facts.network.is_nic = true;
         let mut approval = Approval::default();
-        approval.config.allow_unrouted_capture_nic = true;
-        client
+        approval.config.allow_unrouted_capture_nic = !viewer_exports || approve;
+        exporter
             .send(Command::Share {
                 request_id: None,
                 export: Export {
-                    device_id: 1,
+                    device_id: if viewer_exports { 1 } else { 2 },
                     device: nic.clone(),
                     approval,
                     options: PumpOptions::default(),
@@ -429,33 +446,95 @@ async fn idle_capture_nic_requires_both_local_opt_ins_and_never_rebinds() {
             })
             .await
             .unwrap();
-        let Event::Offer { request_id, .. } = event(&mut remote).await else {
-            panic!("expected idle NIC offer");
-        };
-        let mut options = PumpOptions::default();
-        options.import_policy.allow_unrouted_capture_nic = accept_nic;
-        server
-            .send(Command::Accept {
-                request_id,
-                options,
-            })
-            .await
-            .unwrap();
-        if accept_nic {
+        if !viewer_exports || approve {
+            let Event::Offer {
+                request_id, device, ..
+            } = event(&mut remote).await
+            else {
+                panic!("expected idle NIC offer");
+            };
+            assert_eq!(device.warnings, UNROUTED_CAPTURE_NIC);
+            let mut options = PumpOptions::default();
+            options.import_policy.allow_unrouted_capture_nic = !viewer_exports && approve;
+            importer
+                .send(Command::Accept {
+                    request_id,
+                    options,
+                })
+                .await
+                .unwrap();
+        }
+        if approve {
             assert!(matches!(event(&mut remote).await, Event::Active { .. }));
             assert!(matches!(event(&mut local).await, Event::Active { .. }));
             lab.arrived.lock().unwrap().push(nic);
             lab.physical.lock().unwrap().take();
             assert!(matches!(event(&mut local).await, Event::Failure { .. }));
-            assert_eq!(*lab.attached.lock().unwrap(), [u16::from(CAPTURE_NIC)]);
+            assert_eq!(*lab.attached.lock().unwrap(), [u16::from(pid)]);
+            assert_eq!(lab.captured.lock().unwrap().len(), 1);
         } else {
-            assert!(matches!(event(&mut remote).await, Event::Failure { .. }));
+            assert!(matches!(event(&mut local).await, Event::Failure { .. }));
+            if !viewer_exports {
+                assert!(matches!(event(&mut remote).await, Event::Failure { .. }));
+            }
+            assert!(lab.captured.lock().unwrap().is_empty());
             assert!(lab.attached.lock().unwrap().is_empty());
         }
-        assert_eq!(lab.captured.lock().unwrap().len(), 1);
-        client.close();
+        exporter.close();
         let _closed = tokio::try_join!(first, second).unwrap();
     }
+}
+
+#[tokio::test]
+async fn standard_session_omits_capture_nics_and_still_shares_ordinary_devices() {
+    let (left, right) = duplex(256);
+    let lab = Arc::new(Lab::default());
+    let (client, mut local, first) = start(left, lab.clone(), lab.clone(), config(true));
+    let (server, mut remote, second) = start(right, lab.clone(), lab.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    let mut nic = device("1-2", 9);
+    nic.facts.network.is_nic = true;
+    let mut approval = Approval::default();
+    approval.config.allow_unrouted_capture_nic = true;
+    server.send(Command::List).await.unwrap();
+    let Event::List { request_id } = event(&mut local).await else {
+        panic!("expected catalogue request");
+    };
+    let board = describe(1, 1, &device("1-2", 1), &Approval::default()).unwrap();
+    client
+        .send(Command::Devices {
+            request_id,
+            devices: vec![describe(3, 1, &nic, &approval).unwrap(), board.clone()],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut remote).await, Event::Devices(list) if list == [board]));
+    client
+        .send(Command::Share {
+            request_id: None,
+            export: Export {
+                device_id: 3,
+                device: nic,
+                approval,
+                options: PumpOptions::default(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        event(&mut local).await,
+        Event::Failure {
+            device_id: Some(3),
+            ..
+        }
+    ));
+    share(&client, &server, &mut remote, 1).await;
+    assert!(matches!(event(&mut local).await, Event::Active { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Active { .. }));
+    assert_eq!(*lab.captured.lock().unwrap(), ["board-1"]);
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
 }
 
 #[tokio::test]
