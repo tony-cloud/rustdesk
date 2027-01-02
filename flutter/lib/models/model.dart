@@ -128,6 +128,7 @@ class FfiModel with ChangeNotifier {
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
   var _reconnects = 1;
+  String _lastNativeAuditGuid = '';
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
@@ -373,6 +374,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    _lastNativeAuditGuid = '';
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
     _clearConnectionType();
@@ -1533,6 +1535,10 @@ class FfiModel with ChangeNotifier {
       // A moved tab may replay a guest session. Direct and cross-server
       // targets can contain private addresses or a server key.
       if (!legacyNotes && (isCache || localId == null)) {
+        if (!isWeb && isCache) {
+          final guid = bind.sessionGetAuditGuid(sessionId: sessionId);
+          if (guid.isNotEmpty) _lastNativeAuditGuid = guid;
+        }
         return;
       }
       String auditServer() => bind.sessionGetAuditServerSync(
@@ -1540,14 +1546,19 @@ class FfiModel with ChangeNotifier {
       final url = auditServer();
       if (url.isEmpty) return;
       final sameAttempt = capturePeerControlAttempt(sessionId);
-      final previousGuid = bind.sessionGetAuditGuid(sessionId: sessionId);
+      final storedGuid = bind.sessionGetAuditGuid(sessionId: sessionId);
       if (isWeb && !isCache) {
         // A Web reconnect can reuse the wire session ID for a new audit row.
         if (!sameAttempt()) return;
         unawaited(bind.sessionSetAuditGuid(sessionId: sessionId, guid: ''));
-      } else if (previousGuid.isNotEmpty) {
+      } else if (storedGuid.isNotEmpty) {
+        if (!isWeb) _lastNativeAuditGuid = storedGuid;
         return;
       }
+      // Native login clears the GUID before peer_info, but the old row can
+      // still match the reused session ID until the host posts the new one.
+      final lastNativeGuid = _lastNativeAuditGuid;
+      final previousGuid = !isWeb && !isCache ? lastNativeGuid : storedGuid;
       final initialConnSessionId =
           bind.sessionGetConnSessionId(sessionId: sessionId);
       if (!RegExp(r'^[1-9][0-9]*$').hasMatch(initialConnSessionId)) return;
@@ -1599,6 +1610,7 @@ class FfiModel with ChangeNotifier {
 
       bool current() =>
           sameAttempt() &&
+          _lastNativeAuditGuid == lastNativeGuid &&
           http.isCurrentWebAccount() &&
           !bind.isDisableAccount() &&
           parent.target?.closed == false &&
@@ -1629,6 +1641,7 @@ class FfiModel with ChangeNotifier {
             final guid = jsonDecode(response.body) as String?;
             if (guid != null && guid.isNotEmpty && guid != previousGuid) {
               await bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
+              if (!isWeb && current()) _lastNativeAuditGuid = guid;
               return;
             }
           } else if (response.statusCode < 500 || response.statusCode >= 600) {

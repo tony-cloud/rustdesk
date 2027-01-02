@@ -107,6 +107,7 @@ class _Binding extends Fake implements RustdeskImpl {
 
 class _AuditBinding extends _Binding {
   String token = 'first';
+  bool notes = false;
   String guid = '';
   String? result = 'audit-guid';
   int statusCode = 200;
@@ -114,8 +115,10 @@ class _AuditBinding extends _Binding {
   String? authorization;
 
   @override
-  String mainGetLocalOption({required String key, dynamic hint}) =>
-      key == 'access_token' ? token : super.mainGetLocalOption(key: key);
+  String mainGetLocalOption({required String key, dynamic hint}) {
+    if (key == kOptionAllowAskForNoteAtEndOfConnection && notes) return 'Y';
+    return key == 'access_token' ? token : super.mainGetLocalOption(key: key);
+  }
 
   @override
   Future<String> mainGetCommon({required String key, dynamic hint}) async =>
@@ -203,6 +206,7 @@ void main() {
     platformFFI.setBindingForTesting(audit);
     gFFI.connType = ConnType.terminal;
     addTearDown(() {
+      gFFI.ffiModel.clear();
       platformFFI.setBindingForTesting(binding);
       gFFI.connType = ConnType.defaultConn;
     });
@@ -231,6 +235,36 @@ void main() {
     expect(audit.guid, 'audit-guid');
     expect(allowAskForNoteAtEndOfConnection(gFFI, true), isFalse);
   });
+
+  for (final (notes, moved) in [(false, false), (true, false), (false, true)]) {
+    testWidgets('reconnect waits for a new audit row (notes $notes, moved $moved)',
+        (tester) async {
+      final audit = _AuditBinding()..notes = notes;
+      await openSession(audit, tester);
+      expect(audit.guid, 'audit-guid');
+
+      final model = gFFI.ffiModel;
+      if (moved) {
+        model.clear();
+        await model.handlePeerInfo(
+            model.cachedPeerData.peerInfo, '123456789', true);
+        await tester.pump();
+        expect(audit.requests, hasLength(1));
+      }
+      audit.guid = '';
+      await model.handlePeerInfo(
+          model.cachedPeerData.peerInfo, '123456789', false);
+      await tester.pump();
+      expect(audit.guid, isEmpty);
+      expect(allowAskForNoteAtEndOfConnection(gFFI, true), isFalse);
+
+      audit.result = 'new-guid';
+      await tester.pump(const Duration(seconds: 1));
+      expect(audit.guid, 'new-guid');
+      expect(audit.requests.map((url) => url.path),
+          List.filled(3, '/api/audit/conn/active'));
+    });
+  }
 
   testWidgets('a delayed host audit survives a temporary server error',
       (tester) async {
@@ -279,9 +313,10 @@ void main() {
     expect(audit.guid, isEmpty);
     for (final target in ['123456789/r', r'123456789\r']) {
       audit.guid = '';
+      audit.result = 'guid-$target';
       await model.handlePeerInfo(model.cachedPeerData.peerInfo, target, false);
       await tester.pump();
-      expect(audit.guid, 'audit-guid');
+      expect(audit.guid, audit.result);
       expect(audit.requests.last.queryParameters['id'], '123456789');
     }
   });
