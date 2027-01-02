@@ -698,6 +698,7 @@ def build_flutter_deb(version, features):
     else:
         system2('flutter build linux --release')
     _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/lib/librustdesk.so'))
+    _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/tcdesk'))
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
     system2('mkdir -p tmpdeb/usr/share/tcdesk/files/systemd/')
@@ -840,6 +841,7 @@ def _pack_staged_deb(require_usb):
 def build_deb_from_folder(version, binary_folder, require_usb=False):
     os.chdir('flutter')
     _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/lib/librustdesk.so'))
+    _remove_staged_deb_file(Path('tmpdeb/usr/share/tcdesk/tcdesk'))
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/tcdesk')
     system2('mkdir -p tmpdeb/usr/share/tcdesk/files/systemd/')

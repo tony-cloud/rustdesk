@@ -19,6 +19,10 @@ cargo test --locked -p tcdesk_usb
 cargo test --locked --lib --features usb-tunnel usb
 ```
 
+Native Flutter builds need generated bridge files. On a fresh checkout, download `bridge-artifact` (default) or `bridge-artifact-flutter-3.44` (Flutter 3.44) from a trusted [Full Flutter CI](../.github/workflows/flutter-ci.yml) run for the same commit. Extract the archive at the repository root.
+
+For Flutter 3.44, use a disposable checkout because the CI script edits sources, `pubspec.yaml` and `pubspec.lock` in place. Put GNU `sed` first on `PATH`. From the repository root, run `bash .github/patches/apply_flutter_3.44_source_patches.sh`, then `(cd flutter && flutter pub get --enforce-lockfile)`.
+
 USB sharing is off by default. Build the Flutter desktop app and service for both computers using the [build script](../build.py).
 
 ```sh
@@ -30,6 +34,8 @@ The flag requires `--flutter` on macOS 13+, Windows or a Linux deb or pacman bui
 With `--usb-tunnel`, the build checks the staged Windows DLL for the USB pipe name and the Arch Linux library for the USB socket path. On macOS, both the staged library and service must include the host architecture and contain the socket path in every architecture slice. These checks also run with `--skip-cargo`. If a marker is missing, rebuild without `--skip-cargo`.
 
 On Ubuntu ARM64, run the same command with both flags. The native Debian build defaults to `DEB_ARCH=arm64` and rejects other values. It prefers `flutter-elinux` on `PATH` and falls back to `flutter` unless you request `--rkmpp`. When packaging files staged for a different architecture, set `DEB_ARCH` to match the files. For example, on x64 use `DEB_ARCH=arm64 python3 build.py --flutter --usb-tunnel --package ./stage-arm64` for an ARM64 bundle. The script does not verify the ELF architecture.
+
+If this ARM64 bundle uses DRM, put exactly one regular ARM64 `libdrmtap.so.0.*` file in the root of `./stage-arm64` or set `DRMTAP_PREBUILT_DIR` to the absolute path of the directory containing it. Otherwise the script can build an x64 library on the host. Use a trusted, ABI-compatible library with EGL enabled and `-Dhelper=disabled`. If `DRMTAP_PREBUILT_DIR` is outside the pinned `third_party/libdrmtap` checkout, the script also requires `DRMTAP_ALLOW_UNPINNED=1`.
 
 For Debian USB packages, stage `/usr/share/tcdesk/tcdesk` and `/usr/share/tcdesk/lib/librustdesk.so` as regular files with no symlinks in either path. With `--usb-tunnel`, `build.py` requires the USB socket marker (`/run/tcdesk-usb-v1.sock`) in the staged library. Since `07504583e`, it packages USB builds with root ownership and removes group and other write permissions from files and directories under `/usr` so the broker can verify the launcher.
 
