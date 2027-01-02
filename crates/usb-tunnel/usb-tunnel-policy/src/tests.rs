@@ -66,6 +66,8 @@ fn wired_wireless_and_cellular_descriptors_block_before_a_driver_binds() {
     for (vid, pid, function) in [
         (0, 0, interface(2, 0x0c, 7)),
         (0x0bda, 0x8176, interface(0xff, 0, 0)),
+        (0x0bda, 0x8178, interface(0xff, 0xff, 0xff)),
+        (0x2001, 0x4a00, interface(0xff, 0xff, 0)),
         (0x05ac, 0x1402, interface(0xff, 0, 0)),
         (0x0b95, 0x7720, interface(0xff, 0, 0)),
         (0x0b95, 0x772a, interface(0xff, 0, 0)),
@@ -73,6 +75,7 @@ fn wired_wireless_and_cellular_descriptors_block_before_a_driver_binds() {
         (0x0b95, 0x7e2b, interface(0xff, 0, 0)),
         (0x0b95, 0x1780, interface(0xff, 0, 0)),
         (0x2c7c, 0x0125, interface(0xff, 0xff, 0xff)),
+        (0x2c7c, 0x0306, interface(0xff, 0xff, 0xff)),
     ] {
         let mut facts = device(vec![function]);
         facts.vid = vid;
@@ -82,6 +85,24 @@ fn wired_wireless_and_cellular_descriptors_block_before_a_driver_binds() {
             classify_incoming(&facts, &PolicyContext::default()),
             HardBlocked(NetworkAdapter)
         );
+    }
+}
+
+#[test]
+fn interface_specific_network_ids_allow_other_functions() {
+    for (vid, pid, protocol) in [
+        (0x2001, 0x4a00, 0),
+        (0x0bda, 0x8178, 0xff),
+        (0x2c7c, 0x0306, 0xff),
+    ] {
+        let mut facts = device(vec![interface(0xff, 0xff, !protocol)]);
+        facts.vid = vid;
+        facts.pid = pid;
+        facts.class = 0xff;
+        facts.subclass = 0xff;
+        facts.protocol = protocol;
+        assert_eq!(decision(&facts), Allow);
+        assert_eq!(classify_incoming(&facts, &PolicyContext::default()), Allow);
     }
 }
 

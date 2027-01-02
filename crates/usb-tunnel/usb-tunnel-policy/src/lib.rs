@@ -172,7 +172,7 @@ fn classify_functions(
 ) -> PolicyDecision {
     use BlockReason::*;
     use PolicyDecision::*;
-    // Linux v6.12 drivers/net/usb and rtlwifi/rtl8192cu also identify
+    // Linux v6.12 USB network and Realtek wireless driver tables also identify
     // controllers whose network driver has not bound yet.
     let nic = matches!(
         (device.vid, device.pid),
@@ -210,11 +210,32 @@ fn classify_functions(
             | (0x6189, 0x182d)
     ) || (matches!((device.vid, device.pid), (0x0b95, 0x1790 | 0x178a))
         && device.classes().any(|triple| triple == (0xff, 0xff, 0)))
-        || ((device.vid, device.pid) == (0x2c7c, 0x0125)
-            && device
-                .interfaces
-                .iter()
-                .any(|i| (i.class, i.subclass, i.protocol) == (0xff, 0xff, 0xff)))
+        || device
+            .interfaces
+            .iter()
+            .any(|i| match (i.class, i.subclass, i.protocol) {
+                (0xff, 0xff, 0) => matches!(
+                    (device.vid, device.pid),
+                    (0x04b4, 0x3610)
+                        | (0x04e8, 0xa100)
+                        | (0x050d, 0x0128)
+                        | (0x0711, 0x0179)
+                        | (0x07c9, 0x000e..=0x0010)
+                        | (0x0930, 0x0a13)
+                        | (0x0df6, 0x0072)
+                        | (0x17ef, 0x304b)
+                        | (0x2001, 0x4a00)
+                ),
+                (0xff, 0xff, 0xff) => matches!(
+                    (device.vid, device.pid),
+                    (0x0bda, 0x8178 | 0x817f | 0x819a | 0x8754 | 0x817c)
+                        | (
+                            0x2c7c,
+                            0x0122 | 0x0125 | 0x0306 | 0x0512 | 0x0620 | 0x0800 | 0x0801
+                        )
+                ),
+                _ => false,
+            })
         || device.classes().any(|triple| {
             matches!(
                 triple,
