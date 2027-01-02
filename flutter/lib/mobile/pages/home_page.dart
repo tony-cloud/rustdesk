@@ -198,11 +198,13 @@ class WebHomePage extends StatelessWidget {
     );
   }
 
-  void handleUnilink(BuildContext context) {
+  Future<void> handleUnilink(BuildContext context) async {
     if (webInitialLink.isEmpty) return;
     final launch = WebLaunch.parse(webInitialLink);
     webInitialLink = '';
     if (launch == null) return;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!context.mounted) return;
     connect(context, launch.id,
         isFileTransfer: launch.mode == 'file-transfer',
         isViewCamera: launch.mode == 'view-camera',

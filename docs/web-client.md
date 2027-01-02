@@ -90,6 +90,10 @@ Across five cold runs per build, median time fell from 3,850.8 ms to 3,655.7 ms 
 
 In browser tests with mocked WebSockets, blocking the encryption script produced a reload prompt. Cancelling a session while the script loaded left it closed after initialization finished. Neither case attempted a WebSocket connection.
 
+In six cold desktop launches via `?id=` or a simulated console handoff, Chrome 159 (`zh-CN`, 80 ms latency, 8 Mbps) requested the JavaScript containing the libsodium Wasm module 58 to 61 ms before `flutter-first-frame`. We used CI build `4df1348521a8` from commit `881d61cd1`.
+
+Build `67b5719b4cf4` waited for Flutter’s `endOfFrame`. We tested both launch paths with cold and warm caches, unthrottled and with 80 ms latency, 10 Mbps down and 2 Mbps up. In all eight runs, the request began 4.6 to 9.2 ms after `flutter-first-frame`, before the second animation callback. The browser instantiated the embedded Wasm module later. Both media workers started after the second callback. Each launch opened one loopback WebSocket and sent one initial packet. We did not connect to a real peer or test authentication.
+
 ## Browser capabilities
 
 The browser negotiates the video codecs it can decode. It uses WebCodecs for VP8, VP9, AV1, H.264 and HEVC when the engine accepts the configuration. The same-origin software decoder supplies VP8 and VP9 through RGBA rendering when WebCodecs is unavailable. AV1, H.264 and HEVC require a supported WebCodecs profile in this build. The controller can select up to eight displays at once.
