@@ -246,9 +246,13 @@ For these direct pipes, a reset, purge or other [control affecting the pipe](#co
 
 Even with multiple configurations or alternate settings, the importer can retain late Bulk IN data for eligible serial and ADB endpoints. CDC data requires an ACM control interface in the same configuration. If an endpoint address recurs, every occurrence must qualify and have the same class, subclass, protocol and maximum packet size. Reused addresses never use read-ahead or compression.
 
-For Windows exports, cancelling a buffered Bulk IN read removes the local waiter and leaves the physical read pending, including on the direct serial pipes above. On unlink, [usbipd-win](https://github.com/dorssel/usbipd-win/blob/aa3db8b82c4cb5071fd31bc54211606c70886912/Usbipd/AttachedClient.cs#L85-L150) can abort the whole pipe and suppress the target's reply even if it contains data. A shorter retry still waits for the original transfer to complete at its requested length or with a short packet. The importer returns what fits and buffers the rest. The same [control and reset rules](#control-requests-and-resets) apply.
+For Windows exports, cancelling a buffered Bulk IN read removes the local waiter and leaves the physical read pending, including on the direct serial pipes above. On unlink, [usbipd-win](https://github.com/dorssel/usbipd-win/blob/aa3db8b82c4cb5071fd31bc54211606c70886912/Usbipd/AttachedClient.cs#L85-L150) can abort the whole pipe and suppress the target's reply even if it contains data.
 
-Sessions get the exporter's platform from Hello. Direct callers of `run_importer` should set `PumpOptions.exporter_platform` to `Some(Platform::Windows)` for Windows exports.
+For Linux exports, the importer also leaves physical reads pending on recognized serial and ADB pipes. Linux usbip-host can return only the unlink reply and discard bytes already received by a partially filled transfer. Selecting a generic vendor pipe explicitly does not change its Linux cancellation behavior.
+
+On either platform, a shorter retry on a retained read still waits for the original transfer to complete at its requested length or with a short packet. The importer returns what fits and buffers the rest. The same [control and reset rules](#control-requests-and-resets) apply.
+
+Sessions get the exporter's platform from Hello. Direct callers of `run_importer` should set `PumpOptions.exporter_platform` to `Some(Platform::Linux)` or `Some(Platform::Windows)` for the corresponding exporter.
 
 For FTDI VID `0403`, the exporter suppresses a repeated two-byte status report if it arrives less than one second after the last one it forwarded on that read-ahead pipe. Status changes, errors and payload pass immediately. When a short read splits a buffered packet, the [importer](../crates/usb-tunnel/usb-tunnel-proxy/src/import.rs) repeats that packet's two status bytes on each continuation. For example, a packet with status `AB` and payload `xyz` can return `ABx` then `AByz`. If the buffer cannot fit the header and at least one pending payload byte, the read returns -EOVERFLOW and keeps the bytes for a retry.
 

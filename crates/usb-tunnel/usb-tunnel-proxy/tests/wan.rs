@@ -363,8 +363,55 @@ async fn direct_serial_reads_keep_late_bytes_without_subscribing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn linux_adb_retry_keeps_a_partial_physical_read() {
+    let mut adb = snapshot(0x18d1);
+    adb.speed = 3;
+    adb.descriptors[1].data = vec![
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 0xff, 0x42, 1, 0, // ADB
+        7, 5, 0x81, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0,
+    ];
+    let mut link = Link::with_snapshot(
+        adb,
+        PumpOptions {
+            exporter_platform: Some(Platform::Linux),
+            ..Default::default()
+        },
+    );
+    let first = input(1, 1, 1024);
+    let start = Instant::now();
+    write_urb(&mut link.host, &first).await.unwrap();
+    let physical = link.physical_request().await;
+    assert_eq!(physical.length, first.length);
+    // The driver holds one full packet until a short packet ends the transfer.
+    let mut bytes = vec![0x11; 512];
+    tokio::time::sleep_until(start + Duration::from_millis(100)).await;
+    assert_eq!(link.local(&unlink(2, &first)).await.status, -104);
+    let retry = input(3, 1, 1024);
+    write_urb(&mut link.host, &retry).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), read_command(&mut link.device))
+            .await
+            .is_err()
+    );
+    assert_eq!(link.local(&unlink(4, &retry)).await.status, -104);
+    let next = input(5, 1, 1024);
+    write_urb(&mut link.host, &next).await.unwrap();
+    bytes.extend_from_slice(&[0x22; 60]);
+    link.complete(&physical, &bytes).await;
+    let result = reply(&mut link.host, &next).await;
+    assert_eq!(result.status, 0);
+    assert_eq!(result.data, bytes);
+}
+
+#[tokio::test(start_paused = true)]
 async fn physical_completion_beats_unlink_while_the_next_read_is_pending() {
-    let mut link = Link::new(0x303a, options());
+    let mut link = Link::new(
+        0x303a,
+        PumpOptions {
+            exporter_platform: Some(Platform::Linux),
+            ..options()
+        },
+    );
     let first = input(1, 1, 64);
     write_urb(&mut link.host, &first).await.unwrap();
     let physical = link.physical_request().await;

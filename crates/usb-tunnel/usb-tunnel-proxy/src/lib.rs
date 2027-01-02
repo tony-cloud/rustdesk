@@ -23,8 +23,8 @@ pub use import::run_ude_importer;
 pub struct PumpOptions {
     pub device_id: u64,
     pub generation: u32,
-    /// Direct importers should identify Windows exports so usbipd-win cannot
-    /// discard late streaming data. Sessions supply the peer's Hello platform.
+    /// Direct importers should identify Linux and Windows exports to preserve
+    /// in-flight reads. Sessions supply the peer's Hello platform.
     pub exporter_platform: Option<Platform>,
     /// Local policy for the first generation of a session `Command::Accept`.
     /// An importer must trust the exporter to verify that a capture NIC is idle.

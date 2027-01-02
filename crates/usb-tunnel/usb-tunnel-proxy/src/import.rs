@@ -25,7 +25,7 @@ struct Stream {
 
 struct Importer {
     device: Device,
-    windows_exporter: bool,
+    exporter_platform: Option<Platform>,
     tx: link::Sender,
     // Cancellation ends local ownership immediately. WAN ownership lasts until
     // the corresponding completion or successful remote cancellation arrives.
@@ -76,6 +76,14 @@ fn ftdi_read(
 }
 
 impl Importer {
+    // Linux usbip-host can discard a partial read on unlink. usbipd-win can
+    // abort the entire pipe, including transfers that already completed.
+    fn keep_read(&self, ep: u8) -> bool {
+        self.exporter_platform == Some(Platform::Windows)
+            || (self.exporter_platform == Some(Platform::Linux)
+                && self.device.edge.preserve_late(ep))
+    }
+
     fn subscribe(&mut self, endpoint: u8) -> io::Result<()> {
         let stream = self.streams.entry(endpoint).or_default();
         if !stream.subscribed {
@@ -223,12 +231,11 @@ impl Importer {
             let reply = request.completion(CANCELLED, Vec::new());
             if let Some(original) = self.local.remove(&target) {
                 let endpoint = address(&original);
+                let keep_alive = self.keep_read(endpoint);
                 if let Some(stream) = self.streams.get_mut(&endpoint) {
                     if let Some(index) = stream.waiting.iter().position(|&s| s == target) {
                         stream.waiting.remove(index);
-                        // usbipd-win can abort the entire pipe and discard a
-                        // completed transfer. Keep its reserved slot until reply.
-                        if self.windows_exporter {
+                        if keep_alive {
                             return Ok(vec![reply]);
                         }
                     }
@@ -258,10 +265,11 @@ impl Importer {
             if self.device.speculative(ep) {
                 self.subscribe(ep)?;
             }
+            let keep_alive = self.keep_read(ep);
             let pipe = self.streams.entry(ep).or_default();
             if !pipe.buffered.is_empty()
                 || self.device.speculative(ep)
-                || (self.windows_exporter && pipe.reads.0.len() > pipe.waiting.len())
+                || (keep_alive && pipe.reads.0.len() > pipe.waiting.len())
             {
                 pipe.waiting.push_back(seq);
                 return self.serve(ep);
@@ -310,6 +318,7 @@ impl Importer {
                 }
             }
         }
+        let keep_alive = self.keep_read(ep);
         if let Some(stream) = self.streams.get_mut(&ep) {
             let posted = stream.reads.0.iter().position(|(s, _)| *s == seq);
             if self
@@ -323,7 +332,6 @@ impl Importer {
                     stream.bytes -= len;
                 }
             } else if posted.is_some() {
-                let keep_alive = self.windows_exporter;
                 let mut retained = 0;
                 match reply {
                     Some(reply)
@@ -339,7 +347,7 @@ impl Importer {
                 self.bytes -= len - retained;
                 stream.bytes -= len - retained;
                 while let Some(ordered) = stream.reads.pop() {
-                    // A retry sharing an outstanding Windows read must complete
+                    // A retry sharing an outstanding read must complete
                     // even if the device returns a zero-length packet or an error.
                     let reused = keep_alive
                         && stream.waiting.len() > stream.reads.0.len() + stream.buffered.len();
@@ -454,11 +462,11 @@ async fn run<L: TunnelStream, W: TunnelStream>(
     ude: bool,
 ) -> io::Result<()> {
     let device = Device::new(&snapshot, &options)?;
-    let windows_exporter = options.exporter_platform == Some(Platform::Windows);
+    let exporter_platform = options.exporter_platform;
     let (link::Link { tx, mut rx }, drive) = link::open_importer(wan, options);
     let mut state = Importer {
         device,
-        windows_exporter,
+        exporter_platform,
         tx,
         local: HashMap::new(),
         remote: HashMap::new(),
