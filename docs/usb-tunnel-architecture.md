@@ -218,7 +218,7 @@ The 48-byte URB header contains command, sequence, device, direction, endpoint a
 
 Both peers exchange Hello and Ack before the session becomes ready. Up to 64 requests may be pending, with at most 32 live devices and 4,096 distinct device IDs per session. Initial offers use generation 1 and expire after 60 seconds. Rejection, cancellation and detach release reservations.
 
-Once the importer accepts, both peers establish the first dedicated data stream while the physical device still has its native driver. The exporter then captures the device and sends its snapshot. The importer verifies the descriptors and warnings, attaches a virtual port and sends `Pong(0)`. The exporter requires this acknowledgment before starting its pump. Data heartbeat nonces start at 1.
+Once the importer accepts, both peers establish the first dedicated data stream while the physical device still has its native driver. The exporter then captures the device and queues its snapshot before any heartbeat pings. The importer verifies the descriptors and warnings, attaches a virtual port and sends `Pong(0)` before reading any queued pings. The exporter requires this acknowledgment as the first reply before reporting the device active or forwarding USB transfers. Data heartbeat nonces start at 1.
 
 ### Local operations
 
@@ -294,7 +294,7 @@ After attachment, the importer requires one configuration, a stable class 02, 03
 
 The Hello exchange has its own three-second deadline. The [control watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/session.rs) starts once, when the handshake succeeds and the session reaches `Ready`, before either peer acquires a USB lease. Older peers still enforce their own startup timeout.
 
-The [data watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/link.rs) starts with the pump after attachment. Until the first valid heartbeat pong, each deadline runs from watchdog startup. After that, the deadline is three seconds from the original send time of the last acknowledged ping. This counts time in flight against detection and leaves a separate two seconds for restoration. Pings go out one second apart, so the next ping has roughly two seconds to make the round trip. A sudden RTT spike above that can end the session. The local broker uses its own heartbeat byte and read timeout.
+The exporter starts its [data watchdog](../crates/usb-tunnel/usb-tunnel-proxy/src/link.rs) when it queues the snapshot. The importer starts its watchdog after sending `Pong(0)`. This acknowledgment does not extend the exporter's deadline. Each peer must receive its first heartbeat pong within three seconds of starting its watchdog. After that, the deadline is three seconds from the original send time of the last acknowledged ping. This counts time in flight against detection and leaves a separate two seconds for restoration. Pings go out one second apart, so the next ping has roughly two seconds to make the round trip. A sudden RTT spike above that can end the session. The local broker uses its own heartbeat byte and read timeout.
 
 On physical disconnect, the exporter gives ready driver replies priority over a failed read refill. It allows up to 250 ms to finish the current WAN frame, send queued replies in FIFO order and shut down the writer. The [encrypted adapter](../libs/tcdesk_usb/src/transport.rs) acknowledges shutdown locally only after its outbound sink closes. This does not confirm peer receipt. A stalled drain can lose final replies and still returns `NotConnected`. Explicit cancellation can interrupt the drain.
 

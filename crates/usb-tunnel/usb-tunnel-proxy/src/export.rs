@@ -2,7 +2,7 @@ use super::{
     configuration, edge::FtdiFilter, invalid, link, Barrier, Device, Ordered, PumpOptions,
     CANCELLED, MAX_BYTES, MAX_PENDING, STALL, WINDOW,
 };
-use std::{collections::HashMap, io, sync::Mutex};
+use std::{collections::HashMap, future::Future, io, sync::Mutex};
 use tokio::{
     io::split,
     sync::{mpsc, watch},
@@ -340,6 +340,14 @@ fn physical_error(error: io::Error) -> io::Error {
     }
 }
 
+pub(super) fn wan_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotConnected {
+        io::Error::new(io::ErrorKind::ConnectionAborted, error)
+    } else {
+        error
+    }
+}
+
 /// Run after the peer has accepted this generation's snapshot. Only physical
 /// disconnects return NotConnected, allowing the supervisor to watch the port.
 pub async fn run_exporter<L: TunnelStream, W: TunnelStream>(
@@ -347,10 +355,20 @@ pub async fn run_exporter<L: TunnelStream, W: TunnelStream>(
     wan: W,
     snapshot: DescriptorSnapshot,
     options: PumpOptions,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let device = Device::new(&snapshot, &options)?;
-    let (link::Link { tx, mut rx }, drive) = link::open(wan, options);
+    let (link, drive) = link::open(wan, options, link::Mode::Exporter);
+    pump(local, device, link, drive, stop).await
+}
+
+pub(super) async fn pump<L: TunnelStream>(
+    local: L,
+    device: Device,
+    link::Link { tx, mut rx }: link::Link,
+    drive: impl Future<Output = io::Result<()>>,
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<()> {
     let (mut reader, mut writer) = split(local);
     let (local, mut writes) = mpsc::channel(2 * MAX_PENDING + 15 * 4 * 2);
     let pending = Mutex::new(HashMap::new());
@@ -388,13 +406,7 @@ pub async fn run_exporter<L: TunnelStream, W: TunnelStream>(
             tokio::select! {
                 biased;
                 _ = link::stopped(&mut stop) => return Ok(()),
-                result = &mut drive => return result.map_err(|err| {
-                    if err.kind() == io::ErrorKind::NotConnected {
-                        io::Error::new(io::ErrorKind::ConnectionAborted, err)
-                    } else {
-                        err
-                    }
-                }),
+                result = &mut drive => return result.map_err(wan_error),
                 result = &mut read => {
                     if let Err(err) = result.map_err(physical_error).and_then(|urb| state.reply(urb)) {
                         break 'pump Err(err);

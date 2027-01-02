@@ -1,5 +1,9 @@
 use super::*;
-use crate::{link::stopped, run_exporter, run_importer};
+use crate::{
+    export,
+    link::{self, stopped},
+    run_importer,
+};
 use std::future::Future;
 use usb_tunnel_platform::{descriptor_facts, Attached, Captured, Lease};
 use usb_tunnel_policy::{classify_incoming_with_config, PolicyContext};
@@ -99,8 +103,8 @@ impl Worker {
     ) -> io::Result<()> {
         let setup = async {
             validate_snapshot(&snapshot, &offer)?;
-            let mut wan = if let Some(wan) = initial {
-                wan
+            if let Some(wan) = initial {
+                Ok(wan)
             } else {
                 let (grant, accepted) = oneshot::channel();
                 self.updates
@@ -108,33 +112,30 @@ impl Worker {
                     .map_err(|_| full())?;
                 self.bounded(DEADLINE, async { accepted.await.map_err(|_| closed()) })
                     .await?;
-                self.bounded(CONNECT, self.stream()).await?
-            };
-            self.bounded(DEADLINE, async {
-                self.send(&mut wan, Body::Snapshot(snapshot.clone()))
-                    .await?;
-                // Nonce zero acknowledges local VHCI attachment. Pump heartbeats start at one.
-                if self.read(&mut wan).await? != Body::Pong(0) {
-                    return Err(invalid("USB attach was not acknowledged"));
-                }
-                Ok(wan)
-            })
-            .await
-        };
-        let wan = setup.await.map_err(|error| {
-            if error.kind() == io::ErrorKind::NotConnected {
-                io::Error::new(io::ErrorKind::ConnectionAborted, error)
-            } else {
-                error
+                self.bounded(CONNECT, self.stream()).await
             }
-        })?;
-        self.pump(run_exporter(
-            local,
-            wan,
-            snapshot,
-            self.options.clone(),
-            self.cancel.clone(),
-        ))
+        };
+        let wan = setup.await.map_err(export::wan_error)?;
+        let (mut link, drive) =
+            link::open(wan, self.options.clone(), link::Mode::AttachingExporter);
+        tokio::pin!(drive);
+        self.bounded(DEADLINE, async {
+            // Queue the snapshot first and keep the same watchdog through attachment.
+            link.tx.send(Body::Snapshot(snapshot.clone()), false)?;
+            tokio::select! {
+                result = &mut drive => {
+                    result?;
+                    Err(closed())
+                }
+                ack = link.rx.recv() => ack.ok_or_else(closed),
+            }
+        })
+        .await
+        .map_err(export::wan_error)?;
+        self.pump(async {
+            let device = crate::Device::new(&snapshot, &self.options)?;
+            export::pump(local, device, link, drive, self.cancel.clone()).await
+        })
         .await
     }
 

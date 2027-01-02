@@ -952,6 +952,55 @@ async fn approval_rtt_tracks_the_handshake_and_matching_pongs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lost_data_after_snapshot_does_not_restart_the_watchdog_on_attach() {
+    let (left, right) = duplex(256);
+    let exporter = Arc::new(Lab::default());
+    let importer = Arc::new(Lab {
+        attach_delay: Duration::from_millis(2400),
+        ..Lab::default()
+    });
+    let (client, mut local, first) = start(left, exporter.clone(), exporter.clone(), config(true));
+    let (server, mut remote, second) =
+        start(right, importer.clone(), importer.clone(), config(false));
+    assert!(matches!(event(&mut local).await, Event::Ready { .. }));
+    assert!(matches!(event(&mut remote).await, Event::Ready { .. }));
+    share(&client, &server, &mut remote, 1).await;
+
+    let role = StreamRole::Data {
+        device_id: 1,
+        generation: 1,
+    };
+    let mut from_exporter = exporter.accept(role).await.unwrap();
+    let mut from_importer = importer.open(role).await.unwrap();
+    let (frame, _) = read_frame(&mut from_exporter, false).await.unwrap();
+    assert!(matches!(frame.body, Body::Snapshot(_)));
+    write_frame(&mut from_importer, &frame, false, false)
+        .await
+        .unwrap();
+    let cut = Instant::now();
+    // Leave both sockets open and relay only the reverse direction, including Pong(0).
+    tokio::select! {
+        biased;
+        _ = async {
+            assert!(matches!(event(&mut local).await, Event::Active { .. }));
+            assert!(cut.elapsed() >= importer.attach_delay);
+            time::resume(); // Lease release runs on a native thread.
+            let Event::Failure { error, .. } = event(&mut local).await else {
+                panic!("expected the data watchdog to expire");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!((3000..3500).contains(&cut.elapsed().as_millis()));
+            assert_eq!(exporter.releases.load(Ordering::SeqCst), 1);
+        } => (),
+        result = tokio::io::copy(&mut from_importer, &mut from_exporter) => {
+            panic!("reverse data path closed early: {result:?}");
+        }
+    }
+    client.close();
+    let _closed = tokio::try_join!(first, second).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_snapshot_does_not_consume_local_attach_deadline() {
     let (left, right) = duplex(256);
     let lab = Arc::new(Lab {

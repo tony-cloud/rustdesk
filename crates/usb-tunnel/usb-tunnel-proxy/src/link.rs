@@ -96,25 +96,26 @@ pub(super) struct Link {
     pub rx: mpsc::Receiver<(Body, bool)>,
 }
 
-pub(super) fn open<W: TunnelStream>(
-    wan: W,
-    options: PumpOptions,
-) -> (Link, impl Future<Output = io::Result<()>>) {
-    open_link(wan, options, false)
+pub(super) enum Mode {
+    Importer,
+    Exporter,
+    AttachingExporter,
 }
 
 pub(super) fn open_importer<W: TunnelStream>(
     wan: W,
     options: PumpOptions,
 ) -> (Link, impl Future<Output = io::Result<()>>) {
-    open_link(wan, options, true)
+    open(wan, options, Mode::Importer)
 }
 
-fn open_link<W: TunnelStream>(
+pub(super) fn open<W: TunnelStream>(
     wan: W,
     options: PumpOptions,
-    drain_replies: bool,
+    mode: Mode,
 ) -> (Link, impl Future<Output = io::Result<()>>) {
+    let drain_replies = matches!(mode, Mode::Importer);
+    let mut awaiting_ack = matches!(mode, Mode::AttachingExporter);
     let (mut reader, mut writer) = split(wan);
     let (tx, mut writes) = mpsc::channel(15 * WINDOW + 2 * MAX_PENDING + 16);
     let out = Sender {
@@ -135,9 +136,22 @@ fn open_link<W: TunnelStream>(
         };
         let read = async {
             loop {
-                let (frame, compressed) = read_frame(&mut reader, options.compression).await?;
+                let (frame, compressed) =
+                    read_frame(&mut reader, options.compression && !awaiting_ack).await?;
                 if frame.device_id != options.device_id || frame.generation != options.generation {
                     return Err(invalid("wrong USB data stream or generation"));
+                }
+                if awaiting_ack {
+                    // Pong(0) confirms attachment and must not refresh the heartbeat.
+                    if frame.body != Body::Pong(0) {
+                        return Err(invalid("USB attach was not acknowledged"));
+                    }
+                    awaiting_ack = false;
+                    incoming
+                        .send((frame.body, compressed))
+                        .await
+                        .map_err(|_| invalid("USB receiver stopped"))?;
+                    continue;
                 }
                 match frame.body {
                     Body::Ping(n) => out.send(Body::Pong(n), false)?,
