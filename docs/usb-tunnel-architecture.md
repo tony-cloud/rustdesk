@@ -425,6 +425,14 @@ At `e96b071b4`, 7 of 42 data cuts at 800 ms RTT took longer than five seconds to
 
 One established session switched from 800 to 1,500 ms RTT and transferred data after 31 seconds of idle time. At both `e96b071b4` and `b137f41f8`, all ten cold starts per revision timed out at 1,500 ms RTT.
 
+#### Two serial devices in one established Linux session
+
+At `39bc44b02`, one production proxy session attached two `dummy_hcd` ACM gadgets through the Linux `usbip-host` and VHCI drivers. The Debian ARM64 guest ran kernel `6.12.117+deb13-arm64` under QEMU/HVF without a disk or network adapter. Relays added 80 ms each way. Control RTT ranged from 161.94 to 174.15 ms.
+
+After `/proc` confirmed both serial reads were blocked, the relays dropped traffic while keeping the sockets open. The test ran each of seven cases once. The cuts affected the control stream alone or all streams together, in either direction separately or both at once. The remaining case cut both data streams in both directions while control traffic continued.
+
+In every case both reads returned EOF, `cdc_acm` and the native TTYs returned for both devices, `match_busid` was empty and all VHCI ports were free. Cleanup took at most 2,954.78 ms from cutoff or 3,865.81 ms from the last delivery in any individual dropped direction. Each device exchanged 256 bytes each way through the tunnel before the cut and locally after recovery. The test used neither physical USB devices nor the GUI.
+
 #### Simulated cold starts
 
 Temporary tests ran the production proxy with Tokio's clock paused and simulated USB leases. At `ea47ee0cd`, all 20 starts at 1,500 ms RTT timed out before either peer acquired a lease. The peers sent Hello at 0 ms, reached `Ready` and sent Ping at 1,500 ms. Pong and Accept were due at 3,000 ms, exactly when the control watchdog expired.
