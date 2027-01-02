@@ -1607,9 +1607,11 @@ class FfiModel with ChangeNotifier {
               initialConnSessionId &&
           bind.mainGetLocalOption(key: 'access_token') == token;
 
-      const retryIntervals = [1, 1, 2, 2, 3, 3];
+      // The host retries its audit upload after 10s and then another 30s.
+      const retryIntervals = [1, 1, 2, 2, 3, 3, 30];
+      final maxAttempts = retryIntervals.length + 1;
 
-      for (int attempt = 1; attempt <= retryIntervals.length; attempt++) {
+      for (int attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1 && snapshot != null && await account() != snapshot) {
           return;
         }
@@ -1622,10 +1624,14 @@ class FfiModel with ChangeNotifier {
                   'Content-Type': 'application/json',
                 });
           if (snapshot != null && await account() != snapshot) return;
-          if (!current() || response.statusCode != 200) return;
-          final guid = jsonDecode(response.body) as String?;
-          if (guid != null && guid.isNotEmpty && guid != previousGuid) {
-            await bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
+          if (!current()) return;
+          if (response.statusCode == 200) {
+            final guid = jsonDecode(response.body) as String?;
+            if (guid != null && guid.isNotEmpty && guid != previousGuid) {
+              await bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
+              return;
+            }
+          } else if (response.statusCode < 500 || response.statusCode >= 600) {
             return;
           }
         } catch (_) {
@@ -1633,13 +1639,12 @@ class FfiModel with ChangeNotifier {
           debugPrint('Error querying audit GUID (attempt $attempt)');
         }
 
-        if (attempt < retryIntervals.length) {
+        if (attempt < maxAttempts) {
           await Future.delayed(Duration(seconds: retryIntervals[attempt - 1]));
         }
       }
 
-      debugPrint(
-          'Failed to retrieve audit GUID after ${retryIntervals.length} attempts');
+      debugPrint('Failed to retrieve audit GUID after $maxAttempts attempts');
     } catch (_) {
       debugPrint('Could not query audit GUID');
     }

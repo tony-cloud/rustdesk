@@ -109,6 +109,7 @@ class _AuditBinding extends _Binding {
   String token = 'first';
   String guid = '';
   String? result = 'audit-guid';
+  int statusCode = 200;
   final requests = <Uri>[];
   String? authorization;
 
@@ -158,8 +159,11 @@ class _AuditBinding extends _Binding {
   @override
   Future<String?> mainGetHttpStatus(
           {required String url, dynamic hint}) async =>
-      jsonEncode(
-          {'body': jsonEncode(result), 'headers': {}, 'status_code': 200});
+      jsonEncode({
+        'body': jsonEncode(result),
+        'headers': {},
+        'status_code': statusCode,
+      });
 
   @override
   Future<void> mainLoadRecentPeers({dynamic hint}) async {}
@@ -225,6 +229,22 @@ void main() {
     });
     expect(audit.authorization, 'Bearer first');
     expect(audit.guid, 'audit-guid');
+    expect(allowAskForNoteAtEndOfConnection(gFFI, true), isFalse);
+  });
+
+  testWidgets('a delayed host audit survives a temporary server error',
+      (tester) async {
+    final audit = _AuditBinding()..result = null;
+    await openSession(audit, tester);
+    await tester.pump(const Duration(seconds: 10));
+    audit.statusCode = 503;
+    audit.result = 'error';
+    await tester.pump(const Duration(seconds: 30));
+    expect(audit.guid, isEmpty);
+    audit.statusCode = 200;
+    audit.result = 'delayed-guid';
+    await tester.pump(const Duration(seconds: 2));
+    expect(audit.guid, 'delayed-guid');
     expect(allowAskForNoteAtEndOfConnection(gFFI, true), isFalse);
   });
 
